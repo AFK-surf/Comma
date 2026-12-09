@@ -4,6 +4,8 @@
 import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
+import "comma_core"
+import "hostapi"
 import "pixels"
 import "signals"
 import "ui"
@@ -136,4 +138,315 @@ test "files worker: an Office file asked of comma_app's reader is read on it" {
   debug_assert(said, "its answer drawn")
   h.close()
   t.dispose()
+}
+
+// Minimal valid PNG header claiming `w` x `h` (decompression-bomb fixture: huge dimensions, tiny payload).
+fn png_header_only(w : Int, h : Int) -> Bytes {
+  let b = Bytes::new(24)
+  let sig = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52]
+  for i, v in sig {
+    b[i] = v.to_byte()
+  }
+  b[16] = ((w >> 24) & 255).to_byte()
+  b[17] = ((w >> 16) & 255).to_byte()
+  b[18] = ((w >> 8) & 255).to_byte()
+  b[19] = (w & 255).to_byte()
+  b[20] = ((h >> 24) & 255).to_byte()
+  b[21] = ((h >> 16) & 255).to_byte()
+  b[22] = ((h >> 8) & 255).to_byte()
+  b[23] = (h & 255).to_byte()
+  b
+}
+
+test "P1-301 files worker: FitPath actually reads & resizes image off render thread, rejects decode bombs & TOCTOU mismatches, and honors cancel races" {
+  let b = signed_in()
+  let t = blank()
+  let disk : Map[String, Bytes] = Map::new()
+  let big_png = wide_png()
+  let bomb_png = png_header_only(20000, 20000) // 400 MP > IMAGE_DECODE_PIXELS_MAX (100 MP)
+  disk.set("/fixture/wide.png", big_png)
+  disk.set("/fixture/bomb.png", bomb_png)
+  disk.set("/fixture/cancel.png", big_png)
+  let held : Array[(FilesCmd, (FilesEv) -> Unit)] = []
+  let worker = ui::Worker::inline(fn(c : FilesCmd, emit : (FilesEv) -> Unit) { held.push((c, emit)) })
+  let answer = fn() {
+    let (c, emit) = held[held.length() - 1]
+    files_step_with(fn(path : String, expected : Int64) -> Result[Bytes, String] {
+      match disk.get(path) {
+        Some(raw) => if raw.length().to_int64() == expected { Ok(raw) } else { Err("changed") }
+        None => Err("missing")
+      }
+    }, c, emit)
+  }
+  let h = install_files(b, worker)
+
+  // 1. Real FitPath read + resize off render thread (NOT empty fallback!)
+  let done1 : Array[Bool] = []
+  take_dropped_paths(
+    b,
+    "c-fit",
+    [ui::DroppedPath::{ path: "/fixture/wide.png", dir: false, size: big_png.length().to_double() }],
+    fn(any : Bool, _r : Array[Refusal]) { done1.push(any) },
+  )
+  debug_assert(held.length() == 1 && held[0].0 is FilesCmd::FitPath(_, "wide.png", "/fixture/wide.png", _, _), "FitPath queued on worker")
+  answer()
+  frames(t, 6)
+  debug_assert(done1 == [true], "FitPath finished")
+  // Fitted image was resized into bytes and attached via picked_for (attachments_for), not left as empty-byte path fallback
+  let fitted_atts = signals::untracked(fn() { b.model.attachments_for("c-fit") })
+  debug_assert(fitted_atts.length() == 1 && fitted_atts[0].size <= ATTACH_FILE_MAX.to_int64(), "real fitted image attached to c-fit")
+  let mut decoded_ok = false
+  for k in b.more.kept {
+    if k.bytes.length() > 0 {
+      match pixels::image_size(k.bytes) {
+        Some((fw, fh)) => if fw <= IMAGE_EDGE_MAX && fh <= IMAGE_EDGE_MAX && fw > 0 && fh > 0 { decoded_ok = true }
+        None => ()
+      }
+    }
+  }
+  debug_assert(decoded_ok, "FitPath resized wide 4200x4 image to <= 4096 px")
+
+  // 2. Decode-bomb guard: 20000x20000 header refused pre-decode without OOM, falls back cleanly
+  let mut bomb_emitted = "unset"
+  files_step_with(fn(_p : String, _s : Int64) -> Result[Bytes, String] { Ok(bomb_png) }, FilesCmd::FitPath(99, "bomb.png", "/fixture/bomb.png", bomb_png.length().to_int64(), AtomicInt::new(0)), fn(ev : FilesEv) {
+    match ev {
+      FilesEv::Fitted(99, _, data) => bomb_emitted = data
+      _ => ()
+    }
+  })
+  debug_assert(bomb_emitted == "", "400MP decode bomb refused before decoding")
+
+  // 3. TOCTOU size mismatch -> reader returns Err("changed") -> emits empty fallback
+  let mut toctou_emitted = "unset"
+  files_step_with(fn(_p : String, _s : Int64) -> Result[Bytes, String] { Err("changed") }, FilesCmd::FitPath(100, "wide.png", "/fixture/wide.png", big_png.length().to_int64(), AtomicInt::new(0)), fn(ev : FilesEv) {
+    match ev {
+      FilesEv::Fitted(100, _, data) => toctou_emitted = data
+      _ => ()
+    }
+  })
+  debug_assert(toctou_emitted == "", "TOCTOU mismatch fails closed to empty")
+
+  // 4. Cancellation race: user removes preparing tile while FitPath is in flight on worker -> nothing attached
+  let done_cancel : Array[Bool] = []
+  take_dropped_paths(
+    b,
+    "c-cancel",
+    [ui::DroppedPath::{ path: "/fixture/cancel.png", dir: false, size: big_png.length().to_double() }],
+    fn(any : Bool, _r : Array[Refusal]) { done_cancel.push(any) },
+  )
+  let cancel_key = preparing_key(h.batches[0].files[0].id)
+  h.let_go(cancel_key)
+  answer()
+  frames(t, 6)
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("c-cancel").length() + b.model.pasted_for("c-cancel").items.length() }) == 0, "cancelled FitPath never attaches")
+
+  h.close()
+  t.dispose()
+}
+
+fn r5_image_target() -> (comma_bridge::DemoApp, comma_bridge::Bridge, String, String, String) {
+  let app = comma_bridge::DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let c = match app.host.core.home_chat().conversation_id { Some(conv) => conv; None => panic("no Home") }
+  app.host.cmd(comma_core::CoreCmd::UploadGroupFilePath("lost-source", "", "wide.png", "", 3L))
+  app.host.cmd(comma_core::CoreCmd::SendAfterUploads("home", "my picture", [("wide.png", "lost-source")].to_imm()))
+  let v = match app.host.core.chat_view(c) { Some(x) => x; None => panic("no chat") }
+  for row in v.rows {
+    match row {
+      comma_core::ChatRow::Outgoing(s) if s.text == "my picture" => {
+        let missing = app.host.core.missing_send_attachments(c, s.client_request_id)
+        if missing.length() == 1 { return (app, b, c, s.client_request_id, missing[0].0) }
+      }
+      _ => ()
+    }
+  }
+  panic("no failed attachment")
+}
+
+test "P1-301 R5: reselecting wide image bytes uses installed FilesHost worker, resizes off UI thread, and respects discard" {
+  let (app, b, conv, id, att) = r5_image_target()
+  let t = blank()
+  let w = held_worker()
+  let host = install_files(b, w.worker)
+  let raw = wide_png()
+  take_rebind_attachment(b, conv, id, att, [hostapi::Picked::{ name: "wide.png", bytes: raw, held: 0, size: raw.length().to_double(), src: "" }])
+  frames(t, 3)
+  let requested = w.held.length()
+  debug_assert(requested == 1, "image byte replacement bypassed FilesHost worker")
+  // Complete the worker job and confirm resized image binds to the original failed message
+  let (cmd, emit) = w.held[0]
+  files_step(cmd, emit)
+  frames(t, 4)
+  debug_assert(app.host.core.missing_send_attachments(conv, id).length() == 0, "worker-fitted replacement bound to original message")
+  host.close()
+  t.dispose()
+
+  // Discarding the failed message while worker is fitting cancels rebind cleanly without starting an upload
+  let (app2, b2, conv2, id2, att2) = r5_image_target()
+  let t2 = blank()
+  let w2 = held_worker()
+  let host2 = install_files(b2, w2.worker)
+  take_rebind_attachment(b2, conv2, id2, att2, [hostapi::Picked::{ name: "wide.png", bytes: raw, held: 0, size: raw.length().to_double(), src: "" }])
+  frames(t2, 2)
+  debug_assert(w2.held.length() == 1, "worker received second fit")
+  app2.host.cmd(comma_core::CoreCmd::DiscardSend(conv2, id2))
+  let (cmd2, emit2) = w2.held[0]
+  files_step(cmd2, emit2)
+  frames(t2, 4)
+  debug_assert(app2.host.core.missing_send_attachments(conv2, id2).length() == 0, "discarded message stayed discarded after worker finished")
+  host2.close()
+  t2.dispose()
+}
+
+test "P1-301 R5: reselecting wide desktop image path schedules FitPath on installed FilesHost worker" {
+  let (_app, b, conv, id, att) = r5_image_target()
+  let t = blank()
+  let w = held_worker()
+  let host = install_files(b, w.worker)
+  let raw = wide_png()
+  take_rebind_attachment(b, conv, id, att, [hostapi::Picked::{ name: "wide.png", bytes: Bytes::new(0), held: 0, size: raw.length().to_double(), src: "/fixture/wide.png" }])
+  frames(t, 3)
+  let requested = w.held.length()
+  let is_fit_path = if requested == 1 {
+    match w.held[0].0 {
+      FilesCmd::FitPath(_, _, p, _, _) => p == "/fixture/wide.png"
+      _ => false
+    }
+  } else {
+    false
+  }
+  host.close()
+  t.dispose()
+  debug_assert(requested == 1 && is_fit_path, "desktop replacement skipped FitPath on FilesHost worker")
+}
+
+test "P1-301 R6: held picks offload picked_read off render frame onto FilesHost worker and reserve 128 MiB budget pre-read" {
+  let b = signed_in()
+  let waits : Array[PickWait] = []
+  let w = held_worker()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_picks(b, waits)
+  })
+  let host = install_files(b, w.worker)
+  t.frame(ms=16.0)
+  let n = 65536
+  t.picks_held([("a.txt", bytes_of(n), ""), ("b.txt", bytes_of(n), ""), ("c.txt", bytes_of(n), ""), ("d.bin", bytes_of(1), "")])
+  let api = hostapi::host()
+  let original_read = api.pk_read
+  let original_info = api.pk_info
+  let original_release = api.pk_release
+  let frame_reads : Array[Int] = []
+  let released : Array[Int] = []
+  let mut oversize_read = false
+  api.pk_info = fn(id, idx) { if idx == 3 { "4\t16777217\t" } else { original_info(id, idx) } }
+  api.pk_read = fn(id, start, end) {
+    let chunk = original_read(id, start, end)
+    if id == 4 { oversize_read = true }
+    match chunk { Some(bs) => frame_reads.push(bs.length()); None => () }
+    chunk
+  }
+  api.pk_release = fn(id) { released.push(id); original_release(id) }
+
+  pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))
+  // Render frames must do ZERO picked_read calls while enqueuing to FilesHost worker; known oversize (4) released unread!
+  let mut peak_in_render_frame = 0
+  for _i in 0..<4 {
+    frame_reads.clear()
+    t.frame(ms=40.0)
+    let mut sum = 0
+    for sz in frame_reads { sum = sum + sz }
+    if sum > peak_in_render_frame { peak_in_render_frame = sum }
+  }
+  debug_assert(peak_in_render_frame == 0, "render frame callback read bytes synchronously: " + peak_in_render_frame.to_string())
+  debug_assert(!oversize_read && released.contains(4), "known >16 MiB handle was released unread")
+  debug_assert(w.held.length() == 1, "worker dispatched one ReadHeld at a time, got " + w.held.length().to_string())
+
+  // Step the 3 worker jobs one by one
+  let mut ran = 0
+  while ran < w.held.length() {
+    let (cmd, emit) = w.held[ran]
+    files_step(cmd, emit)
+    ran = ran + 1
+    t.frame(ms=16.0)
+  }
+  for _i in 0..<6 { t.frame(ms=16.0) }
+  api.pk_info = original_info
+  api.pk_read = original_read
+  api.pk_release = original_release
+
+  debug_assert(ran == 3, "all 3 legal held files read on background worker")
+  debug_assert(released.length() == 4, "all 4 handles released: " + released.length().to_string())
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 3, "all 3 files attached via worker")
+  host.close()
+  t.dispose()
+}
+
+test "P1-301 R6: global 128 MiB budget reservation rejects over-budget held handles with 0 picked_read calls and releases them" {
+  let b = signed_in()
+  let waits : Array[PickWait] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_picks(b, waits)
+  })
+  t.frame(ms=16.0)
+  // Pre-fill 8 x 15 MiB = 120 MiB in Bridge buffered bytes (leaving 8 MiB of the 128 MiB global budget)
+  let fifteen_m = Bytes::new(15728640)
+  let prefill : Array[(String, Bytes)] = []
+  for i in 0..<8 {
+    prefill.push(("fill-" + i.to_string() + ".bin", fifteen_m))
+  }
+  b.picked_for("home", comma_app_state::PickFor::PickAttach, prefill)
+  debug_assert(b.more.buffered_bytes() >= 125829120L, "prefilled 120 MiB")
+
+  // Now pick 2 held handles: handle 1 claims 10 MiB (> 8 MiB remaining budget -> MUST reject with 0 reads!),
+  // handle 2 is 4 KiB (<= 8 MiB remaining -> admitted and read).
+  t.picks_held([("over-budget.bin", bytes_of(1), ""), ("fits-budget.txt", bytes_of(4096), "")])
+  let api = hostapi::host()
+  let original_read = api.pk_read
+  let original_info = api.pk_info
+  let original_release = api.pk_release
+  let mut read_over_budget = false
+  let released : Array[Int] = []
+  api.pk_info = fn(id, idx) { if idx == 0 { "1\t10485760\t" } else { original_info(id, idx) } }
+  api.pk_read = fn(id, start, end) {
+    if id == 1 { read_over_budget = true }
+    original_read(id, start, end)
+  }
+  api.pk_release = fn(id) { released.push(id); original_release(id) }
+  pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))
+  for _i in 0..<4 { t.frame(ms=40.0) }
+  api.pk_info = original_info
+  api.pk_read = original_read
+  api.pk_release = original_release
+  t.dispose()
+  debug_assert(!read_over_budget, "over-budget held handle was read before rejection")
+  debug_assert(released.contains(1) && released.contains(2), "both handles released")
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 9, "only the 4 KiB file attached (8 + 1)")
+}
+
+test "P1-301 R6: held source ending early on known non-zero size rejects partial file and releases handle" {
+  let b = signed_in()
+  let t = blank()
+  t.picks_held([("report.txt", bytes_of(4), "")])
+  let f = hostapi::Picked::{ name: "report.txt", size: 12.0, held: 1, bytes: Bytes::new(0), src: "" }
+  take_picked_attachments(b, "home", [f])
+  let count = signals::untracked(fn() { b.model.attachments_for("home").length() })
+  debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "early-EOF handle released")
+  let notice = signals::untracked(fn() { b.model.ui.notice.get() })
+  debug_assert(match notice { Some(n) => n.title.contains("select again") || n.title.contains("重新选择"); None => false }, "visible re-select notice shown")
+  // Unknown-size stream (size == 0.0) within 16 MiB still attaches cleanly
+  t.picks_held([("stream.txt", bytes_of(64), "")])
+  let unknown_ok = hostapi::Picked::{ name: "stream.txt", size: 0.0, held: 1, bytes: Bytes::new(0), src: "" }
+  take_picked_attachments(b, "home", [unknown_ok])
+  let count2 = signals::untracked(fn() { b.model.attachments_for("home").length() })
+  debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "unknown-size ok handle released")
+  t.dispose()
+  debug_assert(count == 0, "early EOF must not attach incomplete file")
+  debug_assert(count2 == 1, "unknown-size stream within 16 MiB attached")
 }

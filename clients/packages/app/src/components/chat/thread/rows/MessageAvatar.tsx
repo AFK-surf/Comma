@@ -11,6 +11,7 @@ import { ThreadUserAvatarContext, ThreadWorkerVendorContext } from "../threadCon
 export function MessageAvatar({
   actorRole,
   createdBy,
+  displayName,
   system = false,
   user = false,
   preview = false,
@@ -19,6 +20,8 @@ export function MessageAvatar({
 }: {
   actorRole?: ChatMessage["actorRole"];
   createdBy?: string | undefined;
+  /** Fallback display name when quoting another participant without a local profile. */
+  displayName?: string | undefined;
   /** Comma's own runtime wrote it, so it wears the Router's Comma mark. */
   system?: boolean;
   user?: boolean;
@@ -56,7 +59,9 @@ export function MessageAvatar({
           key={userProfile?.avatarUrl}
           {...(userProfile?.avatarUrl ? { avatarUrl: userProfile.avatarUrl } : {})}
           displayName={
-            userProfile ? userProfile.displayName : messagesApi.chat_reply_user()
+            userProfile
+              ? userProfile.displayName
+              : (displayName ?? messagesApi.chat_reply_user())
           }
           email={userProfile?.email ?? ""}
           size="xs"

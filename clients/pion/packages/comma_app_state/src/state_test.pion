@@ -419,6 +419,9 @@ test "the security check's frame: the API's page by its origin, every value a sa
 
 test "new task: ⌘N opens the panel, Create asks once under its key, a refusal keeps it, the Task made opens" {
   let m = AppModel::new(route=Route::Tasks(TasksView::Board, None, None))
+  let _ = m.dispatch(AppAction::NewTaskModelsLoaded([
+    NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let rev0 = m.rev.get()
   let fx = m.dispatch(AppAction::Key(key("KeyN", mods="cmd"), 0.0, false))
   debug_assert(fx == [] && m.rev.get() > rev0, "⌘N opens the panel in the model; every dispatch moves rev")
@@ -516,6 +519,7 @@ test "settings platform & canonical IDs: Permissions shown on macOS and Web only
   // Team Workspace policy filtering: excludes localComputers tabs (Devices, Tailscale) and redirects personal-only tabs
   let team_groups = settings_groups(team=true)
   debug_assert(!team_groups[2].1.contains(SettingsTab::Devices) && !team_groups[2].1.contains(SettingsTab::Tailscale), "Team Workspace omits Devices and Tailscale")
+  debug_assert(team_groups[2].1.contains(SettingsTab::Briefing), "Team Workspace includes Briefing")
   let mt = AppModel::new()
   let _ = mt.dispatch(AppAction::Settings(SettingsAction::Loaded(SettingsFeed::{ ..settings_feed_empty, team: true })))
   let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::Devices))
@@ -525,7 +529,7 @@ test "settings platform & canonical IDs: Permissions shown on macOS and Web only
   let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::UsageBilling))
   debug_assert(mt.settings.get() == Some(SettingsTab::TeamUsage), "UsageBilling redirects to TeamUsage in Team Workspace")
   let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::Briefing))
-  debug_assert(mt.settings.get() == Some(SettingsTab::General), "Briefing redirects to General in Team Workspace")
+  debug_assert(mt.settings.get() == Some(SettingsTab::Briefing), "Briefing stays open in Team Workspace")
   let _ = mt.dispatch(AppAction::OpenSettings(SettingsTab::SharedTasks))
   debug_assert(mt.settings.get() == Some(SettingsTab::General), "SharedTasks redirects to General in Team Workspace")
   // Opening a personal-only tab first, then receiving SettingsAction::Loaded(team=true), redirects it in place

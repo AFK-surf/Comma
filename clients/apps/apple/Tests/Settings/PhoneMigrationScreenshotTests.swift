@@ -361,9 +361,6 @@ import CommaCore
         XCTAssertTrue(model.environmentsLoaded); XCTAssertFalse(model.branches.isEmpty)
         try assertTaskSheet(window)
         save(window, "37-duo-new-task-coding")
-        model.environmentID = "plain_sandbox"
-        try await Task.sleep(for: .milliseconds(500)); window.layoutIfNeeded()
-        save(window, "38-duo-new-task-sandbox")
         h.core.publish("stations", ["workspace": "w1", "loading": false, "stations": [["id": "mac", "name": "Alex’s Mac", "link": ["state": "online"]]]])
         model.environmentID = "mac"
         try await Task.sleep(for: .milliseconds(700)); window.layoutIfNeeded()

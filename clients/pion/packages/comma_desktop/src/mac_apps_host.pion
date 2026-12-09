@@ -1,0 +1,562 @@
+// The Mac apps on this Mac (the Electron app's `modules/mac-apps`: MacAppsService over MacAppsHost, the MCP server in
+// the package's `native/darwin/<arch>/`, helpers_host.pion), for the Plugins page's Mac apps (comma_app_state
+// mac_apps.pion):
+//
+// - The switches: `<data dir>/mac-apps/switches.json`, `{"enabled":[…]}` (FileMacAppsSwitches: written whole, through a
+//   staged file renamed over it; a file that is not one, or names an app that is none, is every app off).
+// - A snapshot (`state()`): the switches, MacAppsHost's tools (`tools/list`) and each app's permissions
+//   (`comma/permissions`, which never prompts); an `error` one keeps the switches when the server could not be read.
+//   Read when MacAppsHost is found, after each switch, on the page's ask, and as the window gets focus again (macOS
+//   permissions change in System Settings, behind the app's back).
+// - A switch turned on asks macOS first (`comma/requestPermission`, from the person's click) and stays off when none of
+//   the app's tools could run (`toolUsable`); turned off, it goes at once.
+// - System Settings opened at the pane where a permission is granted (`openPrivacySettings`).
+// - The apps' icons (`comma/appIcons`, base64 PNG by app, `mac` Finder's), read once (a failed read again next time).
+//
+// Each call runs MacAppsHost on its own (`helper_rpc`) on this host's worker, never the render thread: a permission
+// macOS reads into a process once (screen recording) is read afresh by each, so no server is kept to start again for a
+// grant (Electron's `restartWhenIdle`). The recent calls are the calls this Mac served; this app serves the Mac apps to
+// no MCP client (it runs no connector), so it says none. Only macOS has them: elsewhere nothing is said, and the pages
+// show no Mac apps.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+
+///|
+/// The switches' file in the data directory `dir`.
+pub fn mac_switches_path(dir : String) -> String {
+  dir + "/mac-apps/switches.json"
+}
+
+///|
+/// The apps turned on, as the switches' file `text` says (none: every app off).
+pub fn mac_switches_of(text : String) -> Array[String] {
+  let out : Array[String] = []
+  match json::parse(text) {
+    Ok(v) =>
+    match v.get_array("enabled") {
+      Some(xs) => {
+        for x in xs {
+          match x {
+            json::Json::Str(id) if comma_app_state::mac_app_ids.contains(id) => if !out.contains(id) { out.push(id) }
+            // (one that is no app: the file is not one)
+            _ => return []
+          }
+        }
+      }
+      None => ()
+    }
+    Err(_) => ()
+  }
+  out
+}
+
+///|
+/// The switches' file for the apps `on`, in the apps' order.
+pub fn mac_switches_json(on : Array[String]) -> String {
+  let ids : Array[json::Json] = []
+  for id in comma_app_state::mac_app_ids {
+    if on.contains(id) {
+      ids.push(comma_protocol::jstr(id))
+    }
+  }
+  comma_protocol::encode(comma_protocol::jobj([("enabled", json::Json::Array(ids))])) + "\n"
+}
+
+///|
+/// The app a tool is of (`macAppOf`: its name's prefix).
+pub fn mac_app_of(tool : String) -> String {
+  for id in comma_app_state::mac_app_ids {
+    if tool.starts_with(id + "_") {
+      return id
+    }
+  }
+  ""
+}
+
+///|
+/// The tools in `tools/list`'s result.
+pub fn mac_tools_of(result : json::Json) -> Array[comma_app_state::MacAppTool] {
+  let out : Array[comma_app_state::MacAppTool] = []
+  match result.get_array("tools") {
+    Some(xs) => {
+      for x in xs {
+        let name = x.get_str("name").unwrap_or("")
+        if name == "" {
+          continue
+        }
+        let notes = x.get("annotations").unwrap_or(json::Json::Null)
+        out.push(comma_app_state::MacAppTool::{ name, title: x.get_str("title").unwrap_or(name), read_only: notes.get_bool("readOnlyHint") == Some(true), destructive: notes.get_bool("destructiveHint") == Some(true) })
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+///|
+/// Each app's permissions in `comma/permissions`' result (`{"apps": [...]}`) or `comma/requestPermission`'s (one app).
+pub fn mac_permissions_of(result : json::Json) -> Array[(String, Array[comma_app_state::MacAppRequirement])] {
+  let entries : Array[json::Json] = match result.get_array("apps") {
+    Some(xs) => xs
+    None => [result]
+  }
+  let out : Array[(String, Array[comma_app_state::MacAppRequirement])] = []
+  for e in entries {
+    let app = e.get_str("app").unwrap_or("")
+    if !comma_app_state::mac_app_ids.contains(app) {
+      continue
+    }
+    let reqs : Array[comma_app_state::MacAppRequirement] = []
+    match e.get_array("requirements") {
+      Some(rs) => {
+        for r in rs {
+          let tools : Array[String] = []
+          match r.get_array("tools") {
+            Some(ts) => {
+              for t in ts {
+                match t {
+                  json::Json::Str(name) => tools.push(name)
+                  _ => ()
+                }
+              }
+            }
+            None => ()
+          }
+          reqs.push(comma_app_state::MacAppRequirement::{ requirement: r.get_str("requirement").unwrap_or(""), state: r.get_str("state").unwrap_or("unknown"), on_enable: r.get_bool("on_enable") == Some(true), tools })
+        }
+      }
+      None => continue
+    }
+    out.push((app, reqs))
+  }
+  out
+}
+
+fn requirements_of(report : Array[(String, Array[comma_app_state::MacAppRequirement])], app : String) -> Array[comma_app_state::MacAppRequirement] {
+  for x in report {
+    if x.0 == app {
+      return x.1
+    }
+  }
+  []
+}
+
+///|
+/// A tool can run when every permission it depends on is granted (`toolUsable`).
+pub fn mac_tool_usable(tool : String, requirements : Array[comma_app_state::MacAppRequirement]) -> Bool {
+  for r in requirements {
+    if (r.tools.length() == 0 || r.tools.contains(tool)) && r.state != "granted" {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// The System Settings pane where `requirement` is granted (`openPrivacySettings`), None for one it has none for.
+pub fn mac_privacy_url(requirement : String) -> Option[String] {
+  let pane = if requirement.starts_with("automation:") {
+    "Privacy_Automation"
+  } else {
+    match requirement {
+      "calendars" => "Privacy_Calendars"
+      "reminders" => "Privacy_Reminders"
+      "contacts" => "Privacy_Contacts"
+      "screen_recording" => "Privacy_ScreenCapture"
+      _ => return None
+    }
+  }
+  Some("x-apple.systempreferences:com.apple.preference.security?" + pane)
+}
+
+///|
+/// The snapshot from the switches' file `switches` and the server's answers to `tools/list` and `comma/permissions`
+/// (each its result, or why there is none): `ready`, or `error` with the switches alone.
+pub fn mac_snapshot(revision : Int, switches : String, tools : Result[json::Json, String], permissions : Result[json::Json, String]) -> comma_app_state::MacAppsSnapshot {
+  let on = mac_switches_of(switches)
+  match (tools, permissions) {
+    (Ok(t), Ok(p)) => {
+      let all = mac_tools_of(t)
+      let report = mac_permissions_of(p)
+      let apps : Array[comma_app_state::MacAppState] = []
+      for id in comma_app_state::mac_app_ids {
+        let mine : Array[comma_app_state::MacAppTool] = []
+        for x in all {
+          if mac_app_of(x.name) == id {
+            mine.push(x)
+          }
+        }
+        apps.push(comma_app_state::MacAppState::{ id, enabled: on.contains(id), tools: mine, requirements: requirements_of(report, id) })
+      }
+      comma_app_state::MacAppsSnapshot::{ revision, status: "ready", message: "", apps, activity: [] }
+    }
+    _ => {
+      let message = match (tools, permissions) {
+        (Err(e), _) => e
+        (_, Err(e)) => e
+        _ => ""
+      }
+      let apps : Array[comma_app_state::MacAppState] = []
+      for id in comma_app_state::mac_app_ids {
+        apps.push(comma_app_state::MacAppState::{ id, enabled: on.contains(id), tools: [], requirements: [] })
+      }
+      comma_app_state::MacAppsSnapshot::{ revision, status: "error", message, apps, activity: [] }
+    }
+  }
+}
+
+///|
+/// The snapshot where there are no Mac apps (no MacAppsHost on this Mac).
+pub fn mac_unavailable(revision : Int) -> comma_app_state::MacAppsSnapshot {
+  comma_app_state::MacAppsSnapshot::{ revision, status: "unavailable", message: "", apps: [], activity: [] }
+}
+
+///|
+/// The icons in `comma/appIcons`' result: (key, PNG) where it is one.
+pub fn mac_icons_of(result : json::Json) -> Array[(String, Bytes)] {
+  let out : Array[(String, Bytes)] = []
+  match result.get("icons") {
+    Some(json::Json::Object(m)) => {
+      for k in m.keys() {
+        match m.get(k) {
+          Some(json::Json::Str(b64)) =>
+          match comma_protocol::mini_app_bytes_of(comma_protocol::jobj([("$bytes", comma_protocol::jstr(b64))])) {
+            Some(b) => out.push((k, b))
+            None => ()
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// What the Mac apps' worker is asked: a snapshot's reads (the program, the switches' file, reset generation), a switch
+/// (also the app, whether on, reset generation and operation id), a post-reset wipe+read on the worker, or the icons.
+pub enum MacCmd {
+  MacRead(String, String, Int)
+  MacSwitch(String, String, String, Bool, Int, Int)
+  MacResetAndRead(String, String, Int)
+  MacIconsRead(String)
+}
+
+///|
+/// What it says: a snapshot's reads (the switches' file's text, "" none; `tools/list`'s and `comma/permissions`'
+/// results' JSON, each with whether it answered, else why not; reset generation); a switch's answer (the app, asked
+/// on, on now, why it could not be asked: "" it was, reset generation, operation id); the icons' result (whether it
+/// answered, its JSON or why not).
+pub enum MacEv {
+  MacReadDone(String, Bool, String, Bool, String, Int)
+  MacSwitched(String, Bool, Bool, String, Int, Int)
+  MacIconsDone(Bool, String)
+}
+
+fn said(r : Result[json::Json, String]) -> (Bool, String) {
+  match r {
+    Ok(v) => (true, comma_protocol::encode(v))
+    Err(e) => (false, e)
+  }
+}
+
+///|
+/// A call's answer as the worker said it (whether it answered, its result's JSON or why not).
+pub fn mac_answer(ok : Bool, text : String) -> Result[json::Json, String] {
+  if !ok {
+    return Err(text)
+  }
+  match json::parse(text) {
+    Ok(v) => Ok(v)
+    Err(_) => Err("the helper's answer is not JSON")
+  }
+}
+
+fn mac_call(w : World, program : String, method : String, params : json::Json) -> Result[json::Json, String] {
+  helper_rpc(w, program, ["serve"], method, params)
+}
+
+fn mac_read(w : World, program : String, path : String, gen : Int, emit : (MacEv) -> Unit) -> Unit {
+  let text = fs_read(w, path).unwrap_or("")
+  let (tok, tools) = said(mac_call(w, program, "tools/list", comma_protocol::jobj([])))
+  let (pok, perms) = said(mac_call(w, program, "comma/permissions", comma_protocol::jobj([])))
+  emit(MacEv::MacReadDone(text, tok, tools, pok, perms, gen))
+}
+
+// (the switches written whole: a staged file renamed over the file)
+fn mac_write_switches(w : World, path : String, on : Array[String]) -> Bool {
+  let _ = fs_mkdir_p(w, parent_of_path(path))
+  let staged = path + ".tmp"
+  fs_write(w, staged, mac_switches_json(on)) is Ok(_) && fs_rename(w, staged, path)
+}
+
+///|
+/// The Mac apps' worker's step (its own thread, with a `World` and the shared `reset_gen` counter incremented when
+/// App Reset starts so an in-flight switch never recreates the deleted switches file after reset).
+pub fn mac_step(w : World, cmd : MacCmd, reset_gen : AtomicInt, emit : (MacEv) -> Unit) -> Unit {
+  match cmd {
+    MacCmd::MacRead(program, path, gen) =>
+    if reset_gen.load() != gen {
+      emit(MacEv::MacReadDone("", false, "reset", false, "reset", gen))
+    } else {
+      mac_read(w, program, path, gen, emit)
+    }
+    MacCmd::MacResetAndRead(program, path, gen) => {
+      let failed_rm : Array[String] = []
+      let _ = remove_tree(w, parent_of_path(path), failed_rm)
+      if reset_gen.load() != gen {
+        emit(MacEv::MacReadDone("", false, "reset", false, "reset", gen))
+      } else {
+        mac_read(w, program, path, gen, emit)
+      }
+    }
+    MacCmd::MacSwitch(program, path, app, on, gen, op) => {
+      if reset_gen.load() != gen {
+        emit(MacEv::MacSwitched(app, on, false, "reset", gen, op))
+        return
+      }
+      let mut failed = ""
+      let mut usable = false
+      if on {
+        // (macOS asked first; on only where one of the app's tools can run)
+        match mac_call(w, program, "comma/requestPermission", comma_protocol::jobj([("app", comma_protocol::jstr(app))])) {
+          Ok(r) =>
+          if reset_gen.load() != gen {
+            emit(MacEv::MacSwitched(app, on, false, "reset", gen, op))
+            return
+          } else {
+            match mac_call(w, program, "tools/list", comma_protocol::jobj([])) {
+              Ok(t) => {
+                let reqs = requirements_of(mac_permissions_of(r), app)
+                for x in mac_tools_of(t) {
+                  if mac_app_of(x.name) == app && mac_tool_usable(x.name, reqs) {
+                    usable = true
+                    break
+                  }
+                }
+              }
+              Err(e) => failed = e
+            }
+          }
+          Err(e) => failed = e
+        }
+      }
+      // (re-check reset generation right before touching disk: an App Reset while permission waited aborts the write)
+      if reset_gen.load() != gen {
+        emit(MacEv::MacSwitched(app, on, false, "reset", gen, op))
+        return
+      }
+      let now = mac_switches_of(fs_read(w, path).unwrap_or(""))
+      if failed == "" {
+        if on {
+          if usable && !now.contains(app) {
+            now.push(app)
+          }
+        } else {
+          let kept : Array[String] = []
+          for x in now {
+            if x != app {
+              kept.push(x)
+            }
+          }
+          now.clear()
+          now.extend(kept)
+        }
+      }
+      if reset_gen.load() != gen {
+        emit(MacEv::MacSwitched(app, on, false, "reset", gen, op))
+        return
+      }
+      if failed == "" && !mac_write_switches(w, path, now) {
+        failed = "the switches could not be kept"
+      }
+      emit(MacEv::MacSwitched(app, on, failed == "" && now.contains(app), failed, gen, op))
+      if failed == "" {
+        if reset_gen.load() != gen {
+          emit(MacEv::MacReadDone("", false, "reset", false, "reset", gen))
+        } else {
+          mac_read(w, program, path, gen, emit)
+        }
+      }
+    }
+    MacCmd::MacIconsRead(program) => {
+      let (ok, text) = said(mac_call(w, program, "comma/appIcons", comma_protocol::jobj([])))
+      emit(MacEv::MacIconsDone(ok, text))
+    }
+  }
+}
+
+///|
+/// The Mac apps' side on the render thread: what the pages ask carried to the worker, what it says told to the model.
+pub struct MacAppsHost {
+  bridge : comma_bridge::Bridge
+  worker : ui::Worker[MacCmd, MacEv]
+  path : String
+  on_mac : Bool
+  reset_gen : AtomicInt
+  // (MacAppsHost's path where it was found; "" not found yet)
+  mut program : String
+  mut revision : Int
+  // (a switch's answer, told with the snapshot read after it: app, asked, on_now, gen, op)
+  mut switched : Option[(String, Bool, Bool, Int, Int)]
+  mut icons_read : Bool
+  // (reads asked and not answered yet: a focus while one waits asks none more)
+  mut reading : Int
+}
+
+///|
+/// The Mac apps of the bridge's app, their switches in the data directory `dir`; `on_mac` this is macOS.
+pub fn MacAppsHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[MacCmd, MacEv], dir : String, on_mac : Bool, reset_gen~ : AtomicInt = AtomicInt::new(0)) -> MacAppsHost {
+  let h = MacAppsHost::{ bridge, worker, path: mac_switches_path(dir), on_mac, reset_gen, program: "", revision: 0, switched: None, icons_read: false, reading: 0 }
+  worker.bind(fn(ev : MacEv) { h.heard(ev) })
+  h
+}
+
+fn MacAppsHost::act(self : MacAppsHost, a : comma_app_state::MacAppsAct) -> Unit {
+  self.bridge.act(comma_app_state::AppAction::MacApps(a))
+}
+
+fn MacAppsHost::next_revision(self : MacAppsHost) -> Int {
+  self.revision = self.revision + 1
+  self.revision
+}
+
+///|
+/// The helpers as the desk probed them (`helper_json`'s array): MacAppsHost found, its apps read; not found, no Mac
+/// apps. Nothing is said off macOS.
+pub fn MacAppsHost::probed(self : MacAppsHost, helpers : String) -> Unit {
+  if !self.on_mac {
+    return
+  }
+  let mut found = ""
+  match json::parse(helpers) {
+    Ok(json::Json::Array(xs)) => {
+      for x in xs {
+        if x.get_str("helper") == Some("mac-apps") && x.get_str("status") == Some("available") {
+          found = x.get_str("path").unwrap_or("")
+        }
+      }
+    }
+    _ => ()
+  }
+  self.program = found
+  if found == "" {
+    self.act(comma_app_state::MacAppsAct::MacSnapshot(mac_unavailable(self.next_revision())))
+    return
+  }
+  self.read()
+  if !self.icons_read {
+    self.icons_read = self.worker.send(MacCmd::MacIconsRead(found))
+  }
+}
+
+///|
+/// A snapshot read again.
+pub fn MacAppsHost::read(self : MacAppsHost) -> Unit {
+  let gen = self.reset_gen.load()
+  if self.program != "" && self.worker.send(MacCmd::MacRead(self.program, self.path, gen)) {
+    self.reading = self.reading + 1
+  }
+}
+
+///|
+/// The window has focus again: what macOS allows read again (System Settings may have changed it).
+pub fn MacAppsHost::focused(self : MacAppsHost) -> Unit {
+  if self.reading == 0 {
+    self.read()
+  }
+}
+
+///|
+/// App Reset started: bump the shared reset generation immediately so any in-flight switch on `mac_worker` aborts
+/// before writing old switches back to disk, and drop pending/refused state.
+pub fn MacAppsHost::begin_reset(self : MacAppsHost) -> Unit {
+  self.reset_gen.store(self.reset_gen.load() + 1)
+  self.switched = None
+  self.act(comma_app_state::MacAppsAct::MacReset)
+}
+
+///|
+/// The app reset finished removing the desktop's files (`mac-apps/switches.json` included): clear refused/pending
+/// state and serialize a final `mac-apps` wipe + fresh snapshot read on `mac_worker`.
+pub fn MacAppsHost::reset_done(self : MacAppsHost) -> Unit {
+  self.switched = None
+  self.act(comma_app_state::MacAppsAct::MacReset)
+  let gen = self.reset_gen.load()
+  if self.program != "" && self.worker.send(MacCmd::MacResetAndRead(self.program, self.path, gen)) {
+    self.reading = self.reading + 1
+  }
+}
+
+///|
+/// What the Mac apps ask (`Effect::MacApps`).
+pub fn MacAppsHost::effect(self : MacAppsHost, fx : comma_app_state::MacAppsFx) -> Unit {
+  match fx {
+    comma_app_state::MacAppsFx::MacReadState => self.read()
+    comma_app_state::MacAppsFx::MacSwitch(app, on, op) => {
+      let gen = self.reset_gen.load()
+      if self.program == "" || !self.worker.send(MacCmd::MacSwitch(self.program, self.path, app, on, gen, op)) {
+        self.act(comma_app_state::MacAppsAct::MacToggleFailed(app, op))
+      } else {
+        self.reading = self.reading + 1
+      }
+    }
+    comma_app_state::MacAppsFx::MacOpenPrivacySettings(requirement) =>
+    match mac_privacy_url(requirement) {
+      Some(u) => if self.program != "" { let _ = hostapi::open_url(u) }
+      None => ()
+    }
+  }
+}
+
+fn MacAppsHost::heard(self : MacAppsHost, ev : MacEv) -> Unit {
+  match ev {
+    MacEv::MacSwitched(app, on, now, failed, gen, op) => {
+      let stale = gen != self.reset_gen.load()
+      if failed != "" {
+        if self.reading > 0 {
+          self.reading = self.reading - 1
+        }
+        if !stale {
+          hostapi::log("mac-apps: " + app + " could not be switched: " + failed)
+          self.act(comma_app_state::MacAppsAct::MacToggleFailed(app, op))
+        }
+      } else if !stale {
+        self.switched = Some((app, on, now, gen, op))
+      }
+    }
+    MacEv::MacReadDone(switches, tok, tools, pok, perms, gen) => {
+      if self.reading > 0 {
+        self.reading = self.reading - 1
+      }
+      if gen != self.reset_gen.load() {
+        return
+      }
+      let snap = mac_snapshot(self.next_revision(), switches, mac_answer(tok, tools), mac_answer(pok, perms))
+      match self.switched {
+        Some((app, on, now, sgen, op)) if sgen == gen => {
+          self.switched = None
+          self.act(comma_app_state::MacAppsAct::MacToggled(app, on, now, snap, op))
+        }
+        _ => self.act(comma_app_state::MacAppsAct::MacSnapshot(snap))
+      }
+    }
+    MacEv::MacIconsDone(ok, text) =>
+    match mac_answer(ok, text) {
+      Ok(v) => self.act(comma_app_state::MacAppsAct::MacIcons(mac_icons_of(v)))
+      // (read again the next time MacAppsHost is found)
+      Err(e) => {
+        self.icons_read = false
+        hostapi::log("mac-apps: the icons could not be read: " + e)
+        self.act(comma_app_state::MacAppsAct::MacIcons([]))
+      }
+    }
+  }
+}

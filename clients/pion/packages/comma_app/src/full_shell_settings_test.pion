@@ -554,8 +554,8 @@ test "Wave 6: Incoming task requests in Inbox & Settings, and Home Task Dock pop
   let m = comma_app_state::AppModel::new()
   let fx = fs_effects(m)
   let reqs = [
-    comma_app_state::IncomingRequestRow::{ id: "rq-1", sender_id: "", task: "", sender: "Kai", email: "kai@example.com", title: "Audit release notes", content: "Check changelog", status: "pending", created_ms: 1719990000000L , decline_reason: "", cft: None},
-    comma_app_state::IncomingRequestRow::{ id: "rq-2", sender_id: "", task: "", sender: "Mia", email: "mia@example.com", title: "Old request", content: "Done", status: "accepted", created_ms: 1719990000000L , decline_reason: "", cft: None},
+    comma_app_state::IncomingRequestRow::{ id: "rq-1", sender_id: "", task: "", sender: "Kai", email: "kai@example.com", title: "Audit release notes", content: "Check changelog", status: "pending", task_status: "", created_ms: 1719990000000L , decline_reason: "", cft: None},
+    comma_app_state::IncomingRequestRow::{ id: "rq-2", sender_id: "", task: "", sender: "Mia", email: "mia@example.com", title: "Old request", content: "Done", status: "accepted", task_status: "", created_ms: 1719990000000L , decline_reason: "", cft: None},
   ]
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, incoming_requests: Some(reqs) })))
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))

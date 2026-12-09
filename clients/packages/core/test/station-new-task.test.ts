@@ -1,6 +1,7 @@
 import { CoreClient, topicKey, type Topic } from "@comma/core-kernel/client";
 import { describe, expect, it } from "vitest";
-import type { ChatViewValue } from "../src/contract.ts";
+import { stationRunEfforts } from "../src/chat/public.ts";
+import type { ChatViewValue, StationProfile } from "../src/contract.ts";
 import {
   FakeHost,
   FakeStations,
@@ -180,5 +181,77 @@ describe("Tasks made on a station from here", () => {
         text: "hello",
       })
     ).rejects.toMatchObject({ code: "machine_offline" });
+  });
+
+  it("reads modelEfforts from station profile checks and forwards effort on newTask", async () => {
+    const t = setup();
+    t.a.profiles = [
+      {
+        id: "work",
+        name: "Work",
+        runtime: "codex",
+        model: "gpt-6-astra",
+        models: ["gpt-6-astra", "gpt-5.6-sol"],
+        check: {
+          state: "ok",
+          modelEfforts: {
+            codex: {
+              "gpt-6-astra": ["low", "medium", "high", "xhigh", "max"],
+              "gpt-5.6-sol": [],
+            },
+          },
+        },
+      },
+    ];
+    await t.time.pass(100);
+    const profiles = (await t.client.call("stations.profiles", {
+      workspace: WS,
+      station: "st_a",
+    })) as StationProfile[];
+    expect(profiles).toEqual([
+      {
+        id: "work",
+        name: "Work",
+        runtimes: ["codex"],
+        model: "gpt-6-astra",
+        models: ["gpt-6-astra", "gpt-5.6-sol"],
+        modelEfforts: {
+          codex: {
+            "gpt-6-astra": ["low", "medium", "high", "xhigh", "max"],
+            "gpt-5.6-sol": [],
+          },
+        },
+      },
+    ]);
+    expect(
+      stationRunEfforts("codex", "openai/gpt-6-astra", profiles[0]?.modelEfforts)
+    ).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(
+      stationRunEfforts("codex", "gpt-5.6-sol", profiles[0]?.modelEfforts)
+    ).toEqual([]);
+    expect(stationRunEfforts("codex", "gpt-6-luna", profiles[0]?.modelEfforts)).toEqual(
+      ["minimal", "low", "medium", "high", "xhigh"]
+    );
+    expect(stationRunEfforts("hermes", "any")).toEqual([]);
+
+    await t.client.call("stations.newTask", {
+      workspace: WS,
+      station: "st_a",
+      key: "task-effort",
+      runtime: "codex",
+      profile: "work",
+      model: "gpt-6-astra",
+      effort: "xhigh",
+      text: "check carefully",
+    });
+    expect(t.a.sessions).toEqual([
+      {
+        runtime: "codex",
+        profile: "work",
+        model: "gpt-6-astra",
+        effort: "xhigh",
+        clientKey: "task-effort",
+      },
+    ]);
   });
 });

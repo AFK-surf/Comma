@@ -523,7 +523,7 @@ fn tasks_split_row(
         if url != "" {
           rows.push(comma_ui::context_row(comma_ui::menu_item(msg("stillfail_preview_open_external"), fn() {
             m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url)))
-          }, icon=ic("ExternalLinkIcon"))))
+          }, icon=ic("ArrowUpRightIcon"))))
         }
         if can_archive() {
           rows.push(comma_ui::context_row(comma_ui::menu_item(msg("tasks_archive"), fn() {
@@ -630,7 +630,7 @@ fn tasks_split_empty_detail(parent : view::View, f : Frame) -> Unit {
           }
         })
         let held = signals::signal(false)
-        let _ = comma_ui::file_drop(card, held, fn(pick : ui::Pick) { take_drop(card, m, comma_app_state::split_new_task_thread, pick) }, takes=fn() { !starting() })
+        let _ = drop_on_surface(card, m, comma_app_state::split_new_task_thread, held, takes=fn() { !starting() })
         // Breadcrumb row (`dialogComposeHeader`: machine chip, 16px chevron `text-quaternary`, then "New task")
         let _ = card.box(fn(head : view::View) -> Unit {
           let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs)))
@@ -641,7 +641,7 @@ fn tasks_split_empty_detail(parent : view::View, f : Frame) -> Unit {
         })
         // Prompt textarea (min 3 lines, directly typeable; pasted files attach to `split_new_task_thread`)
         let _ = card.box(fn(body : view::View) -> Unit {
-          let _ = ui::field(
+          let sf = ui::field(
             body,
             field,
             placeholder=signals::untracked(fn() { msg("station_task_first_message") }),
@@ -658,6 +658,7 @@ fn tasks_split_empty_detail(parent : view::View, f : Frame) -> Unit {
             line=comma_tokens::type_small.line,
             colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) },
           )
+          register_composer_field(sf, comma_app_state::split_new_task_thread, field)
         })
         // Attached files strip (only mounted when files are attached so empty state adds no extra `gap-lg`)
         card.show(has_files, fn(row : view::View) -> Unit {
@@ -690,35 +691,12 @@ fn tasks_split_empty_detail(parent : view::View, f : Frame) -> Unit {
             comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
             let _ = comma_ui::icon_node(b, ic("PaperclipIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().markdown_icon_primary })
           }, disabled=starting)
-          foot.switch_by(fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }, fn(code : view::View, on : Bool) -> Unit {
-            if on {
-              let _ = code.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
-              repo_chip(code, f, starting)
-              branch_chip(code, f, starting)
-            }
+          foot.show(fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }, fn(code : view::View) -> Unit {
+            let _ = code.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+            repo_chip(code, f, starting)
+            branch_chip(code, f, starting)
           })
-          foot.switch_by(fn() {
-            match target_now(m) {
-              comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => nt_runs().0.length() > 0
-              comma_app_state::NewTaskTarget::TargetCloud => m.new_task_models.get().length() > 0
-              _ => true
-            }
-          }, fn(mslot : view::View, has_models : Bool) -> Unit {
-            if has_models {
-              model_chip(mslot, f)
-            } else {
-              let _ = plain_button(mslot, fn() { msg("station_task_model") }, fn() { () }, fn(b : view::View) {
-                let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).shrink(view::Live::Is(0.0))
-                comma_ui::face(
-                  b,
-                  fn() { comma_tokens::radius_full },
-                  fn() { comma_ui::colors().bg_disabled },
-                  edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_disabled) },
-                )
-                let _ = words_node(b, fn() { msg("station_task_model") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_disabled }, weight=comma_tokens::weight_medium, max_lines=1)
-              }, disabled=fn() { true })
-            }
-          })
+          model_chip(foot, f)
           let _ = spring_node(foot)
           let _ = comma_ui::button_node(
             foot,

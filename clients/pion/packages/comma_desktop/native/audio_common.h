@@ -31,12 +31,25 @@
 #define COMMA_AUDIO_RING_SECONDS 4
 
 int comma_audio_open(const char *device, int rate, int channels);
+int comma_audio_open_system(int rate, int channels);
+void comma_audio_abort_open(void);
+int comma_audio_open_voice(const char *device, int rate, int channels);
+void comma_audio_abort_voice_open(void);
 int comma_audio_read(int h, short *out, int max_frames, int timeout_ms);
 int comma_audio_rate(int h);
 int comma_audio_channels(int h);
 void comma_audio_close(int h);
 char *comma_audio_devices(long long *len);
+char *comma_meeting_audio_processes(long long *len);
 void comma_audio_free(void *p);
+
+/* Speaker playback (PCM16, used by desktop voice calls: voice_call_host.pion). */
+int comma_audio_out_open(const char *device, int rate, int channels);
+int comma_audio_out_write(int h, const short *samples, int frames);
+int64_t comma_audio_out_completed(int h);
+int comma_audio_out_clear(int h);
+void comma_audio_out_close(int h);
+char *comma_audio_out_devices(long long *len);
 
 /* Streaming WAV file writer & crash-interrupted header repair (compiled once in audio_<os>.c). */
 #define COMMA_WAV_SLOTS 16

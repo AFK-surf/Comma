@@ -177,7 +177,7 @@ import CommaCore
 
     }
 
-    func testTaskCreationRoutesCloudAndPlainSandboxWithoutRepository() async throws {
+    func testTaskCreationRoutesCloudAndRetiresPlainSandbox() async throws {
         let h = try StoreHarness(); PhoneMigrationFixtures.configure(h.core); await h.start()
         let workspace = try XCTUnwrap(h.store.workspace)
         let cloud = PhoneNewTaskModel(store: h.store, workspace: workspace)
@@ -185,6 +185,7 @@ import CommaCore
         defer { models.cancel(); places.cancel() }
         try await ready { cloud.environmentsLoaded && cloud.models.loaded }
         XCTAssertEqual(cloud.environmentID, "salix")
+        XCTAssertFalse(cloud.environments.contains { $0.id == "plain_sandbox" })
         cloud.text = "Summarize the release"
         let cloudTask = await cloud.start(); XCTAssertEqual(cloudTask, "cloud-task")
         let sent = try XCTUnwrap(h.core.calls("chat.startTask").first)
@@ -193,18 +194,115 @@ import CommaCore
         XCTAssertNil(sent["model"])
         XCTAssertEqual(sent["workspaceId"] as? String, "w1")
         XCTAssertTrue(h.core.calls("coding.start").isEmpty)
+    }
 
-        let sandbox = PhoneNewTaskModel(store: h.store, workspace: workspace)
-        let sandboxModels = Task { await sandbox.models.follow() }, sandboxPlaces = Task { await sandbox.followEnvironments() }
-        defer { sandboxModels.cancel(); sandboxPlaces.cancel() }
-        try await ready { sandbox.environmentsLoaded && sandbox.models.loaded }
-        sandbox.environmentID = "plain_sandbox"; sandbox.text = "Inspect the files"
-        // A previously chosen repository must not leak into a plain sandbox.
-        sandbox.environmentID = "sandbox"; await sandbox.loadRepos(); sandbox.repoID = try XCTUnwrap(sandbox.repos.first).id
-        sandbox.environmentID = "plain_sandbox"
-        let sandboxTask = await sandbox.start(); XCTAssertEqual(sandboxTask, "code-1")
-        XCTAssertNil(h.core.calls("coding.start").last?["repo"])
-        XCTAssertEqual(h.core.calls("coding.start").last?["accountId"] as? String, "profile-1")
+    func testMonoidWorkspaceSelectionStationsModelsAndPersistence() async throws {
+        let h = try StoreHarness(); PhoneMigrationFixtures.configure(h.core)
+        h.core.serve("pluginStations") { _ in
+            ["stations": [
+                ["id": "sf_1", "name": "AFK", "workspace": "AFK", "station": "tokyo", "connected": true,
+                 "connectedAt": "2026-12-01T00:00:00Z",
+                 "stations": [["id": "st_us", "name": "us-west"], ["id": "st_jp", "name": "tokyo"]],
+                 "taskModels": ["claude": ["claude-opus-4-6"], "codex": []]],
+                ["id": "sf_off", "name": "Lab", "workspace": "Lab", "connected": false, "connectedAt": "2026-12-01T00:00:00Z"],
+                ["id": "sf_wait", "name": "Pending", "workspace": "Pending", "connected": false]
+            ]]
+        }
+        await h.start()
+        let workspace = try XCTUnwrap(h.store.workspace)
+        let store = PhoneNewTaskChoiceStore.ephemeral()
+        let m = PhoneNewTaskModel(store: h.store, workspace: workspace, choiceStore: store)
+        let models = Task { await m.models.follow() }, places = Task { await m.followEnvironments() }
+        defer { models.cancel(); places.cancel() }
+        try await ready { m.environmentsLoaded && m.stillfailLoaded && m.models.loaded }
+
+        XCTAssertEqual(m.stillfailStations.map(\.id), ["sf_1", "sf_off", "sf_wait"])
+        // Home station is ordered first for multi-station workspaces.
+        XCTAssertEqual(m.stillfailStations.first?.stationChoices?.map(\.id), ["st_jp", "st_us"])
+        XCTAssertFalse(m.environments.first { $0.id == "stillfail:sf_off" }?.online ?? true)
+        XCTAssertFalse(m.environments.first { $0.id == "stillfail:sf_wait" }?.online ?? true)
+
+        let targetKey = PhoneNewTaskModel.stillfailMachineKey(deviceId: "sf_1", stationId: "st_us")
+        m.selectEnvironment(targetKey)
+        XCTAssertTrue(m.inStillfail)
+        XCTAssertEqual(m.selectedEnvironmentLabel, "AFK · us-west")
+        let claudeRun = try XCTUnwrap(m.stillfailRuns.first { $0.provider == "claude" && $0.model == "claude-opus-4-6" })
+        m.selectStillfailRun(claudeRun.id)
+        m.text = "Check the station status"
+        XCTAssertTrue(m.canStart)
+        let made = await m.start()
+        XCTAssertEqual(made, "cloud-task")
+        let sent = try XCTUnwrap(h.core.calls("chat.startTask").last)
+        let sf = try XCTUnwrap(sent["stillfail"] as? [String: Any])
+        XCTAssertEqual(sf["deviceId"] as? String, "sf_1")
+        XCTAssertEqual(sf["station"] as? String, "st_us")
+        XCTAssertEqual(sf["provider"] as? String, "claude")
+        XCTAssertEqual(sf["model"] as? String, "claude-opus-4-6")
+        XCTAssertNil(sent["model"])
+        // No stations.profiles call is made for Monoid workspaces.
+        await m.loadEnvironment()
+        XCTAssertTrue(h.core.calls("stations.profiles").isEmpty)
+
+        // Reopening restores the remembered Monoid workspace, station and runtime/model once pluginStations resolves.
+        let m2 = PhoneNewTaskModel(store: h.store, workspace: workspace, choiceStore: store)
+        let places2 = Task { await m2.followEnvironments() }
+        defer { places2.cancel() }
+        try await ready { m2.environmentID == targetKey }
+        XCTAssertEqual(m2.chosenStillfailRun?.id, claudeRun.id)
+    }
+
+    func testOwnComputersMergeExcludesUnreadyAndDisambiguatesDuplicateNames() async throws {
+        let h = try StoreHarness(); PhoneMigrationFixtures.configure(h.core)
+        h.core.serve("stations") { _ in
+            ["workspace": "w1", "loading": false,
+             "stations": [["id": "st_abcd1111", "name": "Studio", "link": ["state": "online"]]],
+             "ownComputers": [
+                ["id": "st_efgh2222", "deviceId": "dev_2", "name": "Studio", "link": ["state": "online"]],
+                ["id": "st_unready", "deviceId": "dev_3", "name": "Old Mac", "link": ["state": "online"]]
+             ]]
+        }
+        h.core.serve("devices") { _ in
+            ["devices": [
+                ["device_id": "dev_2", "name": "Studio", "tasks_readiness": "ready"],
+                ["device_id": "dev_3", "name": "Old Mac", "tasks_readiness": "station_outdated"]
+             ]]
+        }
+        await h.start()
+        let m = PhoneNewTaskModel(store: h.store, workspace: try XCTUnwrap(h.store.workspace))
+        let places = Task { await m.followEnvironments() }
+        defer { places.cancel() }
+        try await ready { m.environmentsLoaded && m.mergedStations.count == 2 }
+        XCTAssertEqual(m.mergedStations.map(\.id), ["st_abcd1111", "st_efgh2222"])
+        XCTAssertEqual(m.mergedStations.map(\.subtitle), ["ID 1111", "ID 2222"])
+    }
+
+    func testTeamWorkspaceSkipsLocalMachinesAndSendsExplicitBuiltInModel() async throws {
+        let h = try StoreHarness(); PhoneMigrationFixtures.configure(h.core)
+        h.core.serve("models") { _ in
+            ["workspace": "w_team", "catalog": PhoneFeatureFixtures.catalog, "presets": [], "profiles": [], "models": [],
+             "cloudTaskModels": [["id": NSNull(), "explicit": true], ["id": "gpt-5.5", "name": "GPT-5.5", "vendor": "openai"]],
+             "error": false]
+        }
+        await h.start()
+        let team = Workspace(id: "w_team", groupID: "g_team", name: "Acme Team", kind: "team")
+        h.store.workspace = team
+        let store = PhoneNewTaskChoiceStore.ephemeral()
+        store.update("w_team") { $0.machine = "plain_sandbox" }
+        let m = PhoneNewTaskModel(store: h.store, workspace: team, choiceStore: store)
+        let models = Task { await m.models.follow() }, places = Task { await m.followEnvironments() }
+        defer { models.cancel(); places.cancel() }
+        try await ready { m.environmentsLoaded && m.models.loaded }
+        XCTAssertFalse(m.localMachines)
+        XCTAssertEqual(m.environmentID, "salix")
+        XCTAssertEqual(m.environments.map(\.id), ["salix", "sandbox"])
+        XCTAssertTrue(h.core.topics("stations").isEmpty)
+        XCTAssertTrue(h.core.topics("pluginStations").isEmpty)
+        m.text = "Run team check"
+        XCTAssertTrue(m.canStart)
+        let created = await m.start()
+        XCTAssertEqual(created, "cloud-task")
+        let sent = try XCTUnwrap(h.core.calls("chat.startTask").last)
+        XCTAssertTrue(sent["model"] is NSNull)
     }
 
     func testSandboxOffersNoRuntimeWithoutAnAccountItCanRunOn() async throws {
@@ -218,7 +316,7 @@ import CommaCore
         let m = PhoneNewTaskModel(store: h.store, workspace: try XCTUnwrap(h.store.workspace))
         let models = Task { await m.models.follow() }; defer { models.cancel() }
         try await ready { m.models.loaded }
-        m.environmentID = "plain_sandbox"
+        m.environmentID = "sandbox"
         // Claude Code has no subscription, and nothing Salix lends the sandbox runs it.
         XCTAssertEqual(m.runs.map(\.runtime), ["codex"])
     }

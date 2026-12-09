@@ -89,12 +89,19 @@ defmodule SalixAgent.Tools.ComposioTest do
         :error -> raise "no stubbed response for #{fun}"
       end
     end
+
+    def on_composio_connection_deleted(group_id, id) do
+      pid = SystemsRuntime.get_env(:salix_agent, :composio_test_pid)
+      if pid, do: SystemsRuntime.Proc.send(pid, {:composio_connection_deleted, group_id, id})
+      :ok
+    end
   end
 
   @seam_keys [
     :oauth_store_mod,
     :composio_store_mod,
     :composio_client_mod,
+    :composio_connection_observer,
     :composio_test_context,
     :composio_test_settings,
     :composio_test_responses,
@@ -107,6 +114,7 @@ defmodule SalixAgent.Tools.ComposioTest do
     SystemsRuntime.put_env(:salix_agent, :oauth_store_mod, StubOAuthStore)
     SystemsRuntime.put_env(:salix_agent, :composio_store_mod, StubComposioStore)
     SystemsRuntime.put_env(:salix_agent, :composio_client_mod, StubClient)
+    SystemsRuntime.put_env(:salix_agent, :composio_connection_observer, StubClient)
 
     SystemsRuntime.put_env(:salix_agent, :composio_test_context, %{
       tenant: @tenant,
@@ -223,6 +231,7 @@ defmodule SalixAgent.Tools.ComposioTest do
 
     assert out["status"] == "deleted"
     assert_received {:composio_call, :delete_connected_account, [@settings, "ca_1"]}
+    assert_received {:composio_connection_deleted, @group_id, "ca_1"}
   end
 
   test "delete_connection of a foreign or missing account is not_found and does not delete" do
@@ -237,6 +246,7 @@ defmodule SalixAgent.Tools.ComposioTest do
 
     assert out["status"] == "not_found"
     refute_received {:composio_call, :delete_connected_account, _}
+    refute_received {:composio_connection_deleted, _, _}
   end
 
   # ---- list_tools / get_tool ----

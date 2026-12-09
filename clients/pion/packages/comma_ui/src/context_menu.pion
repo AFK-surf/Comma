@@ -114,7 +114,7 @@ fn context_rows(m : view::View, menu : headless::Menu, layer : Layer, entries : 
         let _ = m.box(fn(g : view::View) -> Unit {
           let _ = g.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0))).alpha(view::Live::By(words))
           let trigger = menu.sub_trigger(g, sub, fn() { label }, fn(r : view::View, it : headless::MenuItem) -> Unit {
-            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph, leading: None, face: None, shortcut: "" }, chevron=true)
+            menu_row_look(r, it, MenuRow::{ label, press: fn() { () }, danger: false, checked: false, divided: false, disabled: false, icon: glyph, leading: None, face: None, shortcut: "", note: "", section: "", children: [] }, chevron=true)
           })
           let h = layer.holder(trigger)
           h.show(fn() { sub_open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {

@@ -216,7 +216,14 @@ internal class PluginsModel(val scope: WorkspaceScope, private val only: String?
      * asked for. Sent, the value goes to the attempt and operation of the form the core asked for last. Returns the
      * browser authorization link when there is one.
      */
-    suspend fun install(plugin: Plugin, credential: String? = null, connection: String? = null, binding: String? = null): String? {
+    suspend fun install(
+        plugin: Plugin,
+        credential: String? = null,
+        connection: String? = null,
+        binding: String? = null,
+        mode: String? = null,
+        accountId: String? = null,
+    ): String? {
         if (!scope.current) return null
         val form = if (credential == null) null else configuration(plugin)
         val reauthorize = form?.reauthorize ?: (connection != null || binding != null)
@@ -227,6 +234,8 @@ internal class PluginsModel(val scope: WorkspaceScope, private val only: String?
         if (reauthorize) {
             (form?.connectionId ?: connection)?.let { params.put("connection", it) }
             (form?.bindingId ?: binding)?.let { params.put("bindingId", it) }
+            mode?.let { params.put("mode", it) }
+            accountId?.let { params.put("accountId", it) }
         }
         // A new start replaces the form; its own `configure` notice may come before this call answers.
         if (credential == null) {

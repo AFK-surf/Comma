@@ -291,13 +291,13 @@ test "web host storage, timers, non-zero payload overflow bound, and start_live/
   app.on_http(hostapi::HttpEvent::Meta(oid, 200, "{\"content-type\":\"application/json\"}"))
   app.on_http(hostapi::HttpEvent::Chunk(oid, "{\"challenge_id\":\"ch_big\",\"expires_in\":600}".to_bytes()))
   let sb = StringBuilder::new()
-  for _ in 0..<65536 {
+  for _ in 0..<1048576 {
     sb.write_string(" ")
   }
-  let chunk64k = sb.to_string().to_bytes()
-  // 161 * 64 KB = 10,551,296 bytes > RESPONSE_MAX (10,485,760), all non-zero ASCII spaces (0x20).
-  for _ in 0..<161 {
-    app.on_http(hostapi::HttpEvent::Chunk(oid, chunk64k))
+  let chunk1m = sb.to_string().to_bytes()
+  // 51 * 1 MiB = 53,477,376 bytes > RESPONSE_MAX (52,428,800), all non-zero ASCII spaces (0x20).
+  for _ in 0..<51 {
+    app.on_http(hostapi::HttpEvent::Chunk(oid, chunk1m))
   }
   app.on_http(hostapi::HttpEvent::End(oid))
   debug_assert(!app.core.auth().awaiting_code && app.core.auth().error.is_some(), "non-zero overflow failed cleanly")

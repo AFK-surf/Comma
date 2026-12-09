@@ -1,0 +1,922 @@
+// Chat large attachments (P1-301): local-path chunked streaming via `Effect::HttpFile` up to 512 MiB, arbitrary
+// binary extensions (.dmg / .tar.gz / .zip), bounded upload concurrency (4 active, FIFO queue), per-attachment cancel
+// (`Effect::Abort`), honest >512 MiB and missing-file refusals, `QueueSend` ownership protection, and clean abort on
+// workspace switch / sign-out.
+
+fn imm_str(s : String) -> ImmArray[Byte] {
+  let b = s.to_bytes()
+  let out : Array[Byte] = []
+  for i in 0..<b.length() {
+    out.push(b[i])
+  }
+  ImmArray::from_array(out)
+}
+
+fn prog_is(got : Option[GroupUploadProgress], uploaded : Int64, total : Int64) -> Bool {
+  match got {
+    Some(p) => p.uploaded_bytes == uploaded && p.total_bytes == total
+    None => false
+  }
+}
+
+fn large_upload_count_in_inbox(h : FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for r in h.inbox {
+    if r.req.method == method && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn large_upload_find_prefix(h : FakeHost, method : String, prefix : String) -> Option[SentRequest] {
+  for r in h.inbox {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      return Some(r)
+    }
+  }
+  None
+}
+
+test "P1-301 core: >10 MB local-path .dmg streams via Effect::HttpFile chunks with real-time progress" {
+  let h = signed_in_host()
+  let size = 12582912L // 12 MiB
+  h.files.set("/tmp/installer.dmg", size)
+  h.cmd(CoreCmd::UploadGroupFilePath("k-dmg", "ws_1", "installer.dmg", "/tmp/installer.dmg", size))
+  debug_assert(h.core.group_upload("k-dmg") == Some(GroupUpload::Uploading), "uploading")
+  debug_assert(prog_is(h.core.group_upload_progress("k-dmg"), 0L, size), "initial progress 0 / 12 MiB")
+  debug_assert(h.find("POST", "/v1/comma/groups/g_1/files") is None, "must NOT use 10 MB simple /files route")
+  let start = match h.find("POST", "/v1/comma/groups/g_1/uploads") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "chunked /uploads start expected")
+      return
+    }
+  }
+  debug_assert(match start.req.body { Some(b) => b.contains("12582912"); None => false }, "start body carries exact size")
+  h.answer_id(start.id, 201, [], "{\"upload_id\":\"up_dmg\",\"part_size\":5242880}".to_bytes())
+
+  // Part 1: 0 .. 5 MiB via Effect::HttpFile (zero core byte buffer)
+  let p1 = match h.find("PUT", "/v1/comma/groups/g_1/uploads/up_dmg/parts/1") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "part 1 expected")
+      return
+    }
+  }
+  debug_assert(p1.req.body is None, "part 1 body stays out of core memory")
+  debug_assert(h.slices.get(p1.id) == Some(FileSlice::{ path: "/tmp/installer.dmg", offset: 0L, length: 5242880, size }), "part 1 file slice")
+  h.answer_id(p1.id, 200, [], "{\"etag\":\"\\\"e1\\\"\"}".to_bytes())
+  debug_assert(prog_is(h.core.group_upload_progress("k-dmg"), 5242880L, size), "progress after part 1")
+
+  // Part 2: 5 MiB .. 10 MiB
+  let p2 = match h.find("PUT", "/v1/comma/groups/g_1/uploads/up_dmg/parts/2") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "part 2 expected")
+      return
+    }
+  }
+  debug_assert(h.slices.get(p2.id) == Some(FileSlice::{ path: "/tmp/installer.dmg", offset: 5242880L, length: 5242880, size }), "part 2 file slice")
+  h.answer_id(p2.id, 200, [], "{\"etag\":\"\\\"e2\\\"\"}".to_bytes())
+  debug_assert(prog_is(h.core.group_upload_progress("k-dmg"), 10485760L, size), "progress after part 2")
+
+  // Part 3: 10 MiB .. 12 MiB (2 MiB tail)
+  let p3 = match h.find("PUT", "/v1/comma/groups/g_1/uploads/up_dmg/parts/3") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "part 3 expected")
+      return
+    }
+  }
+  debug_assert(h.slices.get(p3.id) == Some(FileSlice::{ path: "/tmp/installer.dmg", offset: 10485760L, length: 2097152, size }), "part 3 tail slice")
+  h.answer_id(p3.id, 200, [], "{\"etag\":\"\\\"e3\\\"\"}".to_bytes())
+  debug_assert(prog_is(h.core.group_upload_progress("k-dmg"), size, size), "progress 100% before complete")
+
+  // Complete
+  let done = match h.find("POST", "/v1/comma/groups/g_1/uploads/up_dmg/complete") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "complete expected")
+      return
+    }
+  }
+  debug_assert(match done.req.body { Some(b) => b.contains("installer.dmg") && b.contains("e1") && b.contains("e2") && b.contains("e3"); None => false }, "complete payload carries name + 3 etags")
+  h.answer_id(done.id, 201, [], "{\"path\":\"/uploads/installer.dmg\",\"name\":\"installer.dmg\",\"size\":12582912}".to_bytes())
+  debug_assert(h.core.group_upload("k-dmg") == Some(GroupUpload::Uploaded("/uploads/installer.dmg")), "uploaded")
+  debug_assert(h.core.group_uploads_active() == 0 && h.core.group_uploads_queued() == 0, "slots released")
+}
+
+test "P1-301 core: arbitrary binary extensions use chunked upload; >512 MiB and missing disk files fail honestly" {
+  let h = signed_in_host()
+  // Small allowlisted text file still uses fast /files route
+  h.cmd(CoreCmd::UploadGroupFile("k-txt", "notes.txt", imm_str("hello")))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/notes.txt\",\"name\":\"notes.txt\",\"size\":5}"), "small allowlisted file uses /files")
+  debug_assert(h.core.group_upload("k-txt") == Some(GroupUpload::Uploaded("/uploads/notes.txt")), "notes uploaded")
+
+  // Small .tar.gz / .dmg binary is NOT allowlisted on /files -> must use chunked /uploads
+  h.cmd(CoreCmd::UploadGroupFile("k-tgz", "logs.tar.gz", imm_str("GZIPBYTES")))
+  debug_assert(h.find("POST", "/v1/comma/groups/g_1/files") is None, ".tar.gz must bypass /files")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_tgz\",\"part_size\":5242880}"), ".tar.gz starts chunked upload")
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/uploads/up_tgz/parts/1", 200, "{\"etag\":\"e1\"}"), ".tar.gz part 1")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads/up_tgz/complete", 201, "{\"path\":\"/uploads/logs.tar.gz\",\"name\":\"logs.tar.gz\",\"size\":9}"), ".tar.gz complete")
+  debug_assert(h.core.group_upload("k-tgz") == Some(GroupUpload::Uploaded("/uploads/logs.tar.gz")), ".tar.gz uploaded")
+
+  // >512 MiB honest refusal with zero network traffic
+  let before = h.sent.length()
+  h.cmd(CoreCmd::UploadGroupFilePath("k-huge", "ws_1", "huge.iso", "/tmp/huge.iso", GROUP_STREAM_UPLOAD_MAX + 1L))
+  debug_assert(h.core.group_upload("k-huge") == Some(GroupUpload::UploadFailed("too_large")), ">512 MiB fails with too_large")
+  debug_assert(h.sent.length() == before, "zero network traffic for >512 MiB")
+
+  // Missing local file on disk -> explicit local_read failure
+  h.cmd(CoreCmd::UploadGroupFilePath("k-gone", "ws_1", "gone.zip", "/tmp/gone.zip", 4096L))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_gone\",\"part_size\":5242880}"), "start ok")
+  debug_assert(h.core.group_upload("k-gone") == Some(GroupUpload::UploadFailed("local_read")), "missing local file reports local_read")
+  debug_assert(h.core.group_uploads_active() == 0, "failed upload frees slot")
+}
+
+test "P1-301 core: 12 concurrent attachments throttle to 4 active, support mid-upload cancel and FIFO drain" {
+  let h = signed_in_host()
+  for i in 0..<12 {
+    let p = "/tmp/pkg-" + i.to_string() + ".zip"
+    h.files.set(p, 4096L)
+    h.cmd(CoreCmd::UploadGroupFilePath("k-" + i.to_string(), "ws_1", "pkg-" + i.to_string() + ".zip", p, 4096L))
+  }
+  debug_assert(h.core.group_uploads_active() == GROUP_UPLOAD_CONCURRENCY, "throttled to 4 active")
+  debug_assert(h.core.group_uploads_queued() == 8, "remaining 8 queued FIFO")
+  debug_assert(large_upload_count_in_inbox(h, "POST", "/v1/comma/groups/g_1/uploads") == 4, "exactly 4 HTTP starts in flight")
+
+  // Cancel one in-flight upload (k-1) -> aborts in-flight HTTP and immediately promotes k-4
+  h.cmd(CoreCmd::CancelGroupUpload("k-1"))
+  debug_assert(h.core.group_upload("k-1") is None, "cancelled upload cleared")
+  debug_assert(h.core.group_uploads_active() == 4 && h.core.group_uploads_queued() == 7, "slot immediately reused by k-4")
+  debug_assert(large_upload_count_in_inbox(h, "POST", "/v1/comma/groups/g_1/uploads") == 4, "4 active in inbox after abort + promote")
+
+  // Cancel one queued upload (k-11) -> never sent
+  h.cmd(CoreCmd::CancelGroupUpload("k-11"))
+  debug_assert(h.core.group_uploads_queued() == 6, "queued cancel drops count to 6")
+
+  // Drain all remaining 10 uploads to completion
+  let mut seq = 0
+  let mut steps = 0
+  while (h.core.group_uploads_active() > 0 || h.core.group_uploads_queued() > 0) && steps < 100 {
+    steps = steps + 1
+    let mut handled = false
+    for r in h.inbox {
+      if r.req.method == "POST" && r.req.path == "/v1/comma/groups/g_1/uploads" {
+        seq = seq + 1
+        h.answer_id(r.id, 201, [], ("{\"upload_id\":\"u_" + seq.to_string() + "\",\"part_size\":5242880}").to_bytes())
+        handled = true
+        break
+      }
+      if r.req.method == "PUT" && r.req.path.starts_with("/v1/comma/groups/g_1/uploads/") {
+        h.answer_id(r.id, 200, [], "{\"etag\":\"e1\"}".to_bytes())
+        handled = true
+        break
+      }
+      if r.req.method == "POST" && r.req.path.ends_with("/complete") {
+        h.answer_id(r.id, 201, [], ("{\"path\":\"/uploads/done-" + seq.to_string() + ".zip\",\"name\":\"done.zip\",\"size\":4096}").to_bytes())
+        handled = true
+        break
+      }
+    }
+    if !handled {
+      break
+    }
+  }
+  debug_assert(h.core.group_uploads_active() == 0 && h.core.group_uploads_queued() == 0, "all drained cleanly")
+  for i in 0..<12 {
+    if i == 1 || i == 11 {
+      debug_assert(h.core.group_upload("k-" + i.to_string()) is None, "cancelled keys stay absent")
+    } else {
+      debug_assert(h.core.group_upload("k-" + i.to_string()) is Some(GroupUpload::Uploaded(_)), "k-" + i.to_string() + " uploaded")
+    }
+  }
+}
+
+test "P1-301 core: QueueSend protects held uploads; sign-out aborts all in-flight and queued uploads" {
+  let h = signed_in_host()
+  h.files.set("/tmp/held.dmg", 4096L)
+  h.cmd(CoreCmd::UploadGroupFilePath("k-held", "ws_1", "held.dmg", "/tmp/held.dmg", 4096L))
+  h.cmd(CoreCmd::SendAfterUploads("home", "ship this", ImmArray::from_array([("held.dmg", "k-held")])))
+  // Composer removes tile immediately after QueueSend -> CancelGroupUpload must NOT cancel held upload
+  h.cmd(CoreCmd::CancelGroupUpload("k-held"))
+  debug_assert(h.core.group_upload("k-held") == Some(GroupUpload::Uploading), "held upload protected from composer cancel")
+  debug_assert(h.core.group_uploads_active() == 1, "held upload still active")
+
+  // Sign out while uploads are active and queued -> everything aborted cleanly
+  for i in 0..<5 {
+    let p = "/tmp/signout-" + i.to_string() + ".zip"
+    h.files.set(p, 4096L)
+    h.cmd(CoreCmd::UploadGroupFilePath("k-so-" + i.to_string(), "ws_1", "signout-" + i.to_string() + ".zip", p, 4096L))
+  }
+  let in_flight = match h.find("POST", "/v1/comma/groups/g_1/uploads") {
+    Some(r) => r.id
+    None => -1
+  }
+  debug_assert(in_flight >= 0 && h.core.group_uploads_active() == 4 && h.core.group_uploads_queued() == 2, "active + queued before sign-out")
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.group_uploads_active() == 0 && h.core.group_uploads_queued() == 0, "sign-out clears all active/queued uploads")
+  debug_assert(h.core.group_upload("k-held") is None && h.core.group_upload("k-so-0") is None, "sign-out clears upload map")
+  // Late answer after sign-out must not leak
+  h.answer_id(in_flight, 201, [], "{\"upload_id\":\"late\",\"part_size\":5242880}".to_bytes())
+  debug_assert(h.core.group_uploads_active() == 0, "stale response ignored after sign-out")
+}
+
+fn two_workspace_review_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  debug_assert(phase(h) == "signed_out", "a fresh device is signed out")
+  h.cmd(CoreCmd::RequestEmailCode(" Lin@Example.com "))
+  debug_assert(phase(h) == "authenticating", "authenticating")
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login asked")
+  debug_assert(h.core.auth().awaiting_code, "asks for the code")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session_json("s_1", "bearer-1")), "verify asked")
+  debug_assert(phase(h) == "signed_in", "signed in")
+  let two_ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"One\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"status\":\"ready\"}]}"
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, PROFILE), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, two_ws), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP), "bootstrap asked")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS), "task list asked")
+  debug_assert(h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, ""), "task stream opened")
+  h
+}
+
+fn pending_review_message() -> FakeHost {
+  let h = two_workspace_review_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h.files.set("/fixture/review.zip", 12000000L)
+  h.cmd(CoreCmd::UploadGroupFilePath("review-file", "ws_1", "review.zip", "/fixture/review.zip", 12000000L))
+  h.cmd(CoreCmd::SendAfterUploads(CONV, "review words", ImmArray::from_array([("review.zip", "review-file")])))
+  h.cmd(CoreCmd::CancelGroupUpload("review-file"))
+  h
+}
+
+test "P1-301 review: workspace switch resolves held message and retry refuses bare text without attachment" {
+  let h = pending_review_message()
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  match h.core.chat_view(CONV) {
+    Some(v) => {
+      let mut found = false
+      for row in v.rows {
+        match row {
+          ChatRow::Outgoing(s) => {
+            found = true
+            debug_assert(!(s.status is SendStatus::Sending), "message still Sending after switching back")
+            debug_assert(s.status is SendStatus::Failed("chat_upload_failed"), "settled as failed")
+            // Retrying after workspace switch wiped upload source must NOT send bare text without attachment
+            h.cmd(CoreCmd::RetrySend(CONV, s.client_request_id))
+            debug_assert(h.find("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages") is None, "must not post bare text after workspace switch")
+          }
+          _ => ()
+        }
+      }
+      debug_assert(found, "outgoing row preserved")
+    }
+    None => debug_assert(false, "no original chat")
+  }
+}
+
+test "P1-301 review: retry refuses to send without failed attachment and re-uploads with review.zip intact" {
+  let h = pending_review_message()
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads", 503, "{}"), "upload failed")
+  let mut crid = ""
+  match h.core.chat_view(CONV) {
+    Some(v) => {
+      for row in v.rows {
+        match row {
+          ChatRow::Outgoing(s) => {
+            debug_assert(s.status is SendStatus::Failed("chat_upload_failed"), "visible failure")
+            crid = s.client_request_id
+            h.cmd(CoreCmd::RetrySend(CONV, s.client_request_id))
+            match h.find("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages") {
+              Some(r) => debug_assert(r.req.body.unwrap_or("").contains("review.zip"), "retry posted words without review.zip")
+              None => ()
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    None => debug_assert(false, "no original chat")
+  }
+  debug_assert(crid != "", "captured crid")
+  // Retry re-triggered upload; once the chunks complete, POST /messages includes review.zip
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_retry\",\"part_size\":5242880}"), "retry upload started")
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/uploads/up_retry/parts/1", 200, "{\"etag\":\"e1\"}"), "retry part 1")
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/uploads/up_retry/parts/2", 200, "{\"etag\":\"e2\"}"), "retry part 2")
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/uploads/up_retry/parts/3", 200, "{\"etag\":\"e3\"}"), "retry part 3")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads/up_retry/complete", 201, "{\"path\":\"/uploads/review.zip\",\"name\":\"review.zip\",\"size\":12000000}"), "retry complete")
+  match h.find("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages") {
+    Some(r) => {
+      let body = r.req.body.unwrap_or("")
+      debug_assert(body.contains("review words") && body.contains("review.zip") && body.contains("/uploads/review.zip"), "retried message includes attachment: " + body)
+    }
+    None => debug_assert(false, "expected message POST after retry upload completed")
+  }
+}
+
+test "P1-301 review: later message in same conversation waits for earlier attachment message; other conversations stay independent" {
+  let h = pending_review_message()
+  h.cmd(CoreCmd::SetComposer(CONV, "second message"))
+  h.cmd(CoreCmd::Send(CONV))
+  debug_assert(h.find("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages") is None, "second message overtook held file message")
+
+  // Different conversation sends immediately without blocking on cnv_1
+  h.cmd(CoreCmd::OpenChat(GROUP, "cnv_2"))
+  h.cmd(CoreCmd::SetComposer("cnv_2", "independent message"))
+  h.cmd(CoreCmd::Send("cnv_2"))
+  debug_assert(h.find("POST", "/v1/comma/groups/g_1/conversations/cnv_2/messages") is Some(_), "other conversation sends independently")
+
+  // Once cnv_1's upload completes, message 1 posts alone while message 2 waits until message 1's HTTP POST finishes
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_ord\",\"part_size\":5242880}"), "ord start")
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/uploads/up_ord/parts/1", 200, "{\"etag\":\"e1\"}"), "ord p1")
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/uploads/up_ord/parts/2", 200, "{\"etag\":\"e2\"}"), "ord p2")
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_1/uploads/up_ord/parts/3", 200, "{\"etag\":\"e3\"}"), "ord p3")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads/up_ord/complete", 201, "{\"path\":\"/uploads/review.zip\",\"name\":\"review.zip\",\"size\":12000000}"), "ord complete")
+  let posted1 : Array[String] = []
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path.starts_with("/v1/comma/groups/g_1/conversations/cnv_1/messages") {
+      posted1.push(r.req.body.unwrap_or(""))
+    }
+  }
+  debug_assert(posted1.length() == 1 && posted1[0].contains("review.zip"), "only message 1 POSTs while in-flight: " + posted1.length().to_string())
+  // Respond 200 to message 1 -> message 2 now dispatches
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, "{\"conversation\":{\"id\":\"cnv_1\",\"title\":\"T\"},\"accepted_message_id\":\"m_1\"}"), "first POST accepted")
+  let posted2 : Array[String] = []
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path.starts_with("/v1/comma/groups/g_1/conversations/cnv_1/messages") {
+      posted2.push(r.req.body.unwrap_or(""))
+    }
+  }
+  debug_assert(posted2.length() == 1 && posted2[0].contains("second message"), "message 2 dispatches strictly after message 1 settles")
+}
+
+test "P1-301 R3: reply target survives delayed attachment send and retry" {
+  let h = fu_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "c_1"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/c_1/messages", 200, fu_page([fu_msg("m1", 1, "agent", "")])), "history")
+  h.cmd(CoreCmd::SetReplyTo("c_1", Some("m1")))
+  h.cmd(CoreCmd::UploadGroupFile("k1", "report.txt", imm_str("OK")))
+  h.cmd(CoreCmd::SendAfterUploads("c_1", "reply", [("report.txt", "k1")].to_imm()))
+  // Reply target consumed immediately so a later message does not steal it
+  match h.core.chat_view("c_1") {
+    Some(v) => debug_assert(v.reply_to is None, "reply_to consumed on queued attachment send")
+    None => debug_assert(false, "missing chat view")
+  }
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":2}"), "file ready")
+  let body = lv_body(h, "POST", "/v1/comma/groups/g_1/conversations/c_1/messages")
+  debug_assert(body.contains("report.txt"), "attachment sent")
+  debug_assert(body.contains("\"reply_to_message_id\":\"m1\""), "missing reply target: " + body)
+  // Retry after 503 preserves reply_to_message_id too
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/c_1/messages", 503, "{}"), "send failed 503")
+  let c = match h.core.chats.get("c_1") { Some(x) => x; None => panic("missing chat") }
+  h.cmd(CoreCmd::RetrySend("c_1", c.sends[0].client_request_id))
+  let retry_body = lv_body(h, "POST", "/v1/comma/groups/g_1/conversations/c_1/messages")
+  debug_assert(retry_body.contains("\"reply_to_message_id\":\"m1\""), "retry missing reply target: " + retry_body)
+}
+
+test "P1-301 R3: discard releases last attachment source while preserving shared references" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h.cmd(CoreCmd::UploadGroupFile("k1", "report.txt", imm_str("OK")))
+  h.cmd(CoreCmd::SendAfterUploads(CONV, "reply-1", [("report.txt", "k1")].to_imm()))
+  h.cmd(CoreCmd::SendAfterUploads(CONV, "reply-2", [("report.txt", "k1")].to_imm()))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/files", 503, "{}"), "file failed")
+  let c = match h.core.chats.get(CONV) { Some(x) => x; None => panic("missing chat") }
+  debug_assert(c.sends.length() == 2 && h.core.has_failed_upload_source("k1", GROUP), "both sends share retry source")
+  let id1 = c.sends[0].client_request_id
+  let id2 = c.sends[1].client_request_id
+  // Discarding first send retains source while second send still depends on k1
+  h.cmd(CoreCmd::DiscardSend(CONV, id1))
+  debug_assert(c.sends.length() == 1 && h.core.has_failed_upload_source("k1", GROUP), "shared reference keeps source")
+  // Discarding last send releases retained source and failed upload status
+  h.cmd(CoreCmd::DiscardSend(CONV, id2))
+  debug_assert(c.sends.is_empty(), "discard took effect")
+  debug_assert(!h.core.has_failed_upload_source("k1", GROUP), "discard retained file source")
+}
+
+test "P1-301 R3: Home resolves during attachment upload without losing original message (both orderings)" {
+  // Ordering A: Home resolves first, then file upload completes
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  h.cmd(CoreCmd::UploadGroupFile("k1", "report.txt", imm_str("OK")))
+  h.cmd(CoreCmd::SendAfterUploads("home", "original", [("report.txt", "k1")].to_imm()))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "Home resolved")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":2}"), "file ready")
+  let n = lv_count(h, "POST", "/v1/comma/groups/g_1/conversations/r_1/messages")
+  debug_assert(n == 1, "Home attachment POST count=" + n.to_string())
+  let body = lv_body(h, "POST", "/v1/comma/groups/g_1/conversations/r_1/messages")
+  debug_assert(body.contains("original") && body.contains("report.txt"), "Home POST carried original text + file: " + body)
+
+  // Ordering B: file upload completes first while Home is still resolving, then Home resolves
+  let h2 = lv_host()
+  h2.cmd(CoreCmd::OpenHomeChat)
+  h2.cmd(CoreCmd::UploadGroupFile("k2", "early.txt", imm_str("OK")))
+  h2.cmd(CoreCmd::SendAfterUploads("home", "early-msg", [("early.txt", "k2")].to_imm()))
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/early.txt\",\"name\":\"early.txt\",\"size\":2}"), "early file ready")
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "Home resolved after file")
+  let n2 = lv_count(h2, "POST", "/v1/comma/groups/g_1/conversations/r_1/messages")
+  debug_assert(n2 == 1, "Home attachment POST count (early file)=" + n2.to_string())
+}
+
+test "P1-301 R3: second request waits until first HTTP result" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h.cmd(CoreCmd::UploadGroupFile("k1", "report.txt", imm_str("OK")))
+  h.cmd(CoreCmd::SendAfterUploads(CONV, "first", [("report.txt", "k1")].to_imm()))
+  h.cmd(CoreCmd::SetComposer(CONV, "second"))
+  h.cmd(CoreCmd::Send(CONV))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":2}"), "file ready")
+  let path = "/v1/comma/groups/g_1/conversations/cnv_1/messages"
+  debug_assert(lv_count(h, "POST", path) == 1, "second POST already pending before first answer")
+  debug_assert(h.respond("POST", path, 200, "{\"conversation\":{\"id\":\"cnv_1\",\"title\":\"T\"},\"accepted_message_id\":\"m_1\"}"), "first accepted")
+  debug_assert(lv_count(h, "POST", path) == 2, "second POST dispatched after first settled")
+  let body2 = match h.find("POST", path) { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  debug_assert(body2.contains("second"), "second POST carries second body: " + body2)
+}
+
+test "P1-301 R3: restart retains original attachment message and blocks followup replay ahead of it" {
+  let h = pending_review_message()
+  h.cmd(CoreCmd::SetComposer(CONV, "second"))
+  h.cmd(CoreCmd::Send(CONV))
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  h2.start()
+  let _ = h2.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\"}}")
+  h2.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let c = match h2.core.chats.get(CONV) { Some(x) => x; None => panic("missing chat") }
+  let mut original = c.composer.contains("review words")
+  let mut original_crid = ""
+  for s in c.sends {
+    if s.text.contains("review words") {
+      original = true
+      original_crid = s.client_request_id
+      debug_assert(s.status is SendStatus::Failed("chat_upload_failed"), "restarted attachment send marked chat_upload_failed")
+    }
+  }
+  let follow = match h2.find("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages") {
+    Some(r) => r.req.body.unwrap_or("").contains("second")
+    None => false
+  }
+  debug_assert(original && !follow, "restart must keep original attachment draft and never auto-replay followup ahead of it")
+  // Retrying the restarted attachment draft without re-picking its lost source must refuse to post bare text
+  h2.cmd(CoreCmd::RetrySend(CONV, original_crid))
+  debug_assert(h2.find("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages") is None, "restarted attachment retry refused bare text")
+}
+
+fn r4_restart(h : FakeHost) -> FakeHost {
+  let next = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    next.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  next.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  next.start()
+  let _ = next.respond("GET", "/v1/comma/auth/session", 200, probe_json("s_1"))
+  next
+}
+
+test "P1-301 R4: Home survives restart before Router resolution" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  h.cmd(CoreCmd::UploadGroupFile("k1", "report.txt", imm_str("ok")))
+  h.cmd(CoreCmd::SendAfterUploads("home", "Keep my report", [("report.txt", "k1")].to_imm()))
+  let next = r4_restart(h)
+  next.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(next.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "new core resolved Home")
+  let c = match next.core.chats.get("r_1") { Some(x) => x; None => panic("no Home") }
+  let mut found = c.composer.contains("Keep my report")
+  let mut crid = ""
+  for s in c.sends {
+    if s.text.contains("Keep my report") {
+      found = true
+      crid = s.client_request_id
+      debug_assert(s.status is SendStatus::Failed("chat_upload_failed"), "restored Home attachment send marked failed")
+    }
+  }
+  debug_assert(found, "lost unresolved Home draft across restart")
+  let miss = next.core.missing_send_attachments("r_1", crid)
+  debug_assert(miss.length() == 1 && miss[0].1 == "report.txt", "restored Home attachment metadata preserved")
+}
+
+test "P1-301 R4: plain Home message before attachment preserves FIFO order (both completion orders)" {
+  // Case 1: file finishes before Router resolves
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  h.cmd(CoreCmd::SendHomeMessage("plain first"))
+  h.cmd(CoreCmd::UploadGroupFile("k1", "report.txt", imm_str("ok")))
+  h.cmd(CoreCmd::SendAfterUploads("home", "attachment second", [("report.txt", "k1")].to_imm()))
+  debug_assert(h.core.home_chat().queued == 2, "both plain and attachment queued on Home")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":2}"), "file ready")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "Home ready")
+  let path = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let body1 = lv_body(h, "POST", path)
+  debug_assert(body1.contains("plain first") && !body1.contains("attachment second"), "first POST carried plain first: " + body1)
+  debug_assert(h.respond("POST", path, 200, "{\"id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_1\"}"), "first accepted")
+  debug_assert(lv_count(h, "POST", path) == 2, "second POST dispatched after first settled")
+  let body2 = match h.find("POST", path) { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  debug_assert(body2.contains("attachment second") && body2.contains("/uploads/report.txt"), "second POST carried attachment second: " + body2)
+
+  // Case 2: attachment first, plain second, Router resolves before file completes
+  let h2 = lv_host()
+  h2.cmd(CoreCmd::OpenHomeChat)
+  h2.cmd(CoreCmd::UploadGroupFile("k2", "first.txt", imm_str("ok")))
+  h2.cmd(CoreCmd::SendAfterUploads("home", "attachment first", [("first.txt", "k2")].to_imm()))
+  h2.cmd(CoreCmd::SendHomeMessage("plain second"))
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "Home ready first")
+  debug_assert(lv_count(h2, "POST", path) == 0, "plain second waits behind uploading attachment first")
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/first.txt\",\"name\":\"first.txt\",\"size\":2}"), "first file ready")
+  let b2_1 = lv_body(h2, "POST", path)
+  debug_assert(b2_1.contains("attachment first") && b2_1.contains("/uploads/first.txt"), "attachment first posted first: " + b2_1)
+  debug_assert(h2.respond("POST", path, 200, "{\"id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_2\"}"), "first accepted")
+  let b2_2 = match h2.find("POST", path) { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  debug_assert(b2_2.contains("plain second"), "plain second posted second: " + b2_2)
+}
+
+test "P1-301 R4: discarding a restored blocker immediately releases its queued plain followup" {
+  let h = pending_review_message()
+  h.cmd(CoreCmd::SetComposer(CONV, "second"))
+  h.cmd(CoreCmd::Send(CONV))
+  let next = r4_restart(h)
+  next.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let c = match next.core.chats.get(CONV) { Some(x) => x; None => panic("no chat") }
+  debug_assert(c.sends.length() == 2, "two restored rows")
+  debug_assert(next.find("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages") is None, "second waits behind blocker")
+  next.cmd(CoreCmd::DiscardSend(CONV, c.sends[0].client_request_id))
+  debug_assert(c.sends.length() == 1, "discard processed")
+  match next.find("POST", "/v1/comma/groups/g_1/conversations/cnv_1/messages") {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("second"), "second posted after discard")
+    None => debug_assert(false, "second still stuck after discard")
+  }
+}
+
+test "P1-301 R4: question answer respects earlier uploading attachment message and keeps card payload" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  let q = "{\"message_id\":\"m_single\",\"seq\":2,\"kind\":\"message\",\"actor_type\":\"agent\",\"agent_id\":\"ag_1\",\"content\":[{\"type\":\"question\",\"prompt\":\"One\",\"multi_select\":false,\"allow_other\":true,\"skip_behavior\":\"dismiss\",\"choices\":[{\"id\":\"x\",\"label\":\"X\"}]}]}"
+  let path = "/v1/comma/groups/g_1/conversations/t_run/messages"
+  debug_assert(h.respond("GET", path, 200, "{\"data\":[" + q + "]}"), "question loaded")
+  h.cmd(CoreCmd::UploadGroupFile("k", "report.txt", imm_str("ok")))
+  h.cmd(CoreCmd::SendAfterUploads("t_run", "wait for file", [("report.txt", "k")].to_imm()))
+  h.cmd(CoreCmd::AnswerCard("t_run", "m_single", ["x"].to_imm(), None, false))
+  debug_assert(lv_count(h, "POST", path) == 0, "question overtook attachment")
+  // Independent conversation is NOT blocked while t_run is busy
+  h.cmd(CoreCmd::OpenChat("g_1", "t_other"))
+  h.cmd(CoreCmd::SetComposer("t_other", "other conv"))
+  h.cmd(CoreCmd::Send("t_other"))
+  debug_assert(lv_count(h, "POST", "/v1/comma/groups/g_1/conversations/t_other/messages") == 1, "independent conv not blocked")
+  // Once attachment uploads and its POST settles, the queued question answer dispatches with its question_answer payload
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":2}"), "file ready")
+  debug_assert(lv_count(h, "POST", path) == 1, "only attachment POST sent before settling")
+  let first_body = lv_body(h, "POST", path)
+  debug_assert(first_body.contains("wait for file") && first_body.contains("/uploads/report.txt"), "attachment posted first")
+  debug_assert(h.respond("POST", path, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"Run\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_att\"}"), "attachment accepted")
+  debug_assert(lv_count(h, "POST", path) == 2, "card answer dispatched after attachment settled")
+  let second_body = match h.find("POST", path) { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  debug_assert(second_body.contains("\"question_answer\"") && second_body.contains("\"m_single\""), "card answer preserved payload: " + second_body)
+}
+
+test "P1-301 R4: explicit attachment rebind repairs restored reply while unlinked same-name pick never hijacks it" {
+  let h = two_workspace_review_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/cnv_1/messages", 200, "{\"data\":[{\"message_id\":\"m_orig\",\"seq\":1,\"kind\":\"message\",\"actor_type\":\"agent\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}]}"), "history")
+  h.cmd(CoreCmd::SetReplyTo(CONV, Some("m_orig")))
+  h.files.set("/fixture/review.zip", 12000000L)
+  h.cmd(CoreCmd::UploadGroupFilePath("review-file", "ws_1", "review.zip", "/fixture/review.zip", 12000000L))
+  h.cmd(CoreCmd::SendAfterUploads(CONV, "review words", [("review.zip", "review-file")].to_imm()))
+  h.cmd(CoreCmd::SetComposer(CONV, "followup after repair"))
+  h.cmd(CoreCmd::Send(CONV))
+  h.cmd(CoreCmd::CancelGroupUpload("review-file"))
+
+  let next = r4_restart(h)
+  next.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let c = match next.core.chats.get(CONV) { Some(x) => x; None => panic("no chat") }
+  debug_assert(c.sends.length() == 2, "restored original + followup")
+  let id = c.sends[0].client_request_id
+  let miss = next.core.missing_send_attachments(CONV, id)
+  debug_assert(miss.length() == 1 && miss[0].1 == "review.zip", "missing attachment exposed with stable id")
+  let att_id = miss[0].0
+  let _ = next.respond("GET", "/v1/comma/me/profile", 200, PROFILE)
+  let _ = next.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES)
+  let _ = next.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+
+  // Security check: uploading a file with the same name/path WITHOUT explicit rebind must NOT auto-bind to the old failed message
+  next.files.set("/fixture/review.zip", 12000000L)
+  next.cmd(CoreCmd::UploadGroupFilePath("new-pick-key", "ws_1", "review.zip", "/fixture/review.zip", 12000000L))
+  debug_assert(next.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"new\",\"part_size\":5242880}"), "new upload")
+  for part in [1, 2, 3] {
+    debug_assert(next.respond("PUT", "/v1/comma/groups/g_1/uploads/new/parts/" + part.to_string(), 200, "{\"etag\":\"e\"}"), "new part")
+  }
+  debug_assert(next.respond("POST", "/v1/comma/groups/g_1/uploads/new/complete", 201, "{\"path\":\"/uploads/review.zip\",\"name\":\"review.zip\",\"size\":12000000}"), "new file ready")
+  debug_assert(next.core.group_upload("new-pick-key") == Some(GroupUpload::Uploaded("/uploads/review.zip")), "repicked source uploaded")
+  next.cmd(CoreCmd::RetrySend(CONV, id))
+  let msg_path = "/v1/comma/groups/g_1/conversations/cnv_1/messages"
+  debug_assert(next.find("POST", msg_path) is None, "unlinked same-name upload must NOT auto-bind to old message")
+
+  // Explicit rebind targeting (CONV, id, att_id) binds new upload, preserves text + reply_to_message_id + crid, and POSTs
+  next.cmd(CoreCmd::RebindSendAttachment(CONV, id, att_id, "review.zip", "new-pick-key"))
+  debug_assert(next.core.missing_send_attachments(CONV, id).length() == 0, "missing attachment cleared after rebind")
+  let post_body = match next.find("POST", msg_path) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => panic("explicitly rebound message did not POST")
+  }
+  debug_assert(post_body.contains("review words") && post_body.contains("/uploads/review.zip"), "rebound POST kept original text and new upload path: " + post_body)
+  debug_assert(post_body.contains("\"reply_to_message_id\":\"m_orig\""), "rebound POST preserved reply_to_message_id: " + post_body)
+  debug_assert(post_body.contains("\"client_request_id\":\"" + id + "\""), "rebound POST preserved client_request_id: " + post_body)
+
+  // Accepting the repaired message automatically releases the restored plain followup once
+  debug_assert(next.respond("POST", msg_path, 200, "{\"id\":\"cnv_1\",\"group_id\":\"g_1\",\"title\":\"T\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_repaired\"}"), "repaired accepted")
+  match next.find("POST", msg_path) {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("followup after repair"), "followup released after repair accepted")
+    None => debug_assert(false, "followup did not release after repair accepted")
+  }
+}
+
+fn r5_home_before_restart() -> FakeHost {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  h.cmd(CoreCmd::UploadGroupFile("first-file", "report.txt", imm_str("ok")))
+  h.cmd(CoreCmd::SendAfterUploads("home", "review original before restart", [("report.txt", "first-file")].to_imm()))
+  debug_assert(h.core.home_chat().queued == 1, "initial attachment queued")
+  let next = r4_restart(h)
+  next.cmd(CoreCmd::OpenHomeChat)
+  next
+}
+
+fn r5_home_original_found(h : FakeHost) -> Bool {
+  let c = match h.core.chats.get("r_1") { Some(x) => x; None => panic("no resolved home") }
+  if c.composer.contains("review original before restart") { return true }
+  for s in c.sends { if s.text.contains("review original before restart") { return true } }
+  for draft in h.core.drafts() { if draft.1.contains("review original before restart") { return true } }
+  false
+}
+
+test "P1-301 R5: new Home submission after restart merges with durable home_sends without erasing older draft" {
+  let next = r5_home_before_restart()
+  next.cmd(CoreCmd::SendHomeMessage("second after restart"))
+  debug_assert(next.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "router resolved")
+  debug_assert(r5_home_original_found(next), "later submission erased original pre-restart Home draft")
+  let c = match next.core.chats.get("r_1") { Some(x) => x; None => panic("no resolved home") }
+  debug_assert(c.sends.length() == 2 && c.sends[0].text.contains("review original before restart"), "original draft kept first in c.sends")
+  debug_assert(next.core.missing_send_attachments("r_1", c.sends[0].client_request_id).length() == 1, "original missing attachment exposed")
+  debug_assert(next.store.get("acct:u_1:sends:r_1").is_some(), "migrated target sends persisted")
+  debug_assert(next.store.get("acct:u_1:home_sends:ws_1").is_none(), "home_sends deleted after target sends persisted")
+}
+
+test "P1-301 R5: transient Home 500 error after restart preserves durable attachment draft for next retry" {
+  let next = r5_home_before_restart()
+  debug_assert(next.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 500, "{\"error\":\"internal\"}"), "transient 500")
+  debug_assert(next.store.get("acct:u_1:home_sends:ws_1").is_some(), "home_sends preserved across transient 500")
+  next.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(next.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "retry resolved")
+  debug_assert(r5_home_original_found(next), "temporary router error erased original")
+  let c = match next.core.chats.get("r_1") { Some(x) => x; None => panic("no resolved home") }
+  debug_assert(next.core.missing_send_attachments("r_1", c.sends[0].client_request_id).length() == 1, "restored attachment still requires explicit rebind")
+}
+
+test "P1-301 R5: cold recovery clears process-local upload_key so reused counter key in new process never hijacks restored attachment" {
+  let h = two_workspace_review_host()
+  h.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  h.files.set("/fixture/review.zip", 12000000L)
+  // Process 1 uses process-local counter key "path-1"
+  h.cmd(CoreCmd::UploadGroupFilePath("path-1", "ws_1", "review.zip", "/fixture/review.zip", 12000000L))
+  h.cmd(CoreCmd::SendAfterUploads(CONV, "must not collide", [("review.zip", "path-1")].to_imm()))
+
+  let next = r4_restart(h)
+  next.cmd(CoreCmd::OpenChat(GROUP, CONV))
+  let c = match next.core.chats.get(CONV) { Some(x) => x; None => panic("no chat") }
+  debug_assert(c.sends.length() == 1, "restored original")
+  let id = c.sends[0].client_request_id
+  let _ = next.respond("GET", "/v1/comma/me/profile", 200, PROFILE)
+  let _ = next.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES)
+  let _ = next.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+
+  // Process 2 allocates the EXACT SAME local counter key "path-1" for an unrelated file and completes uploading it
+  next.cmd(CoreCmd::UploadGroupFile("path-1", "unrelated.txt", imm_str("unrelated")))
+  debug_assert(next.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/unrelated.txt\",\"name\":\"unrelated.txt\",\"size\":9}"), "unrelated upload finished under reused key path-1")
+  debug_assert(next.core.group_upload("path-1") == Some(GroupUpload::Uploaded("/uploads/unrelated.txt")), "reused key is Uploaded in process 2")
+
+  // Restored send MUST still report its attachment missing and refuse RetrySend (zero hijacking by reused key!)
+  let miss = next.core.missing_send_attachments(CONV, id)
+  debug_assert(miss.length() == 1 && miss[0].1 == "review.zip", "reused process-local key must not satisfy cold-restored attachment")
+  next.cmd(CoreCmd::RetrySend(CONV, id))
+  let msg_path = "/v1/comma/groups/g_1/conversations/cnv_1/messages"
+  debug_assert(next.find("POST", msg_path) is None, "RetrySend must not hijack unrelated file under reused key path-1")
+
+  // Only explicit RebindSendAttachment binds the new upload and POSTs
+  next.cmd(CoreCmd::UploadGroupFile("rebind-1", "review.zip", imm_str("real-bytes")))
+  debug_assert(next.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/review-fixed.zip\",\"name\":\"review.zip\",\"size\":10}"), "rebind upload finished")
+  next.cmd(CoreCmd::RebindSendAttachment(CONV, id, miss[0].0, "review.zip", "rebind-1"))
+  match next.find("POST", msg_path) {
+    Some(r) => {
+      let body = r.req.body.unwrap_or("")
+      debug_assert(body.contains("must not collide") && body.contains("/uploads/review-fixed.zip") && !body.contains("unrelated.txt"), "explicit rebind posted exact replacement: " + body)
+    }
+    None => debug_assert(false, "explicit rebind did not POST")
+  }
+}
+
+test "P1-301 R6: Home text returned for editing on 500 stays editable and unsent across restart until explicit Send" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  h.cmd(CoreCmd::SendHomeMessage("returned for edit"))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 500, "{\"error\":\"internal\"}"), "router failed")
+  let next = r4_restart(h)
+  next.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(next.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "router ready on restart")
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  debug_assert(lv_count(next, "POST", endpoint) == 0, "returned draft was auto-POSTed on cold open")
+  debug_assert(next.core.drafts().contains(("home:ws_1", "returned for edit")), "returned text restored under single home:ws_1 draft key")
+  debug_assert(!next.core.drafts().contains(("r_1", "returned for edit")), "no duplicate draft:r_1 key")
+  // Only when the user explicitly clicks Send on Home does it produce 1 POST
+  next.cmd(CoreCmd::SendHomeMessage("returned for edit"))
+  debug_assert(lv_count(next, "POST", endpoint) == 1, "explicit Send produced exactly 1 POST")
+  let body = lv_body(next, "POST", endpoint)
+  debug_assert(body.contains("returned for edit"), "explicit POST carried edited text: " + body)
+}
+
+test "P1-301 R6: live Home migration persists destination before deleting source at every storage effect boundary" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenHomeChat)
+  h.cmd(CoreCmd::UploadGroupFile("pending6", "report.txt", imm_str("ok")))
+  let words = "record across migration"
+  h.cmd(CoreCmd::SendAfterUploads("home", words, [("report.txt", "pending6")].to_imm()))
+  let old = "acct:u_1:home_sends:ws_1"
+  let dest = "acct:u_1:sends:r_1"
+  debug_assert(h.store.get(old).unwrap_or("").contains(words), "original persisted in home_sends")
+  let req = match h.find("POST", "/v1/comma/groups/g_1/assistant-chat") { Some(r) => r; None => panic("no router request") }
+  let fx = h.core.step(h.now, Input::HttpDone(req.id, HttpResult::Answered(200, [], LV_ROUTER.to_bytes())))
+  for e in fx {
+    match e {
+      Effect::StorePut(k, v) => h.store.set(k, v)
+      Effect::StoreDelete(k) => h.store.remove(k)
+      Effect::StoreBatch(ops) => {
+        for op in ops {
+          match op {
+            StoreOp::Put(k, v) => h.store.set(k, v)
+            StoreOp::PutIfExists(k, v) => if h.store.get(k).is_some() { h.store.set(k, v) }
+            StoreOp::Delete(k) => h.store.remove(k)
+            StoreOp::DeletePrefix(p) => {
+              for k in h.store.keys() {
+                if k.starts_with(p) {
+                  h.store.remove(k)
+                }
+              }
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+    let has_old = h.store.get(old).unwrap_or("").contains(words)
+    let has_dest = h.store.get(dest).unwrap_or("").contains(words)
+    debug_assert(has_old || has_dest, "drop window between storage ops: neither home_sends nor sends:r_1 had words")
+    // Verify interrupting at this exact storage boundary still recovers exactly 1 copy of the original row
+    let next = r4_restart(h)
+    next.cmd(CoreCmd::OpenHomeChat)
+    let _ = next.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER)
+    let c = match next.core.chats.get("r_1") { Some(x) => x; None => panic("no recovered Home chat") }
+    let mut count = 0
+    for s in c.sends {
+      if s.text.contains(words) {
+        count = count + 1
+      }
+    }
+    debug_assert(count == 1, "interrupted migration must recover exact 1 row, got " + count.to_string())
+  }
+  debug_assert(h.store.get(dest).unwrap_or("").contains(words), "migrated into sends:r_1")
+  debug_assert(h.store.get(old).is_none(), "home_sends cleaned after destination persisted")
+}
+
+test "P1-301 R6: new Home text waits behind earlier restored attachment blocker until discarded while other chats run in parallel" {
+  let h = r5_home_before_restart()
+  h.cmd(CoreCmd::SendHomeMessage("after restart"))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "router ready")
+  debug_assert(r5_home_original_found(h), "first row exists")
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  debug_assert(lv_count(h, "POST", endpoint) == 0, "later POST overtook restored original file")
+  // Independent conversation still sends immediately without waiting for Home's blocker
+  h.cmd(CoreCmd::OpenChat("g_1", "t_other"))
+  h.cmd(CoreCmd::SetComposer("t_other", "parallel other conv"))
+  h.cmd(CoreCmd::Send("t_other"))
+  debug_assert(lv_count(h, "POST", "/v1/comma/groups/g_1/conversations/t_other/messages") == 1, "independent conv not blocked")
+  // Discarding the restored blocker releases "after restart" exactly once
+  let c = match h.core.chats.get("r_1") { Some(x) => x; None => panic("no resolved home") }
+  debug_assert(c.sends.length() == 2, "blocker + queued followup")
+  h.cmd(CoreCmd::DiscardSend("r_1", c.sends[0].client_request_id))
+  debug_assert(lv_count(h, "POST", endpoint) == 1, "queued text dispatched once after blocker discarded")
+  let body = lv_body(h, "POST", endpoint)
+  debug_assert(body.contains("after restart"), "dispatched body is queued text: " + body)
+}
+
+test "P1-301 R6: exact 512 MiB path spans 103 contiguous file slices with empty core body" {
+  let h = signed_in_host()
+  let size = 536870912L
+  let path = "/fixtures/boundary.bin"
+  let endpoint = "/v1/comma/groups/g_1/uploads"
+  h.files.set(path, size)
+  h.cmd(CoreCmd::UploadGroupFilePath("limit", "ws_1", "boundary.bin", path, size))
+  debug_assert(h.respond("POST", endpoint, 201, "{\"upload_id\":\"limit\",\"part_size\":5242880}"), "started")
+  let mut offset = 0L
+  for part in 1..<104 {
+    let p = match h.find("PUT", endpoint + "/limit/parts/" + part.to_string()) {
+      Some(r) => r
+      None => panic("missing part")
+    }
+    let length = if part == 103 { 2097152 } else { 5242880 }
+    debug_assert(p.req.body is None && h.slices.get(p.id) == Some(FileSlice::{ path, offset, length, size }), "wrong slice")
+    h.answer_id(p.id, 200, [], ("{\"etag\":\"e" + part.to_string() + "\"}").to_bytes())
+    offset = offset + length.to_int64()
+  }
+  debug_assert(offset == size, "exact 512 MiB")
+  debug_assert(h.respond("POST", endpoint + "/limit/complete", 201, "{\"path\":\"/uploads/boundary.bin\",\"size\":536870912}"), "completed")
+  debug_assert(h.core.group_upload("limit") == Some(GroupUpload::Uploaded("/uploads/boundary.bin")), "uploaded")
+}
+
+test "P1-301 R7: ordinary conversation replays two restored plain sends in strict FIFO order with original request ids" {
+  let h = lv_host()
+  let endpoint = "/v1/comma/groups/g_1/conversations/t_run/messages"
+  h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  for text in ["ordinary first", "ordinary second"] {
+    h.cmd(CoreCmd::SetComposer("t_run", text))
+    h.cmd(CoreCmd::Send("t_run"))
+  }
+  debug_assert(lv_count(h, "POST", endpoint) == 1, "one before restart")
+  let c0 = match h.core.chats.get("t_run") { Some(x) => x; None => panic("no chat") }
+  let crid1 = c0.sends[0].client_request_id
+  let crid2 = c0.sends[1].client_request_id
+
+  let next = r4_restart(h)
+  let _ = next.respond("GET", "/v1/comma/me/profile", 200, PROFILE)
+  let _ = next.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES)
+  let _ = next.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+  next.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  debug_assert(next.respond("GET", endpoint, 200, "{\"data\":[],\"has_more\":false}"), "history loaded")
+  next.advance(10000L)
+  debug_assert(lv_count(next, "POST", endpoint) == 1, "ordinary chat did not replay first message")
+  let body1 = lv_body(next, "POST", endpoint)
+  debug_assert(body1.contains("ordinary first") && body1.contains(crid1), "first replay kept text & crid: " + body1)
+  debug_assert(next.respond("POST", endpoint, 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"Run\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_ord1\"}"), "first accepted")
+  debug_assert(lv_count(next, "POST", endpoint) == 2, "second replay dispatched after first settled")
+  let body2 = match next.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  debug_assert(body2.contains("ordinary second") && body2.contains(crid2), "second replay kept text & crid: " + body2)
+}
+
+test "P1-301 R7: repairing earlier Home attachment dispatches it BEFORE waiting followup, then releases followup after accept" {
+  let h = r5_home_before_restart()
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, PROFILE)
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES)
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+  h.cmd(CoreCmd::SendHomeMessage("second message"))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "resolved")
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  debug_assert(lv_count(h, "POST", endpoint) == 0, "blocked before repair")
+  let c = match h.core.chats.get("r_1") { Some(x) => x; None => panic("no Home chat") }
+  let id = c.sends[0].client_request_id
+  let missing = h.core.missing_send_attachments("r_1", id)
+  debug_assert(missing.length() == 1, "needs one original")
+  h.cmd(CoreCmd::UploadGroupFile("fresh", "report.txt", imm_str("reselected")))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":10}"), "replacement uploaded")
+  h.cmd(CoreCmd::RebindSendAttachment("r_1", id, missing[0].0, "report.txt", "fresh"))
+  let body1 = lv_body(h, "POST", endpoint)
+  debug_assert(lv_count(h, "POST", endpoint) == 1 && body1.contains("review original before restart") && body1.contains("/uploads/report.txt") && body1.contains(id), "first body after repair must be original: " + body1)
+  debug_assert(h.respond("POST", endpoint, 200, "{\"id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_fixed\"}"), "repaired accepted")
+  debug_assert(lv_count(h, "POST", endpoint) == 2, "waiting followup dispatched after repaired head settled")
+  let body2 = match h.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  debug_assert(body2.contains("second message"), "second POST carried followup: " + body2)
+}
+
+test "P1-301 R8: cold followup proceeds immediately after history confirms head and duplicate replay returns 503" {
+  let h = lv_host()
+  let endpoint = "/v1/comma/groups/g_1/conversations/t_run/messages"
+  h.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  for text in ["canonical first", "still pending second"] {
+    h.cmd(CoreCmd::SetComposer("t_run", text))
+    h.cmd(CoreCmd::Send("t_run"))
+  }
+  let original = match h.core.chats.get("t_run") { Some(c) => c.sends[0].client_request_id; None => panic("no first") }
+  let next = r4_restart(h)
+  let _ = next.respond("GET", "/v1/comma/me/profile", 200, PROFILE)
+  let _ = next.respond("GET", "/v1/comma/workspaces", 200, WORKSPACES)
+  let _ = next.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+  next.cmd(CoreCmd::OpenChat("g_1", "t_run"))
+  debug_assert(lv_body(next, "POST", endpoint).contains(original), "first retry uses original id")
+  let history = "{\"data\":[{\"message_id\":\"m1\",\"kind\":\"text\",\"actor_type\":\"user\",\"client_request_id\":\"" + original + "\",\"content\":[{\"type\":\"text\",\"text\":\"canonical first\"}],\"created_at\":1}],\"has_more\":false}"
+  debug_assert(next.respond("GET", endpoint, 200, history), "first confirmed")
+  let c = match next.core.chats.get("t_run") { Some(c) => c; None => panic("cold chat") }
+  debug_assert(c.messages.length() == 1 && c.sends.length() == 1 && c.sends[0].text == "still pending second", "only second remains")
+  // While duplicate POST for first is still in flight, second must wait
+  debug_assert(lv_count(next, "POST", endpoint) == 1, "second waits for duplicate POST to settle")
+  // Once duplicate POST terminates with 503, second dispatches immediately without closing/reopening
+  debug_assert(next.respond("POST", endpoint, 503, "{\"error\":\"unavailable\"}"), "replayed POST got error")
+  next.advance(10000L)
+  debug_assert(lv_count(next, "POST", endpoint) == 2, "second sent automatically after head confirmed & replay settled")
+  let body2 = match next.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  debug_assert(body2.contains("still pending second"), "second POST carries pending followup: " + body2)
+}

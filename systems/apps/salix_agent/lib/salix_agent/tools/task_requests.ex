@@ -29,8 +29,16 @@ defmodule SalixAgent.Tools.TaskRequests do
       {"task_request.send",
        "Send one Task request from the requester to one Workspace from task_request.targets: their own by its workspace_id, or by its target_ref with its kind when it has one, another person's by its grant_id. It waits in that Workspace's Inbox; its owner decides whether and how it runs, and nothing runs until they accept, unless they set that person's requests to accept automatically. " <>
          "To send to a Swarm, use kind cft_swarm, the target_ref from task_request.targets, a title, and the content the owner approved. Confirm the organization, Swarm and organization payer with the owner before sending. " <>
-         "Write content as the requester's ask in their words, complete enough to act on without this chat. Tell the requester it was sent and that the receiver decides. A link_required status is answered as in task_request.targets.",
+         "Write content as the requester's ask in their words, complete enough to act on without this chat. Tell the requester it was sent and that the receiver decides. Returns request_id so you can later inspect or update it with task_request.list and task_request.update. A link_required status is answered as in task_request.targets.",
        send_schema(), &__MODULE__.send_request/2, @user_interaction_auto_wait_seconds,
+       [safety: "write", roles: ["router"], runtimes: [:internal]]},
+      {"task_request.list",
+       "List Task requests the requester sent in this domain (active by default; set include_archived to include archived ones). Shows each request's request_id, title, recipient, sender-owned status (pending, accepted, replied, completed, cancelled, declined, expired, archived), and whether a reply arrived, without exposing the recipient's internal Task status or raw reply words. Use this before task_request.update when you need a request_id.",
+       list_schema(), &__MODULE__.list_sent/2, @user_interaction_auto_wait_seconds,
+       [safety: "read", roles: ["router"], runtimes: [:internal]]},
+      {"task_request.update",
+       "Update the requester's own status on a Task request they sent (by request_id): complete (mark accepted request done on sender's side), cancel (withdraw a pending request or cancel an accepted one on sender's side, even if the recipient already finished), archive (move a non-pending request out of active lists), or unarchive. Never modifies the recipient's own Task.",
+       update_schema(), &__MODULE__.update_sent/2, @user_interaction_auto_wait_seconds,
        [safety: "write", roles: ["router"], runtimes: [:internal]]},
       {"task_request.report",
        "Send back the result of a Task request made to the person you serve, once its Task has finished: you were given its request_id with the request. content is all the requester gets: write what answers them and leave out what they need not see. The Task's own words go nowhere unless you put them here. It goes once: a different report later is refused. A request answers through its own finished Task only, the one made with its task_request_id; open one if you have none. For a CFT Swarm request, use the Task and request IDs in the current Swarm status notice.",
@@ -51,6 +59,12 @@ defmodule SalixAgent.Tools.TaskRequests do
 
   def send_request(args, ctx),
     do: answer(adapter().send_request(args, ctx), "task_request.send", ctx)
+
+  def list_sent(args, ctx),
+    do: answer(adapter().list_sent(args, ctx), "task_request.list", ctx)
+
+  def update_sent(args, ctx),
+    do: answer(adapter().update_sent(args, ctx), "task_request.update", ctx)
 
   def report(args, ctx), do: answer(adapter().report(args, ctx), "task_request.report", ctx)
 
@@ -145,6 +159,45 @@ defmodule SalixAgent.Tools.TaskRequests do
       "type" => "object",
       "additionalProperties" => false,
       "properties" => %{"kind" => %{"type" => "string", "enum" => ["cft_swarm"]}}
+    }
+  end
+
+  defp list_schema do
+    %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "properties" => %{
+        "include_archived" => %{"type" => "boolean"},
+        "status" => %{
+          "type" => "string",
+          "enum" => [
+            "pending",
+            "accepted",
+            "replied",
+            "completed",
+            "cancelled",
+            "declined",
+            "expired",
+            "archived"
+          ]
+        },
+        "limit" => %{"type" => "integer", "minimum" => 1, "maximum" => 50}
+      }
+    }
+  end
+
+  defp update_schema do
+    %{
+      "type" => "object",
+      "additionalProperties" => false,
+      "required" => ["request_id", "action"],
+      "properties" => %{
+        "request_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 64},
+        "action" => %{
+          "type" => "string",
+          "enum" => ["complete", "cancel", "archive", "unarchive"]
+        }
+      }
     }
   end
 

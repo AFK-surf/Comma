@@ -7,7 +7,6 @@ import {
   useTopic,
   type TaskRequestIncoming,
   type TaskRequestPerson,
-  type TaskRequestStatus,
 } from "@comma/core-client";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Button } from "@comma/ui/components/Button";
@@ -42,6 +41,7 @@ import {
 } from "./cftPersonalLink";
 import { useNearbyPeople } from "../nearby/useNearbyPeople";
 import { useSettingsSubpage } from "../settingsPageTrail";
+import { sentSenderStatus, sentStatusLabel } from "../inbox/TaskRequestInbox";
 
 type Detail =
   | { kind: "swarm"; request: SentSwarmRequest }
@@ -194,20 +194,6 @@ export function useTaskRequestsCategory(
     [m]
   );
 
-  const statusLabel = (status: TaskRequestStatus) => {
-    switch (status) {
-      case "pending":
-        return m.task_requests_status_pending();
-      case "accepted":
-        return m.task_requests_status_accepted();
-      case "declined":
-        return m.task_requests_status_declined();
-      case "withdrawn":
-        return m.task_requests_status_withdrawn();
-      default:
-        return m.task_requests_status_expired();
-    }
-  };
   const date = (seconds: number | null | undefined) =>
     seconds ? new Date(seconds * 1000).toLocaleString(locale) : "";
 
@@ -367,39 +353,106 @@ export function useTaskRequestsCategory(
       title: m.task_requests_targets_empty(),
     });
 
-  const sentRows: SettingsPanelItem[] = (value?.sent ?? []).map((sent) => ({
-    id: `task-requests.sent.${sent.id}`,
-    title: sent.title,
-    description: [
-      personName(sent.workspace?.owner),
-      statusLabel(sent.status),
-      sent.decline_reason ?? "",
-      sent.reply ?? "",
-    ]
-      .filter(Boolean)
-      .join(" · "),
-    ...(sent.status === "pending"
-      ? {
-          control: {
-            type: "button" as const,
-            label: m.task_requests_withdraw(),
-            disabled: busy,
-            onPress: () =>
-              void run(() => call("taskRequests.withdraw", { request: sent.id })),
-          },
-        }
-      : sent.status !== "withdrawn"
-        ? {
-            control: {
-              type: "button" as const,
-              label: m.task_requests_delete(),
-              disabled: busy,
-              onPress: () =>
-                void run(() => call("taskRequests.hide", { request: sent.id })),
-            },
-          }
-        : {}),
-  }));
+  const sentRows: SettingsPanelItem[] = (value?.sent ?? [])
+    .filter((sent) => sentSenderStatus(sent) !== "archived")
+    .map((sent) => {
+      const senderStatus = sentSenderStatus(sent);
+      const canComplete =
+        sent.status === "accepted" &&
+        (senderStatus === "accepted" ||
+          senderStatus === "replied" ||
+          senderStatus === "cancelled");
+      const canCancel =
+        sent.status === "accepted" &&
+        (senderStatus === "accepted" ||
+          senderStatus === "replied" ||
+          senderStatus === "completed");
+      const menuItems = [
+        ...(canComplete
+          ? [
+              {
+                id: "complete",
+                label: m.task_requests_mark_done(),
+                onPress: () =>
+                  void run(() =>
+                    call("taskRequests.updateSent", {
+                      request: sent.id,
+                      action: "complete",
+                    })
+                  ),
+              },
+            ]
+          : []),
+        ...(canCancel
+          ? [
+              {
+                id: "cancel",
+                label: m.task_requests_cancel(),
+                onPress: () =>
+                  void run(() =>
+                    call("taskRequests.updateSent", {
+                      request: sent.id,
+                      action: "cancel",
+                    })
+                  ),
+              },
+            ]
+          : []),
+        {
+          id: "archive",
+          label: m.task_requests_archive(),
+          onPress: () =>
+            void run(() =>
+              call("taskRequests.updateSent", {
+                request: sent.id,
+                action: "archive",
+              })
+            ),
+        },
+        ...(sent.status !== "withdrawn"
+          ? [
+              {
+                id: "delete",
+                label: m.task_requests_delete(),
+                tone: "destructive" as const,
+                onPress: () =>
+                  void run(() => call("taskRequests.hide", { request: sent.id })),
+              },
+            ]
+          : []),
+      ];
+      return {
+        id: `task-requests.sent.${sent.id}`,
+        title: sent.title,
+        description: [
+          personName(sent.workspace?.owner),
+          sentStatusLabel(sent, m),
+          sent.decline_reason ?? "",
+          sent.reply ?? "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        ...(sent.status === "pending"
+          ? {
+              control: {
+                type: "button" as const,
+                label: m.task_requests_withdraw(),
+                disabled: busy,
+                onPress: () =>
+                  void run(() => call("taskRequests.withdraw", { request: sent.id })),
+              },
+            }
+          : {
+              control: {
+                type: "menu" as const,
+                label: m.task_requests_manage(),
+                icon: <MoreHorizontalIcon />,
+                disabled: busy,
+                items: menuItems,
+              },
+            }),
+      };
+    });
   const swarmStatus = (status: SentSwarmRequest["status"]) =>
     ({
       pending: m.task_requests_status_pending,

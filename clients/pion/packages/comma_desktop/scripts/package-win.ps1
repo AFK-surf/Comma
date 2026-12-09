@@ -130,6 +130,34 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Pkg "resources/sounds") | 
 foreach ($n in @("notification", "request")) {
   Copy-Item -LiteralPath (Join-Path $Clients "packages/app/src/components/notifications/assets/$n.wav") -Destination (Join-Path $Pkg "resources/sounds/$n.wav")
 }
+# The onboarding's intro and click (OnboardingSound.tsx), the Electron app's Opus files made 48 kHz stereo 16-bit WAV,
+# played by src/onboarding_window.pion through the host's stream audio. Fail fast if ffmpeg or the source assets are
+# missing so a Windows package is never shipped silently without onboarding audio.
+$Ffmpeg = Find-Tool "ffmpeg" @()
+if (-not $Ffmpeg) {
+  $py = Find-Tool "python" @()
+  if (-not $py) { $py = Find-Tool "python3" @() }
+  if ($py) {
+    $cand = (& $py -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())" 2>$null | Select-Object -First 1)
+    if ($LASTEXITCODE -eq 0 -and $cand -and (Test-Path -LiteralPath $cand.Trim())) {
+      $Ffmpeg = $cand.Trim()
+    }
+  }
+}
+if (-not $Ffmpeg) {
+  throw "package-win: ffmpeg not found (install ffmpeg or imageio-ffmpeg to package onboarding sounds)"
+}
+foreach ($n in @("intro", "click")) {
+  $src = Join-Path $Clients "packages/app/src/components/onboarding/assets/onboarding-$n.webm"
+  $dst = Join-Path $Pkg "resources/sounds/onboarding-$n.wav"
+  if (-not (Test-Path -LiteralPath $src)) {
+    throw "package-win: missing onboarding sound source $src"
+  }
+  Invoke-Checked $Ffmpeg @("-v", "error", "-y", "-i", $src, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact", $dst)
+  if (-not (Test-Path -LiteralPath $dst) -or (SizeOf $dst) -le 44) {
+    throw "package-win: packaged onboarding sound is missing or empty: $dst"
+  }
+}
 Copy-Item -LiteralPath $BuildJson -Destination (Join-Path $Pkg "resources/build.json")
 $Zip = Join-Path $OutDir "$Name.zip"
 if (Test-Path -LiteralPath $Zip) { Remove-Item -Force -LiteralPath $Zip }

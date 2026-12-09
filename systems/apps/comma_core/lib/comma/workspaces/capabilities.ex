@@ -7,7 +7,7 @@ defmodule Comma.Workspaces.Capabilities do
     "standard" => [:cft_swarm_requests | @guest],
     "guest" => @guest,
     "team" =>
-      ~w(workspace org_billing org_model_policy org_task_requests team_admin cft_swarm_requests)a
+      ~w(workspace org_billing org_model_policy org_task_requests team_admin cft_swarm_requests personal_recommendations)a
   }
 
   @capabilities @grants |> Map.values() |> List.flatten() |> Enum.uniq()

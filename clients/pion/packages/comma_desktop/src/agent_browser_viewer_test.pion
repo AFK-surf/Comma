@@ -1,0 +1,29 @@
+// Regression test: independent desktop hosts seeded from OS CSPRNG (`comma_net::os_random_i64`)
+// generate distinct UUID v4 browser viewer IDs even at the exact same wall-clock millisecond.
+
+fn is_uuid_v4(s : String) -> Bool {
+  if s.length() != 36 {
+    return false
+  }
+  s.code_unit_at(8) == 0x2D &&
+    s.code_unit_at(13) == 0x2D &&
+    s.code_unit_at(14) == 0x34 &&
+    s.code_unit_at(18) == 0x2D &&
+    s.code_unit_at(23) == 0x2D
+}
+
+test "desktop OS-seeded cores produce distinct UUID v4 agent browser viewer ids at identical clock" {
+  let fixed_ms = 1796825000000L
+  let c1 = comma_core::Core::new(host_info(comma_protocol::CommaChannel::Dev, comma_net::os_random_i64()))
+  let c2 = comma_core::Core::new(host_info(comma_protocol::CommaChannel::Dev, comma_net::os_random_i64()))
+  let _ = c1.step(fixed_ms, comma_core::Input::Cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "")))
+  let _ = c2.step(fixed_ms, comma_core::Input::Cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "")))
+  match (c1.browser_view(), c2.browser_view()) {
+    (Some(v1), Some(v2)) => {
+      debug_assert(is_uuid_v4(v1.viewer), "first viewer id is UUID v4: " + v1.viewer)
+      debug_assert(is_uuid_v4(v2.viewer), "second viewer id is UUID v4: " + v2.viewer)
+      debug_assert(v1.viewer != v2.viewer, "independent OS-seeded desktop cores must not collide: " + v1.viewer)
+    }
+    _ => debug_assert(false, "both desktop cores opened a browser view")
+  }
+}

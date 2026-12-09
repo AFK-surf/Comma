@@ -716,13 +716,7 @@ function NotificationsSidebarNavLink({
       <LeftRailItemControl
         item={{
           badge: unread,
-          className: cx(
-            "comma-sidebar-link",
-            active && "comma-sidebar-link-active",
-            // "Notifications" is longer than the rail's other labels: it takes a
-            // smaller size and the item's inner padding instead of truncating.
-            label.length > 8 && "comma-sidebar-link-long-label"
-          ),
+          className: cx("comma-sidebar-link", active && "comma-sidebar-link-active"),
           href: `#${item.to}`,
           icon: <AppIcon className="comma-sidebar-icon" filled={active} name="bell" />,
           id: item.to,

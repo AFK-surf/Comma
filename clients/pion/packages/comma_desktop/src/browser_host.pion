@@ -238,6 +238,7 @@ pub fn drop_browser_partitions(bridge : comma_bridge::Bridge, partitions : Array
   if partitions.length() == 0 {
     return
   }
+  browser_import_forget_partitions(partitions)
   for p in partitions {
     ui::browser_drop_partition(p)
   }
@@ -252,11 +253,19 @@ pub fn drop_browser_partitions(bridge : comma_bridge::Bridge, partitions : Array
 }
 
 ///|
-/// Settings › Browser's clear: every partition of the workspace shown now let go of, its Tasks' own too.
+/// Settings › Browser's clear: every partition of the workspace shown now let go of, its Tasks' own too (including
+/// any first-time task partition with an in-flight browser import).
 pub fn clear_browser_logins(bridge : comma_bridge::Bridge) -> Bool {
   let m = bridge.model
-  let base = signals::untracked(fn() { comma_app_state::browser_partition_of(m.ui.workspace_id.get(), m.settings_feed.get().team, false, "") })
-  drop_browser_partitions(bridge, comma_app_state::browser_partitions_under(partitions_kept(bridge), base))
+  let base = signals::untracked(fn() { comma_app_state::browser_partition_of(m.ui.workspace_id.get(), m.browser_partition_team_now(), false, "") })
+  let invalidated = browser_import_invalidate_prefix(base)
+  let drop_list = comma_app_state::browser_partitions_under(partitions_kept(bridge), base)
+  for p in invalidated {
+    if !drop_list.contains(p) {
+      drop_list.push(p)
+    }
+  }
+  drop_browser_partitions(bridge, drop_list)
   true
 }
 
@@ -292,6 +301,15 @@ fn browser_close(v : BrowserView) -> Unit {
 /// Safari. WebView2 (Edge) and WebKitGTK (Safari's words already) are left as they are: "".
 pub fn browser_user_agent_app(platform : Int) -> String {
   if platform == 0 { "Version/18.4 Safari/605.1.15" } else { "" }
+}
+
+///|
+/// The actual browser storage partition bound to open tab `tab`, if any (preserved even after toggling per-Task isolation).
+pub fn browser_view_partition(tab : Int) -> Option[String] {
+  match browser_view_of(tab) {
+    Some(v) => Some(v.partition)
+    None => None
+  }
 }
 
 ///|
@@ -332,6 +350,7 @@ fn browser_view_at(bridge : comma_bridge::Bridge, tab : Int, url : String) -> Op
 // (the web views whose tab is open in no conversation's sidebar closed; the Team partitions of workspaces the account
 // no longer has let go of, once it has said which it has)
 fn browser_tidy(bridge : comma_bridge::Bridge) -> Unit {
+  browser_import_tidy()
   let m = bridge.model
   if browser_views.length() > 0 {
     let open = signals::untracked(fn() { m.browser_pages_all() })
@@ -476,7 +495,7 @@ pub fn install_browser(bridge : comma_bridge::Bridge) -> Unit {
     },
     site_enforced: true,
     clear_logins: fn() -> Bool { clear_browser_logins(bridge) },
-    imports: false,
+    imports: true,
   }))
 }
 
@@ -490,6 +509,42 @@ fn browser_go_to(v : BrowserView, url : String) -> Unit {
   v.title_before = Some(title)
   v.load_seen = false
   v.view.load(url)
+}
+
+///|
+/// Snapshot of all live open Chat Sidebar browser tabs (both foreground and background tabs, bounded to 32 tabs
+/// matching Electron's registry cap) for `BrowserMeetingProbe` Google Meet presence detection.
+pub fn browser_meeting_pages() -> Array[BrowserMeetingPage] {
+  let out : Array[BrowserMeetingPage] = []
+  let front = browser_front[0]
+  for v in browser_views {
+    if out.length() >= BROWSER_MEETING_TABS_MAX {
+      break
+    }
+    if !v.view.here() {
+      continue
+    }
+    let (url, _, _, loading, title) = signals::untracked(fn() { v.view.page_at() })
+    let origin = comma_host::https_origin(url).unwrap_or("")
+    let mut granted = origin != "" && browser_tab_media_granted(v.tab, origin)
+    if !granted && origin != "" && browser_sites.length() > 0 {
+      let c = browser_sites[0].choices_for(origin)
+      if c.microphone == comma_host::SiteChoice::Allow || c.camera == comma_host::SiteChoice::Allow {
+        granted = true
+      }
+    }
+    out.push(BrowserMeetingPage::{
+      id: "tab:" + v.tab.to_string(),
+      tab_id: v.tab,
+      visible: v.tab == front,
+      url,
+      title,
+      loading,
+      media_granted: granted,
+      joined: None,
+    })
+  }
+  out
 }
 
 ///|

@@ -15,6 +15,7 @@
 // The API must allow the page's origin (CORS, the `authorization` header included); a request the browser refuses
 // ends as a network failure, as the core expects.
 
+import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_core"
@@ -38,8 +39,8 @@ struct WebReq {
   max : Int
 }
 
-// The largest answer body kept (comma_core reads a Drive file of at most 10 MB).
-let RESPONSE_MAX : Int = 10485760
+// The largest answer body kept (comma_core reads a hosted Drive file of at most 50 MiB).
+let RESPONSE_MAX : Int = 52428800
 
 pub struct WebApp {
   pub core : comma_core::Core
@@ -362,6 +363,8 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
     // (a page keeps no downloads folder of its own: the bridge saves a file it read instead)
     comma_core::Effect::Download(id, _, _) => self.inputs.push(comma_core::Input::DownloadDone(id, Err("unsupported")))
     comma_core::Effect::WebGet(id, url, max) => self.web_get(id, url, max)
+    // (a page reads no file of this device: a meeting recording's part is the desktop's)
+    comma_core::Effect::HttpFile(id, _, _, _) => self.inputs.push(comma_core::Input::HttpDone(id, comma_core::HttpResult::Failed("local_read: unsupported")))
     comma_core::Effect::StorePut(k, v) => {
       self.store.set(k, v)
       if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
@@ -385,6 +388,42 @@ fn WebApp::run(self : WebApp, e : comma_core::Effect) -> Unit {
         self.store.remove(k)
       }
     }
+    comma_core::Effect::StoreBatch(ops) => {
+      for op in ops {
+        match op {
+          comma_core::StoreOp::Put(k, v) => {
+            self.store.set(k, v)
+            if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
+              let _ = ui::env("__guest_marker_set:" + k + "\n" + v)
+            }
+          }
+          comma_core::StoreOp::PutIfExists(k, v) => {
+            if self.store.get(k).is_some() {
+              self.store.set(k, v)
+            }
+          }
+          comma_core::StoreOp::Delete(k) => {
+            self.store.remove(k)
+            if k.starts_with(comma_protocol::GUEST_IMPORT_MARKER_PREFIX) {
+              let _ = ui::env("__guest_marker_del:" + k)
+            }
+          }
+          comma_core::StoreOp::DeletePrefix(p) => {
+            let gone : Array[String] = []
+            for k in self.store.keys() {
+              if k.starts_with(p) {
+                gone.push(k)
+              }
+            }
+            for k in gone {
+              self.store.remove(k)
+            }
+          }
+        }
+      }
+    }
+    comma_core::Effect::VoiceCallOpen(id, _, _, _, _) => self.inputs.push(comma_core::Input::VoiceCallClosed(id, 0, "unsupported"))
+    comma_core::Effect::VoiceCallSend(_, _) | comma_core::Effect::VoiceCallClose(_, _) => ()
   }
 }
 
@@ -562,10 +601,21 @@ fn WebApp::on_http(self : WebApp, ev : hostapi::HttpEvent) -> Unit {
   }
 }
 
+fn web_random_seed() -> Int64 {
+  let raw = ui::env("__random_seed")
+  let mut acc = hostapi::wall_ms().to_int64() ^ 0x517CC1B727220A95L
+  for i in 0..<raw.length() {
+    let c = raw.code_unit_at(i)
+    let nib = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { 0 }
+    acc = (acc << 4) ^ nib.to_int64()
+  }
+  acc
+}
+
 // The app on the API at `api` (signed out at the start): the core on this host, the bridge to comma_app's model.
 pub fn start_live(api : String, dark : Option[Bool], channel~ : String = "") -> comma_bridge::Bridge {
   let gis = google_available()
-  let app = WebApp::new(api, hostapi::wall_ms().to_int64(), comma_bridge::apply_settings, channel=Some(channel_for_api(api, explicit=channel)), google=Some(gis))
+  let app = WebApp::new(api, web_random_seed(), comma_bridge::apply_settings, channel=Some(channel_for_api(api, explicit=channel)), google=Some(gis))
   let b = comma_bridge::Bridge::new(app.ports(fn(u : String) { let _ = hostapi::open_url(u) }, platform_now()))
   // (sign-in is the browser's here: comma_app's page is LegacyLoginScreen's)
   let abilities : Array[String] = if gis {
@@ -574,6 +624,65 @@ pub fn start_live(api : String, dark : Option[Bool], channel~ : String = "") -> 
     [comma_app_state::web_sign_in]
   }
   b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(abilities))))
+  let pick_waits : Array[(String, comma_app_state::PickFor, hostapi::Pick)] = []
+  let _ = ui::on_before_frame(fn() {
+    if pick_waits.length() == 0 {
+      return
+    }
+    let keep : Array[(String, comma_app_state::PickFor, hostapi::Pick)] = []
+    for w in pick_waits {
+      let (thread, purpose, ask) = w
+      match ask.files() {
+        None => keep.push(w)
+        Some(files) => {
+          let got : Array[(String, Bytes)] = []
+          for f in files {
+            if f.held > 0 {
+              hostapi::picked_release(f.held)
+            } else if !f.name.ends_with("/") {
+              got.push((f.name, f.bytes))
+            }
+          }
+          if got.length() > 0 {
+            b.picked_for(thread, purpose, got)
+          }
+        }
+      }
+    }
+    pick_waits.clear()
+    for w in keep {
+      pick_waits.push(w)
+    }
+    if pick_waits.length() > 0 {
+      ui::wake_after(100.0)
+    }
+  })
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(p)) => {
+        match hostapi::pick(hostapi::PickKind::Files) {
+          Some(ask) => {
+            pick_waits.push((b.model.thread_now(), p, ask))
+            ui::wake_after(100.0)
+          }
+          None => ()
+        }
+      }
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFilesFor(thread, p)) => {
+        match hostapi::pick(hostapi::PickKind::Files) {
+          Some(ask) => {
+            pick_waits.push((thread, p, ask))
+            ui::wake_after(100.0)
+          }
+          None => ()
+        }
+      }
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::StartVoice) => {
+        b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable(comma_app::en_zh("This app takes no microphone input yet; type the message instead.", "此应用暂不支持麦克风输入，请直接输入文字。")))))
+      }
+      _ => ()
+    }
+  })
   app.on_step(fn() { b.sync() })
   app.start()
   match dark {

@@ -2,6 +2,8 @@ defmodule CommaWeb.OrganizationDriveTest do
   use ExUnit.Case, async: false
 
   import Ecto.Query
+  import Plug.Conn
+  import Plug.Test
 
   alias BridgeForTeams.{Accounts, Memberships, Orgs, Repo}
   alias BridgeForTeams.Schema.{Organization, OrgMemberCommaBinding, OrgMembership, Project}
@@ -261,6 +263,268 @@ defmodule CommaWeb.OrganizationDriveTest do
     assert {:ok, "public facts", false} = FileBackend.read(a.tool, path)
   end
 
+  test "Team Workspace HTTP Drive endpoints list, upload, download, delete, and share files with /org",
+       %{org: org, a: a, b: b} do
+    opts = CommaWeb.Router.init([])
+    {:ok, sess_a} = Comma.Accounts.create_session(a.user["id"])
+    {:ok, sess_b} = Comma.Accounts.create_session(b.user["id"])
+    group_a = a.tool.group_id
+    group_b = b.tool.group_id
+
+    # Empty Organization Drive reports writable: true.
+    tree =
+      http_call(opts, :get, "/v1/comma/groups/#{group_a}/drive/tree", sess_a["token"])
+      |> json_resp(200)
+
+    assert tree["writable"] == true
+    assert tree["truncated"] == false
+    assert tree["entries"] == []
+
+    # Member A uploads via HTTP PUT; member B lists & downloads via HTTP and Agent VFS reads /org.
+    uploaded =
+      http_call(
+        opts,
+        :put,
+        drive_file_url(group_a, "docs/spec.txt"),
+        sess_a["token"],
+        "hello team",
+        "application/octet-stream"
+      )
+      |> json_resp(200)
+
+    assert uploaded["path"] == "docs/spec.txt"
+    assert uploaded["size"] == 10
+    assert is_binary(uploaded["etag"]) and uploaded["etag"] != ""
+
+    tree_b =
+      http_call(opts, :get, "/v1/comma/groups/#{group_b}/drive/tree", sess_b["token"])
+      |> json_resp(200)
+
+    assert tree_b["writable"] == true
+
+    assert [
+             %{
+               "path" => "docs/spec.txt",
+               "name" => "spec.txt",
+               "kind" => "file",
+               "size" => 10,
+               "etag" => etag
+             }
+           ] =
+             tree_b["entries"]
+
+    assert etag == uploaded["etag"]
+
+    downloaded = http_call(opts, :get, drive_file_url(group_b, "docs/spec.txt"), sess_b["token"])
+    assert downloaded.status == 200
+    assert downloaded.resp_body == "hello team"
+    assert get_resp_header(downloaded, "cache-control") == ["private, no-store"]
+    assert get_resp_header(downloaded, "x-content-type-options") == ["nosniff"]
+
+    assert {:ok, "hello team", false} = FileBackend.read(b.tool, "/org/docs/spec.txt")
+
+    # Agent writes /org/from-agent.md -> immediately visible over HTTP.
+    assert {:ok, nil} = FileBackend.prepare_write(a.tool, "/org/from-agent.md", "agent note")
+    agent_dl = http_call(opts, :get, drive_file_url(group_b, "from-agent.md"), sess_b["token"])
+    assert agent_dl.status == 200
+    assert agent_dl.resp_body == "agent note"
+
+    # Stale expected_etag returns 409 :changed; matching expected_etag updates.
+    assert %{"error" => "changed"} =
+             http_call(
+               opts,
+               :put,
+               drive_file_url(group_a, "docs/spec.txt", "stale-etag"),
+               sess_a["token"],
+               "conflict",
+               "application/octet-stream"
+             )
+             |> json_resp(409)
+
+    updated =
+      http_call(
+        opts,
+        :put,
+        drive_file_url(group_a, "docs/spec.txt", etag),
+        sess_a["token"],
+        "v2",
+        "application/octet-stream"
+      )
+      |> json_resp(200)
+
+    assert updated["size"] == 2
+    assert updated["etag"] != etag
+
+    # Path traversal is rejected with 400 invalid_drive_path.
+    for bad <- ["", "/abs.txt", "../escape.txt", "a/../../b", "a\\b"] do
+      assert %{"error" => "invalid_drive_path"} =
+               http_call(
+                 opts,
+                 :put,
+                 drive_file_url(group_a, bad),
+                 sess_a["token"],
+                 "bad",
+                 "application/octet-stream"
+               )
+               |> json_resp(400)
+    end
+
+    # Cross-org member cannot touch Org A's group or read Org A's files.
+    {:ok, other_org} = Orgs.create_org(%{name: "Other", slug: "other-http-#{unique()}"})
+    other = team_member!(other_org)
+    {:ok, sess_other} = Comma.Accounts.create_session(other.user["id"])
+
+    assert http_call(opts, :get, "/v1/comma/groups/#{group_a}/drive/tree", sess_other["token"])
+           |> json_resp(404)
+
+    assert http_call(
+             opts,
+             :put,
+             drive_file_url(group_a, "docs/spec.txt"),
+             sess_other["token"],
+             "hack",
+             "application/octet-stream"
+           )
+           |> json_resp(404)
+
+    # Suspending member A's binding immediately blocks HTTP list, download, upload, and delete.
+    update_binding(a.binding, "suspended")
+
+    assert http_call(opts, :get, "/v1/comma/groups/#{group_a}/drive/tree", sess_a["token"])
+           |> json_resp(403)
+
+    assert http_call(opts, :get, drive_file_url(group_a, "docs/spec.txt"), sess_a["token"])
+           |> json_resp(403)
+
+    assert http_call(
+             opts,
+             :put,
+             drive_file_url(group_a, "docs/spec.txt"),
+             sess_a["token"],
+             "revoked",
+             "application/octet-stream"
+           )
+           |> json_resp(403)
+
+    assert http_call(opts, :delete, drive_file_url(group_a, "docs/spec.txt"), sess_a["token"])
+           |> json_resp(403)
+
+    # Delete with stale expected_etag returns 409 :changed and preserves the newer version.
+    assert %{"error" => "changed"} =
+             http_call(
+               opts,
+               :delete,
+               drive_file_url(group_b, "docs/spec.txt", etag),
+               sess_b["token"]
+             )
+             |> json_resp(409)
+
+    assert {:ok, "v2", false} = FileBackend.read(b.tool, "/org/docs/spec.txt")
+
+    # Active member B can delete with the current expected_etag; subsequent GET returns 404.
+    assert %{"deleted" => true, "path" => "docs/spec.txt"} =
+             http_call(
+               opts,
+               :delete,
+               drive_file_url(group_b, "docs/spec.txt", updated["etag"]),
+               sess_b["token"]
+             )
+             |> json_resp(200)
+
+    assert http_call(opts, :get, drive_file_url(group_b, "docs/spec.txt"), sess_b["token"])
+           |> json_resp(404)
+
+    assert {:error, :not_found} = FileBackend.read(b.tool, "/org/docs/spec.txt")
+    assert org.id != other_org.id
+  end
+
+  test "OrganizationDriveBrowse rejects concurrent upload overwrite with :changed and paginates via cursor",
+       %{org: org, a: a, b: b} do
+    # Seed initial file, then stream an upload from A while B replaces the file mid-stream.
+    assert {:ok, _} =
+             CommaWeb.OrganizationDriveBrowse.write_file(
+               a.user["id"],
+               a.tool.group_id,
+               "race.txt",
+               ["v1"]
+             )
+
+    racing_stream =
+      Stream.map(["from-a"], fn chunk ->
+        assert {:ok, _} =
+                 CommaWeb.OrganizationDriveBrowse.write_file(
+                   b.user["id"],
+                   b.tool.group_id,
+                   "race.txt",
+                   ["from-b"]
+                 )
+
+        chunk
+      end)
+
+    assert {:error, :changed} =
+             CommaWeb.OrganizationDriveBrowse.write_file(
+               a.user["id"],
+               a.tool.group_id,
+               "race.txt",
+               racing_stream
+             )
+
+    assert {:ok, "from-b", false} = FileBackend.read(a.tool, "/org/race.txt")
+
+    # Cursor pagination walks all entries cleanly without gaps or duplicates.
+    for name <- ["a.txt", "b.txt", "c.txt", "d.txt"] do
+      assert {:ok, _} =
+               CommaWeb.OrganizationDriveBrowse.write_file(
+                 a.user["id"],
+                 a.tool.group_id,
+                 name,
+                 [name]
+               )
+    end
+
+    {:ok, page1} = CommaWeb.OrganizationDriveBrowse.tree(org.salix_tenant_id, limit: 2)
+    assert page1["truncated"] == true
+    assert Enum.map(page1["entries"], & &1["path"]) == ["a.txt", "b.txt"]
+    assert page1["next_cursor"] == "b.txt"
+
+    {:ok, page2} =
+      CommaWeb.OrganizationDriveBrowse.tree(org.salix_tenant_id,
+        limit: 2,
+        cursor: page1["next_cursor"]
+      )
+
+    assert page2["truncated"] == true
+    assert Enum.map(page2["entries"], & &1["path"]) == ["c.txt", "d.txt"]
+    assert page2["next_cursor"] == "d.txt"
+
+    {:ok, page3} =
+      CommaWeb.OrganizationDriveBrowse.tree(org.salix_tenant_id,
+        limit: 2,
+        cursor: page2["next_cursor"]
+      )
+
+    assert page3["truncated"] == false
+    assert page3["next_cursor"] == nil
+    assert Enum.map(page3["entries"], & &1["path"]) == ["race.txt"]
+  end
+
+  test "OrganizationDriveBrowse rejects uploads exceeding max_write_bytes without leaving a manifest entry",
+       %{a: a} do
+    chunk = :binary.copy("a", 1_048_576)
+    oversized_stream = Stream.repeatedly(fn -> chunk end) |> Stream.take(51)
+
+    assert {:error, :file_too_large} =
+             CommaWeb.OrganizationDriveBrowse.write_file(
+               a.user["id"],
+               a.tool.group_id,
+               "too-big.bin",
+               oversized_stream
+             )
+
+    assert {:error, :not_found} = FileBackend.read(a.tool, "/org/too-big.bin")
+  end
+
   test "paths that leave or enter /org through traversal are rejected", %{a: a} do
     for path <- ["/org/../drive/secrets.txt", "/org/x/../../out", "/x/../org/in", "/org/a\0b"] do
       assert {:error, :invalid_organization_drive_path} = FileBackend.read(a.tool, path)
@@ -443,7 +707,18 @@ defmodule CommaWeb.OrganizationDriveTest do
       salix_router_agent_id: tool.agent_id
     }
 
-    Comma.Repo.insert!(struct!(Comma.Data.Workspace, Map.merge(attrs, extra)))
+    workspace = Comma.Repo.insert!(struct!(Comma.Data.Workspace, Map.merge(attrs, extra)))
+
+    Comma.Repo.insert!(
+      Comma.Data.WorkspaceMembership.changeset(%Comma.Data.WorkspaceMembership{}, %{
+        workspace_id: workspace.id,
+        user_id: user["id"],
+        role: "owner",
+        status: "active"
+      })
+    )
+
+    workspace
   end
 
   defp swarm!(org) do
@@ -459,6 +734,36 @@ defmodule CommaWeb.OrganizationDriveTest do
     |> Repo.insert!()
 
     %{agent_id: Ids.new_agent_id(group), group_id: group}
+  end
+
+  defp drive_file_url(group_id, path, expected_etag \\ nil) do
+    params =
+      if expected_etag,
+        do: %{"path" => path, "expected_etag" => expected_etag},
+        else: %{"path" => path}
+
+    "/v1/comma/groups/#{group_id}/drive/file?" <> URI.encode_query(params)
+  end
+
+  defp http_call(opts, method, path, token, body \\ nil, content_type \\ nil) do
+    conn =
+      if is_nil(body),
+        do: conn(method, path),
+        else: conn(method, path, body)
+
+    conn = put_req_header(conn, "authorization", "Bearer #{token}")
+
+    conn =
+      if content_type,
+        do: put_req_header(conn, "content-type", content_type),
+        else: conn
+
+    CommaWeb.Router.call(conn, opts)
+  end
+
+  defp json_resp(conn, status) do
+    assert conn.status == status, conn.resp_body
+    Jason.decode!(conn.resp_body)
   end
 
   defp unique, do: SystemsRuntime.Proc.unique_integer([:positive])

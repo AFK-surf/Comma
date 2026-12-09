@@ -334,3 +334,49 @@ test "theme engine: set_dark, dark_override, custom OKLCH theme seed and reset" 
   set_dark(None)
   debug_assert(dark_override() == None, "dark_override reset to None")
 }
+
+test "presence: page_enter_on replays fade-in on re-entry and stays idle at 0 FPS when hidden or settled" {
+  let active = signals::signal(true)
+  let t = case(fn(p : view::View) {
+    let _ = p.box(fn(page : view::View) {
+      let _ = page.fill().laid_nowhere(view::Live::By(fn() { !active.get() })).quiet_cycles(view::Live::By(fn() { !active.get() }))
+      page_enter_on(page, fn() { active.get() })
+      let _ = text_node(page, fn() { "Retained pane" })
+    })
+  })
+  t.run_shown(40.0)
+  let a_mid = drawn_word_alpha(t, "Retained pane")
+  t.run_shown(400.0)
+  let a_rest = drawn_word_alpha(t, "Retained pane")
+  debug_assert(a_mid < a_rest && a_rest >= 0.999, "initial page_enter_on fades in: \{a_mid} -> \{a_rest}")
+  debug_assert(!t.wanted_after().is_finite(), "settled page_enter_on wants no frames (0 FPS idle)")
+  // Hide the retained page: must immediately stop scheduling frames.
+  cause(fn() { active.set(false) })
+  t.frame(ms=16.0)
+  debug_assert(drawn_word_x(t, "Retained pane") < 0.0, "hidden page is laid out nowhere")
+  debug_assert(!t.wanted_after().is_finite(), "hidden retained page wants no frames (0 FPS idle)")
+  // Re-enter the retained page: must replay the fade-in and settle cleanly to 0 FPS again.
+  cause(fn() { active.set(true) })
+  t.run_shown(40.0)
+  let b_mid = drawn_word_alpha(t, "Retained pane")
+  t.run_shown(400.0)
+  let b_rest = drawn_word_alpha(t, "Retained pane")
+  debug_assert(b_mid < b_rest && b_rest >= 0.999, "re-entry replays page_enter_on fade-in: \{b_mid} -> \{b_rest}")
+  debug_assert(!t.wanted_after().is_finite(), "re-entered page settles back to 0 FPS idle")
+  t.dispose()
+}
+
+test "icon_svg and invert_svg_bw memoization return identical output across sizes, strokes, and repeated lookups" {
+  let ic = comma_icons::outlined_sparkles_two
+  let a1 = icon_svg(ic, 16.0, stroke=1.5)
+  let a2 = icon_svg(ic, 16.0, stroke=1.5)
+  let b1 = icon_svg(ic, 20.0, stroke=1.5)
+  let c1 = icon_svg(ic, 16.0, stroke=2.0)
+  debug_assert(a1 == a2 && a1 != "", "repeated icon_svg returns identical cached string")
+  debug_assert(a1 != b1, "different icon side produces distinct stroke-scaled SVG")
+  debug_assert(a1 != c1, "different stroke width produces distinct stroke-scaled SVG")
+  let raw = "<svg><path fill=\"black\" stroke=\"white\"/><defs><linearGradient id=\"g\"/></defs></svg>"
+  let inv1 = invert_svg_bw(raw)
+  let inv2 = invert_svg_bw(raw)
+  debug_assert(inv1 == inv2 && inv1.contains("fill=\"#FFFFFF\"") && inv1.contains("stroke=\"#000000\""), "invert_svg_bw caches exact inverted SVG")
+}

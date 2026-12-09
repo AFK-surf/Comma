@@ -1,0 +1,748 @@
+// Tests for desktop custom tray menu positioning (macOS top bar, Windows bottom/top/left/right taskbar, Linux SNI,
+// multi-DPI clamping), warm MBPanel lifecycle + blur re-click debounce, 60 s open-refresh throttle & queued manual
+// refresh, and `menus_json` `"left":"event"` + right-click fallback items.
+
+test "tray_popup_frame: macOS top bar, Windows bottom/top/left/right taskbar, Linux SNI, and clamping" {
+  let pad = comma_app::TRAY_SHADOW_PAD
+  let cw = comma_app::TRAY_MENU_WIDTH
+  let ch = 460.0
+
+  // 1. macOS top menu bar near right edge (1440×900, menu bar height 25, work_y=25, work_h=875)
+  let mac_ev = hostapi::TrayActivate::{ kind: "primary", x: 1380.0, y: 0.0, w: 28.0, h: 24.0, work_x: 0.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0, scale: 2.0 }
+  let (mx, my, mw, mh) = tray_popup_frame(mac_ev, cw, ch, pad~)
+  let mcard_x = mx + pad
+  let mcard_y = my + pad
+  debug_assert(mw == cw + pad * 2.0 && mh == ch + pad * 2.0, "panel size includes shadow pad")
+  debug_assert(mcard_y >= mac_ev.work_y + TRAY_EDGE_GAP, "macOS opens below menu bar: \{mcard_y}")
+  debug_assert(mcard_x + cw <= mac_ev.work_x + mac_ev.work_w - TRAY_SCREEN_MARGIN + 0.01, "macOS clamped inside right edge: \{mcard_x}")
+
+  // 2. Windows bottom taskbar (1920×1080, taskbar 48px at bottom -> work_h=1032)
+  let win_bot = hostapi::TrayActivate::{ kind: "primary", x: 1760.0, y: 1032.0, w: 24.0, h: 48.0, work_x: 0.0, work_y: 0.0, work_w: 1920.0, work_h: 1032.0, scale: 1.5 }
+  let (bx, by, _, _) = tray_popup_frame(win_bot, cw, ch, pad~)
+  let bcard_x = bx + pad
+  let bcard_y = by + pad
+  debug_assert(bcard_y + ch <= win_bot.y - TRAY_EDGE_GAP + 0.01, "Windows bottom opens above taskbar: \{bcard_y + ch} vs \{win_bot.y}")
+  debug_assert(bcard_x + cw <= 1920.0 - TRAY_SCREEN_MARGIN + 0.01, "Windows bottom clamped horizontally")
+
+  // 3. Windows left-docked taskbar (work_x=64)
+  let win_left = hostapi::TrayActivate::{ kind: "primary", x: 0.0, y: 800.0, w: 64.0, h: 32.0, work_x: 64.0, work_y: 0.0, work_w: 1856.0, work_h: 1080.0, scale: 1.0 }
+  let (lx, ly, _, _) = tray_popup_frame(win_left, cw, ch, pad~)
+  debug_assert(lx + pad >= 64.0 + TRAY_EDGE_GAP - 0.01, "left taskbar opens to the right: \{lx + pad}")
+  debug_assert(ly + pad + ch <= 1080.0 - TRAY_SCREEN_MARGIN + 0.01, "left taskbar vertically clamped")
+
+  // 4. Windows right-docked taskbar (work_w=1856)
+  let win_right = hostapi::TrayActivate::{ kind: "primary", x: 1856.0, y: 780.0, w: 64.0, h: 32.0, work_x: 0.0, work_y: 0.0, work_w: 1856.0, work_h: 1080.0, scale: 1.0 }
+  let (rx, _, _, _) = tray_popup_frame(win_right, cw, ch, pad~)
+  debug_assert(rx + pad + cw <= 1856.0 - TRAY_EDGE_GAP + 0.01, "right taskbar opens to the left: \{rx + pad + cw}")
+
+  // 5. Linux SNI point anchor on a secondary negative-x monitor + short screen height clamping
+  let linux_sni = hostapi::TrayActivate::{ kind: "primary", x: -100.0, y: 12.0, w: 0.0, h: 0.0, work_x: -1920.0, work_y: 28.0, work_w: 1920.0, work_h: 400.0, scale: 1.0 }
+  let (sx, sy, _, sh) = tray_popup_frame(linux_sni, cw, ch, pad~)
+  let scard_h = sh - pad * 2.0
+  debug_assert(scard_h <= 400.0 - TRAY_SCREEN_MARGIN * 2.0 + 0.01, "short screen clamps card height: \{scard_h}")
+  debug_assert(sx + pad >= -1920.0 + TRAY_SCREEN_MARGIN - 0.01 && sx + pad + cw <= 0.0 - TRAY_SCREEN_MARGIN + 0.01, "negative-x monitor clamped")
+  debug_assert(sy + pad >= 28.0 + TRAY_EDGE_GAP - 0.01, "top panel opens below")
+}
+
+test "TrayMenuHost: open, blur debounce toggle, 60s open-refresh throttle, queued manual refresh, menus_json left:event" {
+  // 1. menus_json puts left:event on tray while keeping right-click items intact
+  let mj = menus_json(true, true, open_keys="Alt+,")
+  debug_assert(mj.contains("\"role\":\"tray\",\"left\":\"event\""), "tray menu uses left:event")
+  debug_assert(mj.contains("\"role\":\"quit\""), "right-click fallback items preserved")
+
+  // 2. Fake panel ports & model
+  let opens = [0]
+  let vis : Array[Bool] = []
+  let focus_n = [0]
+  let frames : Array[(Double, Double, Double, Double)] = []
+  let ports = TrayPanelPorts::{
+    open: fn(spec : String) -> Int {
+      debug_assert(spec.contains("\"panel\":true") && spec.contains("\"clear\":true") && spec.contains("\"noActivate\":true") && spec.contains("\"minW\":1,\"minH\":1"), "panel spec flags: \{spec}")
+      opens[0] = opens[0] + 1
+      7
+    },
+    set_frame: fn(_wid : Int, x : Double, y : Double, w : Double, h : Double) { frames.push((x, y, w, h)) },
+    set_visible: fn(_wid : Int, v : Bool) { vis.push(v) },
+    focus_no_activate: fn(_wid : Int) { focus_n[0] = focus_n[0] + 1 },
+    close: fn(_wid : Int) { () },
+    is_open: fn(wid : Int) -> Bool { wid == 7 },
+  }
+  let host = TrayMenuHost::new(ports~)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Smoke" }))
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    models: Some(comma_app_state::ModelsView::{
+      ..comma_app_state::models_view_empty,
+      listed: true,
+      profiles: [
+        // Shown account (has displayable 5h window)
+        comma_app_state::ProfileRow::{
+          ..comma_app_state::profile_row_empty,
+          id: "sub-1",
+          source: "claude",
+          subscription: true,
+          plan: "max",
+          windows: [comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 65, reset_at: "" }],
+        },
+        // Windowless subscription profile: NOT shown in tray -> manual Refresh must NOT POST /quota for it
+        comma_app_state::ProfileRow::{
+          ..comma_app_state::profile_row_empty,
+          id: "sub-empty",
+          source: "codex",
+          subscription: true,
+          plan: "plus",
+          windows: [],
+        },
+      ],
+    }),
+  })))
+  let cmds : Array[String] = []
+  let dispatch = fn(c : comma_core::CoreCmd) {
+    let tag = match c {
+      comma_core::CoreCmd::Extra(comma_core::ExtraCmd::RefreshBilling) => "RefreshBilling"
+      comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open(area)) => "Open:" + area
+      comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile(id)) => "CheckProfile:" + id
+      _ => "Other"
+    }
+    cmds.push(tag)
+  }
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1200.0, y: 0.0, w: 28.0, h: 24.0, work_x: 0.0, work_y: 25.0, work_w: 1440.0, work_h: 875.0, scale: 2.0 }
+
+  // P1 #3: First open triggers ONLY RefreshBilling + Open("profiles"), NEVER CheckProfile (POST /quota)!
+  let t0 = 1_720_000_000_000L
+  debug_assert(host.on_activate(ev, t0, m, comma_app::tray_menu_extras_default, dispatch), "first activate opens")
+  debug_assert(host.open && host.wid == 7 && opens[0] == 1 && focus_n[0] == 1, "panel opened & focused without activate")
+  debug_assert(
+    cmds.length() == 2 && cmds[0] == "RefreshBilling" && cmds[1] == "Open:profiles",
+    "open dispatches RefreshBilling + Open(profiles) only, never POST /quota: \{cmds.length()}",
+  )
+
+  // Manual refresh clicked mid-flight queues one follow-up pass
+  debug_assert(!host.usage.trigger(t0 + 50L, m, dispatch), "mid-flight refresh queues instead of duplicating")
+  debug_assert(host.usage.queued, "queued flag set")
+  // Settle open pass -> automatically triggers queued manual Refresh (RefreshBilling + CheckProfile("sub-1") ONLY, skipping sub-empty!)
+  let _ = host.usage.poll(t0 + 400L, m, dispatch)
+  debug_assert(
+    cmds.length() == 4 && cmds[2] == "RefreshBilling" && cmds[3] == "CheckProfile:sub-1" && !host.usage.queued && host.usage.refreshing,
+    "queued manual refresh dispatches CheckProfile ONLY for shown account with windows: \{cmds.length()}",
+  )
+
+  // P1 #3: Profile quota error in feed.failed marks refresh as failed!
+  let cur_feed = m.settings_feed.get()
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..cur_feed,
+    failed: Some(("account:sub-1", "http_502")),
+  })))
+  let _ = host.usage.poll(t0 + 800L, m, dispatch)
+  debug_assert(!host.usage.refreshing && host.usage.failed, "feed.failed on pending profile surfaces failed state")
+
+  // P1 #3: 15s timeout while still loading MUST mark failed (never false success!)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..cur_feed,
+    billing_loading: true,
+    failed: None,
+  })))
+  debug_assert(host.usage.trigger(t0 + 900L, m, dispatch), "starts manual refresh")
+  debug_assert(!host.usage.poll(t0 + 5_000L, m, dispatch) && host.usage.refreshing, "still refreshing before 15s timeout")
+  debug_assert(host.usage.poll(t0 + 16_000L, m, dispatch), "settles at 15s timeout")
+  debug_assert(!host.usage.refreshing && host.usage.failed, "15s timeout explicitly marks failed, never idle success")
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..cur_feed,
+    billing_loading: false,
+    failed: None,
+  })))
+
+  // Blur hides panel; immediate re-click within <250ms is debounced (clean toggle closed!)
+  debug_assert(host.on_blur(7, t0 + 17_000L), "blur closes panel")
+  debug_assert(!host.open && vis[vis.length() - 1] == false, "panel hidden on blur")
+  debug_assert(!host.on_activate(ev, t0 + 17_100L, m, comma_app::tray_menu_extras_default, dispatch), "re-click within debounce does not reopen")
+
+  // Re-click after debounce reopens warm panel (opens still 1) WITHOUT re-fetching billing within 60s throttle
+  let cmds_before = cmds.length()
+  debug_assert(host.on_activate(ev, t0 + 18_000L, m, comma_app::tray_menu_extras_default, dispatch), "reopens after debounce")
+  debug_assert(opens[0] == 1, "reuses warm panel window")
+  debug_assert(cmds.length() == cmds_before, "60s throttle skips open-refresh")
+
+  // Close & reopen after >= 60s triggers fresh open-refresh (RefreshBilling + Open("profiles") only!)
+  debug_assert(!host.on_activate(ev, t0 + 18_500L, m, comma_app::tray_menu_extras_default, dispatch), "clicking tray while open hides panel")
+  debug_assert(!host.open, "closed on toggle")
+  debug_assert(host.on_activate(ev, t0 + 80_000L, m, comma_app::tray_menu_extras_default, dispatch), "reopens after 60s")
+  debug_assert(
+    cmds.length() == cmds_before + 2 && cmds[cmds_before] == "RefreshBilling" && cmds[cmds_before + 1] == "Open:profiles",
+    "60s elapsed triggers fresh open-refresh (no POST /quota)",
+  )
+}
+
+test "AudioHost::shutdown_and_wait (P1 #2): waits for active meeting WAV finalize before quit and bounds hung worker" {
+  let b = signed_in_bridge()
+  let (rec_w, _rec_ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let audio = AudioHost::new(b, rec_w, "/tmp/comma-tray-quit-wav-test", scripted=4800)
+  // 1. Idle audio returns immediately with 0 sleep ticks
+  let idle_ticks = [0]
+  debug_assert(audio.shutdown_and_wait_with(fn(_ms : Int) { idle_ticks[0] = idle_ticks[0] + 1 }, timeout_ms=2000), "idle shutdown_and_wait returns true")
+  debug_assert(idle_ticks[0] == 0, "idle shutdown does not sleep")
+
+  // 2. Active meeting recording waits until worker flushes PCM, finalizes WAV header, and stores ctl == 4
+  debug_assert(audio.start(dictation=false), "starts meeting recording")
+  audio.heard(AudioEv::Started(16000, 1))
+  let wav_path = "/tmp/comma-tray-quit-finalize-" + audio.seq.to_string() + ".wav"
+  let sink = match WavSink::open_at(wav_path, 16000, 1) {
+    Ok(s) => s
+    Err(e) => { debug_assert(false, "open wav: \{e}"); WavSink::new(16000, 1) }
+  }
+  sink.write([0.25, -0.25, 0.5, -0.5, 0.1, -0.1, 0.2, -0.2])
+  let ticks = [0]
+  let finalized = [false]
+  let ok = audio.shutdown_and_wait_with(
+    fn(_ms : Int) {
+      ticks[0] = ticks[0] + 1
+      // Simulate worker observing ctl == 2 on tick 3, flushing + patching WAV header, then marking ctl == 4
+      if ticks[0] == 3 {
+        debug_assert(audio.ctl.load() == 2, "meeting shutdown requested graceful stop (ctl=2)")
+        match sink.finalize_file() {
+          Ok(summary) => {
+            finalized[0] = summary.byte_length == 16
+            audio.ctl.store(4)
+          }
+          Err(e) => debug_assert(false, "finalize_file failed: \{e}")
+        }
+      }
+    },
+    timeout_ms=2000,
+  )
+  debug_assert(ok && ticks[0] == 3 && finalized[0] && audio.ctl.load() == 4, "waited synchronously until WAV finalized (ticks=\{ticks[0]})")
+  let ps = ptr_alloc(8L)
+  let pr = ptr_alloc(8L)
+  let pd = ptr_alloc(8L)
+  let rc = comma_wav_inspect_file(wav_path.as_cstr(), ps, pr, pd)
+  let _ = wav_path.length()
+  let sz = ptr_read_i64(ps, 0L)
+  let dt = ptr_read_i64(pd, 0L)
+  ptr_free(ps)
+  ptr_free(pr)
+  ptr_free(pd)
+  debug_assert(rc == 0 && sz == 60L && dt == 16L, "finalized WAV on disk has exact patched header: rc=\{rc} sz=\{sz} dt=\{dt}")
+  comma_wav_discard(0, wav_path.as_cstr())
+  let _ = wav_path.length()
+  audio.heard(AudioEv::Cancelled)
+
+  // 3. Hung worker respects bounded timeout without deadlocking Quit
+  debug_assert(audio.start(dictation=false), "starts second recording")
+  audio.heard(AudioEv::Started(16000, 1))
+  let slept = [0]
+  let timed_out = audio.shutdown_and_wait_with(fn(ms : Int) { slept[0] = slept[0] + ms }, timeout_ms=50)
+  debug_assert(!timed_out && slept[0] == 50, "hung worker exits cleanly at bounded timeout: slept=\{slept[0]}")
+  rec_w.close()
+}
+
+test "tray R2 probe 4 (P2): successful manual retry clears previous billing failure and skips checking profiles" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Review" }))
+  let usage = TrayUsageRefresh::new()
+  let cmds : Array[String] = []
+  let dispatch = fn(c : comma_core::CoreCmd) {
+    match c {
+      comma_core::CoreCmd::Extra(comma_core::ExtraCmd::RefreshBilling) => cmds.push("RefreshBilling")
+      comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile(id)) => cmds.push("CheckProfile:" + id)
+      _ => ()
+    }
+  }
+  let checking = comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p-checking", source: "claude", subscription: true, status: "checking", windows: [comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 65, reset_at: "" }] }
+  let initial = comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    billing_failed: "offline",
+    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, listed: true, profiles: [checking] }),
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(initial)))
+  debug_assert(usage.trigger(1000L, m, dispatch), "manual retry starts")
+  // checking profile must NOT receive CheckProfile
+  debug_assert(cmds.length() == 1 && cmds[0] == "RefreshBilling", "checking subscription skipped on manual refresh: \{cmds.length()}")
+  // While billing_loading is true, stale billing_failed="offline" must NOT pollute this round
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..initial, billing_loading: true })))
+  debug_assert(!usage.poll(1100L, m, dispatch), "still in flight while billing_loading=true")
+  // Successful billing read clears billing_failed -> round finishes with usage.failed == false
+  let ok = comma_app_state::SettingsFeed::{ ..initial, billing_loading: false, billing_failed: "", billing: Some(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, read_ms: 1300L }) }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(ok)))
+  debug_assert(usage.poll(1400L, m, dispatch), "finished successful retry")
+  debug_assert(!usage.failed, "fresh successful billing read must clear Failed state")
+}
+
+test "tray R3 probe 3 (P2 #3): manual billing-only refresh ignores unrelated models_failed" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Review" }))
+  let usage = TrayUsageRefresh::new()
+  let requests : Array[String] = []
+  let dispatch = fn(c : comma_core::CoreCmd) {
+    match c {
+      comma_core::CoreCmd::Extra(comma_core::ExtraCmd::RefreshBilling) => requests.push("billing")
+      _ => requests.push("other")
+    }
+  }
+  let before = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(comma_app_state::models_view_empty), models_failed: "unavailable" }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(before)))
+  debug_assert(usage.trigger(1000L, m, dispatch) && requests == ["billing"], "expected billing only")
+  let fin = comma_app_state::SettingsFeed::{ ..before, billing: Some(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, read_ms: 1100L }) }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(fin)))
+  debug_assert(usage.poll(1200L, m, dispatch) && !usage.failed, "billing-only refresh succeeded despite unrelated models_failed")
+}
+
+fn tray_r4_quota_round(previous_error : String, result_error : String) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Test" }))
+  let usage = TrayUsageRefresh::new()
+  let issued : Array[String] = []
+  let dispatch = fn(c : comma_core::CoreCmd) {
+    match c {
+      comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile(id)) => issued.push(id)
+      comma_core::CoreCmd::Extra(comma_core::ExtraCmd::RefreshBilling) => issued.push("billing")
+      _ => ()
+    }
+  }
+  let profile = comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", subscription: true, status: "active", source: "claude", windows: [comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 70, reset_at: "" }] }
+  let initial = comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, profiles: [profile] }), failed: Some(("account:p1", previous_error)) }
+  let submit = fn(f : comma_app_state::SettingsFeed) { let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(f))) }
+  submit(initial)
+  debug_assert(usage.trigger(1000L, m, dispatch) && issued == ["billing", "p1"], "expected actual billing and quota dispatch")
+  submit(comma_app_state::SettingsFeed::{ ..initial, quota_busy: ["p1"], billing_loading: true, failed: None })
+  debug_assert(!usage.poll(1100L, m, dispatch), "pending round")
+  submit(comma_app_state::SettingsFeed::{ ..initial, quota_busy: [], failed: Some(("account:p1", result_error)), billing: Some(comma_app_state::BillingView::{ ..comma_app_state::billing_view_none, read_ms: 1200L }) })
+  debug_assert(usage.poll(1300L, m, dispatch) && usage.failed, "billing succeeded, quota failed with same/diff error: prev=\{previous_error} cur=\{result_error} failed=\{usage.failed}")
+}
+
+test "tray R4 probe 4: consecutive identical quota 502 errors report failed=true (unit & full core transport)" {
+  tray_r4_quota_round("offline", "http_502")
+  tray_r4_quota_round("http_502", "http_502")
+
+  // Full DemoApp + Bridge + Core transport: two consecutive HTTP 502 quota POSTs both settle with usage.failed == true
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_ : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+  let m = bridge.model
+  let ws = h.core.current_workspace().unwrap_or("")
+  debug_assert(ws != "", "signed in with workspace")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", comma_protocol::model_profiles_page_path(ws), 200, "{\"accounts\":[{\"id\":\"p1\",\"name\":\"Review\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v1\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2024-07-03T09:38:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":65}]}}],\"next\":\"\"}"), "initial list GET")
+  app.settle()
+  let usage = TrayUsageRefresh::new()
+  let dispatch = fn(c : comma_core::CoreCmd) { h.cmd(c) }
+  for i in 0..<2 {
+    h.advance(1000L)
+    debug_assert(usage.trigger(h.now(), m, dispatch), "starts manual round \{i + 1}")
+    let _ = app.signals.apply(h.core)
+    bridge.sync()
+    debug_assert(!usage.poll(h.now(), m, dispatch), "waiting for transmitted quota request")
+    debug_assert(h.has_request("GET", comma_protocol::billing_summary_path(ws)), "actual billing GET")
+    debug_assert(h.respond("POST", comma_protocol::model_profile_path(ws, "p1") + "/quota", 502, "{}"), "actual quota POST returned 502")
+    app.settle()
+    let f = m.settings_feed.get()
+    let mut p1_failed_in_quota = false
+    for r in f.quota_results {
+      if r.id == "p1" && !r.ok {
+        p1_failed_in_quota = true
+      }
+    }
+    debug_assert(f.billing_failed == "" && f.failed is None && p1_failed_in_quota && f.billing is Some(_), "billing successful, quota error isolated in quota_results without touching edit failed slot")
+    debug_assert(usage.poll(h.now() + 500L, m, dispatch), "round settled")
+    debug_assert(usage.failed, "round \{i + 1}: repeated HTTP 502 quota failure must set usage.failed=true")
+  }
+}
+
+fn tray_r5_concurrent_checks(unrelated_last : Bool, p1_ok : Bool) -> Unit {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_ : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+  let m = bridge.model
+  let ws = h.core.current_workspace().unwrap_or("")
+  debug_assert(ws != "", "signed in with workspace")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", comma_protocol::model_profiles_page_path(ws), 200, "{\"accounts\":[{\"id\":\"p1\",\"name\":\"Review\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v1\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2024-07-03T09:38:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":65}]}},{\"id\":\"p2\",\"name\":\"Second\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v2\",\"disabled\":false}],\"next\":\"\"}"), "initial list GET")
+  app.settle()
+  let usage = TrayUsageRefresh::new()
+  let dispatch = fn(c : comma_core::CoreCmd) { h.cmd(c) }
+  // Concurrent Settings check on unrelated profile p2 (no windows -> not owned by tray)
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile("p2")))
+  let _ = app.signals.apply(h.core)
+  bridge.sync()
+  h.advance(1000L)
+  debug_assert(usage.trigger(h.now(), m, dispatch), "starts manual tray round")
+  debug_assert(usage.pending_profiles == ["p1"], "only p1 belongs to tray")
+  let _ = app.signals.apply(h.core)
+  bridge.sync()
+  debug_assert(!usage.poll(h.now(), m, dispatch), "tray round pending")
+  let post_p1 = fn() {
+    if p1_ok {
+      debug_assert(h.respond("POST", comma_protocol::model_profile_path(ws, "p1") + "/quota", 200, "{\"id\":\"p1\",\"name\":\"Review\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v1\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2024-07-03T09:39:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":64}]}}"), "quota POST 200 for p1")
+    } else {
+      debug_assert(h.respond("POST", comma_protocol::model_profile_path(ws, "p1") + "/quota", 502, "{}"), "quota POST 502 for p1")
+    }
+  }
+  let post_p2 = fn() {
+    debug_assert(h.respond("POST", comma_protocol::model_profile_path(ws, "p2") + "/quota", 503, "{}"), "quota POST 503 for p2")
+  }
+  if unrelated_last { post_p1(); post_p2() } else { post_p2(); post_p1() }
+  app.settle()
+  let f = m.settings_feed.get()
+  debug_assert(f.billing_failed == "" && f.billing is Some(_) && f.quota_results.length() >= 2, "per-profile quota results for both p1 and p2 recorded")
+  debug_assert(usage.poll(h.now() + 500L, m, dispatch), "round settled")
+  debug_assert(usage.failed == !p1_ok, "p1_ok=\{p1_ok} unrelated_last=\{unrelated_last} -> usage.failed=\{usage.failed}")
+}
+
+test "tray R5 probe (P2): per-profile results isolate tray p1 (502/200) from concurrent settings p2 (503) in either order" {
+  tray_r5_concurrent_checks(false, false)
+  tray_r5_concurrent_checks(true, false)
+  tray_r5_concurrent_checks(false, true)
+  tray_r5_concurrent_checks(true, true)
+}
+
+test "tray R7 probe 1 (P1 #1): monotonic clock reopens after blur while core.now_ms is idle and keeps Unix epoch now_ms" {
+  let frames : Array[(Double, Double, Double, Double)] = []
+  let ports = TrayPanelPorts::{
+    open: fn(spec : String) -> Int {
+      debug_assert(spec.contains("\"minW\":1,\"minH\":1"), "R7 P1 #2: tray_menu_spec must set explicit small minW/minH: \{spec}")
+      11
+    },
+    set_frame: fn(_wid : Int, x : Double, y : Double, w : Double, h : Double) { frames.push((x, y, w, h)) },
+    set_visible: fn(_wid : Int, _v : Bool) { () },
+    focus_no_activate: fn(_wid : Int) { () },
+    close: fn(_wid : Int) { () },
+    is_open: fn(wid : Int) -> Bool { wid == 11 },
+  }
+  let host = TrayMenuHost::new(ports~)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::Linux)
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Review" }))
+  let ev = hostapi::TrayActivate::{ kind: "primary", x: 1400.0, y: 12.0, w: 0.0, h: 0.0, work_x: 0.0, work_y: 28.0, work_w: 1600.0, work_h: 972.0, scale: 1.0 }
+  // Wall-clock Unix epoch ms stays frozen (simulating Core.step idle on desktop) while monotonic uptime ms advances.
+  let wall_epoch : Int64 = 1_720_000_000_000L
+  let base_extras = comma_app::TrayMenuExtras::{ ..comma_app::tray_menu_extras_default, now_ms: wall_epoch }
+  let noop = fn(_c : comma_core::CoreCmd) { () }
+  // 1. Open at monotonic 100ms
+  debug_assert(host.on_activate(ev, 100L, m, base_extras, noop), "initial open succeeds at low monotonic uptime")
+  debug_assert(host.extras_sig.get().now_ms == wall_epoch, "extras_sig preserves Unix wall-clock epoch ms, not monotonic uptime")
+  // 2. Blur dismisses at monotonic 120ms
+  debug_assert(host.on_blur(11, 120L) && !host.open, "blur closes panel")
+  // 3. Re-click within 250ms debounce (mono=300ms, dt=180ms) is ignored
+  debug_assert(!host.on_activate(ev, 300L, m, base_extras, noop) && !host.open, "re-click within 250ms stays debounced")
+  // 4. Desktop sits idle (wall_epoch unchanged, Core.step idle), monotonic advances past 250ms (mono=1400ms, dt=1280ms) -> reopens cleanly!
+  debug_assert(host.on_activate(ev, 1400L, m, base_extras, noop) && host.open, "re-click after >=250ms monotonic reopen succeeds despite frozen core.now_ms")
+  debug_assert(host.extras_sig.get().now_ms == wall_epoch, "reopened extras_sig still carries Unix epoch ms")
+  // 5. Real monotonic clock sanity check
+  let mono_real = clock_monotonic_us() / 1000L
+  debug_assert(mono_real >= 0L, "clock_monotonic_us() / 1000L returns non-negative monotonic ms")
+}
+
+test "tray R7 probe 2 (P1 #2): tray_menu_spec explicitly declares minW=1 and minH=1" {
+  let spec = tray_menu_spec(458.0, 2.0, 296.0, 480.0)
+  debug_assert(spec.contains("\"minW\":1,\"minH\":1"), "tray_menu_spec must set minW/minH so GTK4 does not inherit main window 720x520 minimum: \{spec}")
+}
+
+fn tray_r7_same_profile(edit_pending : Bool) -> Unit {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_ : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+  let m = bridge.model
+  let ws = h.core.current_workspace().unwrap_or("")
+  debug_assert(ws != "", "signed in with workspace")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", comma_protocol::model_profiles_page_path(ws), 200, "{\"accounts\":[{\"id\":\"p1\",\"name\":\"Review\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v1\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2024-07-03T09:38:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":65}]}},{\"id\":\"p2\",\"name\":\"Second\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v2\",\"disabled\":false}],\"next\":\"\"}"), "initial list GET")
+  app.settle()
+  let usage = TrayUsageRefresh::new()
+  let dispatch = fn(c : comma_core::CoreCmd) { h.cmd(c) }
+  let path = comma_protocol::model_profile_path(ws, "p1")
+  if edit_pending {
+    h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::ChangeProfile("p1", "name", "Renamed")))
+    debug_assert(h.has_request("PATCH", path), "settings rename actually in flight")
+  }
+  let _ = app.signals.apply(h.core)
+  bridge.sync()
+  h.advance(1000L)
+  debug_assert(usage.trigger(h.now(), m, dispatch), "starts manual refresh")
+  let sent = h.has_request("POST", path + "/quota")
+  debug_assert(sent, "POST /quota must be dispatched even while PATCH rename is in flight (edit_pending=\{edit_pending})")
+  if edit_pending {
+    debug_assert(h.respond("PATCH", path, 200, "{\"id\":\"p1\",\"name\":\"Renamed\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v2\",\"disabled\":false,\"quota\":{\"windows\":[{\"period\":\"5h\",\"remaining_percent\":65}]}}"), "account rename response")
+    let _ = app.signals.apply(h.core)
+    bridge.sync()
+    debug_assert(!usage.poll(h.now() + 100L, m, dispatch), "PATCH 200 alone must not settle pending POST /quota")
+  }
+  debug_assert(h.respond("POST", path + "/quota", 502, "{}"), "quota response 502")
+  app.settle()
+  let finished = usage.poll(h.now() + 800L, m, dispatch)
+  debug_assert(finished && usage.failed, "POST /quota 502 must settle with usage.failed=true (edit_pending=\{edit_pending})")
+}
+
+test "tray R7 probe 3 (P2 #3): CheckProfile quota lane is decoupled from same-account ChangeProfile PATCH" {
+  // 1. No concurrent edit + concurrent rename in flight
+  tray_r7_same_profile(false)
+  tray_r7_same_profile(true)
+
+  // 2. Real quota 502 followed by successful same-account rename PATCH 200 -> usage.failed MUST stay true
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_ : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+  let m = bridge.model
+  let ws = h.core.current_workspace().unwrap_or("")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", comma_protocol::model_profiles_page_path(ws), 200, "{\"accounts\":[{\"id\":\"p1\",\"name\":\"Review\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v1\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2024-07-03T09:38:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":65}]}}],\"next\":\"\"}"), "initial list GET")
+  app.settle()
+  let usage = TrayUsageRefresh::new()
+  let dispatch = fn(c : comma_core::CoreCmd) { h.cmd(c) }
+  let path = comma_protocol::model_profile_path(ws, "p1")
+  h.advance(1000L)
+  debug_assert(usage.trigger(h.now(), m, dispatch), "start tray refresh")
+  debug_assert(h.respond("POST", path + "/quota", 502, "{}"), "actual tray POST failed 502")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::ChangeProfile("p1", "name", "Renamed")))
+  debug_assert(h.respond("PATCH", path, 200, "{\"id\":\"p1\",\"name\":\"Renamed\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v2\",\"disabled\":false,\"quota\":{\"windows\":[{\"period\":\"5h\",\"remaining_percent\":65}]}}"), "account rename 200")
+  app.settle()
+  let f = m.settings_feed.get()
+  debug_assert(f.billing_failed == "" && f.billing is Some(_), "billing success")
+  debug_assert(usage.poll(h.now() + 800L, m, dispatch) && usage.failed, "POST quota 502 followed by PATCH 200 must keep usage.failed=true")
+
+  // 3. Same-account PATCH 409 conflict while POST /quota succeeds 200 -> usage.failed MUST stay false
+  h.advance(1000L)
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::ChangeProfile("p1", "name", "Conflict")))
+  debug_assert(usage.trigger(h.now(), m, dispatch), "start second tray refresh")
+  debug_assert(h.respond("PATCH", path, 409, "{\"code\":\"conflict\"}"), "rename PATCH 409 conflict")
+  let _ = app.signals.apply(h.core)
+  bridge.sync()
+  debug_assert(!usage.poll(h.now() + 100L, m, dispatch), "PATCH 409 must not settle or taint in-flight POST /quota")
+  debug_assert(h.respond("POST", path + "/quota", 200, "{\"id\":\"p1\",\"name\":\"Renamed\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v2\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2024-07-03T09:40:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":64}]}}"), "quota POST 200")
+  app.settle()
+  debug_assert(usage.poll(h.now() + 800L, m, dispatch) && !usage.failed, "PATCH 409 during successful POST /quota 200 must report usage.failed=false")
+}
+
+fn tray_r8_profile_payload(name : String, version : String, percent : Int) -> String {
+  "{\"id\":\"p1\",\"name\":\"" + name + "\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"" + version + "\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2026-12-09T09:00:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":" + percent.to_string() + "}]}}"
+}
+
+fn tray_r8_concurrent_order(which : Int) -> Unit {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_ : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+  let m = bridge.model
+  let ws = h.core.current_workspace().unwrap_or("")
+  debug_assert(ws != "", "signed in with workspace")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", comma_protocol::model_profiles_page_path(ws), 200, "{\"accounts\":[{\"id\":\"p1\",\"name\":\"Review\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v1\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2024-07-03T09:38:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":65}]}},{\"id\":\"p2\",\"name\":\"Second\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v2\",\"disabled\":false}],\"next\":\"\"}"), "initial list GET")
+  app.settle()
+  let usage = TrayUsageRefresh::new()
+  let dispatch = fn(c : comma_core::CoreCmd) { h.cmd(c) }
+  let path = comma_protocol::model_profile_path(ws, "p1")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::ChangeProfile("p1", "name", "Renamed")))
+  debug_assert(usage.trigger(h.now(), m, dispatch), "refresh started")
+  debug_assert(h.has_request("POST", path + "/quota") && h.has_request("PATCH", path), "both concurrent HTTP requests sent")
+  let post = fn(n : String, v : String, percent : Int) { debug_assert(h.respond("POST", path + "/quota", 200, tray_r8_profile_payload(n, v, percent)), "quota response received") }
+  let patch = fn(percent : Int, v : String) { debug_assert(h.respond("PATCH", path, 200, tray_r8_profile_payload("Renamed", v, percent)), "rename response received") }
+  if which == 0 { patch(65, "v2"); post("Renamed", "v3", 87) }
+  if which == 1 { post("Renamed", "v3", 87); patch(65, "v2") }
+  if which == 2 { patch(87, "v3"); post("Review", "v2", 87) }
+  app.settle()
+  debug_assert(usage.poll(h.now() + 500L, m, dispatch) && !usage.failed, "both operations succeeded")
+  let models = m.settings_feed.get().models.unwrap_or(comma_app_state::models_view_empty)
+  let p = models.profiles[0]
+  debug_assert(p.name == "Renamed" && p.windows[0].percent == 87, "which=\{which}: field-owned merge must keep name=Renamed and remaining=87, got name=\{p.name} remaining=\{p.windows[0].percent}")
+}
+
+test "tray R8 probe 1 (P2 #2): concurrent PATCH rename and POST quota merge by field ownership in all arrival orders" {
+  tray_r8_concurrent_order(0)
+  tray_r8_concurrent_order(1)
+  tray_r8_concurrent_order(2)
+}
+
+test "tray R8 probe 2 (P2 #3): quota retry 200 clears ManageProfile dialog error without affecting other accounts" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_ : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+  let m = bridge.model
+  let ws = h.core.current_workspace().unwrap_or("")
+  debug_assert(ws != "", "signed in with workspace")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", comma_protocol::model_profiles_page_path(ws), 200, "{\"accounts\":[{\"id\":\"p1\",\"name\":\"Review\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v1\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2024-07-03T09:38:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":65}]}},{\"id\":\"p2\",\"name\":\"Second\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v2\",\"disabled\":false}],\"next\":\"\"}"), "initial list GET")
+  app.settle()
+  let path1 = comma_protocol::model_profile_path(ws, "p1") + "/quota"
+  let path2 = comma_protocol::model_profile_path(ws, "p2") + "/quota"
+  let screen = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  let _ = screen.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  let refresh_screen = fn() { let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(m.settings_feed.get()))) }
+  refresh_screen()
+  let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ManageProfile("p1"))))
+  let t = ui::Tester::tree(fn(root : view::View) { comma_app::app_root(root, screen) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  // 1. Trigger 503 on p2 first, then 502 on p1; p1 dialog must show http_502
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile("p2")))
+  debug_assert(h.respond("POST", path2, 503, "{}"), "p2 quota failed 503")
+  app.settle()
+  for status in [502, 200] {
+    h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile("p1")))
+    debug_assert(h.respond("POST", path1, status, if status == 502 { "{}" } else { tray_r8_profile_payload("Review", "v2", 87) }), "p1 quota request completed")
+    app.settle()
+    refresh_screen()
+    t.run_shown(400.0)
+    let mut err = ""
+    let mut figure = ""
+    for word in t.drawn() {
+      if word.alpha > 0.5 && word.words.contains("http_502") { err = word.words }
+      if word.alpha > 0.5 && word.words.contains("87%") { figure = word.words }
+    }
+    if status == 502 { debug_assert(err != "", "control: initial 502 is visible in ManageProfile dialog") }
+    if status == 200 {
+      debug_assert(figure != "", "updated 87% quota actually rendered")
+      debug_assert(err == "", "successful Check Now retry must clear http_502 error, got: [\{figure}] + [\{err}]")
+    }
+  }
+  // 2. Verify p2's independent 503 error is still preserved when opening ManageProfile("p2")
+  let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ManageProfile("p2"))))
+  t.run_shown(400.0)
+  let mut p2_err = ""
+  for word in t.drawn() {
+    if word.alpha > 0.5 && word.words.contains("http_503") { p2_err = word.words }
+  }
+  debug_assert(p2_err != "", "p1 retry 200 must NOT clear p2's independent http_503 error")
+  t.dispose()
+}
+
+fn tray_r9_edit_and_quota_slots(patch_first : Bool) -> Unit {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_ : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+  let m = bridge.model
+  let ws = h.core.current_workspace().unwrap_or("")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", comma_protocol::model_profiles_page_path(ws), 200, "{\"accounts\":[{\"id\":\"p1\",\"name\":\"Review\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v1\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2024-07-03T09:38:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":65}]}}],\"next\":\"\"}"), "initial list GET")
+  app.settle()
+  let path = comma_protocol::model_profile_path(ws, "p1")
+  let screen = comma_app_state::AppModel::new(w=1440.0, h=900.0)
+  let _ = screen.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  let refresh_screen = fn() { let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(m.settings_feed.get()))) }
+  refresh_screen()
+  let _ = screen.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::ManageProfile("p1"))))
+  let t = ui::Tester::tree(fn(root : view::View) { comma_app::app_root(root, screen) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0)
+  // Concurrent PATCH 503 (edit failure) and POST /quota 200 (87%) in either order
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::ChangeProfile("p1", "name", "Renamed")))
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile("p1")))
+  if patch_first {
+    debug_assert(h.respond("PATCH", path, 503, "{}"), "PATCH 503 first")
+    let _ = app.signals.apply(h.core)
+    bridge.sync()
+    debug_assert(h.respond("POST", path + "/quota", 200, tray_r8_profile_payload("Review", "v1", 87)), "POST /quota 200 second")
+  } else {
+    debug_assert(h.respond("POST", path + "/quota", 200, tray_r8_profile_payload("Review", "v1", 87)), "POST /quota 200 first")
+    let _ = app.signals.apply(h.core)
+    bridge.sync()
+    debug_assert(h.respond("PATCH", path, 503, "{}"), "PATCH 503 second")
+  }
+  app.settle()
+  refresh_screen()
+  t.run_shown(400.0)
+  let mut has_87 = false
+  let mut has_503 = false
+  for word in t.drawn() {
+    if word.alpha > 0.5 && word.words.contains("87%") { has_87 = true }
+    if word.alpha > 0.5 && word.words.contains("http_503") { has_503 = true }
+  }
+  debug_assert(has_87 && has_503, "patch_first=\{patch_first}: ManageProfile must show BOTH 87% quota and http_503 edit error (has_87=\{has_87}, has_503=\{has_503})")
+  // Subsequent POST /quota 502 then retry 200 must clear http_502 while STILL preserving http_503 edit error
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile("p1")))
+  debug_assert(h.respond("POST", path + "/quota", 502, "{}"), "quota 502")
+  app.settle()
+  refresh_screen()
+  t.run_shown(400.0)
+  let mut saw_502 = false
+  let mut saw_503_with_502 = false
+  for word in t.drawn() {
+    if word.alpha > 0.5 && word.words.contains("http_502") { saw_502 = true }
+    if word.alpha > 0.5 && word.words.contains("http_503") { saw_503_with_502 = true }
+  }
+  debug_assert(saw_502 && saw_503_with_502, "both http_503 edit error and http_502 quota error visible simultaneously")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile("p1")))
+  debug_assert(h.respond("POST", path + "/quota", 200, tray_r8_profile_payload("Review", "v1", 91)), "quota retry 200")
+  app.settle()
+  refresh_screen()
+  t.run_shown(400.0)
+  let mut err_502_after = false
+  let mut err_503_after = false
+  let mut has_91 = false
+  for word in t.drawn() {
+    if word.alpha > 0.5 && word.words.contains("http_502") { err_502_after = true }
+    if word.alpha > 0.5 && word.words.contains("http_503") { err_503_after = true }
+    if word.alpha > 0.5 && word.words.contains("91%") { has_91 = true }
+  }
+  debug_assert(has_91 && !err_502_after && err_503_after, "quota retry 200 clears http_502 while keeping http_503 edit error intact")
+  t.dispose()
+}
+
+test "tray R9 probe 1 (P2 #2): edit errors (x.failed) and quota errors (quota_results) use separate slots in both orders" {
+  tray_r9_edit_and_quota_slots(true)
+  tray_r9_edit_and_quota_slots(false)
+}
+
+fn tray_r9_empty_windows_patch_order(quota_first : Bool) -> Unit {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_) { () })
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_ : String) { () }, platform_now(), false))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  let h = app.host
+  let m = bridge.model
+  let ws = h.core.current_workspace().unwrap_or("")
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("profiles")))
+  debug_assert(h.respond("GET", comma_protocol::model_profiles_page_path(ws), 200, "{\"accounts\":[{\"id\":\"p1\",\"name\":\"Review\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v1\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2024-07-03T09:38:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":65}]}}],\"next\":\"\"}"), "initial list GET")
+  app.settle()
+  let path = comma_protocol::model_profile_path(ws, "p1")
+  let empty_quota_body = "{\"id\":\"p1\",\"name\":\"Review\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v2\",\"disabled\":false,\"quota\":{\"plan_type\":\"\",\"observed_at\":\"\",\"windows\":[]}}"
+  let stale_patch_body = tray_r8_profile_payload("Renamed", "v2", 65)
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::ChangeProfile("p1", "name", "Renamed")))
+  h.cmd(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile("p1")))
+  if quota_first {
+    debug_assert(h.respond("POST", path + "/quota", 200, empty_quota_body), "POST /quota returns legitimately empty windows [] first")
+    debug_assert(h.respond("PATCH", path, 200, stale_patch_body), "late PATCH carries stale 65% windows")
+  } else {
+    debug_assert(h.respond("PATCH", path, 200, stale_patch_body), "PATCH 200 first")
+    debug_assert(h.respond("POST", path + "/quota", 200, empty_quota_body), "POST /quota returns legitimately empty windows [] second")
+  }
+  app.settle()
+  let models = m.settings_feed.get().models.unwrap_or(comma_app_state::models_view_empty)
+  let p = models.profiles[0]
+  debug_assert(p.name == "Renamed" && p.windows.length() == 0 && p.plan == "" && p.observed_at == "", "quota_first=\{quota_first}: late PATCH must NOT resurrect stale 65% over empty windows []; got name=\{p.name}, windows=\{p.windows.length()}, plan=\{p.plan}")
+}
+
+test "tray R9 probe 2 (P2 #3): PATCH 200 unconditionally preserves existing profile quota fields including empty windows []" {
+  tray_r9_empty_windows_patch_order(true)
+  tray_r9_empty_windows_patch_order(false)
+}

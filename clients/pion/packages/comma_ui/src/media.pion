@@ -1719,7 +1719,7 @@ fn full_window(s : view::View, open : () -> Bool, close : (Bool) -> Unit, size :
 // `xs` thick, played `bg-tracker` over `bg-progress`, its thumb an `md` round; coming in over menu-enter from `xxs`
 // lower at the pressed scale, going over menu-exit; a press outside or Escape closes it (Escape: the keys back on its
 // button))
-fn volume_popover(layer : Layer, button : view::View, open : signals::Signal[Bool], volume : () -> Double, set : (Double) -> Unit, noun : String) -> Unit {
+fn volume_popover(layer : Layer, button : view::View, open : signals::Signal[Bool], volume : () -> Double, set : (Double) -> Unit, noun : String, side~ : view::Side = view::Side::Top, group~ : String = "", slider~ : String = "") -> Unit {
   let close = fn(keys : Bool) {
     cause(fn() { open.set(false) })
     if keys {
@@ -1754,15 +1754,15 @@ fn volume_popover(layer : Layer, button : view::View, open : signals::Signal[Boo
   h.show(fn() { open.get() }, leave=comma_tokens::ms_menu_exit, fn(p : view::View) -> Unit {
     shown_at.v = Some(p)
     let e = opening(p, fn() { open.get() }, comma_tokens::ms_menu_enter, comma_tokens::ms_menu_exit, out_ease=comma_tokens::ease_surface_smooth_out)
-    let _ = p.beside(button.id(), side=view::Side::Top, along=view::Along::Middle, offset=comma_tokens::space_md)
+    let _ = p.beside(button.id(), side~, along=view::Along::Middle, offset=comma_tokens::space_md)
     let _ = p.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(comma_tokens::space_9xl))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-    .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=(if noun == "video" { "Video" } else { "Audio" }) + " volume controls"))))
+    .says(view::Live::Is(Some(view::said(view::Role::Dialog, label=if group != "" { group } else { (if noun == "video" { "Video" } else { "Audio" }) + " volume controls" }))))
     .on_press(fn() { () })
     .alpha(view::Live::By(fn() { clamp01(e.shown(p)) }))
-    .offset(view::Live::By(fn() { (0.0, comma_tokens::space_xxs * (1.0 - e.shown(p))) }))
+    .offset(view::Live::By(fn() { (0.0, (if side == view::Side::Bottom { -1.0 } else { 1.0 }) * comma_tokens::space_xxs * (1.0 - e.shown(p))) }))
     .scale(view::Live::By(fn() { comma_tokens::motion_scale_pressed + (1.0 - comma_tokens::motion_scale_pressed) * e.shown(p) }))
     face(p, fn() { comma_tokens::radius_md }, fn() { colors().markdown_sound_video_bg_player_bar }, edge=fn() { (comma_tokens::border_width_0_5, colors().markdown_sound_video_bar_border) }, shadow=fn() { elevation(comma_tokens::shadow_md, comma_tokens::shadow_dark_md) })
-    let _ = headless::slider(p, fn() { (if noun == "video" { "Video" } else { "Audio" }) + " volume" }, volume, min=0.0, max=1.0, step=0.01, set, vertical=true, value_text=fn(v : Double) { "\{(v * 100.0).round().to_int()}%" }, fn(s : view::View, sl : headless::Slider) -> Unit {
+    let _ = headless::slider(p, fn() { if slider != "" { slider } else { (if noun == "video" { "Video" } else { "Audio" }) + " volume" } }, volume, min=0.0, max=1.0, step=0.01, set, vertical=true, value_text=fn(v : Double) { "\{(v * 100.0).round().to_int()}%" }, fn(s : view::View, sl : headless::Slider) -> Unit {
       let _ = s.width(view::Live::Is(Some(comma_tokens::space_md))).height(view::Live::Is(Some(comma_tokens::space_8xl)))
       let part = fn() { sl.part() }
       let _ = s.box(fn(r : view::View) -> Unit {
@@ -1782,6 +1782,43 @@ fn volume_popover(layer : Layer, button : view::View, open : signals::Signal[Boo
       ring_node(s, ink=focus_ink_gray())
     })
   })
+}
+
+///|
+/// A round button on a light field (onboarding.css `.comma-onboarding-corner-button`): `5xl` across, `alpha-white-10`
+/// with an `alpha-white-20` hairline inside, its glyph (`icons[which()]`) `alpha-white-70`, both brighter (`white-20`,
+/// `white-90`) under the pointer or while `open`; pressed, the pressed scale. The node.
+pub fn field_disc_button(parent : view::View, icons : Array[comma_icons::Icon], which : () -> Int, label : () -> String, press : () -> Unit, open~ : () -> Bool = fn() { false }) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
+    let hand = eased_by(b, fn() { lit(b, fn() { true }) || open() }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+    let _ = b.width(view::Live::Is(Some(comma_tokens::space_5xl))).height(view::Live::Is(Some(comma_tokens::space_5xl))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(fn() { mix(comma_tokens::palette_alpha_white20, hand.shown(b), comma_tokens::palette_alpha_white10) }))
+    .edge(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::palette_alpha_white20)))
+    b.pick(which, fn(g : view::View, i : Int) {
+      let _ = icon_node(g, icons[i], comma_tokens::space_2xl, fn() { mix(comma_tokens::palette_alpha_white90, hand.shown(b), comma_tokens::palette_alpha_white70) })
+    })
+    press_scale(b, comma_tokens::motion_scale_pressed)
+    ring_node(b, ink=focus_ink_gray())
+  })
+}
+
+///|
+/// The media player's volume control on its own (MediaVolumeControl.tsx) as a round button on a light field
+/// (`field_disc_button`): its glyph by how loud it plays (`label` read out), a press opening its slider on `side`
+/// (`group` its dialog, `slider` the slider read out), a press again muting or bringing back the volume before
+/// (`toggle_mute`), its tooltip `tip` with M. The button's node.
+pub fn volume_control_node(parent : view::View, layer : Layer, volume : () -> Double, set_volume : (Double) -> Unit, toggle_mute : () -> Unit, label~ : () -> String, tip~ : () -> String, group~ : String, slider~ : String, side~ : view::Side = view::Side::Bottom) -> view::View {
+  let open = signals::signal(false)
+  let b = field_disc_button(parent, [comma_icons::filled_volume_off, comma_icons::filled_volume_half, comma_icons::filled_volume_full], fn() { let l = media_volume_level(volume()); if l == 0 { 0 } else if l == 3 { 2 } else { 1 } }, label, fn() {
+    if signals::untracked(fn() { open.get() }) {
+      toggle_mute()
+    } else {
+      cause(fn() { open.set(true) })
+    }
+  }, open=fn() { open.get() })
+  media_tip(layer, b, tip, keys=["M"], side~)
+  volume_popover(layer, b, open, volume, set_volume, "audio", side~, group~, slider~)
+  b
 }
 
 ///|

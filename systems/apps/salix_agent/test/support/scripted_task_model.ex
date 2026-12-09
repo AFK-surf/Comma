@@ -8,6 +8,9 @@ defmodule SalixAgent.ScriptedTaskModel do
   `fs.write_file` of the list (through the worker's `call` tool), by how many
   the request already carries, and after the last an `end_turn` that reports
   the work done. A request that offers no tools gets a short text.
+
+  A write that the runtime reports as failed after a restart does not count:
+  the model asks for it again, as a model that reads the report does.
   """
   @behaviour Plug
 
@@ -15,12 +18,23 @@ defmodule SalixAgent.ScriptedTaskModel do
 
   @usage %{"prompt_tokens" => 100, "completion_tokens" => 10, "total_tokens" => 110}
 
-  @doc "Starts the provider under the test's supervisor. `writes` is a list of `{path, content}`."
-  def start!(writes) do
+  @doc """
+  Starts the provider under the test's supervisor. `writes` is a list of
+  `{path, content}`.
+
+  Options:
+
+    * `:before_write` - a function of the path, run before each answer that
+      asks for a write. The worker gets the answer after the function returns.
+  """
+  def start!(writes, opts \\ []) do
+    before_write = Keyword.get(opts, :before_write, fn _path -> :ok end)
+
     server =
       ExUnit.Callbacks.start_supervised!(
         Supervisor.child_spec(
-          {Bandit, plug: {__MODULE__, writes}, port: 0, ip: :loopback, startup_log: false},
+          {Bandit,
+           plug: {__MODULE__, {writes, before_write}}, port: 0, ip: :loopback, startup_log: false},
           id: {__MODULE__, make_ref()}
         )
       )
@@ -30,21 +44,27 @@ defmodule SalixAgent.ScriptedTaskModel do
   end
 
   @impl Plug
-  def init(writes), do: writes
+  def init(script), do: script
 
   @impl Plug
-  def call(conn, writes) do
+  def call(conn, {writes, before_write}) do
     {:ok, body, conn} = read_body(conn, length: 20_000_000)
     request = Jason.decode!(body)
     answer = answer(request, writes)
+
+    with {:tool, _id, "call", %{"params" => %{"path" => path}}} <- answer,
+         do: before_write.(path)
 
     if request["stream"], do: stream(conn, answer), else: whole(conn, answer)
   end
 
   defp answer(%{"tools" => [_ | _], "messages" => messages}, writes) do
+    failed = failed_calls(messages)
+
     written =
       for %{"tool_calls" => calls} <- messages,
-          %{"function" => %{"name" => "call"}} <- calls,
+          %{"id" => id, "function" => %{"name" => "call"}} <- calls,
+          id not in failed,
           do: :written
 
     id = "scripted_#{length(messages)}"
@@ -60,6 +80,15 @@ defmodule SalixAgent.ScriptedTaskModel do
   end
 
   defp answer(_request, _writes), do: {:text, "ok"}
+
+  # The calls a runtime message lists as failed after a restart.
+  defp failed_calls(messages) do
+    for %{"role" => "tool", "content" => content} <- messages,
+        is_binary(content),
+        {:ok, %{"failed_tool_calls" => calls}} <- [Jason.decode(content)],
+        %{"tool_call_id" => id} <- calls,
+        do: id
+  end
 
   defp stream(conn, answer) do
     events =

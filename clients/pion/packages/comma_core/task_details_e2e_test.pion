@@ -166,3 +166,30 @@ test "task details e2e: its files read for its Files, its own alone" {
   let e = h.core.task_edit("t1")
   debug_assert(e.files_status == "ready" && e.files.length() == 1 && e.files[0].message_id == "m2" && e.files[0].kind == "image" && e.files[0].file_name == "plan.png", "its own: \{e.files.length()}")
 }
+
+test "task details e2e: task_turn_failed stands until a switch, a newer run_blocked, or a Worker reply" {
+  let failed = td_msg("m3", 3, "agent", "worker", ",\"metadata\":{\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"failed\",\"error\":\"API Error: 400 {\\\"error\\\":{\\\"message\\\":\\\"Your version of Claude Code does not support this model. Run claude update.\\\",\\\"details\\\":{\\\"error_code\\\":\\\"claude_code_version_too_old\\\"}}}\"}}", td_text("⚠️ This turn failed"))
+  let h = td_host()
+  h.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([failed])), "history read")
+  match h.core.task_turn_failed("t1") {
+    Some((mid, tf)) => debug_assert(mid == "m3" && tf.reason == "failed" && tf.code == "claude_code_version_too_old", "standing turn failure unwrapped")
+    None => debug_assert(false, "expected standing task_turn_failed")
+  }
+  let h2 = td_host()
+  h2.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h2.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([failed, td_msg("m4", 4, "agent", "worker", "", td_text("Recovered on next turn"))])), "history read")
+  debug_assert(h2.core.task_turn_failed("t1") is None, "Worker reply clears standing turn failure")
+  let h3 = td_host()
+  h3.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h3.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([failed, td_msg("m5", 5, "system", "", ",\"metadata\":{\"message_type\":\"task_run_switched\"}", td_text("Switched"))])), "history read")
+  debug_assert(h3.core.task_turn_failed("t1") is None, "task_run_switched clears standing turn failure")
+  let h4 = td_host()
+  h4.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h4.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([failed, td_msg("m6", 6, "system", "", ",\"metadata\":{\"message_type\":\"task_run_blocked\",\"task_run_blocked\":{\"error\":\"Not signed in\"}}", td_text("Blocked"))])), "history read")
+  debug_assert(h4.core.task_turn_failed("t1") is None, "task_run_blocked clears standing turn failure")
+  let h5 = td_host()
+  h5.cmd(CoreCmd::OpenChat("g_1", "t1"))
+  debug_assert(h5.respond("GET", "/v1/comma/groups/g_1/conversations/t1/messages", 200, td_page([failed, td_msg("m7", 7, "agent", "", "", td_text("Build completed"))])), "history read")
+  debug_assert(h5.core.task_turn_failed("t1") is None, "unlabeled non-delegator agent reply clears standing turn failure")
+}

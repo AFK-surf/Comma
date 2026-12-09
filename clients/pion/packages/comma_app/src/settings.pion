@@ -193,9 +193,9 @@ fn section(parent : view::View, label : String, rows : (view::View) -> Unit, not
 }
 
 // (a row: `min-h-[calc(7xl+lg)] items-center gap-xl px-xl py-xl`, a 0.5px border-primary rule under all but the last;
-// its title text-primary and description `line-clamp-2 text-quaternary` on the text-sm line; its control at its end)
-fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false) -> Unit {
-  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~)
+// its title text-primary and description `line-clamp-2 text-quaternary` on the text-sm line; optional leading mark; its control at its end)
+fn row(card : view::View, title : String, description : String, control : (view::View) -> Unit, last~ : Bool = false, dim~ : Bool = false, leading? : (view::View) -> Unit) -> Unit {
+  row_with(card, title, if description == "" { None } else { Some(fn() { description }) }, control, last~, dim~, leading?=leading)
 }
 
 // (a row whose description changes: shown while it says something)
@@ -203,7 +203,7 @@ fn row_by(card : view::View, title : String, description : () -> String, control
   row_with(card, title, Some(description), control, last~, dim=false, live=true)
 }
 
-fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false) -> Unit {
+fn row_with(card : view::View, title : String, description : Option[() -> String], control : (view::View) -> Unit, last~ : Bool, dim~ : Bool, live~ : Bool = false, leading? : (view::View) -> Unit) -> Unit {
   let _ = card.box(fn(r : view::View) -> Unit {
     // (the row a search result jumps to takes the focus, read out by its title: SettingsPanel's `data-setting-id`
     // row, `tabIndex={-1}`)
@@ -218,6 +218,15 @@ fn row_with(card : view::View, title : String, description : Option[() -> String
     // (its `border-b-[0.5px]` takes its room under all but the last)
     .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl + (if last { 0.0 } else { comma_tokens::border_width_0_5 }))))
     .alpha(view::Live::Is(if dim { comma_tokens::opacity_disabled } else { 1.0 }))
+    match leading {
+      Some(draw) => {
+        let _ = r.box(fn(g : view::View) -> Unit {
+          let _ = g.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          draw(g)
+        })
+      }
+      None => ()
+    }
     let _ = r.box(fn(copy : view::View) -> Unit {
       let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
       let _ = words_node(copy, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
@@ -496,7 +505,7 @@ fn general_category(c : view::View, f : Frame) -> Unit {
   // (Reply style: the Router's, read with Model & API's agents; empty until it is read)
   section(c, msg("settings_tone"), fn(card : view::View) {
     row_by(card, msg("settings_reply_style"), fn() { if m.settings_failed("model:style") { msg("settings_reply_style_failed") } else { workspace_scoped(m, msg("settings_reply_style_description")) } }, fn(x : view::View) {
-      let _ = choice(x, f.layer, msg("settings_reply_style"), fn() { [("default", msg("settings_reply_style_default")), ("concise", msg("settings_reply_style_concise"))] }, fn() { match m.settings_feed.get().models { Some(v) => v.reply_style; None => "" } }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetReplyStyle(id)) }, placeholder=msg("settings_reply_style_default"), disabled=fn() { m.settings_feed.get().models == None })
+      let _ = choice(x, f.layer, msg("settings_reply_style"), fn() { [("chat", msg("settings_reply_style_chat")), ("default", msg("settings_reply_style_standard"))] }, fn() { match m.settings_feed.get().models { Some(v) => v.reply_style; None => "" } }, fn(id : String) { act_do(m, comma_app_state::SettingsCmd::SetReplyStyle(id)) }, placeholder=msg("settings_reply_style_chat"), disabled=fn() { m.settings_feed.get().models == None })
     }, last=true)
   })
   // (System prompt: the Router's instructions, edited in their dialog)
@@ -632,8 +641,13 @@ fn general_category(c : view::View, f : Frame) -> Unit {
       row_button(x, fn() { msg("settings_onboarding_replay_action") }, fn() {
         let desktop_host = !signals::untracked(is_web)
         let mac_host = m.platform == comma_app_state::Platform::MacOS && desktop_host
+        let has_shortcut = mac_host && signals::untracked(fn() { m.pref(comma_app_state::open_comma_pref, comma_app_state::open_comma_default) }) != ""
         m.act(comma_app_state::AppAction::CloseSettings)
-        m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(mac_host, desktop_host)))
+        if desktop_host {
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(mac_host, has_shortcut)))
+        } else {
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBegin(false, false)))
+        }
       })
     }, last=true)
   })
@@ -924,7 +938,7 @@ fn agent_picker(x : view::View, f : Frame, mv : signals::Signal[Option[comma_app
       for j in 0..<i {
         let pm = served[i - 1 - j]
         if (if pm.family == "" { pm.name } else { pm.family }) == fam {
-          models.push(comma_ui::picker_model(pm.id, pm.name, family=pm.family, icon=ic(vendor_of(pm.vendor).1), efforts=pm.efforts))
+          models.push(comma_ui::picker_model(pm.id, pm.name, family=pm.family, vendor=pm.vendor, efforts=pm.efforts))
         }
       }
     }
@@ -1055,6 +1069,8 @@ fn models_category(c : view::View, f : Frame) -> Unit {
         }
         for p in profiles {
           let id = p.id
+          let src = p.source
+          let pname = p.name
           let problem = profile_problem(p)
           row(card, p.name, profile_line(p, false), fn(x : view::View) {
             if problem != "" || p.disabled || p.status == "checking" {
@@ -1065,6 +1081,20 @@ fn models_category(c : view::View, f : Frame) -> Unit {
               let _ = words_node(x, fn() { meters }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
             }
             let _ = comma_ui::button_node(x, fn() { msg("settings_providers_open_named", args=[("name", p.name)]) }, fn() { open_dialog(m, comma_app_state::SettingsDialog::ManageProfile(id)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm, leading=comma_icons::outlined_chevron_right_small, icon_only=true)
+          }, leading=fn(g : view::View) {
+            if src == "custom" {
+              let _ = comma_ui::icon_node(g, ic("ApiConnectionIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
+            } else if src == "local-model" {
+              let _ = comma_ui::icon_node(g, ic("MacbookIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
+            } else if comma_icons::has_model_vendor_mark(src) {
+              let _ = comma_ui::model_vendor_icon_node(g, src, side=comma_tokens::space_xl, tint=true)
+            } else {
+              let ch = if pname.length() > 0 { pname.view(0, 1).to_string() } else { "?" }
+              let _ = g.box(fn(b : view::View) -> Unit {
+                let _ = b.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::radius_xs)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+                let _ = words_node(b, fn() { ch }, comma_tokens::type_micro, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium, max_lines=1)
+              })
+            }
           })
         }
         row(card, msg("settings_providers_add_profile"), "", fn(x : view::View) {
@@ -1408,6 +1438,8 @@ pub enum SettingsSubpage {
   TeamPluginDetail(String)
   TeamGeneralEditName
   TeamGeneralEditSlug
+  // Settings › Devices: a computer's page (its id).
+  Device(String)
 }
 
 let settings_subpage_stack : signals::Signal[Array[(comma_app_state::SettingsTab, SettingsSubpage)]] = signals::signal([])
@@ -1772,7 +1804,7 @@ pub fn settings_items(m : comma_app_state::AppModel, tabs : Array[comma_app_stat
   for t in tabs {
     match t {
       comma_app_state::SettingsTab::General => {
-        add(t, msg("settings_tone"), msg("settings_reply_style"), msg("settings_reply_style_description"), [])
+        add(t, msg("settings_tone"), msg("settings_reply_style"), msg("settings_reply_style_description"), ["tone", "style", "chat", "standard", "语气", "风格", "聊天感", "标准"])
         add(t, msg("settings_system_prompt"), msg("settings_system_prompt_custom"), msg("settings_system_prompt_description"), [])
         let g = msg("settings_general")
         add(t, g, msg("settings_default_home_view"), msg("settings_default_home_view_description"), [])
@@ -1832,6 +1864,9 @@ pub fn settings_items(m : comma_app_state::AppModel, tabs : Array[comma_app_stat
       }
       comma_app_state::SettingsTab::Browser => {
         add(t, msg("settings_browser"), msg("settings_browser_storage_title"), "", [])
+        if browser_imports() {
+          add(t, msg("settings_browser_import_title"), msg("settings_browser_import_action"), msg("settings_browser_import_action_description"), ["chrome", "arc", "brave", "edge", "dia", "comet", "cookie", "import", "导入", "登录"])
+        }
       }
       comma_app_state::SettingsTab::Models => {
         let s = msg("settings_providers_agents")

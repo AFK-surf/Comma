@@ -319,6 +319,33 @@ describe("dismissing a briefing item", () => {
       reason: "handled",
     });
   });
+
+  it("ignores a stale in-flight read that finishes after recommendations.dismiss adopts its answer", async () => {
+    const t = setup();
+    const stale = envelope({ state: "fresh", sources: [source] });
+    const after = envelope({ state: "stale", sources: [source] });
+    const releaseRead = t.api.hold("GET", path);
+    t.api.on("GET", path, stale);
+    t.api.on("POST", `${path}/dismissals`, after);
+
+    const shown = t.watch<RecommendationsValue>(rail);
+    await t.time.pass(100);
+    expect(t.reads()).toBe(1);
+
+    const dismissed = t.client.call("recommendations.dismiss", {
+      workspace: "wsp_1",
+      sourceId: "github-account",
+      sourceUrl: "https://github.com/o/r/pull/1",
+    });
+    await t.time.pass(100);
+    expect(await dismissed).toBeNull();
+    expect(shown().envelope?.state).toBe("stale");
+
+    // The GET that started before dismiss finally returns: it must not overwrite the dismissed envelope.
+    releaseRead();
+    await t.time.pass(100);
+    expect(shown().envelope?.state).toBe("stale");
+  });
 });
 
 describe("automatic messages", () => {

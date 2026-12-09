@@ -453,7 +453,13 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
               m.act(comma_app_state::AppAction::Navigate(comma_app_state::route_of_nav(items[i].0, view=signals::untracked(fn() { m.tasks_view.get() }))))
             }
           },
-          foot=fn(r : view::View) { workspace_switcher(r, frame) },
+          foot=fn(r : view::View) {
+            let _ = r.box(fn(col : view::View) -> Unit {
+              let _ = col.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs))
+              sidebar_call_item(col, frame)
+              workspace_switcher(col, frame)
+            })
+          },
           label=msg("nav_primary"),
         )
         notif_host.set_rail(r)
@@ -501,10 +507,12 @@ pub fn app_frame(root : view::View, m : comma_app_state::AppModel, page : (view:
     web_route_page(over, frame)
   })
   notifications_popover_node(frame.layer.node(), frame, notif_host)
+  floating_agent_browser_overlay(frame)
   settings_modal(frame)
   palette_node(root, frame)
   new_task_dialog(frame)
   status_bars(frame)
+  desktop_call_surface(frame)
   app_reset_dialog(frame)
   lost_workspace_dialog(frame)
   onboarding_node(frame)
@@ -608,7 +616,7 @@ pub fn notices_node(f : Frame, owner~ : Option[view::View] = None) -> Unit {
     for x in queue {
       if x.serial > last {
         last = x.serial
-        let title = if x.said != "" { msg(x.said, args=x.said_args) } else if x.title_zh != "" && locale() == comma_i18n::Locale::ZhCn { x.title_zh } else { x.title }
+        let title = if x.said != "" { msg(x.said, args=said_args_words(x.said_args)) } else if x.title_zh != "" && locale() == comma_i18n::Locale::ZhCn { x.title_zh } else { x.title }
         // (its buttons: each a message key and what it does, ToastActions.tsx)
         let actions : Array[(String, () -> Unit)] = []
         for a in x.actions {
@@ -647,19 +655,88 @@ pub fn search_keys(m : comma_app_state::AppModel) -> String {
   }
 }
 
+fn route_slot_id(r : comma_app_state::Route) -> Int {
+  match r {
+    comma_app_state::Route::Home => 0
+    comma_app_state::Route::Tasks(_, _, None) => 1
+    comma_app_state::Route::Tasks(_, _, Some(_)) => 2
+    comma_app_state::Route::Place(comma_app_state::Nav::Drive) => 4
+    comma_app_state::Route::Place(comma_app_state::Nav::Plugins) => 5
+    comma_app_state::Route::Place(comma_app_state::Nav::Apps) => 6
+    comma_app_state::Route::Place(comma_app_state::Nav::People) => 7
+    _ => if r.nav() == Some(comma_app_state::Nav::Inbox) { 3 } else { -1 }
+  }
+}
+
+// Lazily mount a route page on its first visit and retain its subtree behind `laid_nowhere` + `quiet_cycles`
+// when inactive so navigating between visited routes avoids destroying and rebuilding the whole page tree.
+// Driven by per-slot `mounted`/`active` signals demuxed once in `route_page` so `m.route` never fans out
+// across all retained slots.
+fn retained_route_slot(
+  inner : view::View,
+  layer : comma_ui::Layer,
+  mounted : signals::Signal[Bool],
+  active : signals::Signal[Bool],
+  build : (view::View) -> Unit,
+) -> Unit {
+  inner.show(fn() { mounted.get() }, fn(v : view::View) -> Unit {
+    let is_on = fn() { active.get() }
+    layer.scope_surface(v, is_on)
+    let _ = v
+      .fill()
+      .laid_nowhere(view::Live::By(fn() { !active.get() }))
+      .quiet_cycles(view::Live::By(fn() { !active.get() }))
+    comma_ui::page_enter_on(v, is_on)
+    build(v)
+  })
+}
+
 ///|
-/// The app's router in `inner`: the page the model's route names, coming in as it is chosen (`page_enter`: the page
-/// before gone at once, this one from nothing over state-swap-enter).
+/// The app's router in `inner`: the page the model's route names, coming in as it is chosen (`page_enter_on`: the page
+/// before hidden at once via `laid_nowhere`, this one entering over state-swap-enter while retaining visited pages).
 pub fn route_page(inner : view::View, f : Frame) -> Unit {
   let m = f.model
-  inner.show(fn() { m.route.get() == comma_app_state::Route::Home }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); home_page(v, f, [], deck_viewport=signals::untracked(fn() { m.window.get() }).0, live=true) })
-  inner.show(fn() { match m.route.get() { comma_app_state::Route::Tasks(_, _, None) => true; _ => false } }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); tasks_page(v, f) })
-  inner.show(fn() { match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(_)) => true; _ => false } }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); task_detail_page(v, f) })
-  inner.show(fn() { m.route.get().nav() == Some(comma_app_state::Nav::Inbox) }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); inbox_page(v, f) })
-  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Drive) }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); drive_page(v, f) })
-  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins) }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); plugins_page(v, f) })
-  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Apps) }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); apps_page(v, f) })
-  inner.show(fn() { m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::People) }, fn(v : view::View) -> Unit { let _ = v.fill(); comma_ui::page_enter(v); people_page(v, f) })
+  set_chat_layer(f.layer)
+  reset_chat_dialogs()
+  // Mount shared chat dialogs once on `f.layer` so retained Inbox and TaskDetail pages never duplicate them.
+  let _ = inner.box(fn(d : view::View) -> Unit {
+    let _ = d.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+    send_to_dialog(f.layer, m)
+    share_dialog(f.layer, m)
+  })
+  let init_slot = route_slot_id(signals::untracked(fn() { m.route.get() }))
+  let slot_active : Array[signals::Signal[Bool]] = []
+  let slot_mounted : Array[signals::Signal[Bool]] = []
+  for i in 0..<8 {
+    let on = i == init_slot
+    slot_active.push(signals::signal(on))
+    slot_mounted.push(signals::signal(on))
+  }
+  let prev_slot = [init_slot]
+  inner.reacts(fn() { route_slot_id(m.route.get()) }, fn(next : Int) -> Unit {
+    let prev = prev_slot[0]
+    if prev != next {
+      reset_chat_dialogs()
+      if prev >= 0 && prev < 8 {
+        slot_active[prev].set(false)
+      }
+      if next >= 0 && next < 8 {
+        if !slot_mounted[next].untracked() {
+          slot_mounted[next].set(true)
+        }
+        slot_active[next].set(true)
+      }
+      prev_slot[0] = next
+    }
+  }, at_start=false)
+  retained_route_slot(inner, f.layer, slot_mounted[0], slot_active[0], fn(v : view::View) -> Unit { home_page(v, f, [], deck_viewport=signals::untracked(fn() { m.window.get() }).0, live=true) })
+  retained_route_slot(inner, f.layer, slot_mounted[1], slot_active[1], fn(v : view::View) -> Unit { tasks_page(v, f, active=fn() { slot_active[1].get() }) })
+  retained_route_slot(inner, f.layer, slot_mounted[2], slot_active[2], fn(v : view::View) -> Unit { task_detail_page(v, f, dialogs=false) })
+  retained_route_slot(inner, f.layer, slot_mounted[3], slot_active[3], fn(v : view::View) -> Unit { inbox_page(v, f, dialogs=false) })
+  retained_route_slot(inner, f.layer, slot_mounted[4], slot_active[4], fn(v : view::View) -> Unit { drive_page(v, f) })
+  retained_route_slot(inner, f.layer, slot_mounted[5], slot_active[5], fn(v : view::View) -> Unit { plugins_page(v, f) })
+  retained_route_slot(inner, f.layer, slot_mounted[6], slot_active[6], fn(v : view::View) -> Unit { apps_page(v, f) })
+  retained_route_slot(inner, f.layer, slot_mounted[7], slot_active[7], fn(v : view::View) -> Unit { people_page(v, f) })
 }
 
 ///|

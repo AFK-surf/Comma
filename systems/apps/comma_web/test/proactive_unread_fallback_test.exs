@@ -582,6 +582,93 @@ defmodule CommaWeb.ProactiveUnreadFallbackTest do
 
     trace_same_after = [notify.(11, key_a), reply.(12, "Reminder A"), provider_msg.(13, connect)]
     assert ProactiveUnreadFallback.already_sent_to_connect?(trace_same_after, connect, key_a, 12)
+
+    user_msg = fn seq, text ->
+      %{
+        "seq" => seq,
+        "actor_type" => "user",
+        "content" => [%{"type" => "text", "text" => text}]
+      }
+    end
+
+    # Another matter presented without notify before own notify must never steal B's reply for A.
+    trace_present_without_notify = [
+      present.(11, key_b),
+      reply.(12, "Unrelated login link for B"),
+      notify.(13, key_a)
+    ]
+
+    assert :not_found =
+             ProactiveUnreadFallback.find_reminder_message(
+               trace_present_without_notify,
+               router,
+               key_a
+             )
+
+    # A later batch's present after own notify stops forward search.
+    trace_other_present_after = [
+      notify.(11, key_a),
+      present.(12, key_b),
+      notify.(13, key_b),
+      reply.(14, "Reminder strictly for B")
+    ]
+
+    assert :not_found =
+             ProactiveUnreadFallback.find_reminder_message(
+               trace_other_present_after,
+               router,
+               key_a
+             )
+
+    # Without own notify in the window, a human turn or another matter's present stops search.
+    assert :not_found =
+             ProactiveUnreadFallback.find_reminder_message(
+               [user_msg.(11, "What do these PRs do?"), reply.(12, "Answer")],
+               router,
+               key_a
+             )
+
+    assert :not_found =
+             ProactiveUnreadFallback.find_reminder_message(
+               [present.(11, key_b), reply.(12, "Unrelated B")],
+               router,
+               key_a
+             )
+
+    # A human conversation turn before or after notify stops attribution.
+    trace_human_after = [
+      notify.(11, key_a),
+      user_msg.(12, "What do these PRs do?"),
+      reply.(13, "Answer")
+    ]
+
+    assert :not_found =
+             ProactiveUnreadFallback.find_reminder_message(trace_human_after, router, key_a)
+
+    trace_human_before = [
+      user_msg.(11, "What do these PRs do?"),
+      reply.(12, "Answer"),
+      notify.(13, key_a)
+    ]
+
+    assert :not_found =
+             ProactiveUnreadFallback.find_reminder_message(trace_human_before, router, key_a)
+
+    # Own present scopes out earlier unrelated matters while keeping own out-of-order reply.
+    trace_own_present_scoping = [
+      present.(11, key_b),
+      reply.(12, "Unrelated B"),
+      present.(13, key_a),
+      reply.(14, "Own reminder A"),
+      notify.(15, key_a)
+    ]
+
+    assert {:ok, 14, "Own reminder A"} =
+             ProactiveUnreadFallback.find_reminder_message(
+               trace_own_present_scoping,
+               router,
+               key_a
+             )
   end
 
   defp present_only!(c, thread_id) do

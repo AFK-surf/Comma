@@ -204,25 +204,32 @@ test "meeting recorder: detected, recorded, the microphone dropping warned of, u
   debug_assert(meeting_step(meeting_step(d, MeetingEvent::Uploaded("t9")), MeetingEvent::Acknowledge) == MeetingRecorder::NotRecording, "saved, acknowledged")
 }
 
-test "attachments: a paste and a drop each sent once within 10 files of 10 MB; the message waits for every upload" {
-  let (a, start) = Attachments::new().add([("k1", "shot.png", 2000L), ("k2", "big.mov", 20000000L), ("k3", "empty.txt", 0L)], true)
-  debug_assert(start == ["k1"] && a.items.length() == 1, "only what the bounds let in")
-  debug_assert(a.refused == Some("empty") || a.refused == Some("too_large"), "the refusal said")
+test "attachments: large files up to 512 MiB and 12+ files admitted; >512 MiB and >50 refused" {
+  let (a, start) = Attachments::new().add([("k1", "shot.png", 2000L), ("k2", "installer.dmg", 20000000L), ("k3", "empty.txt", 0L), ("k4", "huge.iso", 536870913L)], true)
+  debug_assert(start == ["k1", "k2"] && a.items.length() == 2, "small and 20 MB binary admitted; empty and >512 MiB refused")
+  debug_assert(a.refused == Some("too_large"), "the refusal said")
   let (b, again) = a.add([("k1", "shot.png", 2000L)], true)
-  debug_assert(again.length() == 0 && b.items.length() == 1, "the same paste once")
+  debug_assert(again.length() == 0 && b.items.length() == 2, "the same paste once")
   debug_assert(!b.ready(), "waits for the upload")
-  let c = b.uploaded("k1", Ok("/uploads/AAAAAAAAAAAAAAAAAAAAAA-shot.png"))
-  debug_assert(c.ready() && c.paths() == ["/uploads/AAAAAAAAAAAAAAAAAAAAAA-shot.png"], "ready to send")
-  let files : Array[(String, String, Int64)] = []
+  let c = b.uploaded("k1", Ok("/uploads/AAAAAAAAAAAAAAAAAAAAAA-shot.png")).uploaded("k2", Ok("/uploads/BBBBBBBBBBBBBBBBBBBBBB-installer.dmg"))
+  debug_assert(c.ready() && c.paths().length() == 2, "ready to send")
+  let twelve : Array[(String, String, Int64)] = []
   for i in 0..<12 {
-    files.push(("d" + i.to_string(), "f.txt", 10L))
+    twelve.push(("d" + i.to_string(), "f" + i.to_string() + ".zip", 15000000L))
   }
-  let (d, started) = c.add(files, false)
-  debug_assert(d.items.length() == 10 && started.length() == 9 && d.refused == Some("too_many"), "at most 10")
+  let (d, started) = c.add(twelve, false)
+  debug_assert(d.items.length() == 14 && started.length() == 12 && d.refused == None, "all 12 admitted past old 8/10 cap")
   let e = d.uploaded("d0", Err("network"))
   let (f, go) = e.retry("d0")
   debug_assert(go && !f.ready(), "a failed one sent again")
-  debug_assert(f.remove("d0").items.length() == 9, "removed")
+  debug_assert(f.remove("d0").items.length() == 13, "removed")
+  // Cap at ATTACHMENTS_MAX (50)
+  let many : Array[(String, String, Int64)] = []
+  for i in 0..<45 {
+    many.push(("m" + i.to_string(), "m" + i.to_string() + ".bin", 10L))
+  }
+  let (g, _) = f.add(many, false)
+  debug_assert(g.items.length() == ATTACHMENTS_MAX && g.refused == Some("too_many"), "capped at 50")
 }
 
 fn omo[T, U](o : Option[T], d : U, f : (T) -> U) -> U {

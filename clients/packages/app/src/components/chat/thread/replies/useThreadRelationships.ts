@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useContext, useMemo } from "react";
 import type { CommaConversationKind } from "@comma/core/api-schemas";
 import type { ChatAssistantDraft, ChatMessage } from "@comma/core/chat";
 import { visibleReplyIdentityKey } from "@comma/core/chat";
@@ -6,6 +6,7 @@ import type { ConversationLayout } from "../layout/conversationLayout";
 import type { ThreadTurnWindow } from "../navigation/useThreadTurnWindow";
 import type { RevealTurn } from "../navigation/useTurnReveal";
 import type { useStickToBottom } from "../scroll/useStickToBottom";
+import { ThreadWorkerNameContext } from "../threadContexts";
 import {
   messageRelationships,
   messageThreadRoots,
@@ -68,8 +69,13 @@ export function useThreadRelationships({
   turnWindow: Pick<ThreadTurnWindow, "visibleCanonicalTurns">;
 }) {
   const { historyBoundaryMessageId, messages } = history;
+  const collaborative = Boolean(useContext(ThreadWorkerNameContext));
   const highlightedMessageId = replyChain.messageId;
-  const replyChains = useMemo(() => messageThreadRoots(messages), [messages]);
+  const replyChains = useMemo(
+    () =>
+      messageThreadRoots(messages, { alwaysPreviewAssistantReplies: collaborative }),
+    [collaborative, messages]
+  );
   const highlightedChain = highlightedMessageId
     ? replyChains.get(highlightedMessageId)
     : undefined;
@@ -141,7 +147,8 @@ export function useThreadRelationships({
     const layout = messageRelationships(
       visibleMessages,
       groupBreaks,
-      defaultAssistantActorRole
+      defaultAssistantActorRole,
+      { alwaysPreviewAssistantReplies: collaborative }
     );
     const tailMessageIds = new Set(
       visibleMessages
@@ -176,6 +183,7 @@ export function useThreadRelationships({
     );
     return { ...layout, tailMessageIds, writerRunStarts };
   }, [
+    collaborative,
     defaultAssistantActorRole,
     draftRelationship,
     draftTimestamped,

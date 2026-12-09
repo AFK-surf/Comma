@@ -1502,3 +1502,39 @@ pub fn decode_task_participant_statuses(v : json::Json, path : String) -> Result
   }
   Ok((conv, out))
 }
+
+// A Task's bound Worker as its participant feed says it (task-workers.ts `boundWorker`): the Task's group and
+// conversation, the bound Worker's participant ("" none bound yet: a known answer), and whether it works now (the feed
+// leaves a waiting Participant out: listed and active is working).
+#derive(Eq, Debug)
+pub struct TaskWorker {
+  pub group : String
+  pub conversation : String
+  pub participant : String
+  pub active : Bool
+}
+
+pub fn decode_task_worker(v : json::Json, path : String) -> Result[TaskWorker, DecodeError] {
+  let group = req_str_bounded(v, "group_id", path, 1, 256)?
+  let (conv, ps) = decode_task_participant_statuses(v, path)?
+  let participant = match v.get("bound_worker") {
+    None | Some(json::Json::Null) => ""
+    Some(b) => {
+      let _ = obj_of(b, path + ".bound_worker")?
+      let _ = req_str(b, "name", path + ".bound_worker")?
+      req_str_bounded(b, "participant_id", path + ".bound_worker", 1, 256)?
+    }
+  }
+  let mut active = false
+  for p in ps {
+    if participant != "" && p.participant_id == participant && p.state == "active" {
+      active = true
+    }
+  }
+  Ok(TaskWorker::{ group, conversation: conv, participant, active })
+}
+
+// A Task's participant feed (task-workers.ts `#follow`): one long read of the group's conversation events for it alone.
+pub fn task_participant_feed_path(group : String, conversation : String, wait_ms : Int) -> String {
+  "/v1/comma/groups/" + enc(group) + "/conversations/events?wait=" + wait_ms.to_string() + "&conversation_id=" + enc(conversation)
+}

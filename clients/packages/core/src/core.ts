@@ -68,6 +68,7 @@ import { CORE_LIMITS, type CoreLimits } from "./limits.ts";
 import { Marks } from "./marks.ts";
 import { MeetingRecorder, registerNoMeetingRecorder } from "./meeting/recorder.ts";
 import { PersonalMeetings } from "./meeting/personal-meetings.ts";
+import { UpcomingMeetings } from "./meeting/upcoming-meetings.ts";
 import { registerNoVoiceCall, VoiceCall } from "./voice-call.ts";
 import { Recommendations } from "./recommendations.ts";
 import { RecommendationMock } from "./recommendation-mock.ts";
@@ -178,6 +179,7 @@ export class Core {
   readonly condensed: Condensed;
   readonly voice: Voice;
   readonly personalMeetings: PersonalMeetings;
+  readonly upcomingMeetings: UpcomingMeetings;
   readonly notifications: Notifications;
   readonly devices: Devices;
   readonly stations: Stations;
@@ -373,6 +375,7 @@ export class Core {
     this.condensed = new Condensed(ctx, this.workspaces);
     this.voice = new Voice(ctx, this.workspaces);
     this.personalMeetings = new PersonalMeetings(ctx, this.workspaces);
+    this.upcomingMeetings = new UpcomingMeetings(ctx, this.workspaces);
     this.notifications = new Notifications(ctx);
     const deviceSetup = new DeviceSetup(ctx, registerConnectorCredentials(ctx));
     this.devices = new Devices(ctx, this.workspaces, deviceSetup);

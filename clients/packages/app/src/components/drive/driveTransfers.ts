@@ -245,46 +245,161 @@ export async function downloadDriveFiles(
   });
 }
 
+const MAX_HOSTED_UPLOAD_BYTES = 50 * 1024 * 1024;
+const REMOTE_BATCH_MAX_FILES = 16;
+const REMOTE_BATCH_MAX_BYTES = 32 * 1024 * 1024;
+const STAGED_BATCH_MAX_FILES = 1000;
+
+const isCancelledError = (error: unknown): boolean =>
+  (error as { code?: unknown } | null)?.code === "cancelled";
+
+const isRetryExpiredError = (error: unknown): boolean =>
+  (error as { code?: unknown } | null)?.code === "not_found" ||
+  String(error).includes("no longer kept");
+
+export type DriveUploadSource =
+  | File
+  | {
+      file: File;
+      relativeDir?: string;
+    };
+
+interface NormalizedUploadSource {
+  file: File;
+  relativeDir: string;
+}
+
+const relativeDirOf = (source: File): string =>
+  source.webkitRelativePath
+    ? source.webkitRelativePath.split("/").slice(0, -1).join("/")
+    : "";
+
+const normalizeUploadSource = (source: DriveUploadSource): NormalizedUploadSource =>
+  source instanceof File
+    ? { file: source, relativeDir: relativeDirOf(source) }
+    : {
+        file: source.file,
+        relativeDir: source.relativeDir ?? relativeDirOf(source.file),
+      };
+
+function batchRemoteSources(
+  sources: readonly NormalizedUploadSource[]
+): NormalizedUploadSource[][] {
+  const batches: NormalizedUploadSource[][] = [];
+  let current: NormalizedUploadSource[] = [];
+  let currentBytes = 0;
+  for (const source of sources) {
+    const size = Math.max(0, source.file.size);
+    if (
+      current.length > 0 &&
+      (current.length >= REMOTE_BATCH_MAX_FILES ||
+        currentBytes + size > REMOTE_BATCH_MAX_BYTES)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(source);
+    currentBytes += size;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+const showUploadFailed = (locale: CommaLocale) => {
+  toast.error(messages.drive_upload_failed_publish(undefined, { locale }), {
+    id: "comma-drive-upload-failed",
+    testId: "comma-drive-upload-failed",
+  });
+};
+
 /**
- * Uploads picked or dropped files into a space (Electron): each is staged with
- * Main, which keeps its path, and the core imports what was staged. A folder
- * upload carries each file's path inside the picked folder
- * (`webkitRelativePath`); dropped folders are grouped by their directory
- * before they get here.
+ * Uploads picked or dropped files into a space: local-node spaces stage each
+ * file with Main (Electron) so the node imports it directly; writable hosted
+ * spaces (such as a Team Workspace's Organization Drive) read and dispatch
+ * bounded batches of bytes over HTTP on both Desktop and Web so large folder
+ * and multi-directory drop uploads share one memory and RPC batch limit.
+ * Each item preserves its relative directory (from `relativeDir` on dropped
+ * trees or `webkitRelativePath` on picked folders).
  */
 export async function uploadDriveFiles(
-  sources: readonly File[],
-  target: { folderPath?: string; spaceId: string },
+  sources: readonly DriveUploadSource[],
+  target: {
+    folderPath?: string;
+    remote?: boolean;
+    spaceId: string;
+    workspaceId?: string;
+  },
   { bridge = getNativeBridge(), call, locale }: DriveTransferDeps
 ): Promise<void> {
-  const staged = await Promise.all(
-    sources.map(async (source) => {
-      const result = await bridge.synchronicity
-        .stageImport({ source })
-        .catch(() => ({ status: "unavailable" }) as const);
-      if (result.status !== "staged") return null;
-      const relativeDir = source.webkitRelativePath
-        ? source.webkitRelativePath.split("/").slice(0, -1).join("/")
-        : "";
-      return {
-        ref: result.ref,
-        name: source.name,
-        ...(relativeDir ? { relativeDir } : {}),
-      };
-    })
-  );
-  const files = staged.filter((file) => file !== null);
-  if (files.length < sources.length)
-    toast.error(messages.drive_upload_failed_publish(undefined, { locale }), {
-      id: "comma-drive-upload-failed",
-      testId: "comma-drive-upload-failed",
-    });
-  if (files.length === 0) return;
-  await call("drive.upload", {
-    space: target.spaceId,
-    ...(target.folderPath ? { folderPath: target.folderPath } : {}),
-    files,
-  }).catch(() => undefined);
+  if (sources.length === 0) return;
+  const items = sources.map(normalizeUploadSource);
+  let hadFailure = false;
+
+  if (target.remote) {
+    for (const batch of batchRemoteSources(items)) {
+      const prepared = await Promise.all(
+        batch.map(async ({ file, relativeDir }) => {
+          if (file.size > MAX_HOSTED_UPLOAD_BYTES) return null;
+          const buffer = await file.arrayBuffer().catch(() => null);
+          if (!buffer) return null;
+          return {
+            bytes: new Uint8Array(buffer),
+            name: file.name,
+            ...(relativeDir ? { relativeDir } : {}),
+          };
+        })
+      );
+      const files = prepared.filter((file) => file !== null);
+      if (files.length < batch.length) hadFailure = true;
+      if (files.length === 0) continue;
+      try {
+        await call("drive.upload", {
+          space: target.spaceId,
+          ...(target.folderPath ? { folderPath: target.folderPath } : {}),
+          ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
+          files,
+        });
+      } catch (error) {
+        if (isCancelledError(error)) return;
+        hadFailure = true;
+      }
+    }
+    if (hadFailure) showUploadFailed(locale);
+    return;
+  }
+
+  for (let offset = 0; offset < items.length; offset += STAGED_BATCH_MAX_FILES) {
+    const batch = items.slice(offset, offset + STAGED_BATCH_MAX_FILES);
+    const staged = await Promise.all(
+      batch.map(async ({ file, relativeDir }) => {
+        const result = await bridge.synchronicity
+          .stageImport({ source: file })
+          .catch(() => ({ status: "unavailable" }) as const);
+        if (result.status !== "staged") return null;
+        return {
+          name: file.name,
+          ref: result.ref,
+          ...(relativeDir ? { relativeDir } : {}),
+        };
+      })
+    );
+    const files = staged.filter((file) => file !== null);
+    if (files.length < batch.length) hadFailure = true;
+    if (files.length === 0) continue;
+    try {
+      await call("drive.upload", {
+        space: target.spaceId,
+        ...(target.folderPath ? { folderPath: target.folderPath } : {}),
+        ...(target.workspaceId ? { workspaceId: target.workspaceId } : {}),
+        files,
+      });
+    } catch (error) {
+      if (isCancelledError(error)) return;
+      hadFailure = true;
+    }
+  }
+  if (hadFailure) showUploadFailed(locale);
 }
 
 /** Runs a failed transfer again; a download shows its outcome as a first one does. */
@@ -299,8 +414,8 @@ export async function retryDriveTransfer(
   try {
     const downloaded = await call("drive.retryTransfer", { transfer: transfer.id });
     if (downloaded) showDownloaded(downloaded, transfer.fileName, toastKey, deps);
-  } catch {
-    if (download)
+  } catch (error) {
+    if (download) {
       showDownloadFailed(
         toastKey,
         messages.file_download_failed_description(
@@ -309,5 +424,15 @@ export async function retryDriveTransfer(
         ),
         locale
       );
+    } else if (isRetryExpiredError(error)) {
+      toast.error(messages.drive_upload_failed_publish(undefined, { locale }), {
+        description: messages.drive_upload_retry_expired(
+          { fileName: transfer.fileName },
+          { locale }
+        ),
+        id: `comma-drive-upload-retry-${transfer.id}`,
+        testId: `comma-drive-upload-retry-${transfer.id}`,
+      });
+    }
   }
 }

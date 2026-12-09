@@ -118,26 +118,60 @@ defmodule CommaWeb.PluginConnections do
       |> Enum.map(&%{"id" => &1["id"]})
       |> Enum.filter(&(is_binary(&1["id"]) and byte_size(&1["id"]) in 1..256))
 
+    active_candidate_ids = MapSet.new(candidates, & &1["id"])
+    excluded = Comma.Recommendations.excluded_composio_accounts(workspace["id"], user_id)
+
     # Every consented account is read; the source is ready while one of them
-    # is still active. A sole owner's active accounts are all adopted, so
-    # there is nothing to choose. In a shared Workspace the accounts left to
-    # choose are the unconsented ones.
+    # is still active. A sole owner's active accounts (except explicitly
+    # excluded ones kept alive for a Loop) are all adopted. In a shared
+    # Workspace, unconsented active accounts stay available to confirm/add.
     selected = bindings[toolkit] || []
-    active = Enum.filter(selected, fn id -> Enum.any?(candidates, &(&1["id"] == id)) end)
+    active = Enum.filter(selected, &MapSet.member?(active_candidate_ids, &1))
     adopted? = CommaWeb.MemberSourceAdoption.adopts?(workspace, user_id, toolkit)
-    choices = if adopted?, do: [], else: Enum.reject(candidates, &(&1["id"] in selected))
+
+    unadopted_active =
+      if adopted? do
+        candidates
+        |> Enum.map(& &1["id"])
+        |> Enum.reject(&(&1 in selected or MapSet.member?(excluded, &1)))
+      else
+        []
+      end
+
+    choices =
+      if adopted? do
+        Enum.filter(candidates, &MapSet.member?(excluded, &1["id"]))
+      else
+        Enum.reject(candidates, &(&1["id"] in selected))
+      end
+
+    projected_ids = Enum.uniq(selected ++ unadopted_active)
+
+    projected_accounts =
+      Enum.map(projected_ids, fn id ->
+        %{
+          "id" => id,
+          "label" => Comma.MemberSourceConsents.label(subjects[id]),
+          "state" =>
+            if(MapSet.member?(active_candidate_ids, id),
+              do: "ready",
+              else: "needs_reauthorization"
+            )
+        }
+      end)
 
     account_labels =
       active
-      |> Enum.map(&subject_label(subjects[&1]))
+      |> Enum.map(&Comma.MemberSourceConsents.label(subjects[&1]))
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 
     state =
       cond do
         active != [] -> "ready"
-        adopted? and candidates != [] -> "ready"
+        adopted? and unadopted_active != [] -> "ready"
         choices != [] -> "needs_confirmation"
+        selected != [] -> "needs_reauthorization"
         true -> "needs_authorization"
       end
 
@@ -150,6 +184,7 @@ defmodule CommaWeb.PluginConnections do
         "selectedAccountId" => List.first(active) || List.first(selected),
         "selectedAccountIds" => selected,
         "accountLabels" => account_labels,
+        "accounts" => projected_accounts,
         "candidates" => choices
       }
     ]
@@ -327,16 +362,6 @@ defmodule CommaWeb.PluginConnections do
 
   defp personal_source(_, _, _, _, _, _, _, _, _), do: []
 
-  defp subject_label(%{"provider_mailbox" => mailbox})
-       when is_binary(mailbox) and mailbox != "",
-       do: mailbox
-
-  defp subject_label(%{"provider_calendar_id" => calendar})
-       when is_binary(calendar) and calendar != "",
-       do: calendar
-
-  defp subject_label(_), do: nil
-
   # A fallback MCP OAuth connection (such as `linear-native`, when `linear-managed`
   # is required and already authorizes the same MCP) stays hidden unless this
   # workspace has actually authorized it.
@@ -410,9 +435,25 @@ defmodule CommaWeb.PluginConnections do
 
   # The initial request reserves a durable generation before the remote self
   # identity read. A later uninstall, authorization, or prepare supersedes it.
-  def prepare_existing(user, session, workspace_id, plugin_id, toolkit, connection_id)
+  def prepare_existing(
+        user,
+        session,
+        workspace_id,
+        plugin_id,
+        toolkit,
+        connection_id,
+        opts \\ %{}
+      )
+
+  def prepare_existing(user, session, workspace_id, plugin_id, toolkit, connection_id, opts)
       when toolkit in @member_toolkits and is_binary(connection_id) and
-             byte_size(connection_id) in 1..256 do
+             byte_size(connection_id) in 1..256 and is_map(opts) do
+    mode =
+      case opts["mode"] do
+        value when value in ~w(add switch) -> value
+        _ -> nil
+      end
+
     with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
          :ok <- require_installed(user, session, workspace_id, plugin_id),
          {:ok, definition} <- plugin_definition(workspace, plugin_id),
@@ -432,7 +473,8 @@ defmodule CommaWeb.PluginConnections do
                user["id"],
                toolkit,
                connection_id,
-               prior && prior["consent_revision"]
+               prior && prior["consent_revision"],
+               mode
              )
            end),
          {:ok, identity} <-
@@ -473,7 +515,7 @@ defmodule CommaWeb.PluginConnections do
     end
   end
 
-  def prepare_existing(_, _, _, _, _, _), do: {:error, {:bad_request, "invalid account"}}
+  def prepare_existing(_, _, _, _, _, _, _), do: {:error, {:bad_request, "invalid account"}}
 
   def confirm_existing(user, session, workspace_id, plugin_id, state)
       when is_binary(state) do
@@ -491,7 +533,15 @@ defmodule CommaWeb.PluginConnections do
          :ok <- require_composio_toolkit(definition, toolkit),
          {:ok, actual} <-
            CommaWeb.RecommendationComposioMemberSource.identify(workspace, toolkit, id),
-         true <- expected["subject"] == actual["subject"] do
+         true <-
+           Comma.MemberSourceConsents.identity_key(expected["subject"]) ==
+             Comma.MemberSourceConsents.identity_key(actual["subject"]) do
+      subject =
+        Comma.MemberSourceConsents.with_display(
+          actual["subject"],
+          actual["display"] || expected["display"]
+        )
+
       PluginInstallAttempts.with_lock_rollback(workspace_id, plugin_id, fn locked ->
         with true <- confirmation_active?(locked, user["id"], state),
              :ok <- lock_current_owner(user, session, workspace_id, workspace),
@@ -501,11 +551,15 @@ defmodule CommaWeb.PluginConnections do
              true <-
                (current && current["consent_revision"]) ==
                  locked.operation_data["prior_revision"],
-             # In a shared Workspace the owner's choice switches the toolkit
-             # to this account. A sole owner's accounts are all read, so the
-             # confirmation only adds this one.
+             # Explicit `mode: "add"` (or a sole owner's Workspace) adds this
+             # account alongside existing consents; legacy shared-Workspace
+             # confirmation without `mode` preserves single-account `switch`.
+             add? =
+               locked.operation_data["mode"] == "add" or
+                 (locked.operation_data["mode"] != "switch" and
+                    CommaWeb.MemberSourceAdoption.adopts?(workspace, user["id"], toolkit)),
              {:ok, :ok} <-
-               if(CommaWeb.MemberSourceAdoption.adopts?(workspace, user["id"], toolkit),
+               if(add?,
                  do:
                    Comma.MemberSourceConsents.record(
                      user,
@@ -513,7 +567,7 @@ defmodule CommaWeb.PluginConnections do
                      workspace_id,
                      toolkit,
                      id,
-                     expected["subject"]
+                     subject
                    ),
                  else:
                    Comma.MemberSourceConsents.switch(
@@ -522,9 +576,10 @@ defmodule CommaWeb.PluginConnections do
                      workspace_id,
                      toolkit,
                      id,
-                     expected["subject"]
+                     subject
                    )
                ),
+             :ok <- Comma.Recommendations.include_composio_account(workspace_id, user["id"], id),
              {:ok, _} <- PluginInstallAttempts.complete_locked(locked),
              :ok <-
                enqueue_recommendation_discovery(
@@ -548,6 +603,232 @@ defmodule CommaWeb.PluginConnections do
   end
 
   def confirm_existing(_, _, _, _, _), do: {:error, {:bad_request, "invalid confirmation"}}
+
+  @doc """
+  Removes one Composio account from the caller's Personal Sources.
+
+  In a shared Workspace, or whenever another member or an active/paused Loop
+  still depends on the connected account, only the caller's own consent receipt
+  and pooled items are removed (and the account is recorded in the member's
+  opt-out list so solo adoption / Routine discovery do not resurrect it); the
+  group's remote Composio account stays intact, and any remote trigger is
+  deleted only once zero source states and zero Loops still reference it.
+
+  In a sole-owner Workspace with no Loop dependency, the remote trigger (when
+  unshared) and remote Composio connected account are deleted as well so
+  `MemberSourceAdoption` cannot re-adopt it.
+  """
+  def remove_personal_source_account(
+        user,
+        session,
+        workspace_id,
+        plugin_id,
+        account_id,
+        opts \\ %{}
+      )
+
+  def remove_personal_source_account(user, session, workspace_id, plugin_id, account_id, opts)
+      when is_binary(account_id) and byte_size(account_id) in 1..256 and is_map(opts) do
+    with {:ok, workspace} <- Workspaces.authorize(user, session, workspace_id),
+         :ok <- require_installed(user, session, workspace_id, plugin_id),
+         {:ok, definition} <- plugin_definition(workspace, plugin_id),
+         {:ok, accounts} <- personal_accounts(workspace, definition),
+         {:ok, toolkit} <-
+           resolve_removable_account_toolkit(
+             workspace,
+             user["id"],
+             definition,
+             accounts,
+             account_id,
+             opts["toolkit"]
+           ) do
+      trigger_ids =
+        Comma.MemberSourceItems.source_trigger_ids(workspace_id, user["id"], account_id)
+
+      adopted? = CommaWeb.MemberSourceAdoption.adopts?(workspace, user["id"], toolkit)
+
+      mutation =
+        PluginInstallAttempts.with_lock_rollback(workspace_id, plugin_id, fn attempt ->
+          with :ok <- lock_current_owner(user, session, workspace_id, workspace) do
+            Comma.MemberSourceConsents.forget(workspace_id, user["id"], toolkit, account_id)
+
+            case PluginInstallAttempts.reserve_locked(attempt) do
+              {:ok, updated} -> {:ok, updated.generation}
+              {:error, reason} -> {:error, reason}
+            end
+          end
+        end)
+
+      case mutation do
+        {:ok, generation} ->
+          group_id = workspace["default_group_id"]
+          tenant_id = workspace["salix_tenant_id"]
+
+          can_delete_remote? =
+            adopted? and
+              not Comma.MemberSourceConsents.other_member_consented?(
+                workspace_id,
+                user["id"],
+                account_id
+              ) and
+              not SalixStore.Loops.composio_account_in_use?(group_id, account_id)
+
+          cleanup_unreferenced_triggers(workspace, trigger_ids)
+
+          remote_deleted? =
+            if can_delete_remote? do
+              case Salix.Composio.delete_group_connected_account(tenant_id, group_id, account_id) do
+                :ok ->
+                  Comma.Recommendations.clear_excluded_composio_account(workspace_id, account_id)
+                  true
+
+                {:error, :not_found} ->
+                  Comma.Recommendations.clear_excluded_composio_account(workspace_id, account_id)
+                  true
+
+                {:error, reason} ->
+                  Logger.warning(
+                    "personal source remote delete failed, keeping opt-out: " <>
+                      "tenant=#{tenant_id} group=#{group_id} account=#{account_id} #{inspect(reason)}"
+                  )
+
+                  Comma.Recommendations.exclude_composio_account(
+                    workspace_id,
+                    user["id"],
+                    account_id
+                  )
+
+                  false
+              end
+            else
+              Comma.Recommendations.exclude_composio_account(workspace_id, user["id"], account_id)
+              false
+            end
+
+          :ok =
+            enqueue_recommendation_discovery(
+              user,
+              workspace_id,
+              "#{plugin_id}:remove:#{generation}"
+            )
+
+          {:ok,
+           %{
+             "removed" => true,
+             "toolkit" => toolkit,
+             "accountId" => account_id,
+             "remoteDeleted" => remote_deleted?
+           }}
+
+        {:error, _} = error ->
+          error
+      end
+    end
+  end
+
+  def remove_personal_source_account(_, _, _, _, _, _),
+    do: {:error, {:bad_request, "invalid account"}}
+
+  @doc """
+  Observer called after an agent deletes a Composio connected account via
+  `composio.delete_connection`, clearing local consents and pooled items so
+  Routine/Personal Sources do not retain a ghost source.
+  """
+  def on_composio_connection_deleted(group_id, connected_account_id)
+      when is_binary(group_id) and is_binary(connected_account_id) and connected_account_id != "" do
+    from(w in Workspace, where: w.salix_group_id == ^group_id)
+    |> Repo.all()
+    |> Enum.each(fn workspace ->
+      Comma.MemberSourceConsents.forget_connection(workspace.id, connected_account_id)
+      Comma.Recommendations.clear_excluded_composio_account(workspace.id, connected_account_id)
+
+      if is_binary(workspace.owner_user_id) do
+        enqueue_recommendation_discovery(
+          %{"id" => workspace.owner_user_id},
+          workspace.id,
+          "composio-delete:#{connected_account_id}"
+        )
+      end
+    end)
+
+    :ok
+  end
+
+  def on_composio_connection_deleted(_group_id, _connected_account_id), do: :ok
+
+  defp resolve_removable_account_toolkit(
+         workspace,
+         user_id,
+         definition,
+         accounts,
+         account_id,
+         requested_toolkit
+       ) do
+    plugin_toolkits =
+      definition
+      |> get_in(["setup", "connections"])
+      |> List.wrap()
+      |> Enum.filter(&(&1["kind"] == "composio" and &1["toolkit"] in @member_toolkits))
+      |> Enum.map(& &1["toolkit"])
+      |> Enum.uniq()
+
+    candidate_toolkits =
+      if is_binary(requested_toolkit) and requested_toolkit != "" do
+        if requested_toolkit in plugin_toolkits, do: [requested_toolkit], else: []
+      else
+        plugin_toolkits
+      end
+
+    consented_toolkit =
+      Enum.find(candidate_toolkits, fn toolkit ->
+        Comma.MemberSourceConsents.binding(workspace["id"], user_id, toolkit, account_id) != nil
+      end)
+
+    adopted_toolkit =
+      if is_nil(consented_toolkit) do
+        Enum.find_value(accounts, fn account ->
+          toolkit = account_toolkit(account)
+
+          if account["id"] == account_id and toolkit in candidate_toolkits and
+               active_account?(account) and
+               CommaWeb.MemberSourceAdoption.adopts?(workspace, user_id, toolkit) do
+            toolkit
+          end
+        end)
+      end
+
+    case consented_toolkit || adopted_toolkit do
+      nil -> {:error, :not_found}
+      toolkit -> {:ok, toolkit}
+    end
+  end
+
+  defp cleanup_unreferenced_triggers(workspace, trigger_ids) do
+    tenant_id = workspace["salix_tenant_id"]
+    group_id = workspace["default_group_id"]
+
+    Enum.each(trigger_ids, fn trigger_id ->
+      still_used? =
+        Comma.MemberSourceItems.trigger_referenced?(workspace["id"], trigger_id) or
+          SalixStore.Loops.composio_trigger_in_use?(group_id, trigger_id)
+
+      unless still_used? do
+        case Salix.Composio.delete_group_trigger(tenant_id, group_id, trigger_id) do
+          :ok ->
+            :ok
+
+          {:ok, _} ->
+            :ok
+
+          {:error, reason} ->
+            Logger.warning(
+              "personal source trigger cleanup skipped: tenant=#{tenant_id} group=#{group_id} " <>
+                "trigger=#{trigger_id} #{inspect(reason)}"
+            )
+        end
+      end
+    end)
+  end
 
   defp confirmation_active?(attempt, user_id, state) do
     attempt.operation_kind == "confirm_existing" and attempt.initiator_user_id == user_id and
@@ -648,21 +929,34 @@ defmodule CommaWeb.PluginConnections do
             workspace,
             plugin_id,
             definition,
-            opts["connection_id"]
+            opts["connection_id"],
+            opts
           )
       end
     end
   end
 
-  defp begin_reauthorization(user, session, workspace, plugin_id, definition, connection_id)
-       when is_binary(connection_id) do
+  defp begin_reauthorization(user, session, workspace, plugin_id, definition, connection_id, opts)
+       when is_binary(connection_id) and is_map(opts) do
+    extra =
+      %{}
+      |> then(fn map ->
+        if opts["mode"] in ~w(add repair), do: Map.put(map, "mode", opts["mode"]), else: map
+      end)
+      |> then(fn map ->
+        if is_binary(opts["account_id"]) and byte_size(opts["account_id"]) in 1..256,
+          do: Map.put(map, "target_account_id", opts["account_id"]),
+          else: map
+      end)
+
     with {:ok, connection} <- reauthorization_connection(definition, connection_id),
          {:ok, reserved} <-
            PluginInstallAttempts.with_lock(workspace["id"], plugin_id, fn attempt ->
              PluginInstallAttempts.reserve_reauthorization_locked(
                attempt,
                user["id"],
-               connection_id
+               connection_id,
+               extra
              )
            end),
          {:ok, authorization} <-
@@ -709,7 +1003,7 @@ defmodule CommaWeb.PluginConnections do
     end
   end
 
-  defp begin_reauthorization(_, _, _, _, _, _),
+  defp begin_reauthorization(_, _, _, _, _, _, _),
     do: {:error, {:bad_request, "connection is required"}}
 
   defp verify_reauthorization(user, session, workspace, plugin_id, definition, state) do
@@ -734,7 +1028,12 @@ defmodule CommaWeb.PluginConnections do
                  ) do
             # Provider reads happen before the lock: the consented account of
             # the same provider identity is the one this reconnection replaces.
-            replaced = same_identity_account(user, workspace, account, identity)
+            replaced =
+              same_identity_account(user, workspace, account, identity) ||
+                repair_fallback_account(user, workspace, attempt, account)
+
+            stored_subject =
+              Comma.MemberSourceConsents.with_display(identity["subject"], identity["display"])
 
             finish_reauthorization(
               user,
@@ -745,7 +1044,7 @@ defmodule CommaWeb.PluginConnections do
               attempt,
               account,
               replaced,
-              identity["subject"]
+              stored_subject
             )
           end
 
@@ -838,7 +1137,14 @@ defmodule CommaWeb.PluginConnections do
     case result do
       {:ok, {finished, replaced}} ->
         if is_binary(replaced),
-          do: retire_replaced_composio_account(workspace, definition, account["id"], replaced)
+          do:
+            retire_replaced_composio_account(
+              workspace,
+              user["id"],
+              definition,
+              account["id"],
+              replaced
+            )
 
         {:ok, finished}
 
@@ -855,20 +1161,23 @@ defmodule CommaWeb.PluginConnections do
   defp same_identity_account(user, workspace, account, %{"subject" => subject})
        when is_map(subject) and map_size(subject) > 0 do
     toolkit = account_toolkit(account)
+    expected_key = Comma.MemberSourceConsents.identity_key(subject)
 
     workspace["id"]
     |> Comma.MemberSourceConsents.toolkit_subjects(user["id"], toolkit)
     |> Enum.reject(fn {id, _stored} -> id == account["id"] end)
     |> Enum.find_value(fn
-      {id, ^subject} ->
-        id
+      {id, stored} when is_map(stored) ->
+        if Comma.MemberSourceConsents.identity_key(stored) == expected_key, do: id
 
       {id, nil} ->
-        if match?(
-             {:ok, %{"subject" => ^subject}},
-             CommaWeb.RecommendationComposioMemberSource.identify(workspace, toolkit, id)
-           ),
-           do: id
+        case CommaWeb.RecommendationComposioMemberSource.identify(workspace, toolkit, id) do
+          {:ok, %{"subject" => identified}} ->
+            if Comma.MemberSourceConsents.identity_key(identified) == expected_key, do: id
+
+          _ ->
+            nil
+        end
 
       {_id, _other_subject} ->
         nil
@@ -876,6 +1185,30 @@ defmodule CommaWeb.PluginConnections do
   end
 
   defp same_identity_account(_user, _workspace, _account, _identity), do: nil
+
+  # When explicitly repairing a specific broken/unidentified consent whose
+  # stored subject was nil and whose remote grant can no longer identify itself,
+  # retire that target consent once the new grant completes. Never retire an
+  # active account with a different known identity.
+  defp repair_fallback_account(user, workspace, attempt, account) do
+    data = attempt.operation_data || %{}
+    account_id = account["id"]
+
+    with "repair" <- data["mode"],
+         target when is_binary(target) and target != account_id <- data["target_account_id"],
+         toolkit = account_toolkit(account),
+         {^target, nil} <-
+           Enum.find(
+             Comma.MemberSourceConsents.toolkit_subjects(workspace["id"], user["id"], toolkit),
+             &(elem(&1, 0) == target)
+           ),
+         {:error, _} <-
+           CommaWeb.RecommendationComposioMemberSource.identify(workspace, toolkit, target) do
+      target
+    else
+      _ -> nil
+    end
+  end
 
   defp still_consented(_user, _workspace, _account, nil), do: nil
 
@@ -904,6 +1237,12 @@ defmodule CommaWeb.PluginConnections do
                replaced,
                account["id"],
                subject
+             ),
+           :ok <-
+             Comma.Recommendations.include_composio_account(
+               workspace["id"],
+               user["id"],
+               account["id"]
              ),
            do: :ok
     else
@@ -1842,8 +2181,18 @@ defmodule CommaWeb.PluginConnections do
   # Reconnecting a personal source replaces the one account its receipt named.
   # The toolkit's other active accounts can serve meeting detection (several
   # Calendar accounts by design) or agent-requested connections, so they stay.
-  defp retire_replaced_composio_account(workspace, definition, completed_id, replaced_id),
-    do: retire_composio_accounts(workspace, definition, completed_id, &(&1["id"] == replaced_id))
+  # Never delete a remote account that another member or an active/paused Loop
+  # still depends on.
+  defp retire_replaced_composio_account(workspace, user_id, definition, completed_id, replaced_id) do
+    group_id = workspace["default_group_id"]
+
+    if Comma.MemberSourceConsents.other_member_consented?(workspace["id"], user_id, replaced_id) or
+         SalixStore.Loops.composio_account_in_use?(group_id, replaced_id) do
+      :ok
+    else
+      retire_composio_accounts(workspace, definition, completed_id, &(&1["id"] == replaced_id))
+    end
+  end
 
   defp retire_composio_accounts(workspace, definition, completed_id, retirable?) do
     tenant_id = workspace["salix_tenant_id"]
@@ -2289,7 +2638,7 @@ defmodule CommaWeb.PluginConnections do
   end
 
   defp enqueue_recommendation_discovery(user, workspace_id, refresh_token \\ nil) do
-    case Comma.Recommendations.get_runtime_profile(workspace_id, user["id"]) do
+    case discovery_profile_for_connection(workspace_id, user["id"]) do
       {:ok, profile} ->
         # An actual connection mutation must not reuse a completed periodic
         # discovery job. The install attempt lock admits this completion once.
@@ -2305,6 +2654,29 @@ defmodule CommaWeb.PluginConnections do
         :ok
     end
   end
+
+  defp discovery_profile_for_connection(workspace_id, user_id) do
+    case Comma.Recommendations.get_runtime_profile(workspace_id, user_id) do
+      {:ok, profile} ->
+        {:ok, profile}
+
+      {:error, :not_found} ->
+        if calendar_binding_present?(workspace_id, user_id) do
+          Comma.Recommendations.ensure_runtime_profile(workspace_id, user_id)
+        else
+          {:error, :not_found}
+        end
+    end
+  end
+
+  defp calendar_binding_present?(workspace_id, user_id)
+       when is_binary(workspace_id) and is_binary(user_id) do
+    Enum.any?(~w(googlecalendar outlook), fn toolkit ->
+      Comma.MemberSourceConsents.toolkit_bindings(workspace_id, user_id, toolkit) != []
+    end)
+  end
+
+  defp calendar_binding_present?(_workspace_id, _user_id), do: false
 
   defp maybe_add_refresh_token(args, nil), do: args
   defp maybe_add_refresh_token(args, token), do: Map.put(args, :refresh_token, token)

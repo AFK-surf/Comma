@@ -70,6 +70,9 @@ test "E01: 4-view picker, default priority (explicit > stored > floating?Split:B
 
 test "E02/E03/E04: empty inline composer (EN/ZH), 120Hz enter + reduced-motion, + New task focus & pendingCreated" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None))
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let fx = effects_of(m)
   let t = split_page(m)
   t.run_shown(300.0)
@@ -120,7 +123,25 @@ test "E02/E03/E04: empty inline composer (EN/ZH), 120Hz enter + reduced-motion, 
   debug_assert(m.split.pending_created.get() is Some(_), "pending_created recorded for immediate detail")
   debug_assert(!shows(t, "Start a new task"), "live detail shown immediately before list refresh")
 
-  // Click `+ New task` immediately again -> clears pendingCreated, clean empty field, zero cross-talk
+  // Once the task lands in m.tasks, pending_created clears; archiving it returns directly to the inline New task screen
+  let created_item = comma_app_state::TaskItem::{ id: "t-brand-new", title: "Ship split view parity", state: comma_app_state::TaskState::Done, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Done" }
+  m.act(comma_app_state::AppAction::TasksLoaded([created_item]))
+  t.run_shown(150.0)
+  debug_assert(m.split.pending_created.get() == None, "pending_created clears once the task arrives in m.tasks")
+  m.act(comma_app_state::AppAction::TasksLoaded([]))
+  m.act(comma_app_state::AppAction::TaskArchived("t-brand-new"))
+  t.run_shown(250.0)
+  debug_assert(m.split.selected.get() == None && m.split.pending_created.get() == None, "archiving clears Split selection and pending_created")
+  debug_assert(shows(t, "Start a new task"), "archiving returns directly to empty inline composer")
+
+  // Start another inline task and click `+ New task` immediately -> clears pendingCreated, clean empty field, zero cross-talk
+  t.click(view::Role::TextField, label=msg("station_task_first_message"))
+  t.type_text("Second split task")
+  t.click(view::Role::Button, label=msg("station_task_create"))
+  t.run_shown(200.0)
+  let key2 = m.split.inline_draft_key.get()
+  m.act(comma_app_state::AppAction::NewTaskStarted(key2, "t-brand-new-2"))
+  t.run_shown(250.0)
   t.click(view::Role::Button, label=msg("tasks_create_new"))
   t.run_shown(250.0)
   debug_assert(m.split.selected.get() == None && m.split.pending_created.get() == None, "pendingCreated cleared on + New task")
@@ -343,6 +364,9 @@ test "audit6877 standard List theme on shell" {
 
 test "audit6877 in-flight inline submit ignores NewTaskFocus and blocks duplicate create" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None))
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let fx = effects_of(m)
   m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::InlineType("ship fix")))
   m.act(comma_app_state::AppAction::TasksSplit(comma_app_state::TasksSplitAct::InlineSubmit))

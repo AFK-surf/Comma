@@ -149,8 +149,8 @@ pub enum Effect {
   StartGoogle
   // The session asked again (`session.recover`): the stored sign-in read once more.
   RetrySession
-  // Rename the workspace's Router assistant (PATCH /v1/comma/workspaces/:ws/agents/:agent_id).
-  RenameAssistant(String)
+  // Rename the workspace's Router assistant (PATCH /v1/comma/workspaces/:ws/agents/:agent_id), tagged by monotonic req_id.
+  RenameAssistant(Int, String)
   // Ask the desktop host to open/request a system permission or refresh local compute status.
   RequestHostPermission(String)
   LocalComputeRefresh
@@ -159,6 +159,8 @@ pub enum Effect {
   // A message sent while its files upload: its thread, its words, its files (name, the upload's key); it goes once
   // they are all in (comma_core queued_send.pion).
   SendAfterUploads(String, String, Array[(String, String)])
+  // Same as `SendAfterUploads`, carrying an explicit reply target message id captured at submit time.
+  SendReplyAfterUploads(String, String, Array[(String, String)], String)
   StopRun(String)
   // A new Task (the New task panel's Create): its key (made once under it) and its first message.
   StartTask(String, String)
@@ -169,11 +171,13 @@ pub enum Effect {
   StartTogether(String, String, Array[String], Array[String], String)
   // A new Task in Comma's cloud on the model the New task window chose (new_task.pion): its key, its first message
   // and the model (a catalog model's id; "" Comma's built-in one, named).
-  StartCloudTask(String, String, String)
+  StartCloudTask(String, String, String, String)
   // The New task window's Request: its key, the grant it goes through and its words.
   SendTaskRequest(String, String, String)
   // The New task window's place and model chosen, kept for the workspace (`new_task_place_code`, `new_task_model_code`).
   KeepNewTaskChoice(String, String)
+  // The New task window's per-device still.fail runtime+model choice kept for the workspace (`dev_id`, `provider`, `model`).
+  KeepNewTaskStillfailRun(String, String, String)
   SignOut
   // A card's answer: the card and the choice or option picked ("" skipped, or a question answered by its Other words
   // alone: its whole answer is its state, `AppModel::card_state`).
@@ -243,6 +247,12 @@ pub enum Effect {
   DismissCreditWarning
   // Watch (true) or unwatch (false) workspace credit warnings in core (`useCreditWarning.ts`).
   WatchCreditWarning(Bool)
+  // What the Mac apps ask of the host (mac_apps.pion).
+  MacApps(MacAppsFx)
+  // What Quick Chat asks of the core and desktop host (quick_chat.pion).
+  QuickChat(QuickChatFx)
+  // Remote Agent Browser commands to the host/core (agent_browser.pion).
+  AgentBrowser(AgentBrowserFx)
 }
 
 ///|
@@ -304,8 +314,8 @@ pub enum AppAction {
   AddAccount
   // Direct SignedIn(A) -> SignedIn(B) identity switch (P1-5: resets onboarding & assistant name for B).
   AccountSwitched(String)
-  // Router assistant rename confirmed/refused by server (P1-6).
-  AssistantRenamed(Bool, String)
+  // Router assistant rename confirmed/refused by server (P1-6), tagged by monotonic req_id.
+  AssistantRenamed(Int, Bool, String)
   // Host OS permission status & local compute state (P1-8, P1-10).
   HostPermissionsLoaded(HostPermissions)
   RequestHostPermission(String)
@@ -418,6 +428,10 @@ pub enum AppAction {
   // seen moved by one half of it); the catalog asked for again.
   PluginsFed(Array[Plugin], PluginsFeed)
   ReloadPlugins
+  // The Mac apps plugin of Comma on a Mac (mac_apps.pion).
+  MacApps(MacAppsAct)
+  // Quick Chat overlay state and actions (quick_chat.pion).
+  QuickChat(QuickChatAct)
   // The Mini Apps as the host lists them.
   AppsLoaded(Array[MiniApp])
   // The New task panel (NewStationTaskDialog: a Task in Comma's cloud, its first message): opened, closed, typed in,
@@ -439,8 +453,13 @@ pub enum AppAction {
   NewTaskRecipient(String, String)
   NewTaskPerson(String, String)
   NewTaskModel(String)
+  // The cloud model and reasoning effort chosen (`id`, `effort`: "" = model default).
+  NewTaskModelEffort(String, String)
+  // The still.fail runtime and model chosen (`provider`, `model`: "" = workspace default / runtime default).
+  NewTaskStillfailModel(String, String)
   NewTaskModelsLoaded(Array[NewTaskModel])
   NewTaskRestore(String, String)
+  NewTaskStillfailRunsRestore(Array[(String, String, String)])
   NewTaskRetry(String)
   NewTaskEdit(String)
   // What a surface does beyond showing (desk.pion).
@@ -485,6 +504,8 @@ pub enum AppAction {
   More(MoreAct)
   // Chat rich cards, staged selection quotes, and quota reminders (chat_rich_cards.pion).
   Rich(RichCardAct)
+  // Remote Agent Browser (agent_browser.pion).
+  AgentBrowser(AgentBrowserAct)
 }
 
 ///|
@@ -518,9 +539,15 @@ pub struct NewTaskDraft {
   model : Option[String]
 }
 
+let app_model_seq : signals::Ref[Int] = signals::ref_new(0)
+
 ///|
 /// The app's state as signals the views read.
 pub struct AppModel {
+  pub id : Int
+  pub mut pending_send_files : Option[(String, String, Array[(String, String)])]
+  attachment_order : Map[String, Int]
+  mut attachment_order_seq : Int
   route : signals::Signal[Route]
   settings : signals::Signal[Option[SettingsTab]]
   back_stack : Array[Route]
@@ -621,6 +648,8 @@ pub struct AppModel {
   // (settings_state.pion).
   settings_feed : signals::Signal[SettingsFeed]
   settings_net : signals::Signal[SettingsNet]
+  // Settings › Devices as the core read it (devices_state.pion).
+  devices : signals::Signal[DevicesFeed]
   prefs : signals::Signal[Array[(String, String)]]
   settings_query : signals::Signal[String]
   settings_dialog : signals::Signal[SettingsDialog]
@@ -634,6 +663,8 @@ pub struct AppModel {
   ui : SurfaceState
   // Chat rich cards, staged selection quotes, and quota reminders (chat_rich_cards.pion).
   rich : RichCardState
+  // Remote Agent Browser (agent_browser.pion).
+  agent_browser : signals::Signal[AgentBrowserState]
   // The follow-ups (followups.pion): the settled turn's suggestions, the thread they are for, the turn and the turn
   // whose were chosen or accepted (hidden until another), what a composer is to hold (serial, thread, words).
   suggestions : signals::Signal[Array[ChatSuggestion]]
@@ -651,6 +682,10 @@ pub struct AppModel {
   task_paging : signals::Signal[TaskPaging]
   chat_loading : signals::Signal[Bool]
   new_task_devices : signals::Signal[Array[NewTaskDevice]]
+  // Per-device still.fail runtime+model choices `(device_id, provider, model)` kept for the workspace (capped at 32).
+  new_task_stillfail_models : signals::Signal[Array[(String, String, String)]]
+  // The reasoning effort chosen for the active cloud model ("" = default), kept per workspace.
+  new_task_cloud_effort : signals::Signal[String]
   // The models a cloud Task can run on, the Workspace's default first; the Tasks being made after their window
   // closed (a sandbox's); whether a Task made stays where it was asked from (the desktop's window: its toast opens it)
   // or opens (the phone's sheet) (new_task.pion).
@@ -662,6 +697,8 @@ pub struct AppModel {
   mut oauth_held : Option[String]
   // The core's remaining capabilities and the app's lifecycles (more_state.pion).
   more : MoreState
+  // The Mac apps plugin of Comma on a Mac (mac_apps.pion).
+  mac : MacAppsModel
   // Kept accounts on this device (`(user_id, email)`), available even while signed out on the login screen.
   kept_accounts : signals::Signal[Array[(String, String)]]
   switching_account : signals::Signal[String]
@@ -674,6 +711,9 @@ pub struct AppModel {
   assistant_name : signals::Signal[String]
   onboarding_name_saving : signals::Signal[Bool]
   onboarding_name_error : signals::Signal[String]
+  // Monotonic request identity for onboarding rename saves so out-of-order/stale replies are dropped.
+  onboarding_name_next_req : signals::Ref[Int]
+  onboarding_name_active_req : signals::Ref[Int]
   // Host OS permissions & local compute status (P1-8, P1-10).
   host_permissions : signals::Signal[HostPermissions]
   local_compute : signals::Signal[LocalComputeState]
@@ -681,6 +721,8 @@ pub struct AppModel {
   onboarding_handoff_rev : signals::Signal[Int]
   // Tasks Split (`inbox`) view controlled selection, inline new-task composer, and rail width state (tasks_split.pion).
   split : TasksSplitState
+  // Quick Chat floating voice & text capture overlay (quick_chat.pion).
+  quick_chat : QuickChatModel
 }
 
 ///|
@@ -706,7 +748,12 @@ pub fn AppModel::new(
   spaces~ : Array[DriveSpace] = fixture_spaces(),
   people~ : Array[Person] = fixture_people(),
 ) -> AppModel {
+  app_model_seq.v = app_model_seq.v + 1
   let m = AppModel::{
+    id: app_model_seq.v,
+    pending_send_files: None,
+    attachment_order: Map::new(),
+    attachment_order_seq: 0,
     route: signals::signal(route),
     settings: signals::signal(None),
     back_stack: [],
@@ -789,6 +836,7 @@ pub fn AppModel::new(
     new_tasks: 0,
     settings_feed: signals::signal(settings_feed_empty),
     settings_net: signals::signal(settings_net_empty),
+    devices: signals::signal(devices_feed_empty),
     prefs: signals::signal([]),
     settings_query: signals::signal(""),
     settings_dialog: signals::signal(SettingsDialog::NoDialog),
@@ -796,6 +844,7 @@ pub fn AppModel::new(
     rev: signals::signal(0),
     ui: SurfaceState::new(),
     rich: RichCardState::new(),
+    agent_browser: signals::signal(agent_browser_empty()),
     suggestions: signals::signal([]),
     suggestions_for: signals::signal(""),
     suggestions_turn: "",
@@ -811,6 +860,8 @@ pub fn AppModel::new(
     task_paging: signals::signal(TaskPaging::{ has_more: false, loading_more: false }),
     chat_loading: signals::signal(false),
     new_task_devices: signals::signal([]),
+    new_task_stillfail_models: signals::signal([]),
+    new_task_cloud_effort: signals::signal(""),
     new_task_models: signals::signal([]),
     new_task_pending: signals::signal([]),
     new_task_stays: false,
@@ -818,6 +869,7 @@ pub fn AppModel::new(
     oauth_held: None,
     thread_titles: signals::signal([]),
     more: MoreState::new(),
+    mac: MacAppsModel::new(),
     kept_accounts: signals::signal([]),
     switching_account: signals::signal(""),
     forgetting_account: signals::signal(""),
@@ -826,10 +878,13 @@ pub fn AppModel::new(
     assistant_name: signals::signal(ASSISTANT_BRAND_NAME),
     onboarding_name_saving: signals::signal(false),
     onboarding_name_error: signals::signal(""),
+    onboarding_name_next_req: signals::ref_new(0),
+    onboarding_name_active_req: signals::ref_new(0),
     host_permissions: signals::signal(host_permissions_default),
     local_compute: signals::signal(local_compute_default),
     onboarding_handoff_rev: signals::signal(0),
     split: tasks_split_new(),
+    quick_chat: QuickChatModel::new(),
   }
   m.refold()
   m
@@ -857,6 +912,53 @@ pub fn AppModel::route_width(self : AppModel) -> Double {
 }
 
 ///|
+/// Records the first-seen monotonic insertion order of staged/preparing attachment `key` (no-op if already recorded).
+pub fn AppModel::note_attachment_order(self : AppModel, key : String) -> Int {
+  if key == "" {
+    return 0
+  }
+  match self.attachment_order.get(key) {
+    Some(seq) => seq
+    None => {
+      self.attachment_order_seq = self.attachment_order_seq + 1
+      self.attachment_order.set(key, self.attachment_order_seq)
+      self.attachment_order_seq
+    }
+  }
+}
+
+///|
+/// Transfers the original insertion order from a preparing key `from_key` to its landed attachment key `to_key`.
+pub fn AppModel::transfer_attachment_order(self : AppModel, from_key : String, to_key : String) -> Unit {
+  if from_key == "" || to_key == "" || from_key == to_key {
+    return
+  }
+  match self.attachment_order.get(from_key) {
+    Some(seq) => {
+      self.attachment_order.remove(from_key)
+      self.attachment_order.set(to_key, seq)
+    }
+    None => {
+      let _ = self.note_attachment_order(to_key)
+    }
+  }
+}
+
+///|
+/// Returns the monotonic insertion order of attachment `key`, recording it if unseen.
+pub fn AppModel::attachment_order_of(self : AppModel, key : String) -> Int {
+  self.note_attachment_order(key)
+}
+
+///|
+/// Drops the stored insertion order for removed/submitted attachment `key`.
+pub fn AppModel::forget_attachment_order(self : AppModel, key : String) -> Unit {
+  if key != "" {
+    self.attachment_order.remove(key)
+  }
+}
+
+///|
 /// Whether the rail keeps its column now.
 pub fn AppModel::rail_shown(self : AppModel) -> Bool {
   let (w, _) = self.window.get()
@@ -865,6 +967,19 @@ pub fn AppModel::rail_shown(self : AppModel) -> Bool {
 
 // (send `words` with any staged attachments to an explicit `thread`, never depending on the background route)
 fn AppModel::send_to_thread(self : AppModel, thread : String, words : String) -> Array[Effect] {
+  match self.pending_send_files {
+    Some((t, real_words, files)) if t == thread => {
+      self.pending_send_files = None
+      match signals::untracked(fn() { self.reply_target.get() }) {
+        Some(rt) if rt.thread == thread => {
+          self.reply_target.set(None)
+          return [Effect::SendReplyAfterUploads(thread, real_words, files, rt.message_id)]
+        }
+        _ => return [Effect::SendAfterUploads(thread, real_words, files)]
+      }
+    }
+    _ => ()
+  }
   let w = words.trim(" ").to_string()
   if w == "" && signals::untracked(fn() { self.attachments_for(thread) }).length() == 0 {
     return []
@@ -1542,25 +1657,35 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       // P1-5: Direct SignedIn(A) -> SignedIn(B) switch clears A's onboarding & assistant state BEFORE publishing B's user_id
       // so reactive onboarding triggers observe onboarding == None for B.
       self.more.onboarding.set(None)
+      self.quick_chat.forget()
       self.assistant_name.set(ASSISTANT_BRAND_NAME)
       self.onboarding_name_saving.set(false)
       self.onboarding_name_error.set("")
+      self.onboarding_name_active_req.v = 0
       self.switching_account.set("")
       self.login_busy.set(false)
       self.user_id.set(uid)
       none
     }
-    AppAction::AssistantRenamed(ok, value) => {
-      self.onboarding_name_saving.set(false)
+    AppAction::AssistantRenamed(req_id, ok, value) => {
+      let active = self.onboarding_name_active_req.v
+      if active <= 0 || req_id != active {
+        return none
+      }
+      self.onboarding_name_active_req.v = 0
       if ok {
         let resolved = onboarding_assistant_name(value)
-        self.assistant_name.set(resolved)
         self.onboarding_name_error.set("")
+        // Advance onboarding BEFORE updating `assistant_name` so listeners freeze historical turns
+        // with the pre-rename speaker name before the new assistant name propagates.
         match signals::untracked(fn() { self.more.onboarding.get() }) {
           Some(o) => self.more.onboarding.set(Some(o.answer(OnboardingResult::Named(resolved, true))))
           None => ()
         }
+        self.assistant_name.set(resolved)
+        self.onboarding_name_saving.set(false)
       } else {
+        self.onboarding_name_saving.set(false)
         self.onboarding_name_error.set(value)
       }
       none
@@ -1617,6 +1742,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::SignedOut => {
       self.more.forget(true)
+      self.mac.forget(true)
+      self.quick_chat.forget()
       self.rich.forget()
       self.tasks_known = false
       self.router_known = false
@@ -1632,6 +1759,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.assistant_name.set(ASSISTANT_BRAND_NAME)
       self.onboarding_name_saving.set(false)
       self.onboarding_name_error.set("")
+      self.onboarding_name_active_req.v = 0
       self.google_retry.set(false)
       self.settings.set(None)
       self.settings_dialog.set(SettingsDialog::NoDialog)
@@ -1642,6 +1770,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.new_task.set(None)
       self.new_task_pending.set([])
       self.new_task_models.set([])
+      self.new_task_stillfail_models.set([])
+      self.new_task_cloud_effort.set("")
       self.reset_tasks_split()
       self.back_stack.clear()
       self.forward_stack.clear()
@@ -1705,8 +1835,13 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     AppAction::WorkspaceSwitched => {
       self.more.forget(false)
+      self.mac.forget(false)
       self.rich.forget()
       self.reset_tasks_split()
+      self.new_task_models.set([])
+      self.new_task_stillfail_models.set([])
+      self.new_task_cloud_effort.set("")
+      self.station_choices.clear()
       self.ui.sent_backfill_suppressed = []
       self.tasks_known = false
       self.router_known = false
@@ -1780,6 +1915,10 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       }
       self.tasks_known = true
       self.tasks.set(ts)
+      match signals::untracked(fn() { self.split.pending_created.get() }) {
+        Some(p) if find_task(ts, p.conversation_id) is Some(_) => self.split.pending_created.set(None)
+        _ => ()
+      }
       fx
     }
     AppAction::SendTo(thread, words) => self.send_to_thread(thread, words)
@@ -2020,6 +2159,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       self.sidebar_read()
     }
     AppAction::Sidebar(act) => self.sidebar_acted(act)
+    AppAction::AgentBrowser(act) => self.agent_browser_acted(act)
     AppAction::ResizeSidebar(want) => {
       let (w, _) = signals::untracked(fn() { self.window.get() })
       let r = signals::untracked(fn() { self.route.get() })
@@ -2144,6 +2284,8 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     // (the plugin stays where it is until the server answers: the host says what it is at, then lists it as it is)
+    // (the Mac apps are the Mac's own: PluginsRoute.tsx `mutatePlugin`)
+    AppAction::SetPlugin(id, on) if id == mac_apps_plugin_id => self.mac_apps(if on { MacAppsAct::MacInstall } else { MacAppsAct::MacUninstall })
     AppAction::SetPlugin(id, on) => if signals::untracked(fn() { self.plugins_feed.get() }).pending(id) { none } else { [Effect::SetPlugin(id, on)] }
     AppAction::AppsQuery(q) => {
       self.apps_query.set(q)
@@ -2293,7 +2435,23 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
         self.route.set(Route::Place(Nav::Inbox))
         self.refold()
       }
-      none
+      let mut split_cleared = false
+      if signals::untracked(fn() { self.split.selected.get() }) == Some(id) {
+        self.split.selected.set(None)
+        split_cleared = true
+      }
+      match signals::untracked(fn() { self.split.pending_created.get() }) {
+        Some(p) if p.conversation_id == id => {
+          self.split.pending_created.set(None)
+          split_cleared = true
+        }
+        _ => ()
+      }
+      if split_cleared {
+        self.sidebar_follow()
+      } else {
+        none
+      }
     }
     AppAction::InboxSaid(key, title, detail, retry) => {
       self.say(title, detail~, tone=if title == "" { NoticeTone::NoticeInfo } else { NoticeTone::NoticeFailed }, actions=if retry { [("common_retry", AppAction::LoadMoreInbox)] } else { [] }, key~, stays=title != "")
@@ -2381,6 +2539,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     }
     // (the catalog's read is the channels' too)
     AppAction::ReloadPlugins => [Effect::RefreshChannels]
+    AppAction::MacApps(x) => self.mac_apps(x)
     AppAction::AppsLoaded(xs) => {
       self.apps.set(xs)
       none
@@ -2447,7 +2606,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::NewTaskStarted(key, conv) => self.new_task_made(key, conv)
     AppAction::NewTaskFailed(key, why) => self.new_task_refused(key, why)
     AppAction::NewTaskKind(_) | AppAction::NewTaskRecipient(_, _) | AppAction::NewTaskPerson(_, _) | AppAction::NewTaskModel(_) |
-    AppAction::NewTaskModelsLoaded(_) | AppAction::NewTaskRestore(_, _) | AppAction::NewTaskRetry(_) | AppAction::NewTaskEdit(_) =>
+    AppAction::NewTaskModelEffort(_, _) | AppAction::NewTaskStillfailModel(_, _) | AppAction::NewTaskModelsLoaded(_) | AppAction::NewTaskRestore(_, _) | AppAction::NewTaskStillfailRunsRestore(_) | AppAction::NewTaskRetry(_) | AppAction::NewTaskEdit(_) =>
     self.new_task_act(a)
     AppAction::Surface(sa) => self.surface(sa)
     AppAction::SuggestionsLoaded(_, _, _) | AppAction::AcceptSuggestion(_) | AppAction::ChooseSuggestion(_) |
@@ -2458,6 +2617,7 @@ fn AppModel::apply(self : AppModel, a : AppAction) -> Array[Effect] {
     AppAction::OauthHandleCaptured(_) => self.followups(a)
     AppAction::More(x) => self.apply_more(x)
     AppAction::Rich(x) => self.apply_rich(x)
+    AppAction::QuickChat(x) => self.apply_quick_chat(x)
   }
 }
 

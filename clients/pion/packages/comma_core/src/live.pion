@@ -15,10 +15,20 @@ enum LiveReq {
   RequestAction(String, String)
   // (widget key, attempt)
   DynamicUi(String, Int)
-  DriveTree(Int)
+  // (load epoch, cursor)
+  DriveTree(Int, String)
   // (load epoch, page)
   TaskFiles(Int, Int)
   DriveRead(String)
+  // (operation key, file path)
+  DrivePut(String, String)
+  // (operation key, file id)
+  DriveDelete(String, String)
+  // Remote Agent Browser (agent_browser.pion)
+  SessionBrowsers(Int)
+  BrowserTabs(Int, Bool)
+  BrowserCommand(Int, String)
+  BrowserInput(Int, Bool)
   PluginCatalog(String)
   McpServers(String)
   // (workspace, plugin, install, the change's number)
@@ -32,8 +42,8 @@ enum LiveReq {
   StartTask(String)
   // (the new Collaborative Task's key)
   StartCollaboration(String)
-  // (a file sent into the workspace's files: its key)
-  GroupUpload(String)
+  // (a file sent into the workspace's files: its key and upload sequence number)
+  GroupUpload(String, Int)
   // (dictation's transcription: its key)
   Dictation(String)
   // (suggestions' key, token)
@@ -60,11 +70,12 @@ enum LiveReq {
   // (workspace, plugin): an account of a source asked about, then confirmed; an attempt let go (nothing waits on it)
   PluginSourcesPrepare(String, String)
   PluginSourcesConfirm(String, String)
+  PluginSourcesRemove(String, String)
   PluginSourcesCancel
   // (workspace, plugin, number): an install with the credential the person typed
   PluginCredentials(String, String, Int)
-  // (group, conversation)
-  TaskPreview(String, String)
+  // (group, conversation, workspace_gen, request_seq)
+  TaskPreview(String, String, Int, Int)
   // (conversation): a Task's status ended by hand, its run switched
   TaskStatusSet(String)
   TaskRunSet(String)
@@ -90,6 +101,10 @@ enum LiveReq {
   CodingBranches(String, String, Int)
   // (workspace, stations | devices)
   TaskMachines(String, String)
+  // Quick Chat (`quick_chat.pion`)
+  QuickChatEnsureHome(String, String, String, String)
+  QuickChatSend(String, String, String, String, String, Int)
+  QuickChatTicket(String)
 }
 
 enum LiveTimer {
@@ -105,6 +120,11 @@ enum LiveTimer {
   StationsPoll(String, String, Int)
   // (the sign-in's number)
   PluginCheck(Int)
+  // Quick Chat single retry after unanswered 5xx/timeout/network: (gen, crid, ws_id, group_id, conv, text)
+  QuickChatRetry(Int, String, String, String, String, String)
+  // Remote Agent Browser timers (agent_browser.pion)
+  SessionBrowserPoll(Int)
+  BrowserViewReconnect(Int)
 }
 
 pub enum HomeStatus {
@@ -124,7 +144,6 @@ struct HomeState {
   mut kept : Bool
   mut open : Bool
   mut resolving : Bool
-  queued : Array[String]
   mut unread : Option[comma_protocol::RouterUnread]
   mut unread_loading : Bool
   mut read_error : Option[String]
@@ -182,6 +201,8 @@ pub struct DriveFile {
   pub writable : Bool
   pub media_type : String
   pub source : DriveSource
+  // Organization Drive ETag when provided by the server (used for expected_etag conflict checks).
+  pub etag : Option[String]
 }
 
 pub struct DriveSpace {
@@ -189,6 +210,7 @@ pub struct DriveSpace {
   pub name : String
   pub remote : Bool
   pub writable : Bool
+  pub truncated : Bool
 }
 
 pub enum DriveRead {
@@ -197,10 +219,20 @@ pub enum DriveRead {
   ReadFailed(String)
 }
 
+#derive(Eq, Debug)
+pub enum DriveWriteState {
+  Writing
+  Written(String)
+  WriteFailed(String)
+}
+
 struct DriveState {
   mut group : String
   mut open : Bool
   mut epoch : Int
+  mut hosted_name : String
+  mut hosted_writable : Bool
+  mut hosted_rows : Array[DriveFile]
   mut hosted : Array[DriveFile]
   mut tasks : Array[DriveFile]
   mut task_rows : Array[comma_protocol::TaskFile]
@@ -209,8 +241,15 @@ struct DriveState {
   mut loading_tasks : Bool
   mut error : Option[String]
   reads : Map[String, DriveRead]
+  writes : Map[String, DriveWriteState]
   // Files sent into the workspace's files (drive_io.pion), by their key.
   uploads : Map[String, GroupUpload]
+  upload_progress : Map[String, GroupUploadProgress]
+  upload_jobs : Map[String, GroupUploadJob]
+  failed_sources : Map[String, GroupUploadJob]
+  upload_queue : Array[String]
+  mut upload_active : Int
+  mut upload_seq : Int
 }
 
 struct PluginsState {
@@ -314,12 +353,27 @@ struct LiveState {
   // Ready widgets, least recently shown first.
   mut ui_order : Array[String]
   mut drive : DriveState
+  mut agent_browser : AgentBrowserState
   mut plugins : PluginsState
   mut push : PushState
   // Dictation's transcriptions by key (dictation.pion).
   dictations : Map[String, DictationTranscript]
+  dictation_queue : Array[(String, Bytes)]
+  // Quick Chat sends and live dictation tickets (`quick_chat.pion`).
+  qc_sends : Map[String, QuickChatSendStatus]
+  qc_send_files : Map[String, Array[QuickChatSendFile]]
+  qc_tickets : Map[String, QuickChatTicketStatus]
+  mut ver_qc : Int
   // The messages waiting on their files (queued_send.pion).
   mut held : Array[HeldSend]
+  // A send's required attachments (client_request_id -> [HeldAttachment]) until all upload and are composed into its body.
+  held_files : Map[String, Array[HeldAttachment]]
+  // Per-conversation in-flight message POST barrier (conversation_id -> client_request_id): next send on the same
+  // conversation waits until the previous POST reaches a terminal state (accepted or failed).
+  inflight_sends : Map[String, String]
+  // Migrated `home_sends:<ws>` rows kept in memory by workspace so discarding or settling a send (or clearing a
+  // returned Home draft) also prunes any disk `home_sends:<ws>` retained after a rolled-back migration transaction.
+  migrated_home_sends : Map[String, Array[json::Json]]
   // A new Task's key -> where it is (start.pion).
   starts : Map[String, StartState]
   // A new Task's key -> the `client_request_id` it is asked under.
@@ -328,6 +382,10 @@ struct LiveState {
   task_previews : Map[String, TaskPreviewStatus]
   // The Messages each preview read, for the command palette's (conversation id, oldest first; the latest 16 kept).
   task_preview_pages : Array[(String, Array[comma_protocol::SalixMessage])]
+  // In-flight preview request dedup (conversation id -> request seq), separate from cached Ready status.
+  task_preview_inflight : Map[String, Int]
+  mut task_preview_ws_gen : Int
+  mut task_preview_seq : Int
   mut ver_task_previews : Int
   // Per-group canonical Task board order (`core/src/task-order.ts`): group -> (bucket -> ordered ids).
   task_orders : Map[String, Array[(String, Array[String])]]
@@ -347,6 +405,7 @@ struct LiveState {
   mut ver_inbox : Int
   mut ver_cards : Int
   mut ver_drive : Int
+  mut ver_agent_browser : Int
   mut ver_plugins : Int
   mut ver_push : Int
 }
@@ -359,7 +418,6 @@ fn new_home() -> HomeState {
     kept: false,
     open: false,
     resolving: false,
-    queued: [],
     unread: None,
     unread_loading: false,
     read_error: None,
@@ -371,6 +429,9 @@ fn new_drive() -> DriveState {
     group: "",
     open: false,
     epoch: 0,
+    hosted_name: "Drive",
+    hosted_writable: false,
+    hosted_rows: [],
     hosted: [],
     tasks: [],
     task_rows: [],
@@ -379,7 +440,14 @@ fn new_drive() -> DriveState {
     loading_tasks: false,
     error: None,
     reads: Map::new(),
+    writes: Map::new(),
     uploads: Map::new(),
+    upload_progress: Map::new(),
+    upload_jobs: Map::new(),
+    failed_sources: Map::new(),
+    upload_queue: [],
+    upload_active: 0,
+    upload_seq: 0,
   }
 }
 
@@ -440,14 +508,26 @@ fn new_live_state() -> LiveState {
     uis: Map::new(),
     ui_order: [],
     drive: new_drive(),
+    agent_browser: new_agent_browser(),
     plugins: new_plugins(),
     push: new_push(),
     dictations: Map::new(),
+    dictation_queue: [],
+    qc_sends: Map::new(),
+    qc_send_files: Map::new(),
+    qc_tickets: Map::new(),
+    ver_qc: 0,
     held: [],
+    held_files: Map::new(),
+    inflight_sends: Map::new(),
+    migrated_home_sends: Map::new(),
     starts: Map::new(),
     start_ids: Map::new(),
     task_previews: Map::new(),
     task_preview_pages: [],
+    task_preview_inflight: Map::new(),
+    task_preview_ws_gen: 0,
+    task_preview_seq: 0,
     ver_task_previews: 0,
     task_orders: Map::new(),
     task_order_drops: Map::new(),
@@ -463,6 +543,7 @@ fn new_live_state() -> LiveState {
     ver_inbox: 0,
     ver_cards: 0,
     ver_drive: 0,
+    ver_agent_browser: 0,
     ver_plugins: 0,
     ver_push: 0,
   }
@@ -473,12 +554,14 @@ fn LiveState::bump_all(self : LiveState) -> Unit {
   self.ver_inbox = self.ver_inbox + 1
   self.ver_cards = self.ver_cards + 1
   self.ver_drive = self.ver_drive + 1
+  self.ver_agent_browser = self.ver_agent_browser + 1
   self.ver_plugins = self.ver_plugins + 1
   self.ver_push = self.ver_push + 1
   self.ver_starts = self.ver_starts + 1
   self.ver_task_previews = self.ver_task_previews + 1
   self.ver_ws_keepalive = self.ver_ws_keepalive + 1
   self.ver_task_orders = self.ver_task_orders + 1
+  self.ver_qc = self.ver_qc + 1
 }
 
 // Another account (or none): nothing of the one before is kept in memory.
@@ -498,20 +581,29 @@ fn Core::forget_live(self : Core) -> Unit {
   l.feeds.clear()
   l.uis.clear()
   l.ui_order.clear()
+  self.fail_all_held("signed_out")
+  self.abort_all_group_uploads(clear=true)
+  l.held_files.clear()
+  l.inflight_sends.clear()
+  l.migrated_home_sends.clear()
   l.drive = new_drive()
   self.forget_plugins("")
   // The server delivers only to open sessions: a registration ends with its session (notifications.ts:5).
   l.push = new_push()
   l.starts.clear()
   l.start_ids.clear()
-  l.task_previews.clear()
-  l.task_preview_pages.clear()
+  self.clear_task_previews()
   l.task_orders.clear()
   l.task_order_drops.clear()
   l.ws_keepalives.clear()
   l.ws_keepalive_changes.clear()
   l.keepalive_gen.clear()
   l.tasks_more_failed = false
+  l.dictations.clear()
+  l.dictation_queue.clear()
+  l.qc_sends.clear()
+  l.qc_send_files.clear()
+  l.qc_tickets.clear()
   l.bump_all()
   self.forget_mini_apps()
   self.forget_extra()
@@ -520,12 +612,16 @@ fn Core::forget_live(self : Core) -> Unit {
   self.forget_task_devices()
   self.forget_connectors()
   self.forget_chat_more()
+  self.forget_worker_steps()
   self.forget_team()
   self.forget_task_work()
+  self.forget_voice_call()
+  self.forget_agent_browser()
 }
 
 // The lease closed: every stream of these areas closes (they open again with the next lease).
 fn Core::close_live_streams(self : Core) -> Unit {
+  self.close_worker_steps()
   let l = self.live
   for id in l.feed_streams.keys() {
     self.emit(Effect::CloseStream(id))
@@ -545,6 +641,10 @@ fn Core::close_live_streams(self : Core) -> Unit {
   l.inbox_more = false
   l.drive.loading_tree = false
   l.drive.loading_tasks = false
+  self.close_agent_browser_stream()
+  self.abort_all_group_uploads(clear=false)
+  self.fail_all_held("signed_out")
+  l.inflight_sends.clear()
   l.plugins.loading = false
   l.plugins.busy.clear()
   l.plugins.stations_busy.clear()
@@ -553,6 +653,8 @@ fn Core::close_live_streams(self : Core) -> Unit {
   l.plugins.sources_busy.clear()
   self.hold_sign_in()
   // Clear in-flight Loading previews when the session lease closes so cards never get stuck on Loading.
+  l.task_preview_inflight.clear()
+  l.task_preview_ws_gen = l.task_preview_ws_gen + 1
   let stuck_previews : Array[String] = []
   for k in l.task_previews.keys() {
     match l.task_previews.get(k) {
@@ -570,6 +672,22 @@ fn Core::close_live_streams(self : Core) -> Unit {
       _ => ()
     }
   }
+  for k in l.qc_sends.keys() {
+    match l.qc_sends.get(k) {
+      Some(QuickChatSendStatus::QuickChatSending(w, _)) => l.qc_sends.set(k, QuickChatSendStatus::QuickChatFailed(w, "signed_out", "The session ended before the send."))
+      _ => ()
+    }
+  }
+  for k in l.qc_tickets.keys() {
+    match l.qc_tickets.get(k) {
+      Some(QuickChatTicketStatus::TicketPending) => l.qc_tickets.set(k, QuickChatTicketStatus::TicketFailed("signed_out"))
+      _ => ()
+    }
+  }
+  for q in l.dictation_queue {
+    l.dictations.set(q.0, DictationTranscript::TranscribeFailed("signed_out"))
+  }
+  l.dictation_queue.clear()
   match l.push.status {
     PushStatus::Registering => l.push.status = PushStatus::Unregistered
     PushStatus::Unregistering => l.push.status = PushStatus::Unregistered
@@ -584,6 +702,7 @@ fn Core::close_live_streams(self : Core) -> Unit {
   self.close_connectors()
   self.close_chat_more()
   self.close_team()
+  self.forget_voice_call()
 }
 
 // A lease opened: what is shown is read again.
@@ -608,6 +727,7 @@ fn Core::reopen_live(self : Core) -> Unit {
   self.reopen_suggestions()
   self.reopen_recommendations()
   self.reopen_connectors()
+  self.reopen_worker_steps()
 }
 
 fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
@@ -646,6 +766,17 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     }
     CoreCmd::RefreshDrive => self.refresh_drive()
     CoreCmd::ReadDriveFile(id) => self.read_drive_file(id)
+    CoreCmd::UploadDriveFile(key, path, data, expected_etag) => self.upload_drive_file(key, path, data, expected_etag)
+    CoreCmd::DeleteDriveFile(key, id, expected_etag) => self.delete_drive_file(key, id, expected_etag)
+    CoreCmd::WatchSessionBrowser(ws, conv, part) => self.watch_session_browser(ws, conv, part)
+    CoreCmd::UnwatchSessionBrowser => self.unwatch_session_browser()
+    CoreCmd::RefreshSessionBrowser => self.refresh_session_browser()
+    CoreCmd::OpenBrowserView(ws, agent, session, viewer) => self.open_browser_view(ws, agent, session, viewer)
+    CoreCmd::CloseBrowserView => self.close_browser_view()
+    CoreCmd::BrowserViewSelectTab(tab) => self.browser_view_select_tab(tab)
+    CoreCmd::BrowserViewReconnect => self.browser_view_reconnect()
+    CoreCmd::BrowserViewCommand(op) => self.browser_view_command(op)
+    CoreCmd::BrowserViewInput(inp) => self.browser_view_input(inp)
     CoreCmd::OpenPlugins => self.open_plugins()
     CoreCmd::SetPluginEnabled(id, on) => self.set_plugin(id, on)
     CoreCmd::PluginsShown(on) => self.plugins_shown(on)
@@ -654,9 +785,13 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::DisconnectPluginStation(id, station) => self.disconnect_plugin_station(id, station)
     CoreCmd::SetPluginToolGroup(id, group, enabled) => self.set_plugin_tool_group(id, group, enabled)
     CoreCmd::ReauthorizePluginSource(id, conn, binding) => self.reauthorize_plugin_source(id, conn, binding)
+    CoreCmd::AddPluginSourceAccount(id, conn) => self.reauthorize_plugin_source(id, conn, None, mode=Some("add"))
+    CoreCmd::RepairPluginSourceAccount(id, conn, account) => self.reauthorize_plugin_source(id, conn, None, mode=Some("repair"), account_id=Some(account))
     CoreCmd::PreparePluginSource(id, toolkit, account) => self.prepare_plugin_source(id, toolkit, account)
+    CoreCmd::PreparePluginSourceWithMode(id, toolkit, account, mode) => self.prepare_plugin_source(id, toolkit, account, mode=Some(mode))
     CoreCmd::ConfirmPluginSource(id) => self.confirm_plugin_source(id)
     CoreCmd::CancelPluginSource(id) => self.cancel_plugin_source(id)
+    CoreCmd::RemovePluginSourceAccount(id, toolkit, account) => self.remove_plugin_source_account(id, toolkit, account)
     CoreCmd::SubmitPluginCredentials(id, value) => self.submit_plugin_credentials(id, value)
     CoreCmd::ClosePluginCredentials => self.close_plugin_credentials()
     CoreCmd::CancelPluginInstall(id) => self.cancel_plugin_install(id)
@@ -671,7 +806,18 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::UnregisterPushToken => self.unregister_push()
     CoreCmd::UploadGroupFile(key, name, data) => self.upload_group_file(key, name, data)
     CoreCmd::UploadGroupFileIn(key, ws, name, data) => self.upload_group_file_in(key, ws, name, data)
+    CoreCmd::UploadGroupFilePath(key, ws, name, path, size) => self.upload_group_file_path(key, ws, name, path, size)
+    CoreCmd::CancelGroupUpload(key) => self.cancel_group_upload(key)
+    CoreCmd::FailGroupUpload(key, reason) => self.fail_group_upload(key, reason)
+    CoreCmd::AliasGroupUpload(from_key, to_key) => self.alias_group_upload(from_key, to_key)
     CoreCmd::TranscribeDictation(key, wav) => self.transcribe_dictation(key, wav)
+    CoreCmd::TranscribeQuickChatClip(key, audio, wait_for_slot) => self.transcribe_dictation(key, audio, wait_for_slot=wait_for_slot)
+    CoreCmd::QuickChatPrepare(ws, crid, text) => self.quick_chat_prepare(ws, crid, text)
+    CoreCmd::QuickChatFailPreparation(ws, crid) => self.quick_chat_fail_preparation(ws, crid)
+    CoreCmd::QuickChatDismissFailed(ws, crid) => self.quick_chat_dismiss_failed(ws, crid)
+    CoreCmd::QuickChatSend(ws, crid, text) => self.quick_chat_send(ws, crid, text)
+    CoreCmd::QuickChatSendAfterUploads(ws, crid, text, files) => self.quick_chat_send_after_uploads(ws, crid, text, files)
+    CoreCmd::QuickChatDictationTicket(req_id) => self.quick_chat_dictation_ticket(req_id)
     CoreCmd::SendAfterUploads(thread, text, files) => self.send_after_uploads(thread, text, files)
     CoreCmd::MiniApp(c) => self.on_mini_cmd(c)
     CoreCmd::ShowSuggestions(group, conv, message, locale) => self.show_suggestions(group, conv, message, locale)
@@ -693,6 +839,7 @@ fn Core::on_live_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::ReadTaskModels => self.read_task_models()
     CoreCmd::SendTaskRequest(key, grant, text) => self.send_task_request(key, grant, text)
     CoreCmd::KeepNewTaskChoice(ws, place, model) => self.keep_new_task_choice(ws, place, model)
+    CoreCmd::KeepNewTaskStillfailRun(ws, dev, provider, model) => self.keep_new_task_stillfail_run(ws, dev, provider, model)
     CoreCmd::ReadCodingRepos => self.read_coding_repos()
     CoreCmd::MoreCodingRepos => self.more_coding_repos()
     CoreCmd::ReadCodingBranches(owner, name) => self.read_coding_branches(owner, name)
@@ -714,6 +861,12 @@ fn Core::on_live_timer(self : Core, t : LiveTimer) -> Unit {
     LiveTimer::RecPoll(epoch) => self.on_rec_timer(epoch)
     LiveTimer::StationsPoll(ws, plugin, gen) => self.on_stations_poll(ws, plugin, gen)
     LiveTimer::PluginCheck(number) => self.on_sign_in_timer(number)
+    LiveTimer::QuickChatRetry(gen, crid, ws_id, group_id, conv, text) =>
+    if gen == self.lease_gen() {
+      self.quick_chat_post_message(crid, ws_id, group_id, conv, text, 1)
+    }
+    LiveTimer::SessionBrowserPoll(epoch) => self.on_session_browser_poll(epoch)
+    LiveTimer::BrowserViewReconnect(target) => self.on_browser_view_reconnect_timer(target)
   }
 }
 
@@ -725,11 +878,17 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::InboxMore(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_inbox_more(ws, v) }, fn(e : comma_protocol::ApiError) { self.on_inbox_more_error(ws, e) })
     LiveReq::RequestAction(key, id) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_request_action(key, id, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_request_action(key, id, Err(e.code)) })
     LiveReq::DynamicUi(key, attempt) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_dynamic_ui(key, attempt, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_dynamic_ui(key, attempt, Err(e)) })
-    LiveReq::DriveTree(epoch) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_tree(epoch, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_drive_tree(epoch, Err(e.code)) })
+    LiveReq::DriveTree(epoch, cursor) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_drive_tree(epoch, cursor, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_drive_tree(epoch, cursor, Err(e.code)) })
     LiveReq::TaskFiles(epoch, page) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_task_files(epoch, page, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_task_files(epoch, page, Err(e.code)) })
     LiveReq::DriveRead(id) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_drive_read(id, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_drive_read(id, Err(e.code)) })
+    LiveReq::DrivePut(key, path) => self.on_raw(gen, r, timed_out, fn(_b : Bytes) { self.on_drive_put(key, path, Ok(())) }, fn(e : comma_protocol::ApiError) { self.on_drive_put(key, path, Err(e.code)) })
+    LiveReq::DriveDelete(key, id) => self.on_raw(gen, r, timed_out, fn(_b : Bytes) { self.on_drive_delete(key, id, Ok(())) }, fn(e : comma_protocol::ApiError) { self.on_drive_delete(key, id, Err(e)) })
+    LiveReq::SessionBrowsers(epoch) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_session_browsers(epoch, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_session_browsers(epoch, Err(e.code)) })
+    LiveReq::BrowserTabs(target, after_nav) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_browser_tabs(target, after_nav, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_browser_tabs(target, after_nav, Err(e.code)) })
+    LiveReq::BrowserCommand(target, op) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_browser_command(target, op, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_browser_command(target, op, Err(e.code)) })
+    LiveReq::BrowserInput(target, is_nav) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_browser_input(target, is_nav, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_browser_input(target, is_nav, Err(e.code)) })
     LiveReq::Dictation(key) => self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.on_dictation(key, Ok(b)) }, fn(e : comma_protocol::ApiError) { self.on_dictation(key, Err(e.code)) })
-    LiveReq::GroupUpload(key) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_group_upload(key, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_group_upload(key, Err(e.code)) })
+    LiveReq::GroupUpload(key, seq) => self.on_group_upload_http(gen, key, seq, r, timed_out)
     LiveReq::PluginCatalog(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_catalog(ws, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_catalog(ws, Err(e.code)) })
     LiveReq::McpServers(ws) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_mcp_servers(ws, Some(v)) }, fn(_e : comma_protocol::ApiError) { self.on_mcp_servers(ws, None) })
     LiveReq::PluginChange(ws, plugin, install, number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_changed(ws, plugin, install, number, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_changed(ws, plugin, install, number, Err(e)) })
@@ -760,9 +919,10 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::PluginReauthorize(ws, plugin, conn) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_reauthorized(ws, plugin, conn, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_reauthorized(ws, plugin, conn, Err(e)) })
     LiveReq::PluginSourcesPrepare(ws, plugin) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_source_prepared(ws, plugin, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_source_prepared(ws, plugin, Err(e.code)) })
     LiveReq::PluginSourcesConfirm(ws, plugin) => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_plugin_source_confirmed(ws, plugin, None) }, fn(e : comma_protocol::ApiError) { self.on_plugin_source_confirmed(ws, plugin, Some(e.code)) })
+    LiveReq::PluginSourcesRemove(ws, plugin) => self.on_product(gen, r, timed_out, fn(_v : json::Json) { self.on_plugin_source_removed(ws, plugin, None) }, fn(e : comma_protocol::ApiError) { self.on_plugin_source_removed(ws, plugin, Some(e.code)) })
     LiveReq::PluginSourcesCancel => self.on_product(gen, r, timed_out, fn(_v : json::Json) { () }, fn(_e : comma_protocol::ApiError) { () })
     LiveReq::PluginCredentials(ws, plugin, number) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_plugin_credentials(ws, plugin, number, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_plugin_credentials(ws, plugin, number, Err(e)) })
-    LiveReq::TaskPreview(group, conv) => self.on_task_preview(gen, group, conv, r, timed_out)
+    LiveReq::TaskPreview(group, conv, ws_gen, seq) => self.on_task_preview(gen, group, conv, ws_gen, seq, r, timed_out)
     LiveReq::TaskStatusSet(conv) => self.on_task_status_set(gen, conv, r, timed_out)
     LiveReq::TaskRunSet(conv) => self.on_task_run_set(gen, conv, r, timed_out)
     LiveReq::TaskFilesOf(conv) => self.on_task_files_of(gen, conv, r, timed_out)
@@ -784,6 +944,9 @@ fn Core::on_live_http(self : Core, gen : Int, req : LiveReq, r : HttpResult, tim
     LiveReq::TaskMachines(ws, which) => self.on_task_machines(gen, ws, which, r, timed_out)
     LiveReq::WorkspaceKeepaliveRead(ws, ka_gen) => self.on_workspace_keepalive_read(gen, ws, ka_gen, r, timed_out)
     LiveReq::WorkspaceKeepaliveRelease(ws) => self.on_workspace_keepalive_release(gen, ws, r, timed_out)
+    LiveReq::QuickChatEnsureHome(crid, ws_id, group_id, text) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_quick_chat_ensure_home(crid, ws_id, group_id, text, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_quick_chat_ensure_home(crid, ws_id, group_id, text, Err(e)) })
+    LiveReq::QuickChatSend(crid, ws_id, group_id, conv, text, attempt) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_quick_chat_send(crid, ws_id, group_id, conv, text, attempt, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_quick_chat_send(crid, ws_id, group_id, conv, text, attempt, Err(e)) })
+    LiveReq::QuickChatTicket(req_id) => self.on_product(gen, r, timed_out, fn(v : json::Json) { self.on_quick_chat_ticket(req_id, Ok(v)) }, fn(e : comma_protocol::ApiError) { self.on_quick_chat_ticket(req_id, Err(e)) })
   }
 }
 

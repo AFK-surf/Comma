@@ -60,7 +60,7 @@ defmodule SalixAgent.Tools.History do
        "Search original messages and tool results in this Session, including content removed from model context by compaction.\n\nNo cross-Session search. A hit contains every space-separated term as a normalized substring, in any order. Search for one or two distinctive words (a name, a path, a tool), not a sentence. Inspect complete: no matches in an incomplete answer does not establish absence; continue with next_cursor. Use history.get on a hit to read its original text.\n\nResults hold original records only. The first page may also list up to 3 episodes: summaries written at earlier compactions that a later compaction replaced in context, ranked by how many terms they contain. An episode states what was done or decided; history.get on its seq reads the whole summary.",
        @search, &__MODULE__.search/2, @normal, [safety: "read", runtimes: [:internal]]},
       {"history.list",
-       "List brief original-history records in this Session, newest first. One entry per record, with seq, type, tool name and a short preview. before_seq starts the listing below a seq; role \"user\" lists only user messages. Inspect complete: false means the listing stopped early, continue with next_cursor. Use history.get for details.",
+       "List brief original-history records in this Session, newest first. One entry per record, with seq, type, tool name and a short preview. before_seq starts the listing below a seq; role \"user\" lists only user messages. A role \"user\" entry has at: when the message was sent (else received or recorded), ISO 8601 UTC. To find messages since a time, list role \"user\" until at is earlier. Inspect complete: false means the listing stopped early, continue with next_cursor. Use history.get for details.",
        @list, &__MODULE__.list/2, @normal, [safety: "read", runtimes: [:internal]]},
       {"history.get",
        "Read a bounded page of an original record in this Session by its history.search seq. Includes pre-compaction text. Use next_offset for the rest.",
@@ -161,7 +161,7 @@ defmodule SalixAgent.Tools.History do
   # in index order: newest part first.
   defp select(record, :role) do
     if record.kind == "message" and record.data["role"] == "user",
-      do: Document.first_document(record),
+      do: record |> Document.first_document() |> Enum.map(&put_at(&1, at(record.data))),
       else: []
   end
 
@@ -297,9 +297,35 @@ defmodule SalixAgent.Tools.History do
   defp cold(ctx, q, ceiling, seq, part, limit),
     do: Worker.cold().search(ctx.agent_id, ctx.session_id, q, ceiling, seq, part, limit)
 
+  # When a message happened, as ISO 8601 UTC: the source send time, else its
+  # arrival, else when it was recorded (legacy records hold seconds or ms).
+  defp at(data) do
+    input = if is_map(data["input_time"]), do: data["input_time"], else: %{}
+
+    input["source_sent_at"] || input["received_at"] ||
+      iso(data["delivered_at_ms"], :millisecond) || recorded_at(data["created_at"])
+  end
+
+  defp recorded_at(value) when is_integer(value) and value > 10_000_000_000,
+    do: iso(value, :millisecond)
+
+  defp recorded_at(value), do: iso(value, :second)
+
+  defp iso(value, unit) when is_integer(value) do
+    case DateTime.from_unix(value, unit) do
+      {:ok, time} -> DateTime.to_iso8601(time)
+      _ -> nil
+    end
+  end
+
+  defp iso(_value, _unit), do: nil
+
+  defp put_at(doc, nil), do: doc
+  defp put_at(doc, at), do: Map.put(doc, "at", at)
+
   defp hit(row, nil) do
     row
-    |> Map.take(~w(seq kind tool_name))
+    |> Map.take(~w(seq kind tool_name at))
     |> Map.put("preview", String.slice(row["text"], 0, 160))
   end
 

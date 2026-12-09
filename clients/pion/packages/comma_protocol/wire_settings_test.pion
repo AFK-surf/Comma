@@ -140,7 +140,7 @@ test "labels, archive, task shares, briefing, voice, task-requests and models co
   let am_json = wj("{\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"reply_style\":\"concise\",\"selection\":{\"kind\":\"runtime\",\"model\":\"rt-1\"}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"m-1\",\"profile_id\":\"p-1\"}}}")
   match decode_agent_models(am_json, "$") {
     Ok(m) => {
-      debug_assert(m.router_agent == "ag_r" && m.reply_style == "concise" && m.place == "salix", "router & default place")
+      debug_assert(m.router_agent == "ag_r" && m.reply_style == "chat" && m.place == "salix", "router & default place")
       debug_assert(m.router == ModelChoice::Runtime("rt-1") && m.task == ModelChoice::Catalog("m-1", None, Some("p-1"), false), "choices")
     }
     Err(e) => debug_assert(false, e.to_string())
@@ -225,6 +225,53 @@ test "voice full integration, preferences, custom voice, preview, verification, 
   }
   match decode_voice_key_created(wj("{\"key_id\":\"vk1\",\"name\":\"Studio\",\"prefix\":\"cvk_\",\"key\":\"cvk_secret\",\"sessions_url\":\"https://api.comma.surf/v1/voice/sessions\",\"readiness_url\":\"https://api.comma.surf/v1/agent-groups/g_1/voice\"}"), "$") {
     Ok(vk) => debug_assert(vk.key_id == "vk1" && vk.key == "cvk_secret" && vk.readiness_url == "https://api.comma.surf/v1/agent-groups/g_1/voice", "voice key created decoded with readiness_url")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+}
+
+test "billing plan_usage and model profile quota observed_at decode (tray usage parity)" {
+  let summary_json = wj("{\"billing_account_id\":\"ba_1\",\"current_credits\":7000,\"active_subscription\":{\"package_code\":\"pro\",\"package_version\":\"1\",\"status\":\"active\",\"source_metadata\":{\"cancel_at_period_end\":false,\"current_period_end\":1720400000}},\"active_grants\":[{\"id\":\"g1\",\"package_code\":\"pro\",\"package_version\":\"1\",\"original_credits\":10000,\"remaining_credits\":5800,\"expires_at\":\"2024-07-08T00:00:00Z\",\"source_type\":\"subscription_cycle\"},{\"id\":\"g2\",\"remaining_credits\":1200,\"source_type\":\"stripe_checkout\"}]}")
+  match decode_billing_summary(summary_json, "$") {
+    Ok(s) =>
+      match plan_usage(s) {
+        Some(pu) => debug_assert(pu.used_percent == 42 && pu.other_credits == 1200L && pu.ends_kind == "resets" && pu.ends_iso == "2024-07-08T00:00:00Z", "plan_usage matches billing.ts")
+        None => debug_assert(false, "expected Some(plan_usage)")
+      }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  // Astra R1 probe 1: cancelled annual plan (ends 2027-12-31) with monthly grant expiring 2026-12-31 -> resets 2026-12-31
+  let annual_cancelled = wj("{\"billing_account_id\":\"ba_2\",\"current_credits\":5800,\"active_subscription\":{\"package_code\":\"pro\",\"package_version\":\"1\",\"status\":\"active\",\"source_metadata\":{\"cancel_at_period_end\":true,\"current_period_end\":1830211200}},\"active_grants\":[{\"id\":\"g1\",\"package_code\":\"pro\",\"package_version\":\"1\",\"original_credits\":10000,\"remaining_credits\":5800,\"expires_at\":\"2026-12-31T00:00:00Z\",\"source_type\":\"subscription_cycle\"}]}")
+  match decode_billing_summary(annual_cancelled, "$") {
+    Ok(s) =>
+      match plan_usage(s) {
+        Some(pu) => debug_assert(pu.ends_kind == "resets" && pu.ends_iso == "2026-12-31T00:00:00Z" && pu.ends_epoch_sec is None, "cancelled annual monthly grant resets at grant expiry: \{pu.ends_kind} \{pu.ends_iso}")
+        None => debug_assert(false, "expected Some(plan_usage) for annual_cancelled")
+      }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  // Astra R1 probe 2: final redeemed cycle (has_next_cycle=false) -> ends (not expires)
+  let redeem_final = wj("{\"billing_account_id\":\"ba_3\",\"current_credits\":5800,\"active_grants\":[{\"id\":\"g1\",\"package_code\":\"pro\",\"package_version\":\"1\",\"original_credits\":10000,\"remaining_credits\":5800,\"expires_at\":\"2026-12-31T00:00:00Z\",\"source_type\":\"redeem_subscription_cycle\",\"has_next_cycle\":false}]}")
+  match decode_billing_summary(redeem_final, "$") {
+    Ok(s) =>
+      match plan_usage(s) {
+        Some(pu) => debug_assert(pu.ends_kind == "ends" && pu.ends_iso == "2026-12-31T00:00:00Z", "final redeem cycle uses ends: \{pu.ends_kind}")
+        None => debug_assert(false, "expected Some(plan_usage) for redeem_final")
+      }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  // Unknown redeemed cycle (has_next_cycle omitted) -> expires
+  let redeem_unknown = wj("{\"billing_account_id\":\"ba_4\",\"current_credits\":5800,\"active_grants\":[{\"id\":\"g1\",\"package_code\":\"pro\",\"package_version\":\"1\",\"original_credits\":10000,\"remaining_credits\":5800,\"expires_at\":\"2026-12-31T00:00:00Z\",\"source_type\":\"redeem_subscription_cycle\"}]}")
+  match decode_billing_summary(redeem_unknown, "$") {
+    Ok(s) =>
+      match plan_usage(s) {
+        Some(pu) => debug_assert(pu.ends_kind == "expires" && pu.ends_iso == "2026-12-31T00:00:00Z", "unknown redeem cycle uses expires: \{pu.ends_kind}")
+        None => debug_assert(false, "expected Some(plan_usage) for redeem_unknown")
+      }
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  let prof_json = wj("{\"id\":\"p1\",\"name\":\"Personal\",\"source\":\"claude\",\"credential_kind\":\"subscription_oauth\",\"status\":\"active\",\"version\":\"v1\",\"disabled\":false,\"quota\":{\"plan_type\":\"max\",\"observed_at\":\"2024-07-03T09:38:00Z\",\"windows\":[{\"period\":\"5h\",\"remaining_percent\":65,\"reset_at\":\"2024-07-03T12:01:00Z\"}]}}")
+  match decode_model_profile(prof_json, "$") {
+    Ok(p) => debug_assert(p.plan == "max" && p.observed_at == "2024-07-03T09:38:00Z" && p.windows.length() == 1, "model profile observed_at decoded")
     Err(e) => debug_assert(false, e.to_string())
   }
 }

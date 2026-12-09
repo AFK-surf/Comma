@@ -28,28 +28,60 @@ pub fn parse_origin(url : String) -> Result[Origin, String] {
     end = slash
   }
   let hostport = rest.slice(0, end)
-  let colon = hostport.index_of(":")
-  if colon >= 0 {
-    match hostport.slice(colon + 1, hostport.length()).to_int() {
-      Some(p) =>
-      if p > 0 && p < 65536 {
-        Ok(Origin::{ scheme, host: hostport.slice(0, colon), port: p })
-      } else {
-        Err("bad port in " + url)
+  if hostport == "" {
+    return Err("no host in " + url)
+  }
+  let default_port = if scheme == "https" { 443 } else { 80 }
+  if hostport.starts_with("[") {
+    let rb = hostport.index_of("]")
+    if rb <= 1 {
+      return Err("bad host in " + url)
+    }
+    let host = hostport.slice(1, rb)
+    if !host.contains(":") || host.contains("[") || host.contains("]") || host.contains(" ") {
+      return Err("bad host in " + url)
+    }
+    let after = hostport.slice(rb + 1, hostport.length())
+    if after == "" {
+      Ok(Origin::{ scheme, host, port: default_port })
+    } else if after.starts_with(":") {
+      match after.slice(1, after.length()).to_int() {
+        Some(p) if p > 0 && p < 65536 => Ok(Origin::{ scheme, host, port: p })
+        _ => Err("bad port in " + url)
       }
-      None => Err("bad port in " + url)
+    } else {
+      Err("bad port in " + url)
     }
   } else {
-    if hostport == "" {
-      return Err("no host in " + url)
+    let colon = hostport.index_of(":")
+    if colon >= 0 {
+      let host = hostport.slice(0, colon)
+      if host == "" {
+        return Err("no host in " + url)
+      }
+      match hostport.slice(colon + 1, hostport.length()).to_int() {
+        Some(p) =>
+        if p > 0 && p < 65536 {
+          Ok(Origin::{ scheme, host, port: p })
+        } else {
+          Err("bad port in " + url)
+        }
+        None => Err("bad port in " + url)
+      }
+    } else {
+      Ok(Origin::{ scheme, host: hostport, port: default_port })
     }
-    Ok(Origin::{ scheme, host: hostport, port: if scheme == "https" { 443 } else { 80 } })
   }
 }
 
 pub fn Origin::host_header(self : Origin) -> String {
+  let host = if self.host.contains(":") && !self.host.starts_with("[") {
+    "[" + self.host + "]"
+  } else {
+    self.host
+  }
   let default_port = if self.scheme == "https" { 443 } else { 80 }
-  if self.port == default_port { self.host } else { self.host + ":" + self.port.to_string() }
+  if self.port == default_port { host } else { host + ":" + self.port.to_string() }
 }
 
 // The request's bytes: method, path, the core's headers, the host's own (host, authorization, length).

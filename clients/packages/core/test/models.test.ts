@@ -234,7 +234,7 @@ describe("Settings › Model & API", () => {
       ],
       cloudTaskModels: [
         { id: null, explicit: true },
-        { id: "gpt-5.5", name: "GPT-5.5", vendor: "openai" },
+        { id: "gpt-5.5", name: "GPT-5.5", vendor: "openai", efforts: ["low", "high"] },
       ],
     });
     expect(t.api.seen("GET", "/v1/comma/model-catalog").map((r) => r.path)).toEqual([
@@ -246,14 +246,14 @@ describe("Settings › Model & API", () => {
       workspaceId: WS,
       key: "team-task",
       text: "Plan the offsite",
-      model: { id: "gpt-5.5", name: "GPT-5.5" },
+      model: { id: "gpt-5.5", name: "GPT-5.5", effort: "high" },
     });
     await t.time.pass(100);
     await expect(created).resolves.toEqual({ conversationId: "task", groupId: "grp" });
     expect(t.api.seen("POST", `${base}/tasks`)[0]?.body).toEqual({
       client_request_id: "team-task",
       text: "Plan the offsite",
-      model: { id: "gpt-5.5" },
+      model: { id: "gpt-5.5", effort: "high" },
     });
 
     const personal = setup({ profiles: [], taskModel: { kind: "builtin" } });
@@ -681,7 +681,13 @@ describe("Settings › Model & API", () => {
     const account = { runtime: "codex", accountId: codex.id, accountName: codex.name };
     expect(shown().sandboxTaskRuns).toEqual([
       account,
-      { ...account, model: "gpt-5.5", modelName: "GPT-5.5", modelFamily: "GPT" },
+      {
+        ...account,
+        model: "gpt-5.5",
+        modelName: "GPT-5.5",
+        modelFamily: "GPT",
+        efforts: ["low", "high"],
+      },
       { runtime: "claude" },
     ]);
   });
@@ -938,7 +944,7 @@ describe("Settings › Model & API", () => {
   });
 
   it("renaming preserves the selected reply style", async () => {
-    const t = setup({ profiles: [], replyStyle: "concise" });
+    const t = setup({ profiles: [], replyStyle: "chat" });
     t.api.on("PATCH", `${base}/agents/router`, {});
     const shown = t.watch<{ name: string; reply_style?: string }>({
       topic: "router",
@@ -946,7 +952,7 @@ describe("Settings › Model & API", () => {
       read: "settings",
     });
     await t.time.pass(100);
-    expect(shown().reply_style).toBe("concise");
+    expect(shown().reply_style).toBe("chat");
     const renamed = t.client.call("models.renameAgent", {
       workspace: WS,
       name: "Atlas",
@@ -954,7 +960,7 @@ describe("Settings › Model & API", () => {
     await t.time.pass(100);
     await renamed;
     expect(shown().name).toBe("Atlas");
-    expect(shown().reply_style).toBe("concise");
+    expect(shown().reply_style).toBe("chat");
   });
 
   it("refreshes the Router for every window, and a refresh read before a rename does not bring the old name back", async () => {
@@ -968,7 +974,7 @@ describe("Settings › Model & API", () => {
     await t.time.pass(100);
     expect(await t.client.call("router.refresh", { workspace: WS })).toMatchObject({
       name: "Router",
-      reply_style: "concise",
+      reply_style: "chat",
     });
 
     // The server answers the old name; its body arrives after the rename.
@@ -982,7 +988,7 @@ describe("Settings › Model & API", () => {
     release();
     expect(await refreshed).toMatchObject({ name: "Atlas" });
     await t.time.pass(100);
-    expect(shown()).toMatchObject({ name: "Atlas", reply_style: "concise" });
+    expect(shown()).toMatchObject({ name: "Atlas", reply_style: "chat" });
   });
 
   it("shows the Router's reply style at once, saves it, and reads the Router again after a refusal", async () => {
@@ -1009,16 +1015,16 @@ describe("Settings › Model & API", () => {
     const release = t.api.hold("PUT", `${base}/reply-style`);
     const saved = t.client.call("models.setReplyStyle", {
       workspace: WS,
-      style: "concise",
+      style: "chat",
     });
     await t.time.pass(100);
-    expect(shown()).toMatchObject({ reply_style: "concise" });
+    expect(shown()).toMatchObject({ reply_style: "chat" });
     release();
     await saved;
     expect(t.api.seen("PUT", `${base}/reply-style`)[0]!.body).toEqual({
-      reply_style: "concise",
+      reply_style: "chat",
     });
-    expect(t.state.replyStyle).toBe("concise");
+    expect(t.state.replyStyle).toBe("chat");
 
     refuse = true;
     const reads = t.api.seen("GET", `${base}/agent-models`).length;
@@ -1028,7 +1034,31 @@ describe("Settings › Model & API", () => {
     await t.time.pass(100);
     // The refusal read the Router again: it shows what the server holds.
     expect(t.api.seen("GET", `${base}/agent-models`).length).toBeGreaterThan(reads);
-    expect(shown()).toMatchObject({ reply_style: "concise" });
+    expect(shown()).toMatchObject({ reply_style: "chat" });
+  });
+
+  it("normalizes a legacy cached concise reply style to chat when opening offline", async () => {
+    const host = new FakeHost();
+    const prep = startTestCore(host, { replays: false });
+    prep.observeSession(signedIn());
+    prep.session
+      .current()!
+      .putDoc(
+        `router:${WS}`,
+        { agent: "router", name: "Router", reply_style: "concise" },
+        0
+      );
+    prep.runner.shutdown();
+
+    const t = setup({ profiles: [], replyStyle: "chat" }, host);
+    t.api.on("GET", `${base}/agent-models`, () => offline());
+    const shown = t.watch<{ name: string; reply_style?: string } | null>({
+      topic: "router",
+      workspace: WS,
+      read: "settings",
+    });
+    await t.time.pass(100);
+    expect(shown()).toMatchObject({ name: "Router", reply_style: "chat" });
   });
 
   it("waits on a device-code sign-in at the server's interval until it expires", async () => {

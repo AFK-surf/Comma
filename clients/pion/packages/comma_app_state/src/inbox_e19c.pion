@@ -115,8 +115,12 @@ pub fn truncate_arrival_preview(text : String, max_len : Int) -> String {
 }
 
 ///|
-/// Whether a sent request has a user-visible result (`sentHasResult`, TaskRequestInbox.tsx:153-157):
-/// declined, or accepted with a `task_status` outside in_progress / archived.
+/// Whether a sent request has a new recipient-side outcome (`sentHasResult`, TaskRequestInbox.tsx):
+/// declined, or replied.
+pub fn sent_has_result_row(r : SentRequestRow) -> Bool {
+  r.status == "declined" || sent_sender_status(r) == "replied"
+}
+
 pub fn sent_has_result(status : String, task_status : String) -> Bool {
   if status == "declined" {
     return true
@@ -183,7 +187,7 @@ pub fn diff_request_arrivals(was : SettingsFeed, now : SettingsFeed, request_sou
         }
       }
       for r in after {
-        if !sent_has_result(r.status, r.task_status) {
+        if !sent_has_result_row(r) {
           let keep : Array[String] = []
           for sid in next_suppressed {
             if sid != r.id {
@@ -196,8 +200,9 @@ pub fn diff_request_arrivals(was : SettingsFeed, now : SettingsFeed, request_sou
           }
           continue
         }
-        let sig = r.status + ":" + r.task_status
+        let ss = sent_sender_status(r)
         let reply = r.reply.trim(" \t\r\n").to_string()
+        let sig = r.status + ":" + ss + ":" + reply
         let mut prev_row : Option[SentRequestRow] = None
         for b in before {
           if b.id == r.id {
@@ -208,20 +213,9 @@ pub fn diff_request_arrivals(was : SettingsFeed, now : SettingsFeed, request_sou
         let mut changed = false
         match prev_row {
           Some(b) => {
-            let prev_sig = b.status + ":" + b.task_status
             let prev_reply = b.reply.trim(" \t\r\n").to_string()
-            if b.status == "accepted" && b.task_status == "" && reply == "" {
-              // Historical backfill without reply: suppress silently and remember this id so a later real reply raises once.
-              if !next_suppressed.contains(r.id) {
-                next_suppressed.push(r.id)
-              }
-            } else if prev_sig == sig {
-              if next_suppressed.contains(r.id) && prev_reply == "" && reply != "" {
-                changed = true
-              }
-            } else {
-              changed = true
-            }
+            let prev_sig = b.status + ":" + sent_sender_status(b) + ":" + prev_reply
+            changed = prev_sig != sig
           }
           None => changed = before.length() == 0 || r.updated_ms > max_seen_ms
         }
@@ -239,7 +233,7 @@ pub fn diff_request_arrivals(was : SettingsFeed, now : SettingsFeed, request_sou
           let (said, said_args) = if r.status == "declined" {
             ("task_requests_declined_by", [("name", r.to)])
           } else {
-            ("task_requests_result", [("name", r.to), ("status", r.task_status)])
+            ("task_requests_result", [("name", r.to), ("status", "msg:task_requests_status_replied")])
           }
           toasts.push(ArrivalToast::{
             said,

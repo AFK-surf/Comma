@@ -35,6 +35,19 @@ struct RecMark {
   generation : Int64
 }
 
+// Workspace-level manual refresh lifecycle: single source of truth for `RecommendationsView.refreshing`.
+enum ManualRefresh {
+  Idle
+  // (req_epoch)
+  Posting(Int)
+  // (read_epoch, failure to surface once the refusal reread GET settles)
+  RefusalReading(Int, Option[String])
+}
+
+fn ManualRefresh::is_active(self : ManualRefresh) -> Bool {
+  !(self is ManualRefresh::Idle)
+}
+
 struct RecState {
   mut open : Bool
   mut workspace : String
@@ -43,17 +56,20 @@ struct RecState {
   mut failure : Option[String]
   mut discovering : Bool
   mut discovery_wait : Bool
-  mut refreshing : Bool
+  mut manual_refresh : ManualRefresh
   mut server_refreshing : Bool
   mut discoveries : Int
   mut poll_failures : Int
   mut last_loaded_at : Int64
   mut generation : Option[Int64]
+  mut source_revision : Option[Int64]
   mut reading : Bool
+  // True when a non-GET confirmed `refreshing` while a GET was already in flight, so that predated
+  // same-generation GET cannot downgrade `refreshing` back to `fresh`.
+  mut refresh_hold_read : Bool
   // Bumped at each open, close and restart: a timer or an answer of another epoch is dropped.
   mut epoch : Int
-  // A refused refresh's failure, said once the read it asks for is answered.
-  mut after_read : Option[Option[String]]
+  mut poll_timer : Option[Int]
   mut marks : Array[RecMark]
   mut marks_for : String
   mut ver : Int
@@ -68,15 +84,17 @@ fn new_rec_state() -> RecState {
     failure: None,
     discovering: false,
     discovery_wait: false,
-    refreshing: false,
+    manual_refresh: ManualRefresh::Idle,
     server_refreshing: false,
     discoveries: 0,
     poll_failures: 0,
     last_loaded_at: 0L,
     generation: None,
+    source_revision: None,
     reading: false,
+    refresh_hold_read: false,
     epoch: 0,
-    after_read: None,
+    poll_timer: None,
     marks: [],
     marks_for: "",
     ver: 0,
@@ -139,7 +157,7 @@ pub fn Core::recommendations(self : Core) -> RecommendationsView {
     }
     None => None
   }
-  RecommendationsView::{ workspace: r.workspace, envelope, failure: r.failure, discovering: r.discovering, refreshing: r.refreshing }
+  RecommendationsView::{ workspace: r.workspace, envelope, failure: r.failure, discovering: r.discovering, refreshing: r.manual_refresh.is_active() }
 }
 
 // The workspace a showing reads ("" asked: the current one).
@@ -157,6 +175,53 @@ fn Core::open_recommendations(self : Core, workspace : String, timezone : String
   if self.rec.open && self.rec.workspace == ws && self.rec.timezone == timezone {
     return
   }
+  // Same (workspace, timezone) reopened after leaving Home: preserve in-memory envelope, generation,
+  // last_loaded_at and marks so cards never blink out or drop to 0; skip cold HTTP within REC_REVISIT_MS.
+  if ws != "" && self.rec.workspace == ws && self.rec.timezone == timezone {
+    self.cancel_rec_poll()
+    self.rec.open = true
+    self.rec.discoveries = 0
+    self.rec.poll_failures = 0
+    self.rec.epoch = self.rec.epoch + 1
+    self.rec.reading = false
+    self.rec.refresh_hold_read = false
+    let cleared_failure = match self.rec.failure {
+      Some("rate_limited") => false
+      Some(_) => {
+        self.rec.failure = None
+        true
+      }
+      None => false
+    }
+    if self.rec.marks_for != ws {
+      self.restore_rec_marks(ws)
+    }
+    let hydrated = if self.rec.envelope.is_none() { self.restore_rec_envelope(ws) } else { false }
+    if cleared_failure || hydrated {
+      self.bump_rec()
+    }
+    let stale = self.rec.envelope.is_none() || self.rec.last_loaded_at == 0L || self.now - self.rec.last_loaded_at >= REC_REVISIT_MS
+    let waiting_refusal = match self.rec.manual_refresh {
+      ManualRefresh::RefusalReading(_, _) => true
+      _ => false
+    }
+    if stale || waiting_refusal || self.rec.server_refreshing || self.rec.discovery_wait {
+      self.read_recommendations()
+    }
+    match self.rec.manual_refresh {
+      ManualRefresh::RefusalReading(_, f) =>
+        if self.rec.reading {
+          self.rec.manual_refresh = ManualRefresh::RefusalReading(self.rec.epoch, f)
+        } else {
+          self.rec.manual_refresh = ManualRefresh::Idle
+          self.rec.failure = f
+          self.bump_rec()
+        }
+      _ => ()
+    }
+    return
+  }
+  self.cancel_rec_poll()
   let marks = self.rec.marks
   let marks_for = self.rec.marks_for
   let ver = self.rec.ver
@@ -177,14 +242,21 @@ fn Core::open_recommendations(self : Core, workspace : String, timezone : String
     self.rec.failure = Some("unavailable")
     return
   }
+  // Hydrate persisted stale-while-revalidate envelope immediately (#6523), then revalidate in background.
+  let _ = self.restore_rec_envelope(ws)
   self.read_recommendations()
 }
 
 fn Core::close_recommendations(self : Core) -> Unit {
+  self.cancel_rec_poll()
+  let active_refresh = self.rec.manual_refresh.is_active()
   self.rec.open = false
   self.rec.reading = false
+  self.rec.refresh_hold_read = false
+  if active_refresh {
+    self.rec.last_loaded_at = 0L
+  }
   self.rec.epoch = self.rec.epoch + 1
-  self.bump_rec()
 }
 
 // Home shown again: the discovery checks start over, and the briefing is read at once.
@@ -198,7 +270,7 @@ fn Core::visit_recommendations(self : Core) -> Unit {
 
 // The window came back: read again when the last read is a minute old or more.
 fn Core::revisit_recommendations(self : Core) -> Unit {
-  if self.rec.open && self.now - self.rec.last_loaded_at >= REC_REVISIT_MS {
+  if self.rec.open && !self.rec.reading && self.now - self.rec.last_loaded_at >= REC_REVISIT_MS {
     self.restart_recommendations()
   }
 }
@@ -206,7 +278,19 @@ fn Core::revisit_recommendations(self : Core) -> Unit {
 fn Core::restart_recommendations(self : Core) -> Unit {
   self.rec.epoch = self.rec.epoch + 1
   self.rec.reading = false
+  self.rec.refresh_hold_read = false
   self.read_recommendations()
+  match self.rec.manual_refresh {
+    ManualRefresh::RefusalReading(_, f) =>
+      if self.rec.reading {
+        self.rec.manual_refresh = ManualRefresh::RefusalReading(self.rec.epoch, f)
+      } else {
+        self.rec.manual_refresh = ManualRefresh::Idle
+        self.rec.failure = f
+        self.bump_rec()
+      }
+    _ => ()
+  }
 }
 
 fn Core::read_recommendations(self : Core) -> Unit {
@@ -214,10 +298,10 @@ fn Core::read_recommendations(self : Core) -> Unit {
   if !r.open || r.reading || r.workspace == "" {
     return
   }
-  r.last_loaded_at = self.now
   let path = comma_protocol::recommendations_read_path(r.workspace, r.timezone)
   if self.live_request("GET", path, None, LiveReq::RecRead(r.workspace, r.epoch)) {
     r.reading = true
+    r.refresh_hold_read = false
   }
 }
 
@@ -236,16 +320,30 @@ fn Core::rec_next_wait(self : Core) -> Option[Int64] {
   None
 }
 
+fn Core::cancel_rec_poll(self : Core) -> Unit {
+  match self.rec.poll_timer {
+    Some(id) => {
+      self.rec.poll_timer = None
+      self.cancel_timer(id)
+    }
+    None => ()
+  }
+}
+
 fn Core::schedule_recommendations(self : Core) -> Unit {
+  self.cancel_rec_poll()
   match self.rec_next_wait() {
-    Some(ms) => self.set_live_timer(LiveTimer::RecPoll(self.rec.epoch), ms)
+    Some(ms) => self.rec.poll_timer = Some(self.set_timer(Timer::Live(LiveTimer::RecPoll(self.rec.epoch)), ms))
     None => ()
   }
 }
 
 fn Core::on_rec_timer(self : Core, epoch : Int) -> Unit {
-  if epoch == self.rec.epoch && self.rec.open {
-    self.read_recommendations()
+  if epoch == self.rec.epoch {
+    self.rec.poll_timer = None
+    if self.rec.open {
+      self.read_recommendations()
+    }
   }
 }
 
@@ -253,50 +351,27 @@ fn Core::on_rec_read(self : Core, gen : Int, ws : String, epoch : Int, r : HttpR
   if epoch != self.rec.epoch || ws != self.rec.workspace || !self.rec.open {
     return
   }
+  let predated_refresh = self.rec.refresh_hold_read
+  self.rec.reading = false
+  self.rec.refresh_hold_read = false
   if gen != self.lease_gen() {
-    self.rec.reading = false
     return
   }
-  self.rec.reading = false
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     match comma_protocol::decode_recommendation_envelope(v, "$") {
-      Ok(e) => self.rec_adopt_read(e)
+      Ok(e) => self.rec_merge_envelope(ws, e, v, RecSource::Read(predated_refresh))
       Err(_) => self.rec_read_failed()
     }
   }, fn(_e : comma_protocol::ApiError) { self.rec_read_failed() })
-  match self.rec.after_read {
-    Some(f) => {
-      self.rec.after_read = None
-      self.rec.refreshing = false
+  match self.rec.manual_refresh {
+    ManualRefresh::RefusalReading(read_epoch, f) if read_epoch == epoch => {
+      self.rec.manual_refresh = ManualRefresh::Idle
       self.rec.failure = f
     }
-    None => ()
+    _ => ()
   }
   self.bump_rec()
   self.schedule_recommendations()
-}
-
-fn Core::rec_adopt_read(self : Core, next : comma_protocol::RecommendationEnvelope) -> Unit {
-  let r = self.rec
-  r.poll_failures = 0
-  let generation = match next.snapshot {
-    Some(s) => Some(s.generation)
-    None => None
-  }
-  let changed = generation != r.generation
-  r.generation = generation
-  r.envelope = Some(next)
-  r.server_refreshing = next.state == "refreshing"
-  // (a refused refresh stays explained until a run starts or a new briefing comes)
-  r.failure = if r.failure == Some("rate_limited") && next.state != "refreshing" && !changed { Some("rate_limited") } else { None }
-  // (a failed generation is final until a refresh; the checks are for a briefing still being prepared)
-  let checking = r.discoveries < REC_MAX_DISCOVERY && next.state != "refreshing" && next.state != "error" &&
-    (next.sources_checked_at.is_none() || (next.snapshot.is_none() && next.any_source_enabled()))
-  if checking {
-    r.discoveries = r.discoveries + 1
-  }
-  r.discovery_wait = checking
-  r.discovering = checking && next.sources_checked_at.is_none()
 }
 
 fn Core::rec_read_failed(self : Core) -> Unit {
@@ -312,50 +387,235 @@ fn Core::rec_read_failed(self : Core) -> Unit {
 // A refresh asked for: the run it starts is followed by the reads; a refusal is explained.
 fn Core::refresh_recommendations(self : Core) -> Unit {
   let r = self.rec
-  if !r.open || r.refreshing || r.workspace == "" {
+  if !r.open || r.manual_refresh.is_active() || r.workspace == "" {
     return
   }
-  r.refreshing = true
   r.failure = None
   r.discovering = false
   r.discovery_wait = false
   r.epoch = r.epoch + 1
   r.reading = false
-  if !self.live_request("POST", comma_protocol::recommendations_refresh_path(r.workspace), Some(comma_protocol::jobj([])), LiveReq::RecRefresh(r.workspace, r.epoch)) {
-    r.refreshing = false
+  r.refresh_hold_read = false
+  if self.live_request("POST", comma_protocol::recommendations_refresh_path(r.workspace), Some(comma_protocol::jobj([])), LiveReq::RecRefresh(r.workspace, r.epoch)) {
+    r.manual_refresh = ManualRefresh::Posting(r.epoch)
+  } else {
+    r.manual_refresh = ManualRefresh::Idle
     r.failure = Some("unavailable")
   }
   self.bump_rec()
 }
 
-fn Core::on_rec_refresh(self : Core, gen : Int, ws : String, epoch : Int, res : HttpResult, timed_out : Bool) -> Unit {
-  if epoch != self.rec.epoch || ws != self.rec.workspace || !self.rec.open || gen != self.lease_gen() {
-    if ws == self.rec.workspace {
-      self.rec.refreshing = false
-      self.bump_rec()
+enum RecSource {
+  // (predated_refresh: true if a non-GET confirmed `refreshing` while this GET was in flight)
+  Read(Bool)
+  // (active: true when this POST matches the active Home showing's epoch)
+  Refresh(Bool)
+  SettingsPatch
+  Dismiss
+}
+
+fn rec_json_source_rev(v : json::Json) -> Option[Int64] {
+  match v.get("settings") {
+    Some(s) => s.get_i64("sourceRevision")
+    None => None
+  }
+}
+
+// Current (source_revision, generation) for `ws` under the active account, from memory or persisted cache.
+fn Core::rec_current_order(self : Core, ws : String) -> (Option[Int64], Option[Int64]) {
+  if self.rec.workspace == ws && self.rec.envelope is Some(_) {
+    return (self.rec.source_revision, self.rec.generation)
+  }
+  match self.kept_json("recommendations:" + ws) {
+    Some(v) => {
+      let srev = rec_json_source_rev(v)
+      let gen = match comma_protocol::decode_recommendation_envelope(v, "$") {
+        Ok(kept) => match kept.snapshot { Some(s) => Some(s.generation); None => None }
+        Err(_) => None
+      }
+      (srev, gen)
     }
+    None => (None, None)
+  }
+}
+
+// Single 3-axis merge contract shared by all 4 server envelope sources (GET, POST refresh, PATCH settings,
+// POST dismissal) within `(lease_gen, ws)`:
+// 1. `source_revision`: 0 is a valid initial revision; drop older revisions; unconditionally adopt newer
+//    revisions (including `refreshing / snapshot:null` when sources are replaced).
+// 2. `snapshot_generation` (within the same `source_revision`):
+//    - null snapshot: preserve current valid snapshot & disk cache on `refreshing / snapshot:null` (or
+//      non-GET with enabled sources), merging `refreshing` state if active; allow authoritative non-refreshing
+//      GET or disabled-sources responses to withdraw the snapshot.
+//    - non-null snapshot: adopt `>=` generation and drop `<` generation; a same-generation non-refreshing
+//      predated GET or delayed dismissal/settings receipt never downgrades an active `refreshing` run.
+// 3. `refreshing` polling: whenever the active open Home workspace is `refreshing` after merging,
+//    schedule the single 2s follow-up poll timer.
+fn Core::rec_merge_envelope(
+  self : Core,
+  ws : String,
+  e : comma_protocol::RecommendationEnvelope,
+  raw : json::Json,
+  source : RecSource,
+) -> Unit {
+  if ws == "" || (!self.has_workspace(ws) && !(self.rec.open && ws == self.rec.workspace)) {
+    return
+  }
+  let (cur_srev, cur_gen) = self.rec_current_order(ws)
+  let next_srev = rec_json_source_rev(raw)
+
+  // Axis 1: source_revision (0 is a valid server revision)
+  let newer_sources = match (cur_srev, next_srev) {
+    (Some(cur), Some(next)) => {
+      if next < cur {
+        return
+      }
+      next > cur
+    }
+    _ => false
+  }
+
+  // Axis 2: snapshot_generation (same source_revision)
+  if !newer_sources {
+    match (cur_gen, e.snapshot) {
+      (Some(_), None) =>
+        if e.any_source_enabled() && (e.state == "refreshing" || !(source is RecSource::Read(false))) {
+          if e.state == "refreshing" && ws == self.rec.workspace {
+            let r = self.rec
+            r.server_refreshing = true
+            r.failure = None
+            r.discovering = false
+            r.discovery_wait = false
+            if !(source is RecSource::Read(_)) && r.reading {
+              r.refresh_hold_read = true
+            }
+            self.bump_rec()
+            if r.open {
+              self.schedule_recommendations()
+            }
+          }
+          return
+        }
+      (Some(cur), Some(next)) => {
+        if next.generation < cur {
+          return
+        }
+        if next.generation == cur {
+          match source {
+            RecSource::Read(true) =>
+              if ws == self.rec.workspace && self.rec.server_refreshing && e.state != "refreshing" {
+                return
+              }
+            _ => ()
+          }
+        }
+      }
+      (None, _) => ()
+    }
+  }
+
+  self.keep_rec_envelope(ws, raw)
+  if ws != self.rec.workspace {
     return
   }
   let r = self.rec
-  self.on_product(gen, res, timed_out, fn(v : json::Json) {
-    match comma_protocol::decode_recommendation_refresh(v, "$") {
-      Ok(e) => {
-        r.last_loaded_at = self.now
-        r.server_refreshing = e.state == "refreshing"
-        match e.snapshot {
-          Some(s) => r.generation = Some(s.generation)
-          None => ()
-        }
-        r.envelope = Some(e)
-        r.refreshing = false
+  let next_gen = match e.snapshot {
+    Some(s) => Some(s.generation)
+    None => None
+  }
+  let changed = next_gen != r.generation
+  let keep_refreshing = !newer_sources && !changed && r.server_refreshing && e.state != "refreshing" &&
+    (source is RecSource::Dismiss || source is RecSource::SettingsPatch)
+  r.source_revision = next_srev
+  r.generation = next_gen
+  r.envelope = Some(if keep_refreshing { comma_protocol::RecommendationEnvelope::{ ..e, state: "refreshing" } } else { e })
+  r.poll_failures = 0
+  r.server_refreshing = keep_refreshing || e.state == "refreshing"
+  match source {
+    RecSource::Read(_) => {
+      r.last_loaded_at = self.now
+      // (a refused refresh stays explained until a run starts or a new briefing comes)
+      r.failure = if r.failure == Some("rate_limited") && e.state != "refreshing" && !changed { Some("rate_limited") } else { None }
+      // (a failed generation is final until a refresh; the checks are for a briefing still being prepared)
+      let checking = r.discoveries < REC_MAX_DISCOVERY && e.state != "refreshing" && e.state != "error" &&
+        (e.sources_checked_at.is_none() || (e.snapshot.is_none() && e.any_source_enabled()))
+      if checking {
+        r.discoveries = r.discoveries + 1
+      }
+      r.discovery_wait = checking
+      r.discovering = checking && e.sources_checked_at.is_none()
+    }
+    RecSource::Refresh(active) => {
+      r.last_loaded_at = self.now
+      r.failure = None
+      r.discovering = false
+      r.discovery_wait = false
+      if active {
         // (the reads go on from here, none at once)
         r.epoch = r.epoch + 1
-        self.schedule_recommendations()
+      } else if r.reading && (r.server_refreshing || r.generation.is_some()) {
+        r.refresh_hold_read = true
       }
-      Err(_) => self.rec_refresh_refused(false)
     }
-  }, fn(e : comma_protocol::ApiError) { self.rec_refresh_refused(e.status == Some(429)) })
-  self.bump_rec()
+    RecSource::SettingsPatch | RecSource::Dismiss => {
+      if r.server_refreshing {
+        r.failure = None
+        r.discovering = false
+        r.discovery_wait = false
+      }
+      if r.reading && (r.server_refreshing || r.generation.is_some()) {
+        r.refresh_hold_read = true
+      }
+    }
+  }
+
+  // Axis 3: unified polling & notification (always bump_rec so off-Home cache updates reach subscribers)
+  if !(source is RecSource::Read(_)) && !(source is RecSource::Refresh(true)) {
+    self.bump_rec()
+    if r.open {
+      self.schedule_recommendations()
+    }
+  } else if source is RecSource::Refresh(true) && r.open {
+    self.schedule_recommendations()
+  }
+}
+
+fn Core::on_rec_refresh(self : Core, gen : Int, ws : String, epoch : Int, res : HttpResult, timed_out : Bool) -> Unit {
+  // Different account lease / signed out: drop immediately.
+  if gen != self.lease_gen() {
+    return
+  }
+  // Exit `Posting(epoch)` unconditionally first (before checking `open`, parsing JSON, or snapshot ordering).
+  let was_current = ws == self.rec.workspace && match self.rec.manual_refresh {
+    ManualRefresh::Posting(id) => id == epoch
+    _ => false
+  }
+  if was_current {
+    self.rec.manual_refresh = ManualRefresh::Idle
+  }
+  let active = epoch == self.rec.epoch && ws == self.rec.workspace && self.rec.open
+  let latest_open = was_current && self.rec.open
+  self.on_product(gen, res, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_recommendation_refresh(v, "$") {
+      Ok(e) =>
+        match v.get("envelope") {
+          Some(raw) => self.rec_merge_envelope(ws, e, raw, RecSource::Refresh(active))
+          None => if latest_open { self.rec_refresh_refused(false) }
+        }
+      Err(_) => if latest_open { self.rec_refresh_refused(false) }
+    }
+  }, fn(e : comma_protocol::ApiError) {
+    if was_current {
+      if self.rec.open {
+        self.rec_refresh_refused(e.status == Some(429))
+      } else if e.status == Some(429) {
+        self.rec.failure = Some("rate_limited")
+      }
+    }
+  })
+  if was_current {
+    self.bump_rec()
+  }
 }
 
 fn Core::rec_refresh_refused(self : Core, rate_limited : Bool) -> Unit {
@@ -369,18 +629,53 @@ fn Core::rec_refresh_refused(self : Core, rate_limited : Bool) -> Unit {
     }
   }
   // (the briefing is read first, then the refusal said over it)
-  r.after_read = Some(failure)
   r.epoch = r.epoch + 1
   r.reading = false
+  r.refresh_hold_read = false
   self.read_recommendations()
-  if !r.reading {
-    r.after_read = None
-    r.refreshing = false
+  if r.reading {
+    r.manual_refresh = ManualRefresh::RefusalReading(r.epoch, failure)
+  } else {
+    r.manual_refresh = ManualRefresh::Idle
     r.failure = failure
   }
 }
 
-// --- Rows marked handled or dismissed ----------------------------------------------------------------------------------
+// --- Persisted briefing cache (#6523) & rows marked handled or dismissed -----------------------------------------------
+
+fn Core::restore_rec_envelope(self : Core, ws : String) -> Bool {
+  if ws == "" || self.account_key == "" {
+    return false
+  }
+  match self.kept_json("recommendations:" + ws) {
+    Some(v) =>
+    match comma_protocol::decode_recommendation_envelope(v, "$") {
+      Ok(e) => {
+        self.rec.envelope = Some(e)
+        self.rec.source_revision = rec_json_source_rev(v)
+        self.rec.generation = match e.snapshot {
+          Some(s) => Some(s.generation)
+          None => None
+        }
+        true
+      }
+      Err(_) => false
+    }
+    None => false
+  }
+}
+
+fn Core::keep_rec_envelope(self : Core, ws : String, v : json::Json) -> Unit {
+  if ws == "" || self.account_key == "" {
+    return
+  }
+  self.put_kept("recommendations:" + ws, v)
+}
+
+// A server-confirmed briefing envelope from a settings PATCH: routed through the single 3-axis merge.
+fn Core::adopt_rec_envelope(self : Core, ws : String, e : comma_protocol::RecommendationEnvelope, raw : json::Json) -> Unit {
+  self.rec_merge_envelope(ws, e, raw, RecSource::SettingsPatch)
+}
 
 fn Core::restore_rec_marks(self : Core, ws : String) -> Unit {
   self.rec.marks = []
@@ -456,19 +751,14 @@ fn Core::mark_recommendation(self : Core, source_id : String, source_url : Strin
   self.bump_rec()
 }
 
-// The server's answer to a mark: the briefing without that row, taken by the showing of that workspace.
+// The server's answer to a mark: routed through the single 3-axis merge.
 fn Core::on_rec_dismiss(self : Core, gen : Int, ws : String, r : HttpResult, timed_out : Bool) -> Unit {
+  if gen != self.lease_gen() {
+    return
+  }
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     match comma_protocol::decode_recommendation_envelope(v, "$") {
-      Ok(e) =>
-      if self.rec.open && self.rec.workspace == ws {
-        self.rec.envelope = Some(e)
-        match e.snapshot {
-          Some(s) => self.rec.generation = Some(s.generation)
-          None => ()
-        }
-        self.bump_rec()
-      }
+      Ok(e) => self.rec_merge_envelope(ws, e, v, RecSource::Dismiss)
       Err(_) => ()
     }
     // (a refusal keeps the mark on this device: the row stays hidden, as Home's optimistic completion does)
@@ -477,9 +767,10 @@ fn Core::on_rec_dismiss(self : Core, gen : Int, ws : String, r : HttpResult, tim
 
 // The lease closed: the read under way is dropped.
 fn Core::close_recommendations_reads(self : Core) -> Unit {
+  self.cancel_rec_poll()
   self.rec.reading = false
-  self.rec.refreshing = false
-  self.rec.after_read = None
+  self.rec.refresh_hold_read = false
+  self.rec.manual_refresh = ManualRefresh::Idle
   self.rec.epoch = self.rec.epoch + 1
 }
 
@@ -496,8 +787,9 @@ fn Core::reopen_recommendations(self : Core) -> Unit {
   }
 }
 
-// Another account (or none): nothing of the one before.
+// Another account (or none), or workspace switch: nothing of the one before.
 fn Core::forget_recommendations(self : Core) -> Unit {
+  self.cancel_rec_poll()
   let ver = self.rec.ver
   let epoch = self.rec.epoch
   self.rec = new_rec_state()

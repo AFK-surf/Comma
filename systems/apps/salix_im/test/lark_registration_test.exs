@@ -90,6 +90,8 @@ defmodule SalixIM.LarkRegistrationTest do
       query["addons"] |> Base.url_decode64!(padding: false) |> :zlib.gunzip() |> Jason.decode!()
 
     assert "im:message.group_msg" in addons["scopes"]["tenant"]
+    assert "im:message.group_at_msg.include_bot:readonly" in addons["scopes"]["tenant"]
+    assert "im:message.group_msg.include_bot:read" in addons["scopes"]["tenant"]
     assert "im.message.receive_v1" in addons["events"]["items"]["tenant"]
     assert "im.message.reaction.created_v1" in addons["events"]["items"]["tenant"]
     assert "vc:meeting.bot.join:write" in addons["scopes"]["tenant"]
@@ -126,6 +128,8 @@ defmodule SalixIM.LarkRegistrationTest do
       assert "docx:document:readonly" in scopes["user"]
       assert "docx:document:readonly" in scopes["tenant"]
       assert "im:chat:create" in scopes["tenant"]
+      assert "im:message.group_at_msg.include_bot:readonly" in scopes["tenant"]
+      assert "im:message.group_msg.include_bot:read" in scopes["tenant"]
       assert "calendar:calendar" in scopes["tenant"]
       assert "calendar:calendar:readonly" in scopes["tenant"]
       assert "calendar:calendar:read" in scopes["tenant"]

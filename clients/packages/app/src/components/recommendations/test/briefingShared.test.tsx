@@ -128,6 +128,59 @@ describe("briefingShared", () => {
     expect(screen.getByTestId("recommendations-generating")).toBeVisible();
   });
 
+  it("deduplicates provider logos when multiple accounts share the same app", () => {
+    const envelope = makeEnvelope({
+      settings: {
+        ...makeEnvelope().settings,
+        sources: [
+          {
+            appId: "github",
+            appName: "GitHub",
+            connectionId: "conn-github",
+            enabled: true,
+            kind: "composio",
+            label: "GitHub",
+          },
+          {
+            appId: "gmail",
+            appName: "Gmail",
+            connectionId: "conn-gmail-1",
+            enabled: true,
+            kind: "composio",
+            label: "Gmail",
+          },
+          {
+            appId: "gmail",
+            appName: "Gmail",
+            connectionId: "conn-gmail-2",
+            enabled: true,
+            kind: "composio",
+            label: "Gmail",
+          },
+          {
+            appId: "googlecalendar",
+            appName: "Google Calendar",
+            connectionId: "conn-cal",
+            enabled: true,
+            kind: "composio",
+            label: "Google Calendar",
+          },
+        ],
+      },
+    });
+    const { container } = render(
+      <CommaI18nProvider>
+        <RecommendationsNoBriefing
+          discovering={false}
+          envelope={envelope}
+          isRefreshing
+        />
+      </CommaI18nProvider>
+    );
+    const logos = container.querySelector(".comma-recommendations-empty-logos");
+    expect(logos?.children).toHaveLength(3);
+  });
+
   it("validates supported recommendation card templates and rejects malformed actions", () => {
     const validItem = {
       action: {

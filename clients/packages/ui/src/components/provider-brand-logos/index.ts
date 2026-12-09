@@ -22,6 +22,8 @@ export {
   GoogleMeetProviderLogo,
   MicrosoftTeamsAppTileLogo,
   MicrosoftTeamsProviderLogo,
+  ZoomAppTileLogo,
+  ZoomProviderLogo,
 } from "./MeetingPlatformLogos";
 export { PiProviderLogo } from "./PiProviderLogo";
 export {

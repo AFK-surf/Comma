@@ -1,0 +1,270 @@
+// Settings › Devices on the wire (core devices.ts, CommaWeb.Router's `/v1/comma/workspaces/:ws/devices` routes):
+//
+// - `GET …/devices?limit=20[&cursor=…]`: the person's own computers, a page at a time (`{devices, cloud_vm,
+//   next_cursor}`, the workspace's Cloud VM with the first page); a row this client cannot read is left out rather
+//   than failing the page (devices.ts `pageSchema`);
+// - `GET …/devices/:id`: one computer (this one, by its id);
+// - `POST …/devices/:id/probe` `{}`: its Connector checks its Agent runtimes and answers the computer;
+// - `PUT …/devices/:id` `{name}`: renamed, the computer answered;
+// - `PUT …/devices/:id/access` `{access}`: `off`, `read` or `full`; answers `{access?, allows_operations}` (a server
+//   from before answers the permission alone);
+// - `DELETE …/devices/:id`: removed (`{removed}`); a Comma device's voice keys are revoked first
+//   (connector-credentials.ts `unprovisionDevice`: those whose name ends with `(<device id>)`).
+
+import "json"
+
+///|
+/// The first page's size, and how many computers a visit keeps (devices.ts `PAGE`, `KEPT`).
+pub let DEVICES_PAGE : Int = 20
+pub let DEVICES_KEPT : Int = 50
+
+///|
+/// Comma's own hardware, by the source its Connector reports (devices.ts `isCommaDevice`).
+pub fn is_comma_device_source(source : String) -> Bool {
+  ["t-circle", "m5stack-sticks3", "waveshare-amoled-1-32", "esp32-devkit"].contains(source)
+}
+
+///|
+/// An Agent runtime a computer reported (`device_runtimes[]`): its id, provider, status and issue ("" none), what it
+/// said of itself, its version, and until when its readiness holds (seconds; 0 not said).
+#derive(Eq, Debug)
+pub struct DeviceRuntime {
+  pub id : String
+  pub provider : String
+  pub status : String
+  pub issue : String
+  pub message : String
+  pub version : String
+  pub valid_until : Double
+}
+
+///|
+/// A computer of the Devices list (`deviceSchema`): its id, name, kind ("" a computer, `stillfail` a still.fail
+/// station), whether it is connected, its access (`off`, `read`, `full`; a server from before says only
+/// `allows_operations`: `full` or `read`), its station ("" none yet), whether its station serves its screen, whether it
+/// takes Tasks (`tasks_readiness`, "" not said), the models its station runs Tasks with (by runtime), its system
+/// (`os`, else `system_info.os_type`), what it reported of itself (`system_info`: source, host name, chip, memory in
+/// bytes, system version), when it went offline (seconds; 0 not said) and its runtimes.
+#derive(Eq, Debug)
+pub struct DeviceRecord {
+  pub id : String
+  pub name : String
+  pub kind : String
+  pub connected : Bool
+  pub allows_operations : Bool
+  pub access : String
+  pub station_id : String
+  pub screen_view : Bool
+  pub tasks_readiness : String
+  pub task_models : Array[(String, Array[String])]
+  pub os : String
+  pub source : String
+  pub hostname : String
+  pub cpu_model : String
+  pub memory_total : Double
+  pub os_version : String
+  pub disconnected_at : Double
+  pub runtimes : Array[DeviceRuntime]
+}
+
+///|
+/// A page of the Devices list: its computers, the Cloud VM (with the first page) and the next page's cursor ("" none).
+#derive(Eq, Debug)
+pub struct DevicesPage {
+  pub devices : Array[DeviceRecord]
+  pub cloud : Option[DeviceRecord]
+  pub next_cursor : String
+}
+
+///|
+/// `GET /v1/comma/workspaces/:workspace/devices?limit=20` (and the page after `cursor`).
+pub fn devices_page_path(workspace : String, cursor : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/devices?limit=" + DEVICES_PAGE.to_string() + (if cursor == "" { "" } else { "&cursor=" + enc(cursor) })
+}
+
+///|
+/// One computer: `/v1/comma/workspaces/:workspace/devices/:device` (GET, PUT `{name}`, DELETE).
+pub fn device_path(workspace : String, device : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/devices/" + enc(device)
+}
+
+///|
+/// `PUT …/devices/:device/access`.
+pub fn device_access_path(workspace : String, device : String) -> String {
+  device_path(workspace, device) + "/access"
+}
+
+///|
+/// `POST …/devices/:device/probe`.
+pub fn device_probe_path(workspace : String, device : String) -> String {
+  device_path(workspace, device) + "/probe"
+}
+
+///|
+/// The rename's body: `{"name": …}`, trimmed.
+pub fn device_rename_body(name : String) -> json::Json {
+  jobj([("name", jstr(name.trim(" \t\r\n").to_string()))])
+}
+
+///|
+/// The access change's body: `{"access": "off" | "read" | "full"}`.
+pub fn device_access_body(access : String) -> json::Json {
+  jobj([("access", jstr(access))])
+}
+
+fn decode_runtime(r : json::Json, path : String) -> Result[DeviceRuntime, DecodeError] {
+  let _ = obj_of(r, path)?
+  Ok(DeviceRuntime::{
+    id: req_str(r, "device_runtime_id", path)?,
+    provider: req_str(r, "provider", path)?,
+    status: opt_str(r, "status", path)?.unwrap_or(""),
+    issue: opt_str(r, "issue", path)?.unwrap_or(""),
+    message: opt_str(r, "message", path)?.unwrap_or(""),
+    version: opt_str(r, "version", path)?.unwrap_or(""),
+    valid_until: opt_num(r, "readiness_valid_until", path)?.unwrap_or(0.0),
+  })
+}
+
+///|
+/// One computer as `deviceSchema` reads it.
+pub fn decode_device_record(d : json::Json, path : String) -> Result[DeviceRecord, DecodeError] {
+  let _ = obj_of(d, path)?
+  let id = req_str(d, "device_id", path)?
+  if id == "" {
+    return Err(DecodeError::new(path + ".device_id", "empty"))
+  }
+  let status = req_enum(d, "status", path, ["connected", "disconnected"])?
+  let allows = req_bool(d, "allows_operations", path)?
+  let access = match opt_enum(d, "access", path, ["off", "read", "full"])? {
+    Some(a) => a
+    None => if allows { "full" } else { "read" }
+  }
+  let info = opt_obj(d, "system_info", path)?
+  let ip = path + ".system_info"
+  let info_str = fn(key : String) -> Result[String, DecodeError] {
+    match info {
+      Some(i) => Ok(opt_str(i, key, ip)?.unwrap_or(""))
+      None => Ok("")
+    }
+  }
+  let os = match opt_str(d, "os", path)? {
+    Some(o) if o != "" => o
+    _ => info_str("os_type")?
+  }
+  let models : Array[(String, Array[String])] = []
+  match opt_obj(d, "task_models", path)? {
+    Some(json::Json::Object(m)) => {
+      for k in m.keys() {
+        match m.get(k) {
+          Some(json::Json::Array(xs)) => {
+            let names : Array[String] = []
+            for x in xs {
+              match x {
+                json::Json::Str(s) => names.push(s)
+                _ => return Err(DecodeError::new(path + ".task_models." + k, "expected string"))
+              }
+            }
+            models.push((k, names))
+          }
+          _ => return Err(DecodeError::new(path + ".task_models." + k, "expected array"))
+        }
+      }
+    }
+    _ => ()
+  }
+  let runtimes : Array[DeviceRuntime] = []
+  match opt_array(d, "device_runtimes", path)? {
+    Some(rs) => {
+      for i, r in rs {
+        runtimes.push(decode_runtime(r, path + ".device_runtimes[" + i.to_string() + "]")?)
+      }
+    }
+    None => ()
+  }
+  Ok(DeviceRecord::{
+    id,
+    name: req_str(d, "name", path)?,
+    kind: nullish_str(d, "device_kind", path)?.unwrap_or(""),
+    connected: status == "connected",
+    allows_operations: allows,
+    access,
+    station_id: nullish_str(d, "station_id", path)?.unwrap_or(""),
+    // (`screenSaid`: an explicit boolean stays; without it, a Mac (or an unknown system) is said to serve it)
+    screen_view: match opt_bool(d, "screen_view", path)? {
+      Some(b) => b
+      None => os == "" || os == "darwin"
+    },
+    tasks_readiness: opt_str(d, "tasks_readiness", path)?.unwrap_or(""),
+    task_models: models,
+    os,
+    source: info_str("client_source")?,
+    hostname: info_str("hostname")?,
+    cpu_model: info_str("cpu_model")?,
+    memory_total: match info {
+      Some(i) => opt_num(i, "memory_total", ip)?.unwrap_or(0.0)
+      None => 0.0
+    },
+    os_version: info_str("os_version")?,
+    disconnected_at: nullish_num(d, "disconnected_at", path)?.unwrap_or(0.0),
+    runtimes,
+  })
+}
+
+///|
+/// A page of the list: a row this client cannot read is left out, and a Cloud VM it cannot read is none.
+pub fn decode_devices_page(v : json::Json, path : String) -> Result[DevicesPage, DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows : Array[DeviceRecord] = []
+  for i, d in req_array(v, "devices", path)? {
+    match decode_device_record(d, path + ".devices[" + i.to_string() + "]") {
+      Ok(r) => rows.push(r)
+      Err(_) => ()
+    }
+  }
+  let cloud = match v.get("cloud_vm") {
+    Some(c) =>
+      match decode_device_record(c, path + ".cloud_vm") {
+        Ok(r) => Some(r)
+        Err(_) => None
+      }
+    None => None
+  }
+  // (`next_cursor: z.string().nullable()`: required, null the last page)
+  let next = match v.get("next_cursor") {
+    Some(json::Json::Str(s)) => s
+    Some(json::Json::Null) => ""
+    _ => return Err(DecodeError::new(path + ".next_cursor", "expected string or null"))
+  }
+  Ok(DevicesPage::{ devices: rows, cloud, next_cursor: next })
+}
+
+///|
+/// The access change's answer: the access now (a server from before says the permission alone).
+pub fn decode_device_access(v : json::Json, path : String) -> Result[(String, Bool), DecodeError] {
+  let _ = obj_of(v, path)?
+  let allows = req_bool(v, "allows_operations", path)?
+  let access = match opt_enum(v, "access", path, ["off", "read", "full"])? {
+    Some(a) => a
+    None => if allows { "full" } else { "read" }
+  }
+  Ok((access, allows))
+}
+
+///|
+/// The removal's answer: `{"removed": Bool}`.
+pub fn decode_device_removed(v : json::Json, path : String) -> Result[Bool, DecodeError] {
+  let _ = obj_of(v, path)?
+  req_bool(v, "removed", path)
+}
+
+///|
+/// A Comma device's voice keys among the workspace's: those named for it (`… (<device id>)`).
+pub fn device_voice_keys(keys : Array[VoiceKey], device : String) -> Array[String] {
+  let out : Array[String] = []
+  for k in keys {
+    if k.name.ends_with("(" + device + ")") {
+      out.push(k.key_id)
+    }
+  }
+  out
+}

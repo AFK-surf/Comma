@@ -86,6 +86,7 @@ import {
 } from "./sidebar/CommaCenterStatusContext";
 import { AppProductShortcutListener } from "./shortcuts/useAppShortcutListener";
 import { MeetingRecorderHost } from "./MeetingRecorderHost";
+import { UpcomingMeetingReminderHost } from "./meetings/UpcomingMeetingReminderHost";
 import { DesktopCallAudio } from "./voice/DesktopCall";
 import { NotchTaskSync } from "./tasks/NotchTaskSync";
 import { TaskStepsProvider } from "./tasks/taskSteps";
@@ -656,6 +657,7 @@ function CommaContent({
         {/* Native browser views paint above DOM. Keep client controls in the route
           area; Main still owns capture across projection remounts. */}
         {isGuest ? null : <MeetingRecorderHost containment={recorderArea} />}
+        {isGuest ? null : <UpcomingMeetingReminderHost />}
         {isGuest ? null : <DesktopCallAudio containment={recorderArea} />}
         <ChatConsumerBoundary>
           <ChatSidebarSlot

@@ -500,6 +500,8 @@ export const TOPICS = {
   meetingRecorder: {},
   /** Personal cloud meeting bot settings and active/recent sessions for the resolved personal workspace. */
   personalMeetings: { prefer: ["string", "def"] },
+  /** Upcoming and in-progress calendar meetings from bound calendar plugins. */
+  upcomingMeetings: { prefer: ["string", "def"] },
   /** What people set going on this device and the core has not finished (the kernel's). */
   doing: {},
 } as const satisfies Record<string, Record<string, Param>>;
@@ -715,6 +717,12 @@ export type PluginsValue =
       categories: PluginCategory[];
     };
 
+export interface PluginSourceAccount {
+  id: string;
+  label?: string | null | undefined;
+  state: "ready" | "needs_reauthorization";
+}
+
 export interface PluginSource {
   bindingId?: string | undefined;
   connectionId: string;
@@ -732,6 +740,7 @@ export interface PluginSource {
     | "needs_reauthorization";
   selectedAccountId?: string | null;
   accountLabels?: string[] | undefined;
+  accounts?: PluginSourceAccount[] | undefined;
   candidates: { id: string }[];
   /** MCP OAuth grants name the plugin MCPs they authorize. */
   mcpIds?: string[];
@@ -754,10 +763,14 @@ export interface PluginAccountConfirmation {
 export interface PluginSourcesValue {
   /** Every connection the plugin reports; null until the first read. */
   sources: PluginSource[] | null;
-  /** Why the last read or confirmation failed. */
-  error: "load_failed" | "confirm_failed" | "not_personal" | null;
+  /** Why the last read, confirmation, or removal failed. */
+  error: "load_failed" | "confirm_failed" | "not_personal" | "remove_failed" | null;
   confirmation: PluginAccountConfirmation | null;
-  pending: { type: "prepare"; accountId: string } | { type: "confirm" } | null;
+  pending:
+    | { type: "prepare"; accountId: string }
+    | { type: "confirm" }
+    | { type: "remove"; accountId: string }
+    | null;
 }
 
 export interface PluginToolGroup {
@@ -1635,15 +1648,22 @@ export type TaskRequestStatus =
  * on one of its runtimes. A null cloud model chooses the built-in model explicitly.
  */
 export type TaskRequestRun =
-  | { kind: "cloud"; model?: string | null }
+  | { kind: "cloud"; model?: string | null; effort?: string }
   | {
       kind: "sandbox";
       repo: { owner: string; name: string; baseRef?: string };
       provider: string;
       model?: string;
+      effort?: string;
       accountId?: string;
     }
-  | { kind: "station"; station: string; provider: string; model?: string };
+  | {
+      kind: "station";
+      station: string;
+      provider: string;
+      model?: string;
+      effort?: string;
+    };
 
 /** Who may send requests to the workspace: an open invite (`invited`, with its link) or a person's grant. */
 export interface TaskRequestGrant {
@@ -1685,6 +1705,20 @@ export interface CftRequestSource {
   } | null;
 }
 
+/** Sender-owned lifecycle state on a sent Task Request (independent of recipient's internal Task status). */
+export type TaskRequestSenderStatus =
+  | "pending"
+  | "accepted"
+  | "replied"
+  | "completed"
+  | "cancelled"
+  | "declined"
+  | "expired"
+  | "archived";
+
+/** Sender-owned actions on a sent Task Request. */
+export type TaskRequestSentAction = "complete" | "cancel" | "archive" | "unarchive";
+
 /** A request someone sent to the workspace. */
 export interface TaskRequestIncoming {
   id: string;
@@ -1694,6 +1728,12 @@ export interface TaskRequestIncoming {
   status: TaskRequestStatus;
   decline_reason: string | null;
   task: { group_id: string | null; id: string } | null;
+  /** The recipient's own Task status (for recipient-side lists, e.g. filtering archived Tasks). */
+  task_status?: string | null | undefined;
+  /** True when the sender cancelled this request on their own side. */
+  sender_cancelled?: boolean | undefined;
+  /** Unix seconds when the recipient archived this ended non-task request. */
+  recipient_archived_at?: number | null | undefined;
   created_at: number | null;
   expires_at: number | null;
   cft?: CftRequestSource | undefined;
@@ -1714,22 +1754,26 @@ export interface TaskRequestTarget {
   pending: number;
 }
 
-/** A request the person sent; once accepted, its Task's status. */
+/** A request the person sent, with its sender-side lifecycle state and any reported reply. */
 export interface TaskRequestSent {
   id: string;
   workspace: TaskRequestTarget["workspace"] | null;
   title: string;
   content: string;
   status: TaskRequestStatus;
+  /** Sender-side lifecycle state, independent of the recipient's internal Task status. */
+  sender_status?: TaskRequestSenderStatus | undefined;
+  /** Unix seconds when the sender archived this request, or null. */
+  sender_archived_at?: number | null | undefined;
   decline_reason: string | null;
-  /** Once accepted: its Task's status as the Task last reported it. */
+  /** Backwards-compatible status projection derived from `sender_status`. */
   task_status: string | null;
-  /** The words of the Task's latest Agent Message, once it has a result. */
+  /** The words the recipient's Router chose to report back, once reported. */
   reply: string | null;
   created_at: number | null;
   /** When the owner decided (accepted or declined). */
   decided_at: number | null;
-  /** When its Task last reported. */
+  /** When the sender-side status or reported reply last changed. */
   task_updated_at: number | null;
 }
 
@@ -2524,6 +2568,8 @@ export interface StationProfile {
   /** The model it runs when none is chosen. */
   model: string | null;
   models: string[];
+  /** Runtime-reported model capabilities from `check.modelEfforts`: runtime -> model -> levels. */
+  modelEfforts?: Record<string, Record<string, string[]>>;
 }
 
 /** What a person may set a Task's status to (`stations.setStatus`). */
@@ -2538,6 +2584,26 @@ export interface StationAttachment {
 
 /** What a station's device tools allow Comma's agents: nothing, reading files, or everything. */
 export type StationToolsAccess = "off" | "read" | "full";
+
+/** A runtime that a station can update in place (`POST /updates`). */
+export type StationRuntimeUpdateKind = "claude" | "codex" | "cursor" | "copilot";
+
+/** One runtime's update status as reported by a station (`GET /overview`, `POST /updates`). */
+export interface StationRuntimeUpdate {
+  id: string;
+  name: string;
+  installed: boolean;
+  version?: string | undefined;
+  latest?: string | undefined;
+  newer: boolean;
+  updatable: boolean;
+  note?: string | undefined;
+  state: "idle" | "updating" | "failed";
+  progress?: string | undefined;
+  percent?: number | undefined;
+  done?: string | undefined;
+  message?: string | undefined;
+}
 
 /** A one-time enrollment for a new station: the command that installs and enrolls it, until `expiresAt` (Unix s). */
 export interface StationEnrollment {
@@ -3256,9 +3322,13 @@ export interface BrowserViewTab {
   url: string;
 }
 
-/** An input the person sends a browser they control (the server's CDP-shaped events, or text to type). */
+/**
+ * An input the person sends a browser they control (the server's CDP-shaped events, text to type, or an http(s)
+ * address the tab goes to).
+ */
 export type BrowserViewInput =
   | { type: "text"; text: string }
+  | { type: "navigate"; url: string }
   | {
       type: "keyDown" | "keyUp";
       key: string;
@@ -4172,8 +4242,8 @@ export interface CodingTaskKeepalive {
   memberRemainingCredits?: number | null | undefined;
 }
 
-/** How the Router writes to people: as it always has, or in a few short sentences. */
-export type ReplyStyle = "default" | "concise";
+/** How the Router writes to people: default concise answers, or casual chat messages. */
+export type ReplyStyle = "default" | "chat";
 
 export interface SettingsAgent {
   agent_id: string;
@@ -4330,7 +4400,9 @@ export type ShownModel = CatalogModel & {
 
 /** A cloud Task can choose a catalog model or the built-in model. */
 export type CloudTaskModel =
-  | Pick<CatalogModel, "id" | "name" | "vendor" | "family">
+  | (Pick<CatalogModel, "id" | "name" | "vendor" | "family"> & {
+      efforts?: string[];
+    })
   | { id: null; explicit?: true };
 
 /** The order of sandbox runtimes in the task picker, including with older servers. */
@@ -4344,6 +4416,7 @@ export interface SandboxTaskRun {
   model?: string;
   modelName?: string;
   modelFamily?: string;
+  efforts?: string[];
 }
 
 /** One tile in the Add profile grid. A vendor whose plan can stand in for an API key carries both sources. */
@@ -4865,6 +4938,7 @@ export interface TopicValues {
   chatCommittedFiles: { committed: ChatCommittedFilesValue[] };
   meetingRecorder: MeetingRecorderValue;
   personalMeetings: PersonalMeetingsValue;
+  upcomingMeetings: UpcomingMeetingsValue;
   doing: { doing: DoingItem[] };
 }
 
@@ -5304,6 +5378,8 @@ export interface Calls {
       connection?: string;
       bindingId?: string;
       attemptId?: string;
+      mode?: "add" | "repair";
+      accountId?: string;
       configValues?: Record<string, string>;
       origin?: PluginInstallOrigin;
     };
@@ -5364,11 +5440,21 @@ export interface Calls {
     result: null;
   };
   "plugin.sources.prepare": {
-    params: { workspace: string; plugin: string; toolkit: string; account: string };
+    params: {
+      workspace: string;
+      plugin: string;
+      toolkit: string;
+      account: string;
+      mode?: "add" | "switch";
+    };
     result: null;
   };
   "plugin.sources.confirm": {
     params: { workspace: string; plugin: string };
+    result: null;
+  };
+  "plugin.sources.remove": {
+    params: { workspace: string; plugin: string; toolkit: string; account: string };
     result: null;
   };
   "plugin.sources.cancel": {
@@ -6071,7 +6157,8 @@ export interface Calls {
   };
   /**
    * Sends `input` to the selected tab while this viewer controls it: one at a time, in order, at most 32 waiting
-   * (more is the view's `queueFull` error). A failure lets go of control.
+   * (more is the view's `queueFull` error). A failure lets go of control. After a `navigate`, the tabs are read again
+   * so the view names the new address.
    */
   "browserView.input": {
     params: BrowserViewRef & { input: BrowserViewInput };
@@ -6092,7 +6179,10 @@ export interface Calls {
   /** Takes the cluster's newest copy of paths into this device's folder. */
   "drive.adoptNewest": { params: { files: string[] }; result: null };
   /** Deletes files; a System Files entry only if it still holds what was read (`changed` when it did not). */
-  "drive.delete": { params: { files: string[] }; result: null };
+  "drive.delete": {
+    params: { files: string[]; expectedHashes?: Record<string, string> };
+    result: null;
+  };
   "drive.keepOffline": {
     params: { files: string[]; keepOffline: boolean };
     result: null;
@@ -6140,14 +6230,20 @@ export interface Calls {
    */
   "drive.download": { params: { file: string }; result: DriveDownloaded };
   /**
-   * Imports files a window staged with Main (Electron) into a space, at `folderPath` and each file's `relativeDir`
-   * under it, each as a transfer; answers once all have ended.
+   * Uploads files into a space, at `folderPath` and each file's `relativeDir` under it, each as a transfer; answers
+   * once all have ended. Local-node uploads carry a `ref` staged with Main (Electron); hosted writable spaces (such as
+   * a Team Workspace's Organization Drive) carry raw `bytes`.
    */
   "drive.upload": {
     params: {
       space: string;
       folderPath?: string;
-      files: { ref: string; name: string; relativeDir?: string }[];
+      /** When given, the upload is rejected if the active workspace changed before enqueueing. */
+      workspaceId?: string;
+      files: (
+        | { ref: string; name: string; relativeDir?: string }
+        | { bytes: Uint8Array; name: string; relativeDir?: string }
+      )[];
     };
     result: { uploaded: number; failed: number };
   };
@@ -6584,6 +6680,27 @@ export interface Calls {
   "stations.setToolsAccess": {
     params: { workspace: string; station: string; access: StationToolsAccess };
     result: { access: StationToolsAccess };
+  };
+  /** Starts updating a runtime (e.g. Claude Code) on a workspace station (`POST /updates`). */
+  "stations.updateRuntime": {
+    params: {
+      workspace: string;
+      station?: string | undefined;
+      device?: string | undefined;
+      runtime: StationRuntimeUpdateKind;
+      lang?: string | undefined;
+    };
+    result: { station: string; item: StationRuntimeUpdate | null };
+  };
+  /** Reads a runtime's current update status from a workspace station (`GET /overview`). */
+  "stations.runtimeUpdateStatus": {
+    params: {
+      workspace: string;
+      station: string;
+      runtime: StationRuntimeUpdateKind;
+      lang?: string | undefined;
+    };
+    result: { station: string; item: StationRuntimeUpdate | null };
   };
   "devices.refresh": { params: Record<string, never>; result: null };
   /** Reads the next page. */
@@ -7181,6 +7298,20 @@ export interface Calls {
   };
   "taskRequests.withdraw": {
     params: { request: string; workspace?: string };
+    result: null;
+  };
+  /** Updates the sender's own lifecycle state on a sent request (complete, cancel, archive, unarchive). */
+  "taskRequests.updateSent": {
+    params: {
+      request: string;
+      action: TaskRequestSentAction;
+      workspace?: string;
+    };
+    result: TaskRequestSent;
+  };
+  /** Archives an ended non-task incoming request from the recipient's lists. */
+  "taskRequests.archiveIncoming": {
+    params: { workspace: string; request: string };
     result: null;
   };
   /** Hides a decided sent request from the sender's lists on the server; leaves the recipient's Task untouched. */
@@ -7853,7 +7984,7 @@ export interface Calls {
       workspaceId: string;
       key: string;
       /** Null chooses the built-in model explicitly in a Team Workspace. */
-      model?: { id: string; name: string } | null;
+      model?: { id: string; name: string; effort?: string } | null;
       /** `station`: the id of one of the workspace's stations to run it on; without it, the workspace's own. */
       stillfail?: {
         deviceId: string;
@@ -8116,7 +8247,11 @@ export interface Calls {
   };
   /** Starts a recording on demand: records an offered meeting, or begins a manual session. */
   "meetingRecorder.startManual": {
-    params: { generation: number };
+    params: {
+      generation: number;
+      manualOnly?: boolean | undefined;
+      occurrenceKey?: string | undefined;
+    };
     result: MeetingRecorderValue;
   };
   /** Records from another microphone (null: the system's default). */
@@ -8182,6 +8317,10 @@ export interface Calls {
     };
     result: PersonalMeetingSettings;
   };
+  /** Refreshes upcoming calendar meetings for the resolved workspace. */
+  "upcomingMeetings.refresh": { params: { prefer?: string }; result: null };
+  /** Dismisses an upcoming meeting reminder occurrence for the current session. */
+  "upcomingMeetings.dismiss": { params: { occurrenceKey: string }; result: null };
 }
 
 export type CallName = keyof Calls;
@@ -8329,6 +8468,7 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
   workspaces: { fields: { workspaces: byId } },
   meetingRecorder: { fields: { pendingSyncs: { key: ["occurrenceId"] } } },
   personalMeetings: { fields: { meetings: { key: ["meetingId"] } } },
+  upcomingMeetings: { fields: { meetings: { key: ["occurrenceKey"] } } },
   teamWorkspaceInvitations: {
     fields: { invitations: { key: ["bindingId", "bindingVersion"] } },
   },
@@ -8356,7 +8496,10 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
   pluginNotices: { fields: { notices: byId } },
   pluginSources: {
     fields: {
-      sources: { key: ["connectionId"], item: { fields: { candidates: byId } } },
+      sources: {
+        key: ["connectionId"],
+        item: { fields: { candidates: byId, accounts: byId } },
+      },
     },
   },
   pluginToolGroups: { fields: { groups: byId } },
@@ -8643,6 +8786,10 @@ export interface DriveSpace {
   synced?: boolean | undefined;
   /** The install's own published folder: always mirrored here, never offered for removal. */
   protected?: boolean | undefined;
+  /** The workspace whose hosted Drive this space represents (binds uploads to the workspace shown). */
+  workspaceId?: string | undefined;
+  /** True when the server reported more entries beyond the client listing cap. */
+  truncated?: boolean | undefined;
 }
 
 /** One copy of a path in the cluster; a path has several when devices changed it before they reached each other. */
@@ -8874,6 +9021,8 @@ export interface MeetingRecorderValue {
   phase: "idle" | "detected" | "starting" | "recording" | "paused" | "saving" | "error";
   revision: number;
   meeting: MeetingPresenceMeeting | null;
+  /** Calendar occurrence key when this local recording was started from an upcoming meeting reminder card. */
+  occurrenceKey?: string | undefined;
   taskSync?:
     | {
         task?: MeetingTaskReference | undefined;
@@ -8951,6 +9100,34 @@ export interface PersonalMeetingsValue {
   meetingsError: boolean;
   /** Monotonic counter bumped when an accessory surface asks the main window to open the bot join dialog. */
   joinRequestId?: number | undefined;
+}
+
+export type UpcomingMeetingPlatform = "google_meet" | "zoom" | "teams" | "lark";
+
+export interface UpcomingMeetingItem {
+  id: string;
+  occurrenceKey: string;
+  title: string;
+  startAt: string;
+  endAt: string;
+  attendeeCount: number;
+  meetingUrl: string | null;
+  meetingPlatform: UpcomingMeetingPlatform | null;
+  meetCode: string | null;
+  htmlLink: string | null;
+  sourceToolkit: string;
+  organizerSelf: boolean;
+  botEligible: boolean;
+}
+
+/** The `upcomingMeetings` topic's value. */
+export interface UpcomingMeetingsValue {
+  workspace: string | null;
+  groupId: string | null;
+  calendarConnected: boolean;
+  meetings: UpcomingMeetingItem[];
+  dismissedKeys: string[];
+  error: boolean;
 }
 
 export type ImGuestProvider = "imessage" | "telegram";

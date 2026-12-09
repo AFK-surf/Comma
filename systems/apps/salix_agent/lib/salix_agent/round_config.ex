@@ -734,8 +734,8 @@ defmodule SalixAgent.RoundConfig do
 
   defp sandbox_runtimes(_role, _retired, _tenant_id), do: nil
 
-  # The reply style is the workspace owner's choice, stored on the Group's
-  # Router (Settings › General). A Worker writes in the same style.
+  # The reply style is stored on the Group's Router (Settings › General).
+  # `ToolPolicy` applies it to the Router only; Workers stay on the Task default.
   defp router_reply_style("worker", group, group_id) do
     with agent_id when is_binary(agent_id) and agent_id != "" <- group["router_agent_id"],
          {:ok, %{"role" => "router", "group_id" => ^group_id} = router} <-

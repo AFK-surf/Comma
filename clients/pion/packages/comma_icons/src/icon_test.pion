@@ -91,3 +91,61 @@ test "app icon PNG resolves distinct channel icons and caches per channel" {
   debug_assert(comma_app_icon_png(channel="unknown") == prod, "unknown channel falls back to prod")
   debug_assert(physical_equal(comma_app_icon_png(channel="dev"), dev), "channel icon is cached after first decode")
 }
+
+test "model vendor assets, canonical aliases, runtimes, and 23+ vendor keys resolve cleanly" {
+  let assets = model_vendor_assets()
+  debug_assert(assets.length() == 17, "all 17 ModelVendorIcon.tsx assets generated: \{assets.length()}")
+  let mut invert_count = 0
+  for a in assets {
+    let (vendor, svg, invert_bw) = a
+    debug_assert(has_model_vendor_logo(vendor), "has_model_vendor_logo(\{vendor})")
+    debug_assert(svg.starts_with("<svg ") && svg.ends_with("</svg>"), "\{vendor} asset is valid svg")
+    if invert_bw {
+      invert_count += 1
+      debug_assert(svg.contains("fill=\"black\"") && svg.contains("fill=\"white\""), "\{vendor} is two-tone B&W invert asset")
+    } else {
+      debug_assert(svg.contains("currentColor"), "\{vendor} monochrome asset normalized to currentColor")
+    }
+  }
+  debug_assert(invert_count == 1, "kimi is the single two-tone dark:invert asset")
+  debug_assert(model_vendor_keys.length() >= 23, "at least 23 vendor keys: \{model_vendor_keys.length()}")
+  for k in model_vendor_keys {
+    debug_assert(has_model_vendor_mark(k), "model_vendor_mark resolves: \{k}")
+    debug_assert(model_vendor_display_name(k) != "", "display name for \{k}")
+  }
+  // Canonical aliases & runtime mappings match Electron
+  debug_assert(model_vendor_canonical("moonshotai") == "kimi", "moonshotai -> kimi")
+  debug_assert(model_vendor_canonical("zhipu") == "glm", "zhipu -> glm")
+  debug_assert(model_vendor_canonical("gemini") == "google", "gemini -> google")
+  debug_assert(model_vendor_canonical("azure-openai") == "azure", "azure-openai -> azure")
+  debug_assert(runtime_vendor("claude") == "anthropic", "claude runtime -> anthropic")
+  debug_assert(runtime_vendor("codex") == "openai", "codex runtime -> openai")
+  debug_assert(runtime_vendor("devin") == "cognition", "devin runtime -> cognition")
+  debug_assert(runtime_vendor("cursor") == "cursor", "cursor runtime -> cursor")
+  debug_assert(runtime_vendor("hermes") == "hermes", "hermes runtime -> hermes")
+  debug_assert(runtime_vendor("kiro") == "kiro", "kiro runtime -> kiro")
+  debug_assert(runtime_vendor("pi") == "pi", "pi runtime -> pi")
+  debug_assert(worker_vendor("codex", "") == "openai", "worker runtime codex")
+  debug_assert(worker_vendor("", "anthropic/claude-opus-4-6") == "anthropic", "worker model fallback claude")
+  debug_assert(worker_vendor("", "deepseek-r1") == "deepseek", "worker model fallback deepseek")
+  debug_assert(worker_vendor("", "comma/default") == "comma", "worker model fallback comma")
+}
+
+test "brand logos preserve nested svg dimensions and theme border placeholder" {
+  match brand_logo("GoogleMeetAppTileLogo") {
+    Some(svg) => {
+      debug_assert(svg.contains("width=\"16\"") && svg.contains("height=\"16\""), "GoogleMeetAppTileLogo keeps nested svg 16x16")
+      debug_assert(svg.contains("stroke=\"@border_primary\""), "GoogleMeetAppTileLogo uses @border_primary")
+      debug_assert(!svg.contains("var(--"), "no unresolved CSS var()")
+    }
+    None => debug_assert(false, "GoogleMeetAppTileLogo exists")
+  }
+  match brand_logo("MicrosoftTeamsAppTileLogo") {
+    Some(svg) => {
+      debug_assert(svg.contains("width=\"16\"") && svg.contains("height=\"16\""), "MicrosoftTeamsAppTileLogo keeps nested svg 16x16")
+      debug_assert(svg.contains("stroke=\"@border_primary\""), "MicrosoftTeamsAppTileLogo uses @border_primary")
+      debug_assert(!svg.contains("var(--"), "no unresolved CSS var()")
+    }
+    None => debug_assert(false, "MicrosoftTeamsAppTileLogo exists")
+  }
+}

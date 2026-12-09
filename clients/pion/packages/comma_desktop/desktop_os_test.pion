@@ -1,0 +1,2257 @@
+// Quick Chat's shortcut held by the system (Invar's `hotkey_set`, its `Double…` tokens: the Electron app's
+// `quick-chat-shortcut.ts`, whose macOS helper listens for the double tap from any app), replaced in one step.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_host"
+import "comma_tokens"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+// (the system's shortcuts as a fake host keeps them: `refuse` the accelerators it does not give)
+struct FakeHotkeys {
+  held : Array[(String, String)]
+  asked : Array[(String, String)]
+  cleared : Array[String]
+  refuse : Array[String]
+}
+
+fn FakeHotkeys::install(self : FakeHotkeys) -> (() -> Unit) {
+  let native = hostapi::host()
+  let prior_set = native.hotkey_set
+  let prior_clear = native.hotkey_clear
+  native.hotkey_set = fn(id : String, accel : String) -> Bool {
+    self.asked.push((id, accel))
+    if self.refuse.contains(accel) {
+      // (refused: the binding held before stays, as the host's replacement promises)
+      return false
+    }
+    let keep : Array[(String, String)] = []
+    for h in self.held {
+      if h.0 != id {
+        keep.push(h)
+      }
+    }
+    keep.push((id, accel))
+    self.held.clear()
+    self.held.extend(keep)
+    true
+  }
+  native.hotkey_clear = fn(id : String) {
+    self.cleared.push(id)
+    let keep : Array[(String, String)] = []
+    for h in self.held {
+      if h.0 != id {
+        keep.push(h)
+      }
+    }
+    self.held.clear()
+    self.held.extend(keep)
+  }
+  fn() {
+    native.hotkey_set = prior_set
+    native.hotkey_clear = prior_clear
+  }
+}
+
+fn fake_hotkeys(refuse~ : Array[String] = []) -> FakeHotkeys {
+  FakeHotkeys::{ held: [], asked: [], cleared: [], refuse }
+}
+
+fn quick_held(k : FakeHotkeys) -> String {
+  for h in k.held {
+    if h.0 == "quick-chat" {
+      return h.1
+    }
+  }
+  ""
+}
+
+test "quick chat: the double tap is the system's, from any app; Comma's windows do not open it a second time" {
+  let keys = fake_hotkeys()
+  let restore = keys.install()
+  let b = signed_in_bridge()
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let q = install_quick_chat(b, script_book(opened, closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+  debug_assert(q.global && quick_held(keys) == "DoubleMeta", "a double tap of ⌘ given to the system")
+  let cmd = ui::mod_cmd
+  q.modifiers_now(cmd, 0.0, cmd)
+  q.modifiers_now(0, 0.1, cmd)
+  q.modifiers_now(cmd, 0.2, cmd)
+  q.modifiers_now(0, 0.3, cmd)
+  debug_assert(q.opened == 0, "the window's own recognizer stands down while the system holds it")
+  debug_assert(q.hotkey_said("{\"id\":\"quick-chat\"}") && q.opened == 1 && opened == ["quick-chat:main"], "the system's double tap opens Quick Chat")
+  debug_assert(!q.hotkey_said("{\"id\":\"open-comma\"}") && q.opened == 1, "another shortcut is not Quick Chat's")
+  restore()
+  debug_assert(double_tap_accel(ui::mod_ctrl) == "DoubleControl" && double_tap_accel(ui::mod_alt) == "DoubleAlt" && double_tap_accel(ui::mod_shift_key) == "DoubleShift", "each modifier's token")
+}
+
+test "quick chat: a new shortcut replaces the old in one step; a refused chord keeps the old one" {
+  let keys = fake_hotkeys(refuse=["Ctrl+Alt+F13"])
+  let restore = keys.install()
+  let b = signed_in_bridge()
+  let q = install_quick_chat(b, script_book([], []), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+  // (double tap -> chord: replaced under the same id, never cleared first)
+  debug_assert(q.rebind(Some(QuickChatShortcut::Chord("Alt+Space"))), "the chord given")
+  debug_assert(quick_held(keys) == "Alt+Space" && keys.cleared.length() == 0 && !q.global, "the chord took the double tap's place with no gap")
+  // (a chord the system refuses: false, and the chord before still holds)
+  debug_assert(!q.rebind(Some(QuickChatShortcut::Chord("Ctrl+Alt+F13"))), "refused: said under its row")
+  debug_assert(quick_held(keys) == "Alt+Space" && q.shortcut == Some(QuickChatShortcut::Chord("Alt+Space")), "the old chord kept alive")
+  // (chord -> double tap of Shift)
+  debug_assert(q.rebind(Some(QuickChatShortcut::TapOf(ui::mod_shift_key))) && q.global && quick_held(keys) == "DoubleShift" && keys.cleared.length() == 0, "the double tap took the chord's place")
+  // (off: the system's let go)
+  debug_assert(q.rebind(None) && quick_held(keys) == "" && keys.cleared == ["quick-chat"] && !q.global, "off: nothing held")
+  restore()
+}
+
+test "quick chat: a double tap the system does not give yet opens in Comma's windows, and is asked again on return" {
+  let keys = fake_hotkeys(refuse=["DoubleAlt"])
+  let restore = keys.install()
+  let b = signed_in_bridge()
+  let opened : Array[String] = []
+  let q = install_quick_chat(b, script_book(opened, []), Some(QuickChatShortcut::Chord("Alt+Space")))
+  // (no Input Monitoring grant yet: the chord before let go, the double tap followed in the window)
+  debug_assert(q.rebind(Some(QuickChatShortcut::TapOf(ui::mod_alt))), "the double tap still opens Quick Chat")
+  debug_assert(!q.global && quick_held(keys) == "" && keys.cleared == ["quick-chat"], "the old chord no longer opens it")
+  let alt = ui::mod_alt
+  q.modifiers_now(alt, 0.0, alt)
+  q.modifiers_now(0, 0.1, alt)
+  q.modifiers_now(alt, 0.2, alt)
+  q.modifiers_now(0, 0.3, alt)
+  debug_assert(q.opened == 1, "the window's recognizer opens it meanwhile")
+  // (granted in System Settings: Comma back in front asks again)
+  keys.refuse.clear()
+  debug_assert(q.retry_global() && quick_held(keys) == "DoubleAlt", "the system holds it now")
+  debug_assert(q.retry_global() && keys.asked.length() == 3, "held: not asked again")
+  restore()
+}
+
+test "quick chat: held_global tracks Chord and TapOf uniformly without spurious clear" {
+  let keys = fake_hotkeys(refuse=["Ctrl+Alt+F13", "DoubleAlt"])
+  let restore = keys.install()
+  let b = signed_in_bridge()
+  let q = install_quick_chat(b, script_book([], []), Some(QuickChatShortcut::Chord("Ctrl+Alt+F13")))
+  debug_assert(!q.held_global && !q.global && quick_held(keys) == "", "refused initial chord is not held")
+  // (rebind to a refused double tap: nothing was held, so hotkey_clear is never called)
+  debug_assert(q.rebind(Some(QuickChatShortcut::TapOf(ui::mod_alt))) && !q.held_global && keys.cleared.length() == 0, "no spurious hotkey_clear when previous chord was never held")
+  // (rebind to an accepted chord: held_global becomes true)
+  debug_assert(q.rebind(Some(QuickChatShortcut::Chord("Alt+Space"))) && q.held_global && !q.global && quick_held(keys) == "Alt+Space", "accepted chord tracked by held_global")
+  // (rebind to a refused double tap now clears the held chord once)
+  debug_assert(q.rebind(Some(QuickChatShortcut::TapOf(ui::mod_alt))) && !q.held_global && keys.cleared == ["quick-chat"] && quick_held(keys) == "", "held chord cleared once when switching to ungranted double tap")
+  restore()
+}
+
+test "quick chat: the host's double tap on mbui.hotkey opens Quick Chat through the shell's one listener" {
+  let keys = fake_hotkeys()
+  let b = signed_in_bridge()
+  let (updates, _update_ctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let (desk_worker, _desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let opened : Array[String] = []
+  let book = script_book(opened, [])
+  let quicks : Array[QuickChat] = []
+  let restores : Array[() -> Unit] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    // (the Tester's host: the fake system's shortcuts on it)
+    restores.push(keys.install())
+    let mini = comma_host::install_mini_app_host(b, windows=false)
+    let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini)
+    let q = install_quick_chat(b, book, Some(QuickChatShortcut::TapOf(ui::mod_ctrl)))
+    sh.attach(desk=DeskHost::new(b, desk_worker, "", book), quick=q)
+    sh.follow(root)
+    quicks.push(q)
+  })
+  t.frame(ms=16.0)
+  debug_assert(quick_held(keys) == "DoubleControl", "Ctrl's double tap given to the system")
+  t.post("mbui.hotkey", "{\"id\":\"quick-chat\"}")
+  t.frame(ms=16.0)
+  debug_assert(quicks[0].opened == 1 && opened == ["quick-chat:main"], "said on mbui.hotkey: Quick Chat open")
+  // (Quick Chat turned off in Settings: the system's double tap opens nothing)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("quickChatEnabled", "false"))))
+  t.post("mbui.hotkey", "{\"id\":\"quick-chat\"}")
+  t.frame(ms=16.0)
+  debug_assert(quicks[0].opened == 1 && signals::untracked(fn() { !b.model.pref_on("quickChatEnabled", true) }), "turned off: nothing opens")
+  comma_app::set_web_views(None)
+  comma_app::set_browser_view(None)
+  for r in restores {
+    r()
+  }
+  updates.close()
+  desk_worker.close()
+  t.dispose()
+}
+
+// --- The OS's grants and the Dock (os_system.pion: system-permission-authorization.ts, dock-visibility.ts) -----------
+
+// (a system whose grants are `granted`, `denied` refused, the rest never asked; what it was asked kept)
+struct FakeOs {
+  granted : Array[Int]
+  denied : Array[Int]
+  mut notices : String
+  prompted : Array[Int]
+  panes : Array[Int]
+  docks : Array[Bool]
+  urls : Array[String]
+}
+
+fn fake_os() -> FakeOs {
+  FakeOs::{ granted: [], denied: [], notices: "default", prompted: [], panes: [], docks: [], urls: [] }
+}
+
+fn FakeOs::ports(self : FakeOs) -> OsPorts {
+  OsPorts::{
+    status: fn(k : hostapi::SystemPermission) {
+      if self.granted.contains(k.to_int()) {
+        hostapi::PermissionStatus::Granted
+      } else if self.denied.contains(k.to_int()) {
+        hostapi::PermissionStatus::Denied
+      } else {
+        hostapi::PermissionStatus::NotDetermined
+      }
+    },
+    request: fn(k : hostapi::SystemPermission) {
+      self.prompted.push(k.to_int())
+      true
+    },
+    open_settings: fn(k : hostapi::SystemPermission) {
+      self.panes.push(k.to_int())
+      true
+    },
+    notices: fn() { self.notices },
+    notices_ask: fn() { true },
+    notices_settings: fn() { true },
+    dock: fn(on : Bool) { self.docks.push(on) },
+    open_url: fn(u : String) {
+      self.urls.push(u)
+      true
+    },
+  }
+}
+
+test "grants: read from the system into the onboarding's step and Settings › Permissions, never made up" {
+  let b = signed_in_bridge()
+  let sys = fake_os()
+  sys.granted.push(hostapi::SystemPermission::Accessibility.to_int())
+  sys.denied.push(hostapi::SystemPermission::ScreenRecording.to_int())
+  let o = install_os_system(b, ports=sys.ports(), mac=true)
+  let hp = signals::untracked(fn() { b.model.host_permissions.get() })
+  debug_assert(hp.available && hp.accessibility == comma_app_state::PermStatus::PermGranted && hp.screen_recording == comma_app_state::PermStatus::PermDenied && hp.notifications == comma_app_state::PermStatus::PermUnknown, "the TCC answers as the system gives them (#6866's two PermUnknown rows)")
+  let pref = fn(id : String) { signals::untracked(fn() { b.model.pref("permission." + id, "") }) }
+  debug_assert(pref("computerUse") == "" && pref("microphone") == "" && pref("notifications") == "", "a row says granted only where the system grants all of it")
+  // (Screen Recording granted in System Settings, then Comma back in front)
+  sys.granted.push(hostapi::SystemPermission::ScreenRecording.to_int())
+  sys.denied.clear()
+  sys.notices = "granted"
+  o.refresh()
+  debug_assert(pref("computerUse") == "true" && pref("notifications") == "true" && o.reads == 2, "read again: both rows granted")
+}
+
+test "grants: Allow asks the system's own prompt where never asked, its settings pane once refused" {
+  let b = signed_in_bridge()
+  let sys = fake_os()
+  sys.denied.push(hostapi::SystemPermission::Accessibility.to_int())
+  let o = install_os_system(b, ports=sys.ports(), mac=true)
+  // (the onboarding's grant step)
+  debug_assert(o.effect(comma_app_state::Effect::RequestHostPermission("accessibility")) && sys.panes == [hostapi::SystemPermission::Accessibility.to_int()] && sys.prompted.length() == 0, "refused before: its pane")
+  debug_assert(o.request("screenRecording") && sys.prompted == [hostapi::SystemPermission::ScreenRecording.to_int()], "never asked: the system's prompt")
+  debug_assert(o.request("location") && sys.urls.length() == 1, "location: its pane, no query here")
+  debug_assert(!o.effect(comma_app_state::Effect::CheckUpdates), "other effects are the shell's")
+  // (off the Mac there are none to ask)
+  let w = install_os_system(signed_in_bridge(), ports=fake_os().ports(), mac=false)
+  debug_assert(!w.request("microphone") && !signals::untracked(fn() { w.bridge.model.host_permissions.get() }).available, "off macOS: none offered")
+}
+
+test "grants: Settings › Permissions' Allow runs the system's flow, the row back to what the system says" {
+  let b = signed_in_bridge()
+  let sys = fake_os()
+  let oss : Array[OsSystem] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let o = install_os_system(b, ports=sys.ports(), mac=true)
+    o.follow(root)
+    oss.push(o)
+  })
+  t.frame(ms=16.0)
+  // (Allow pressed: the page writes the row "true")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("permission.microphone", "true"))))
+  t.frame(ms=16.0)
+  debug_assert(sys.prompted == [hostapi::SystemPermission::Microphone.to_int()], "the microphone's prompt shown")
+  debug_assert(signals::untracked(fn() { b.model.pref("permission.microphone", "") }) == "", "not granted yet: the row says so")
+  // (granted: Comma's next read says it)
+  sys.granted.push(hostapi::SystemPermission::Microphone.to_int())
+  oss[0].refresh()
+  t.frame(ms=16.0)
+  debug_assert(signals::untracked(fn() { b.model.pref("permission.microphone", "") }) == "true" && sys.prompted.length() == 1, "granted: shown, nothing asked again")
+  t.dispose()
+}
+
+test "grants: async permission_changed system event refreshes permissions without focus bounce" {
+  let b = signed_in_bridge()
+  let sys = fake_os()
+  let oss : Array[OsSystem] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let o = install_os_system(b, ports=sys.ports(), mac=true)
+    o.follow(root)
+    oss.push(o)
+  })
+  t.frame(ms=16.0)
+  debug_assert(oss[0].reads == 1 && oss[0].microphone == comma_app_state::PermStatus::PermUnknown, "initial read")
+  sys.granted.push(hostapi::SystemPermission::Microphone.to_int())
+  sys.granted.push(hostapi::SystemPermission::Accessibility.to_int())
+  t.post(hostapi::system_channel, "{\"permission_changed\":0}")
+  t.frame(ms=16.0)
+  debug_assert(oss[0].reads >= 2, "permission_changed triggered refresh")
+  debug_assert(oss[0].microphone == comma_app_state::PermStatus::PermGranted, "microphone updated asynchronously")
+  debug_assert(signals::untracked(fn() { b.model.pref("permission.microphone", "") }) == "true", "Settings › Permissions row refreshed")
+  debug_assert(signals::untracked(fn() { b.model.host_permissions.get() }).accessibility == comma_app_state::PermStatus::PermGranted, "host_permissions updated")
+  t.dispose()
+}
+
+test "dock: shown or hidden as Show in Dock says, set only when it changes" {
+  let b = signed_in_bridge()
+  let sys = fake_os()
+  let t = ui::Tester::tree(fn(root : view::View) { install_os_system(b, ports=sys.ports(), mac=true).follow(root) })
+  t.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInDock", "false"))))
+  t.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInDock", "false"))))
+  t.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("showInDock", "true"))))
+  t.frame(ms=16.0)
+  debug_assert(sys.docks == [true, false, true], "shown at start, hidden, shown again: never twice the same")
+  t.dispose()
+}
+
+test "keep awake: every reason held keeps it once, let go as the last goes; a release lets all go" {
+  let said : Array[Bool] = []
+  let g = AwakeGuard::new(set=fn(on : Bool) { said.push(on) })
+  g.hold("meeting", true)
+  g.hold("tasks", true)
+  g.hold("meeting", true)
+  g.hold("meeting", false)
+  debug_assert(said == [true] && g.on, "two reasons, one hold: Tasks still run")
+  g.hold("tasks", false)
+  g.hold("tasks", false)
+  debug_assert(said == [true, false] && !g.on, "the last let go: the system may sleep, said once")
+  g.hold("meeting", true)
+  g.release()
+  g.release()
+  debug_assert(said == [true, false, true, false], "quitting lets go of what is held, once")
+}
+
+// --- The onboarding's sheet over the desktop (onboarding-window.ts) -----------------------------------------------
+
+struct FakeScreens {
+  specs : Array[String]
+  closed : Array[Int]
+  frames : Array[(Int, Double, Double, Double, Double)]
+  levels : Array[Int]
+  clicks : Array[Bool]
+  fronts : Array[Int]
+  mains : Array[Bool]
+  mut full : (Double, Double, Double, Double)
+  mut work : (Double, Double, Double, Double)
+  mut live : Bool
+}
+
+fn FakeScreens::ports(self : FakeScreens) -> SheetPorts {
+  SheetPorts::{
+    open: fn(spec : String) {
+      self.specs.push(spec)
+      self.live = true
+      3
+    },
+    close: fn(wid : Int) {
+      self.closed.push(wid)
+      self.live = false
+    },
+    is_open: fn(_wid : Int) { self.live },
+    full: fn(_wid : Int) { self.full },
+    work: fn(_wid : Int) { self.work },
+    frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { self.frames.push((wid, x, y, w, h)) },
+    level: fn(_wid : Int, l : hostapi::WindowLevel) { self.levels.push(l.to_int()) },
+    ignores_mouse: fn(_wid : Int, on : Bool) { self.clicks.push(on) },
+    front: fn(wid : Int) {
+      self.fronts.push(wid)
+      true
+    },
+    main_shown: fn(on : Bool) { self.mains.push(on) },
+  }
+}
+
+fn fake_screens() -> FakeScreens {
+  // (a 1512 × 982 display, its menu bar 33 high, the Dock 74 high along its foot)
+  FakeScreens::{ specs: [], closed: [], frames: [], levels: [], clicks: [], fronts: [], mains: [], full: (0.0, 0.0, 1512.0, 982.0), work: (0.0, 33.0, 1512.0, 875.0), live: false }
+}
+
+test "sheet: below the menu bar over the Dock, at the menu bar's level, the main window aside; it exits as the light lifts" {
+  let b = signed_in_bridge()
+  let scr = fake_screens()
+  let sheets : Array[OnboardingSheet] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let s = install_onboarding_sheet(b, ports=scr.ports())
+    s.follow(root)
+    sheets.push(s)
+  })
+  t.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  t.frame(ms=16.0)
+  let s = sheets[0]
+  debug_assert(s.opened == 1 && scr.specs.length() == 1, "the onboarding opened its sheet")
+  let spec = scr.specs[0]
+  debug_assert(spec.contains("\"borderless\":true") && spec.contains("\"clear\":true") && spec.contains("\"level\":\"main_menu\"") && spec.contains("\"stepDownOnResign\":true"), "borderless, clear, above the Dock, stepping down as Comma resigns")
+  debug_assert(spec.contains("\"y\":33") && spec.contains("\"h\":949") && spec.contains("\"w\":1512"), "from below the menu bar to the display's foot, the Dock covered")
+  debug_assert(scr.clicks == [false] && scr.levels == [hostapi::WindowLevel::MainMenu.to_int()] && scr.mains == [false], "every click its own; the main window steps aside")
+  // (the Dock moved to the left, Comma back in front: fitted again)
+  scr.work = (80.0, 33.0, 1432.0, 949.0)
+  s.fit()
+  debug_assert(scr.frames.length() == 0, "the same bounds below the menu bar: nothing to move")
+  scr.work = (0.0, 25.0, 1512.0, 957.0)
+  s.fit()
+  debug_assert(scr.frames.length() == 1, "a shorter menu bar: moved")
+  // (Start chatting: its words leave, the light lifts, then it closes and the main window comes back)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+  t.frame(ms=16.0)
+  debug_assert(scr.clicks == [false, true], "Exit immediately sets ignores_mouse(true) so fading sheet never swallows clicks")
+  debug_assert(scr.closed.length() == 0, "still there while the light lifts")
+  t.run_for(comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit + 50.0)
+  debug_assert(scr.closed == [3] && scr.mains == [false, true] && s.closed == 1, "closed after the exit; the main window back in front")
+  t.dispose()
+  comma_app::set_onboarding_windowed(false)
+}
+
+test "sheet: exit timer fires on visible sheet window even when hidden Window 0 stops pumping frames" {
+  let b = signed_in_bridge()
+  let scr = fake_screens()
+  let sheets : Array[OnboardingSheet] = []
+  let t_main = ui::Tester::tree(fn(root : view::View) {
+    let s = install_onboarding_sheet(b, ports=scr.ports())
+    s.follow(root)
+    sheets.push(s)
+  })
+  t_main.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  t_main.frame(ms=16.0)
+  let s = sheets[0]
+  debug_assert(s.wid == 3 && scr.mains == [false] && scr.clicks == [false], "sheet opened and main window hidden")
+  // (simulate real macOS/Windows stopping Window 0's frame pump once hidden: dispose t_main completely)
+  t_main.dispose()
+  let t_sheet = ui::Tester::tree(fn(root : view::View) { s.tree(root) }, w=1512.0, h=949.0)
+  t_sheet.frame(ms=16.0)
+  // (trigger exit while only the visible sheet window is pumping frames)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+  t_sheet.frame(ms=16.0)
+  debug_assert(scr.clicks == [false, true], "mouse pass-through enabled immediately on Exit")
+  debug_assert(scr.closed.length() == 0 && scr.mains == [false], "still open while light lifts")
+  t_sheet.run_for(comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit + 50.0)
+  debug_assert(scr.closed == [3] && scr.mains == [false, true] && s.wid == 0 && s.closed == 1, "sheet closes and restores main window with zero Window 0 frames")
+  t_sheet.dispose()
+  comma_app::set_onboarding_windowed(false)
+}
+
+test "sheet: window_to_front focuses active sheet; external close converges onboarding state and restores main" {
+  let b = signed_in_bridge()
+  let scr = fake_screens()
+  let sheets : Array[OnboardingSheet] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let s = install_onboarding_sheet(b, ports=scr.ports())
+    s.follow(root)
+    sheets.push(s)
+  })
+  t.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  t.frame(ms=16.0)
+  let s = sheets[0]
+  debug_assert(s.wid == 3 && scr.mains == [false], "sheet open")
+  // (window_to_front brings the active sheet forward instead of unhiding Window 0)
+  window_to_front()
+  debug_assert(scr.fronts == [3] && scr.mains == [false], "active sheet brought to front, Window 0 stays hidden")
+  // (external OS close of sheet window: converges onboarding state, records completion, restores main)
+  scr.live = false
+  t.frame(ms=16.0)
+  debug_assert(s.wid == 0 && s.closed == 1 && scr.mains == [false, true], "main restored after external close")
+  let phase = match signals::untracked(fn() { b.model.more.onboarding.get() }) {
+    Some(o) => o.phase
+    None => comma_app_state::OnboardingPhase::Exit
+  }
+  debug_assert(phase == comma_app_state::OnboardingPhase::Exit, "onboarding converged to Exit")
+  debug_assert(signals::untracked(fn() { comma_app::onboarding_completed(b.model) }), "external close recorded onboarding completion")
+  // (once closed, window_to_front no longer targets the old sheet)
+  window_to_front()
+  debug_assert(scr.fronts == [3], "closed sheet no longer targeted by window_to_front")
+  t.dispose()
+  comma_app::set_onboarding_windowed(false)
+}
+
+test "sheet: external close via when_window_closed restores hidden main window and converges onboarding with zero subsequent frames" {
+  let b = signed_in_bridge()
+  let mains : Array[Bool] = []
+  let sheets : Array[OnboardingSheet] = []
+  let real_ports = SheetPorts::{
+    open: fn(spec : String) { ui::window_open_here(spec) },
+    close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
+    is_open: fn(wid : Int) { ui::window_shows(wid) is Some(_) },
+    full: fn(_wid : Int) { (0.0, 0.0, 1512.0, 982.0) },
+    work: fn(_wid : Int) { (0.0, 33.0, 1512.0, 875.0) },
+    frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+    level: fn(_wid : Int, _l : hostapi::WindowLevel) { () },
+    ignores_mouse: fn(_wid : Int, _on : Bool) { () },
+    front: fn(_wid : Int) { true },
+    main_shown: fn(on : Bool) { mains.push(on) },
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let s = install_onboarding_sheet(b, ports=real_ports)
+    s.follow(root)
+    sheets.push(s)
+  })
+  t.set_windows_in_process(true)
+  t.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  t.frame(ms=16.0)
+  let s = sheets[0]
+  let sheet_wid = s.wid
+  debug_assert(sheet_wid > 0 && t.windows_beside().length() == 1 && mains == [false], "real secondary sheet opened and Window 0 hidden")
+  // (closing an unrelated secondary window must not disturb the active onboarding sheet)
+  let other_wid = ui::window_open_here("document:unrelated")
+  debug_assert(other_wid > 0 && other_wid != sheet_wid, "unrelated window opened")
+  t.close_window_beside(other_wid)
+  debug_assert(s.wid == sheet_wid && s.closed == 0 && mains == [false], "closing another window leaves sheet open and main hidden")
+  // (external OS close of the sole visible onboarding sheet: ZERO frames pushed afterward!)
+  t.close_window_beside(sheet_wid)
+  debug_assert(s.wid == 0 && s.closed == 1, "external close handled synchronously via when_window_closed with zero frames")
+  debug_assert(mains == [false, true], "hidden Window 0 restored immediately without waiting for any frame")
+  let phase = match signals::untracked(fn() { b.model.more.onboarding.get() }) {
+    Some(o) => o.phase
+    None => comma_app_state::OnboardingPhase::Exit
+  }
+  debug_assert(phase == comma_app_state::OnboardingPhase::Exit, "onboarding converged to Exit immediately")
+  debug_assert(signals::untracked(fn() { comma_app::onboarding_completed(b.model) }), "external close recorded onboarding completion immediately")
+  // (idempotent: subsequent close_now does not double-count or double-restore main)
+  s.close_now()
+  debug_assert(s.closed == 1 && mains == [false, true], "close_now after external close is idempotent")
+  // (active close_now clears wid before window_close_here fires when_window_closed, so closed is counted once)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  t.frame(ms=16.0)
+  let sheet_wid2 = s.wid
+  debug_assert(sheet_wid2 > 0 && mains == [false, true, false], "second sheet opened")
+  s.close_now()
+  t.frame(ms=16.0)
+  debug_assert(s.wid == 0 && s.closed == 2 && mains == [false, true, false, true], "active close_now does not double-trigger external close")
+  t.dispose()
+  comma_app::set_onboarding_windowed(false)
+}
+
+test "sheet: signing out takes it down at once; a sheet that cannot open leaves the onboarding over the product" {
+  let b = signed_in_bridge()
+  let scr = fake_screens()
+  let sheets : Array[OnboardingSheet] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let s = install_onboarding_sheet(b, ports=scr.ports())
+    s.follow(root)
+    sheets.push(s)
+  })
+  t.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  t.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Login))
+  t.frame(ms=16.0)
+  debug_assert(scr.closed == [3] && scr.mains == [false, true], "its user gone: down at once")
+  t.dispose()
+  // (no display bounds: the main window keeps the onboarding)
+  let b2 = signed_in_bridge()
+  let scr2 = fake_screens()
+  scr2.full = (0.0, 0.0, 0.0, 0.0)
+  let s2 = install_onboarding_sheet(b2, ports=scr2.ports())
+  s2.present()
+  debug_assert(s2.wid == 0 && scr2.specs.length() == 0 && scr2.mains.length() == 0, "no sheet, the main window stays")
+  comma_app::set_onboarding_windowed(false)
+  debug_assert(sheet_bounds((0.0, 0.0, 1920.0, 1080.0), (0.0, 25.0, 1920.0, 1055.0)) == Some((0.0, 25.0, 1920.0, 1055.0)), "a hidden Dock: the sheet is the work area")
+  debug_assert(spec_ok(sheet_spec((10.0, 25.0, 800.0, 600.0))), "the sheet's spec names its kind")
+}
+
+fn spec_ok(spec : String) -> Bool {
+  comma_host::spec_what(spec) == SHEET_WHAT && comma_host::kind_of(comma_host::spec_what(spec)) == "onboarding"
+}
+
+// --- The onboarding's sound (OnboardingSound.tsx) ----------------------------------------------------------------
+
+struct FakeAudio {
+  packets : Array[Bytes]
+  mut opened : Int
+  mut closed : Int
+  mut now : Double
+}
+
+fn FakeAudio::ports(self : FakeAudio) -> AudioPorts {
+  AudioPorts::{
+    here: fn() { true },
+    open: fn() {
+      self.opened = self.opened + 1
+      7
+    },
+    packet: fn(_id : Int, b : Bytes) { self.packets.push(b) },
+    close: fn(_id : Int) { self.closed = self.closed + 1 },
+    now: fn() { self.now },
+  }
+}
+
+// (a 48 kHz stereo 16-bit WAV of `frames` frames, every sample `v`)
+fn wav_of(frames : Int, v : Int) -> Bytes {
+  let data = frames * 4
+  let b = Bytes::new(44 + data)
+  let put32 = fn(at : Int, x : Int) {
+    for i in 0..<4 {
+      b[at + i] = ((x >> (8 * i)) & 0xFF).to_byte()
+    }
+  }
+  let put16 = fn(at : Int, x : Int) {
+    b[at] = (x & 0xFF).to_byte()
+    b[at + 1] = ((x >> 8) & 0xFF).to_byte()
+  }
+  put32(0, 0x46464952)
+  put32(4, 36 + data)
+  put32(8, 0x45564157)
+  put32(12, 0x20746D66)
+  put32(16, 16)
+  put16(20, 1)
+  put16(22, 2)
+  put32(24, 48000)
+  put32(28, 48000 * 4)
+  put16(32, 4)
+  put16(34, 16)
+  put32(36, 0x61746164)
+  put32(40, data)
+  let u = if v < 0 { v + 65536 } else { v }
+  for i in 0..<(frames * 2) {
+    put16(44 + 2 * i, u)
+  }
+  b
+}
+
+fn sample_at(p : Bytes, i : Int) -> Int {
+  let u = p[2 * i].to_int() | (p[2 * i + 1].to_int() << 8)
+  if u >= 32768 { u - 65536 } else { u }
+}
+
+test "sound: the intro waits for the output's gain, plays at the person's volume, mutes at once and fades as the light lifts" {
+  let au = FakeAudio::{ packets: [], opened: 0, closed: 0, now: 1000.0 }
+  let (worker, _ctx) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
+  let p = SoundPlayer::new(worker, "", ports=au.ports())
+  let port = p.port()
+  // (a second of intro at 10000, a click of 960 frames at 1000)
+  p.said(SoundEv::Loaded("intro", wav_samples(wav_of(48000, 10000)).unwrap_or([]).to_imm()))
+  p.said(SoundEv::Loaded("click", wav_samples(wav_of(960, 1000)).unwrap_or([]).to_imm()))
+  (port.intro)(1.0)
+  debug_assert(au.packets.length() == 0 && au.opened == 0, "no output gain read yet: it waits, never loud then quieter")
+  p.said(SoundEv::Output(0.8))
+  debug_assert(au.opened == 1 && au.packets.length() == 10, "the gain known: 200 ms handed over ahead")
+  debug_assert(sample_at(au.packets[0], 0) == 7000, "over half the output volume: 30% quieter")
+  // (muted from the corner: the next packets silent)
+  (port.volume)(0.0)
+  au.now = 1100.0
+  p.pump()
+  debug_assert(au.packets.length() == 15 && sample_at(au.packets[14], 0) == 0, "muted at once")
+  (port.volume)(0.5)
+  au.now = 1120.0
+  (port.click)(1.0)
+  debug_assert(sample_at(au.packets[15], 0) == 3500 + 700, "the click mixed over the intro, from its start")
+  // (the exit: faded out over onboardingExit, then let go)
+  (port.fade)(comma_tokens::ms_onboarding_exit)
+  au.now = au.now + comma_tokens::ms_onboarding_exit + 400.0
+  p.pump()
+  let last = au.packets[au.packets.length() - 1]
+  debug_assert(sample_at(last, 0) == 0 && !p.playing(), "faded to nothing, nothing left playing")
+  (port.stop)()
+  debug_assert(au.closed == 1, "the stream let go as the onboarding goes")
+  worker.close()
+}
+
+test "sound: a file that is not 48 kHz stereo PCM16 is no sound; the output's gain is 0.7 only over half" {
+  let b = wav_of(4, 5)
+  b[24] = 0x44.to_byte()
+  debug_assert(wav_samples(b) is None && wav_samples("RIFF".to_bytes()) is None, "anything else: silent, no error")
+  debug_assert(wav_samples(wav_of(4, -3)).unwrap_or([]).length() == 8 && wav_samples(wav_of(4, -3)).unwrap_or([])[0] == -3, "its samples, signed")
+  debug_assert(output_gain(0.5) == 1.0 && output_gain(0.51) == 0.7 && output_gain(-1.0) == 1.0, "loudOutputGain over loudOutput")
+}
+
+test "sound: volume change or mute before async output-volume arrives updates pending intro level" {
+  let au = FakeAudio::{ packets: [], opened: 0, closed: 0, now: 1000.0 }
+  let (worker, _ctx) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
+  let p = SoundPlayer::new(worker, "", ports=au.ports())
+  let port = p.port()
+  p.said(SoundEv::Loaded("intro", wav_samples(wav_of(48000, 10000)).unwrap_or([]).to_imm()))
+  // (intro requested while osascript output volume is still pending, then user mutes before it returns)
+  (port.intro)(1.0)
+  (port.volume)(0.0)
+  p.said(SoundEv::Output(0.8))
+  debug_assert(au.opened == 1 && au.packets.length() == 10, "intro started once output volume arrived")
+  debug_assert(sample_at(au.packets[0], 0) == 0, "muted while pending: intro starts silent, not at 100%")
+  (port.stop)()
+  worker.close()
+  // (partial volume while pending: starts at 25% * 0.7 = 1750)
+  let au2 = FakeAudio::{ packets: [], opened: 0, closed: 0, now: 1000.0 }
+  let (worker2, _ctx2) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
+  let p2 = SoundPlayer::new(worker2, "", ports=au2.ports())
+  let port2 = p2.port()
+  p2.said(SoundEv::Loaded("intro", wav_samples(wav_of(48000, 10000)).unwrap_or([]).to_imm()))
+  (port2.intro)(1.0)
+  (port2.volume)(0.25)
+  p2.said(SoundEv::Output(0.8))
+  debug_assert(sample_at(au2.packets[0], 0) == 1750, "volume adjustment while pending applied when intro starts")
+  (port2.stop)()
+  worker2.close()
+}
+
+fn r12_quick_submit(preparing : Bool) -> (Int, Int) {
+  let b = signed_in_bridge()
+  let closed : Array[Int] = []
+  let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  q.open()
+  let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+  if preparing {
+    comma_app::set_preparing_files([comma_app::PreparingFile::{ thread: qc_thr, key: "quick-input", name: "plan.txt", size: 4L }])
+  }
+  let t = ui::Tester::tree(fn(root : view::View) { q.panel_window_tree(root) }, w=640.0, h=380.0)
+  t.frame(ms=16.0)
+  t.click(view::Role::TextField)
+  t.type_text("quick note")
+  t.key(ui::key_enter)
+  if preparing {
+    b.picked_for(qc_thr, comma_app_state::PickFor::PickAttach, [("plan.txt", Bytes::new(4))])
+    let picks = b.model.attachments_for(qc_thr)
+    debug_assert(picks.length() == 1, "picked")
+    comma_app::report_preparing_outcome("quick-input", comma_app::PreparingOutcome::ReadyPicked(picks[0].id, "plan.txt"))
+    comma_app::set_preparing_files([])
+  }
+  for _i in 0..<4 {
+    t.frame(ms=16.0)
+  }
+  t.dispose()
+  (q.sent, closed.length())
+}
+
+test "P1-301 R12: registered quick-chat panel preserves submit count and window close for both normal and preparing attachment sends" {
+  let (s0, c0) = r12_quick_submit(false)
+  debug_assert(s0 == 1 && c0 == 1, "normal quick chat: sent=" + s0.to_string() + " closed=" + c0.to_string())
+  let (s1, c1) = r12_quick_submit(true)
+  debug_assert(s1 == 1 && c1 == 1, "preparing quick chat: sent=" + s1.to_string() + " closed=" + c1.to_string())
+}
+
+test "P1-301 R13: attachment-only registered quick-chat panel while preparing queues in Core, increments sent, and closes overlay" {
+  let b = signed_in_bridge()
+  let closed : Array[Int] = []
+  let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  q.open()
+  let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+  comma_app::set_preparing_files([comma_app::PreparingFile::{ thread: qc_thr, key: "quick-input", name: "plan.txt", size: 4L }])
+  let t = ui::Tester::tree(fn(root : view::View) { q.panel_window_tree(root) }, w=640.0, h=380.0)
+  t.frame(ms=16.0)
+  t.click(view::Role::TextField)
+  t.key(ui::key_enter)
+  debug_assert(b.has_queued_upload("quick-input"), "Core accepted attachment-only Quick Chat send")
+  b.picked_for(qc_thr, comma_app_state::PickFor::PickAttach, [("plan.txt", Bytes::new(4))])
+  let picks = b.model.attachments_for(qc_thr)
+  debug_assert(picks.length() == 1, "picked")
+  comma_app::report_preparing_outcome("quick-input", comma_app::PreparingOutcome::ReadyPicked(picks[0].id, "plan.txt"))
+  comma_app::set_preparing_files([])
+  for _i in 0..<4 {
+    t.frame(ms=16.0)
+  }
+  t.dispose()
+  debug_assert(q.sent == 1 && closed.length() == 1, "attachment-only quick chat: sent=" + q.sent.to_string() + " closed=" + closed.length().to_string())
+}
+
+fn r14_quick_host(workspaces : String) -> (comma_core::FakeHost, comma_bridge::Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 7L))
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, workspaces), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\"}}"), "bootstrap")
+  settle()
+  (host, b, settle)
+}
+
+fn r14_check_entry(mode : String) -> Unit {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r14_quick_host(ws)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  let closed : Array[Int] = []
+  let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let main = mode.contains("main")
+  if !main {
+    q.open()
+  }
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    if main {
+      let _ = comma_app::compact_composer(root, field, fn(s : String) { b.act(comma_app_state::AppAction::SendTo("home", s)) }, model=b.model, thread="home")
+    } else {
+      q.panel_window_tree(root)
+    }
+  }, w=640.0, h=380.0)
+  t.frame(ms=16.0)
+  t.click(view::Role::TextField)
+  let ep = "/v1/comma/groups/g_1/files"
+  let target_thr = if main { "home" } else { comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace()) }
+  let mixed = mode.starts_with("mixed")
+  if mixed {
+    host.files.set("/tmp/dropped.txt", 5L)
+    comma_host::take_dropped_paths(b, target_thr, [ui::DroppedPath::{ path: "/tmp/dropped.txt", dir: false, size: 5.0 }], fn(_a, _r) { () })
+    let up = "/v1/comma/groups/g_1/uploads"
+    debug_assert(host.respond("POST", up, 201, "{\"upload_id\":\"up_doc\",\"part_size\":5242880}"), "start path")
+    debug_assert(host.respond("PUT", up + "/up_doc/parts/1", 200, "{\"etag\":\"e1\"}"), "file slice")
+    debug_assert(host.respond("POST", up + "/up_doc/complete", 201, "{\"name\":\"dropped.txt\",\"path\":\"/uploads/dropped.txt\",\"size\":5}"), "drop uploaded")
+    settle()
+  }
+  comma_host::take_picked_attachments(b, target_thr, [hostapi::Picked::{ name: "picked.txt", size: 4.0, held: 0, bytes: Bytes::new(4), src: "" }])
+  let upload_done = fn() {
+    debug_assert(host.respond("POST", ep, 201, "{\"name\":\"picked.txt\",\"path\":\"/uploads/picked.txt\",\"size\":4}"), "picker upload")
+    settle()
+  }
+  let later = mode.ends_with("inflight")
+  if !later {
+    upload_done()
+    let a = b.model.attachments_for(target_thr)
+    debug_assert(a.length() == 1 && a[0].stage == comma_app_state::AttachStage::Attached("/uploads/picked.txt"), "picked file ready")
+  }
+  t.frame(ms=16.0)
+  if mode.contains("words") || mixed {
+    t.type_text("review these")
+  }
+  t.key(ui::key_enter)
+  if later {
+    upload_done()
+  }
+  settle()
+  let req = match host.find("POST", "/v1/comma/groups/g_1/conversations/r_1/messages") { Some(r) => r.req.body.unwrap_or(""); None => "" }
+  let posted = q.sent
+  let windows = closed.length()
+  t.dispose()
+  debug_assert((main || (posted == 1 && windows == 1 && req.contains("\"message_type\":\"quick_chat\""))) && req.contains("/uploads/picked.txt"), "mode=" + mode + " sent=" + posted.to_string() + " closed=" + windows.to_string() + " POST=" + req)
+  if !main {
+    debug_assert(r15_flow_str(req, "client_request_id", false) != "", "mode=" + mode + " missing client_request_id: " + req)
+  }
+  let text = match json::parse(req) {
+    Ok(v) =>
+      match v.get("message") {
+        Some(m) =>
+          match m.get("text") {
+            Some(json::Json::Str(s)) => s
+            _ => ""
+          }
+        _ => ""
+      }
+    _ => ""
+  }
+  let parsed = comma_protocol::decode_user_message(text)
+  let expected = if mixed { 2 } else { 1 }
+  let words = if mode.contains("words") || mixed { "review these" } else { "" }
+  debug_assert(parsed.body == words && parsed.files.length() == expected, "mode=" + mode + " body=[" + parsed.body + "] parsed files=" + parsed.files.length().to_string() + " POST=" + req)
+  if mixed {
+    debug_assert(parsed.files[0].path == "/uploads/dropped.txt" && parsed.files[1].path == "/uploads/picked.txt", "mode=" + mode + " wrong order: " + parsed.files[0].path + ", " + parsed.files[1].path)
+  }
+}
+
+test "P1-301 R14: ready attachment-only Quick Chat and mixed dropped+picked ready/inflight sends encode one attachment block across Quick Chat and main composer" {
+  r14_check_entry("only")
+  r14_check_entry("only inflight")
+  r14_check_entry("words")
+  r14_check_entry("mixed")
+  r14_check_entry("mixed inflight")
+  r14_check_entry("mixed main")
+  r14_check_entry("mixed main inflight")
+}
+
+fn r15_flow_str(req : String, k : String, message : Bool) -> String {
+  let v = match json::parse(req) { Ok(v) => v; _ => panic("invalid JSON " + req) }
+  let obj = if message { v.get("message").unwrap_or(json::Json::Null) } else { v }
+  match obj.get(k) { Some(json::Json::Str(s)) => s; _ => "" }
+}
+
+fn r15_ordered_upload_flow(byte_first : Bool) -> (String, String) {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r14_quick_host(ws)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = comma_app::compact_composer(root, field, fn(s : String) { b.act(comma_app_state::AppAction::SendTo("r_1", s)) }, model=b.model, thread="r_1")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let pick = fn() {
+    comma_host::take_picked_attachments(b, "r_1", [hostapi::Picked::{ name: "scan.pdf", size: 4.0, held: 0, bytes: Bytes::new(4), src: "" }])
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"scan.pdf\",\"path\":\"/uploads/bytes-scan.pdf\",\"size\":4}"), "bytes upload")
+    settle()
+  }
+  let drop = fn() {
+    let size = 12582912L
+    host.files.set("/tmp/scan.pdf", size)
+    comma_host::take_dropped_paths(b, "r_1", [ui::DroppedPath::{ path: "/tmp/scan.pdf", dir: false, size: size.to_double() }], fn(_a, _r) { () })
+    let up = "/v1/comma/groups/g_1/uploads"
+    debug_assert(host.respond("POST", up, 201, "{\"upload_id\":\"up_doc\",\"part_size\":5242880}"), "path upload")
+    for part in 1..<4 {
+      let r = match host.find("PUT", up + "/up_doc/parts/" + part.to_string()) { Some(found) => found; None => panic("missing part") }
+      let off = (part - 1).to_int64() * 5242880L
+      let length = if part < 3 { 5242880 } else { 2097152 }
+      debug_assert(host.slices.get(r.id) == Some(comma_core::FileSlice::{ path: "/tmp/scan.pdf", offset: off, length, size }), "slice " + part.to_string())
+      host.answer_id(r.id, 200, [], "{\"etag\":\"e1\"}".to_bytes())
+    }
+    debug_assert(host.respond("POST", up + "/up_doc/complete", 201, "{\"name\":\"scan.pdf\",\"path\":\"/uploads/path-scan.pdf\",\"size\":12582912}"), "path complete")
+    settle()
+  }
+  if byte_first { pick(); drop() } else { drop(); pick() }
+  b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ message_id: "m_source", thread: "r_1", from: "Pat", excerpt: "source" }))
+  field.focus()
+  t.frame(ms=16.0)
+  t.type_text("Compare the first scan to the second")
+  t.key(ui::key_enter)
+  settle()
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let first = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing POST") }
+  let crid = r15_flow_str(first, "client_request_id", false)
+  debug_assert(crid != "" && r15_flow_str(first, "reply_to_message_id", false) == "m_source", "reply metadata " + first)
+  let parsed = comma_protocol::decode_user_message(r15_flow_str(first, "text", true))
+  debug_assert(parsed.files.length() == 2 && parsed.body == "Compare the first scan to the second", "wrong message " + first)
+  debug_assert(host.respond("POST", endpoint, 400, "{\"error\":\"temporarily_refused\"}"), "refused")
+  settle()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetrySend("r_1", crid))))
+  settle()
+  let retried = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing POST") }
+  debug_assert(retried == first, "retry body changed " + retried)
+  debug_assert(host.respond("POST", endpoint, 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"kind\":\"user_chat\",\"status\":\"active\",\"accepted_message_id\":\"m_out\"}"), "accepted")
+  settle()
+  field.focus()
+  t.frame(ms=16.0)
+  t.type_text("next")
+  t.key(ui::key_enter)
+  settle()
+  let next = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing POST") }
+  debug_assert(r15_flow_str(next, "text", true) == "next" && !next.contains("reply_to_message_id") && r15_flow_str(next, "client_request_id", false) != crid, "next " + next)
+  t.dispose()
+  (parsed.files[0].path, parsed.files[1].path)
+}
+
+test "P1-301 R15: mixed ready path+bytes attachments retain exact user insertion order and reply metadata across retries" {
+  let p_then_b = r15_ordered_upload_flow(false)
+  debug_assert(p_then_b == ("/uploads/path-scan.pdf", "/uploads/bytes-scan.pdf"), "path->bytes order=" + p_then_b.0 + " then " + p_then_b.1)
+  let b_then_p = r15_ordered_upload_flow(true)
+  debug_assert(b_then_p == ("/uploads/bytes-scan.pdf", "/uploads/path-scan.pdf"), "bytes->path order=" + b_then_p.0 + " then " + b_then_p.1)
+}
+
+test "P1-301 R16 P1-1: Quick Chat paperclip pick and drop upload strictly to selected workspace B while main window stays on A, and workspace switches isolate staged files" {
+  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Team B\",\"kind\":\"team\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r14_quick_host(ws_json)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router A")
+  settle()
+  let waits : Array[comma_host::PickWait] = []
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+      _ => ()
+    }
+  })
+  let closed : Array[Int] = []
+  let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+  q.open()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_host::follow_picks(b, waits)
+    q.panel_window_tree(root)
+  }, w=640.0, h=420.0)
+  t.frame(ms=16.0)
+
+  // First stage a file in workspace A (`ws_1`) so we also prove switching to B isolates A's file.
+  t.picks([("only_a.txt", "aaaa".to_bytes())])
+  t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+  for _i in 0..<3 { t.frame(ms=40.0) }
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"only_a.txt\",\"path\":\"/uploads/a/only_a.txt\",\"size\":4}"), "upload A")
+  settle()
+  t.frame(ms=16.0)
+
+  // Switch Quick Chat panel menu to Team B while main window stays on ws_1.
+  t.click(view::Role::Button, label="Mine")
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label="Team B")
+  t.frame(ms=16.0)
+  debug_assert(b.model.ui.workspace_id.get() == "ws_1" && b.model.quick_chat_workspace() == "ws_b", "main stays A, quick chat targets B")
+
+  // Click real paperclip button -> picker delivers review.txt -> MUST upload to g_b (never g_1)!
+  t.picks([("review.txt", "bbbb".to_bytes())])
+  t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+  for _i in 0..<3 { t.frame(ms=40.0) }
+  debug_assert(!host.has_request("POST", "/v1/comma/groups/g_1/files"), "must NOT upload B file to group A")
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_b/files", 201, "{\"name\":\"review.txt\",\"path\":\"/uploads/b/review.txt\",\"size\":4}"), "upload B via picker")
+  settle()
+
+  // Also drop a local path on Quick Chat while targeting B -> MUST upload chunked to g_b/uploads (never g_1)!
+  host.files.set("/tmp/drop_b.txt", 6L)
+  let b_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+  comma_host::take_dropped_paths(b, b_thr, [ui::DroppedPath::{ path: "/tmp/drop_b.txt", dir: false, size: 6.0 }], fn(_a, _r) { () })
+  debug_assert(!host.has_request("POST", "/v1/comma/groups/g_1/uploads"), "must NOT chunk-upload B drop to group A")
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_b/uploads", 201, "{\"upload_id\":\"up_b\",\"part_size\":5242880}"), "start B drop")
+  debug_assert(host.respond("PUT", "/v1/comma/groups/g_b/uploads/up_b/parts/1", 200, "{\"etag\":\"eb1\"}"), "put B drop")
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_b/uploads/up_b/complete", 201, "{\"name\":\"drop_b.txt\",\"path\":\"/uploads/b/drop_b.txt\",\"size\":6}"), "complete B drop")
+  settle()
+  t.frame(ms=16.0)
+
+  t.click(view::Role::TextField)
+  t.type_text("ship to B")
+  t.key(ui::key_enter)
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_b/assistant-chat", 200, "{\"group_id\":\"g_b\",\"id\":\"r_b\",\"title\":\"Team B\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router B")
+  settle()
+  debug_assert(!host.has_request("POST", "/v1/comma/groups/g_1/conversations/r_1/messages"), "must NOT post B message to A")
+  let post_b = match host.find("POST", "/v1/comma/groups/g_b/conversations/r_b/messages") {
+    Some(r) => r.req.body.unwrap_or("")
+    None => panic("missing POST to group B")
+  }
+  t.dispose()
+  let parsed = comma_protocol::decode_user_message(r15_flow_str(post_b, "text", true))
+  debug_assert(post_b.contains("\"message_type\":\"quick_chat\""), "quick_chat message_type")
+  debug_assert(parsed.body == "ship to B", "B body=" + parsed.body)
+  debug_assert(parsed.files.length() == 2, "B files count=" + parsed.files.length().to_string() + " POST=" + post_b)
+  debug_assert(parsed.files[0].path == "/uploads/b/review.txt" && parsed.files[1].path == "/uploads/b/drop_b.txt", "B ordered files without A bleed")
+  debug_assert(!post_b.contains("/uploads/a/only_a.txt"), "A file must NEVER bleed into B")
+}
+
+test "P1-301 R16 P1-2: Quick Chat keeps uploads alive during dictation finalization and preserves attachments across over-cap rejection and blur/reopen" {
+  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+
+  // 2a. Dictation finalizing while file is still uploading -> upload stays alive until SubmitClip hands ownership to Core.
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 2a")
+    settle()
+    let (worker, _ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
+    let dict = QuickChatDictation::new(b, worker, api_base="https://api.example.com", scripted=0)
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.attach_dictation(dict)
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) { q.panel_window_tree(root) }, w=640.0, h=380.0)
+    t.frame(ms=16.0)
+    let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+    comma_host::take_picked_attachments(b, qc_thr, [hostapi::Picked::{ name: "review.txt", size: 4.0, held: 0, bytes: "data".to_bytes(), src: "" }])
+    settle()
+    debug_assert(host.has_request("POST", "/v1/comma/groups/g_1/files"), "upload in flight before submit")
+    t.frame(ms=16.0)
+    let sid = b.model.quick_chat.state.get().session_id
+    let gen = dict.active_gen
+    dict.handle_ev(QcDictEv::ModeLive(sid, gen))
+    // Click Send while listening & upload still in flight -> enters QcSending without cancelling upload!
+    t.click(view::Role::Button, label=comma_app::msg("quick_chat_send"))
+    settle()
+    debug_assert(b.model.quick_chat.state.get().phase == comma_app_state::QuickChatOverlayPhase::QcSending, "entered QcSending")
+    debug_assert(host.has_request("POST", "/v1/comma/groups/g_1/files"), "upload MUST remain active during QcSending (never cancelled prematurely)")
+    // Real dictation controller delivers final transcript & complete -> SubmitClip hands upload ownership to Core!
+    dict.handle_ev(QcDictEv::LiveFinal(sid, gen, 0, "check files"))
+    dict.handle_ev(QcDictEv::LiveDone(sid, gen))
+    settle()
+    debug_assert(host.has_request("POST", "/v1/comma/groups/g_1/files"), "upload STILL alive in Core held queue after SubmitClip")
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"review.txt\",\"path\":\"/uploads/review.txt\",\"size\":4}"), "upload completes after dictation final")
+    settle()
+    let post = match host.find("POST", "/v1/comma/groups/g_1/conversations/r_1/messages") {
+      Some(r) => r.req.body.unwrap_or("")
+      None => panic("missing message POST after upload completed")
+    }
+    t.dispose()
+    let parsed = comma_protocol::decode_user_message(r15_flow_str(post, "text", true))
+    debug_assert(parsed.body == "check files" && parsed.files.length() == 1 && parsed.files[0].path == "/uploads/review.txt", "2a body+file=" + post)
+  }
+
+  // 2b. Over-cap rejection (15,998 bytes + ready attachment > 16,000 bytes) -> shorten -> resend keeps attachment!
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 2b")
+    settle()
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) { q.panel_window_tree(root) }, w=640.0, h=380.0)
+    t.frame(ms=16.0)
+    let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+    comma_host::take_picked_attachments(b, qc_thr, [hostapi::Picked::{ name: "review.txt", size: 4.0, held: 0, bytes: "data".to_bytes(), src: "" }])
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"review.txt\",\"path\":\"/uploads/review.txt\",\"size\":4}"), "upload 2b")
+    settle()
+    let sb = StringBuilder::new()
+    for _i in 0..<15998 { sb.write_string("a") }
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText(sb.to_string())))
+    t.frame(ms=16.0)
+    t.click(view::Role::Button, label=comma_app::msg("quick_chat_send"))
+    settle()
+    debug_assert(b.model.quick_chat.state.get().error_banner == "quick_chat_task_too_long", "rejected over 16000 bytes with attachment")
+    debug_assert(!host.has_request("POST", "/v1/comma/groups/g_1/conversations/r_1/messages"), "0 message POST on over-cap rejection")
+    debug_assert(b.model.attachments_for(qc_thr).length() == 1, "attachment preserved after over-cap rejection")
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("shorter")))
+    t.frame(ms=16.0)
+    t.click(view::Role::Button, label=comma_app::msg("quick_chat_send"))
+    settle()
+    let post = match host.find("POST", "/v1/comma/groups/g_1/conversations/r_1/messages") {
+      Some(r) => r.req.body.unwrap_or("")
+      None => panic("missing POST after shortening")
+    }
+    t.dispose()
+    let parsed = comma_protocol::decode_user_message(r15_flow_str(post, "text", true))
+    debug_assert(parsed.body == "shorter" && parsed.files.length() == 1 && parsed.files[0].path == "/uploads/review.txt", "2b body+file=" + post)
+  }
+
+  // 2c. Blur/dismiss while waiting for dictation final -> reopen restores both text AND attachment -> resend succeeds!
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 2c")
+    settle()
+    let (worker, _ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
+    let dict = QuickChatDictation::new(b, worker, api_base="https://api.example.com", scripted=0)
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.attach_dictation(dict)
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) { q.panel_window_tree(root) }, w=640.0, h=380.0)
+    t.frame(ms=16.0)
+    let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+    comma_host::take_picked_attachments(b, qc_thr, [hostapi::Picked::{ name: "review.txt", size: 4.0, held: 0, bytes: "data".to_bytes(), src: "" }])
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"review.txt\",\"path\":\"/uploads/review.txt\",\"size\":4}"), "upload 2c")
+    settle()
+    let sid = b.model.quick_chat.state.get().session_id
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(sid, "check files")))
+    t.frame(ms=16.0)
+    t.click(view::Role::Button, label=comma_app::msg("quick_chat_send"))
+    settle()
+    debug_assert(b.model.quick_chat.state.get().phase == comma_app_state::QuickChatOverlayPhase::QcSending, "waiting for dictation final")
+    q.handle_panel_blur()
+    settle()
+    debug_assert(!host.has_request("POST", "/v1/comma/groups/g_1/conversations/r_1/messages"), "no POST on blur")
+    // Reopen -> both text "check files" and review.txt remain intact!
+    q.open()
+    t.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "check files", "text restored after blur")
+    debug_assert(b.model.attachments_for(qc_thr).length() == 1, "attachment restored after blur")
+    t.click(view::Role::Button, label=comma_app::msg("quick_chat_send"))
+    settle()
+    let post = match host.find("POST", "/v1/comma/groups/g_1/conversations/r_1/messages") {
+      Some(r) => r.req.body.unwrap_or("")
+      None => panic("missing POST after blur reopen")
+    }
+    t.dispose()
+    let parsed = comma_protocol::decode_user_message(r15_flow_str(post, "text", true))
+    debug_assert(parsed.body == "check files" && parsed.files.length() == 1 && parsed.files[0].path == "/uploads/review.txt", "2c body+file=" + post)
+  }
+}
+
+test "P1-301 R16 P1-3: Quick Chat manual retry reuses exact client_request_id with full frozen attachment payload after dropped responses, and allocates fresh key on edit/change" {
+  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r14_quick_host(ws_json)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router p1-3")
+  settle()
+  let closed : Array[Int] = []
+  let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+  q.open()
+  let t = ui::Tester::tree(fn(root : view::View) { q.panel_window_tree(root) }, w=640.0, h=380.0)
+  t.frame(ms=16.0)
+  let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+  comma_host::take_picked_attachments(b, qc_thr, [hostapi::Picked::{ name: "review.txt", size: 4.0, held: 0, bytes: "data".to_bytes(), src: "" }])
+  t.click(view::Role::TextField)
+  t.type_text("check files")
+  // Submit while review.txt is still uploading.
+  t.key(ui::key_enter)
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"review.txt\",\"path\":\"/uploads/review.txt\",\"size\":4}"), "upload p1-3")
+  settle()
+
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  // 1st POST: includes check files + review.txt -> drop response (timeout).
+  let post1 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing 1st POST") }
+  let crid1 = r15_flow_str(post1, "client_request_id", false)
+  let parsed1 = comma_protocol::decode_user_message(r15_flow_str(post1, "text", true))
+  debug_assert(crid1 != "" && parsed1.body == "check files" && parsed1.files.length() == 1 && parsed1.files[0].path == "/uploads/review.txt", "1st POST=" + post1)
+  debug_assert(host.fail("POST", endpoint, "timeout"), "fail 1st POST")
+  settle()
+
+  // Auto-retry after 1s -> exact same client_request_id & body -> drop response again.
+  host.advance(1100L)
+  settle()
+  let post2 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing auto-retry POST") }
+  debug_assert(post2 == post1, "auto-retry must match 1st POST byte-for-byte")
+  debug_assert(host.fail("POST", endpoint, "timeout"), "fail auto-retry POST")
+  settle()
+
+  // Reopen Quick Chat -> both "check files" and review.txt are restored! Untouched manual retry reuses crid1 + full body!
+  q.open()
+  t.frame(ms=16.0)
+  debug_assert(b.model.quick_chat.state.get().text == "check files", "restored raw text")
+  debug_assert(b.model.pasted_for(qc_thr).items.length() == 1, "restored attachment chip")
+  t.click(view::Role::Button, label=comma_app::msg("quick_chat_send"))
+  settle()
+  let post3 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing manual retry POST") }
+  debug_assert(r15_flow_str(post3, "client_request_id", false) == crid1, "manual retry must reuse crid1")
+  debug_assert(post3 == post1, "manual retry body must match 1st POST byte-for-byte: got=" + post3)
+
+  // Drop manual retry twice too, then reopen and REMOVE attachment -> MUST allocate a brand-new client_request_id!
+  debug_assert(host.fail("POST", endpoint, "timeout"), "fail 3rd POST")
+  settle()
+  host.advance(1100L)
+  settle()
+  debug_assert(host.fail("POST", endpoint, "timeout"), "fail 3rd auto-retry")
+  settle()
+  q.open()
+  t.frame(ms=16.0)
+  let restored_items = b.model.pasted_for(qc_thr).items
+  debug_assert(restored_items.length() == 1, "attachment restored again")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(restored_items[0].key))))
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label=comma_app::msg("quick_chat_send"))
+  settle()
+  let post4 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing edited POST") }
+  let crid4 = r15_flow_str(post4, "client_request_id", false)
+  let parsed4 = comma_protocol::decode_user_message(r15_flow_str(post4, "text", true))
+  t.dispose()
+  debug_assert(crid4 != "" && crid4 != crid1, "removing attachment MUST allocate a fresh client_request_id")
+  debug_assert(parsed4.body == "check files" && parsed4.files.length() == 0, "edited send has no attachment: " + post4)
+}
+
+test "P1-301 R17-1: sending text in Workspace B preserves Workspace A staged attachment (ClearStaged single-workspace isolation + control)" {
+  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Team B\",\"kind\":\"team\",\"status\":\"ready\"}]}"
+
+  // 1a. Stage & upload ready.txt in A -> switch to B -> send pure text in B -> reopen & switch back to A -> send A text -> A POST carries ready.txt!
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router A")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+
+    t.picks([("ready.txt", "aaaa".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt to A")
+    settle()
+    t.frame(ms=16.0)
+
+    // Switch to B and send pure text.
+    t.click(view::Role::Button, label="Mine")
+    t.frame(ms=16.0)
+    t.click(view::Role::Button, label="Team B")
+    t.frame(ms=16.0)
+    t.click(view::Role::TextField)
+    t.type_text("B only")
+    t.key(ui::key_enter)
+    settle()
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_b/assistant-chat", 200, "{\"group_id\":\"g_b\",\"id\":\"r_b\",\"title\":\"Team B\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router B")
+    settle()
+    let post_b = match host.find("POST", "/v1/comma/groups/g_b/conversations/r_b/messages") {
+      Some(r) => r.req.body.unwrap_or("")
+      None => panic("missing B POST")
+    }
+    let parsed_b = comma_protocol::decode_user_message(r15_flow_str(post_b, "text", true))
+    debug_assert(parsed_b.body == "B only" && parsed_b.files.length() == 0, "B POST must be pure text: " + post_b)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_b/conversations/r_b/messages", 200, "{\"id\":\"r_b\",\"group_id\":\"g_b\",\"title\":\"Team B\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_b1\"}"), "ack B POST")
+    settle()
+    debug_assert(b.model.quick_chat.state.get().kept_draft == "" && b.model.quick_chat.state.get().error_banner == "", "B POST decoded as accepted")
+
+    // Reopen, return to A (if opened on Team B, switch back to Mine), type "A text", send -> A POST MUST still carry ready.txt!
+    q.open()
+    t.frame(ms=16.0)
+    if b.model.quick_chat_workspace() != "ws_1" {
+      t.click(view::Role::Button, label="Team B")
+      t.frame(ms=16.0)
+      t.click(view::Role::Button, label="Mine")
+      t.frame(ms=16.0)
+    }
+    t.click(view::Role::TextField)
+    t.type_text("A text")
+    t.key(ui::key_enter)
+    settle()
+    let post_a = match host.find("POST", "/v1/comma/groups/g_1/conversations/r_1/messages") {
+      Some(r) => r.req.body.unwrap_or("")
+      None => panic("missing A POST after B send")
+    }
+    t.dispose()
+    let parsed_a = comma_protocol::decode_user_message(r15_flow_str(post_a, "text", true))
+    debug_assert(parsed_a.body == "A text" && parsed_a.files.length() == 1 && parsed_a.files[0].path == "/uploads/a/ready.txt", "A POST body=[" + parsed_a.body + "] files=" + parsed_a.files.length().to_string())
+  }
+
+  // 1b. Paired control: switch A -> B -> A without sending in B -> A POST carries ready.txt.
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router A ctrl")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    t.picks([("ready.txt", "aaaa".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ctrl")
+    settle()
+    t.frame(ms=16.0)
+    t.click(view::Role::Button, label="Mine")
+    t.frame(ms=16.0)
+    t.click(view::Role::Button, label="Team B")
+    t.frame(ms=16.0)
+    t.click(view::Role::Button, label="Team B")
+    t.frame(ms=16.0)
+    t.click(view::Role::Button, label="Mine")
+    t.frame(ms=16.0)
+    t.click(view::Role::TextField)
+    t.type_text("A text")
+    t.key(ui::key_enter)
+    settle()
+    let post_a = match host.find("POST", "/v1/comma/groups/g_1/conversations/r_1/messages") {
+      Some(r) => r.req.body.unwrap_or("")
+      None => panic("missing A ctrl POST")
+    }
+    t.dispose()
+    let parsed_a = comma_protocol::decode_user_message(r15_flow_str(post_a, "text", true))
+    debug_assert(parsed_a.body == "A text" && parsed_a.files.length() == 1 && parsed_a.files[0].path == "/uploads/a/ready.txt", "ctrl A POST: " + post_a)
+  }
+}
+
+test "P1-301 R17-2: late 403 on older send NEVER overwrites a blurred attachment-only newer draft (monotonic draft_epoch + controls)" {
+  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+
+  // 2a. Send "first draft" + ready.txt -> reopen -> add ONLY new.txt (empty text) -> blur/close -> old send returns 403 -> reopen & Enter sends ONLY new.txt with empty text!
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 2a")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+
+    t.picks([("ready.txt", "old1".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt")
+    settle()
+    t.click(view::Role::TextField)
+    t.type_text("first draft")
+    t.key(ui::key_enter)
+    settle()
+    let post1 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing 1st POST") }
+    let crid1 = r15_flow_str(post1, "client_request_id", false)
+
+    // Before 1st POST replies: reopen, add ONLY new.txt (empty text), blur to close & save draft.
+    q.open()
+    t.frame(ms=16.0)
+    t.picks([("new.txt", "new2".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"new.txt\",\"path\":\"/uploads/a/new.txt\",\"size\":4}"), "upload new.txt")
+    settle()
+    q.handle_panel_blur()
+    settle()
+    debug_assert(!b.model.quick_chat.state.get().is_open(), "panel closed after blur")
+
+    // Old POST #1 now fails late with 403 -> MUST NOT overwrite new.txt attachment-only draft!
+    debug_assert(host.respond("POST", endpoint, 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}"), "403 old POST")
+    settle()
+    debug_assert(b.model.quick_chat.state.get().kept_draft == "", "old text must NOT clobber blurred attachment-only draft")
+
+    // Reopen and press Enter immediately -> MUST send ONLY new.txt with empty text!
+    q.open()
+    t.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "", "reopened text must stay empty")
+    t.click(view::Role::TextField)
+    t.key(ui::key_enter)
+    settle()
+    let post2 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing 2nd POST") }
+    let crid2 = r15_flow_str(post2, "client_request_id", false)
+    let parsed2 = comma_protocol::decode_user_message(r15_flow_str(post2, "text", true))
+    t.dispose()
+    debug_assert(crid2 != "" && crid2 != crid1, "new draft gets fresh crid")
+    debug_assert(parsed2.body == "", "2nd POST body must be empty, got: " + parsed2.body)
+    debug_assert(parsed2.files.length() == 1 && parsed2.files[0].path == "/uploads/a/new.txt", "2nd POST must contain ONLY new.txt: " + post2)
+    debug_assert(!post2.contains("first draft") && !post2.contains("/uploads/a/ready.txt"), "old draft leaked into new POST: " + post2)
+  }
+
+  // 2b. Paired control: old POST #1 succeeds with 200 -> reopen & Enter sends ONLY new.txt with empty text.
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 2b")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    t.picks([("ready.txt", "old1".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt 2b")
+    settle()
+    t.click(view::Role::TextField)
+    t.type_text("first draft")
+    t.key(ui::key_enter)
+    settle()
+    q.open()
+    t.frame(ms=16.0)
+    t.picks([("new.txt", "new2".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"new.txt\",\"path\":\"/uploads/a/new.txt\",\"size\":4}"), "upload new.txt 2b")
+    settle()
+    q.handle_panel_blur()
+    settle()
+    debug_assert(host.respond("POST", endpoint, 200, "{\"id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_1\"}"), "200 old POST")
+    settle()
+    debug_assert(b.model.quick_chat.state.get().error_banner == "", "2b old POST decoded as accepted")
+    q.open()
+    t.frame(ms=16.0)
+    t.click(view::Role::TextField)
+    t.key(ui::key_enter)
+    settle()
+    let post2 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing 2b POST") }
+    let parsed2 = comma_protocol::decode_user_message(r15_flow_str(post2, "text", true))
+    t.dispose()
+    debug_assert(parsed2.body == "" && parsed2.files.length() == 1 && parsed2.files[0].path == "/uploads/a/new.txt", "2b ctrl POST: " + post2)
+  }
+}
+
+test "P1-301 R17-3: partial upload 403 restores complete file list (ready + retryable failed), blocks untouched bare-text Enter, and sends full files after retry or explicit removal (+ control)" {
+  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+
+  // 3a. first.txt uploads 201, second.txt still uploading on submit -> second.txt returns 403 ->
+  //     reopen preserves BOTH files, untouched Enter sends 0 POSTs, retrying second.txt succeeds and sends BOTH files!
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 3a")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+
+    // File 1 uploads 201.
+    t.picks([("first.txt", "one1".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"first.txt\",\"path\":\"/uploads/a/first.txt\",\"size\":4}"), "upload first.txt")
+    settle()
+
+    // File 2 stays in flight while user types "both files" and presses Enter.
+    t.picks([("second.txt", "two2".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.has_request("POST", "/v1/comma/groups/g_1/files"), "second.txt upload in flight")
+    t.click(view::Role::TextField)
+    t.type_text("both files")
+    t.key(ui::key_enter)
+    settle()
+
+    // Second file upload fails 403 -> NO message POST!
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}"), "403 second.txt")
+    settle()
+    debug_assert(!host.has_request("POST", endpoint), "no message POST when second upload failed")
+
+    // Reopen Quick Chat -> BOTH files restored (first.txt Uploaded, second.txt AttachFailed); untouched Enter MUST NOT send bare text!
+    q.open()
+    t.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "both files", "restored text")
+    let restored = b.model.pasted_for(qc_thr).items
+    debug_assert(restored.length() == 2, "must restore BOTH attachments, got " + restored.length().to_string())
+    debug_assert(restored[0].name == "first.txt" && restored[0].status == comma_app_state::AttachmentStatus::Uploaded("/uploads/a/first.txt"), "first.txt kept uploaded path")
+    debug_assert(restored[1].name == "second.txt" && (restored[1].status is comma_app_state::AttachmentStatus::AttachFailed(_)), "second.txt marked failed for retry")
+    t.click(view::Role::TextField)
+    t.key(ui::key_enter)
+    settle()
+    debug_assert(!host.has_request("POST", endpoint), "untouched Enter while second.txt is failed MUST NOT send bare text!")
+    debug_assert(b.model.pasted_for(qc_thr).items.length() == 2, "both files still staged after blocked Enter")
+
+    // Retry failed second.txt -> re-uploads to g_1/files -> 201 -> Enter sends "both files" + BOTH attachments!
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetryAttachment(restored[1].key))))
+    settle()
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"second.txt\",\"path\":\"/uploads/a/second.txt\",\"size\":4}"), "retried second.txt succeeds")
+    settle()
+    t.frame(ms=16.0)
+    t.click(view::Role::TextField)
+    t.key(ui::key_enter)
+    settle()
+    let post = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing POST after retry") }
+    t.dispose()
+    let parsed = comma_protocol::decode_user_message(r15_flow_str(post, "text", true))
+    debug_assert(parsed.body == "both files", "3a body=" + parsed.body)
+    debug_assert(parsed.files.length() == 2 && parsed.files[0].path == "/uploads/a/first.txt" && parsed.files[1].path == "/uploads/a/second.txt", "3a must include BOTH files: " + post)
+  }
+
+  // 3b. Same partial 403 -> user explicitly removes failed second.txt -> Enter sends "both files" + ready first.txt (never bare text!).
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 3b")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+    t.picks([("first.txt", "one1".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"first.txt\",\"path\":\"/uploads/a/first.txt\",\"size\":4}"), "upload first.txt 3b")
+    settle()
+    t.picks([("second.txt", "two2".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    t.click(view::Role::TextField)
+    t.type_text("both files")
+    t.key(ui::key_enter)
+    settle()
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}"), "403 second.txt 3b")
+    settle()
+    q.open()
+    t.frame(ms=16.0)
+    let restored = b.model.pasted_for(qc_thr).items
+    debug_assert(restored.length() == 2, "3b restored 2 files")
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(restored[1].key))))
+    t.frame(ms=16.0)
+    t.click(view::Role::TextField)
+    t.key(ui::key_enter)
+    settle()
+    let post = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing 3b POST") }
+    t.dispose()
+    let parsed = comma_protocol::decode_user_message(r15_flow_str(post, "text", true))
+    debug_assert(parsed.body == "both files" && parsed.files.length() == 1 && parsed.files[0].path == "/uploads/a/first.txt", "3b POST keeps first.txt: " + post)
+  }
+
+  // 3c. Paired control: both uploads succeed 201 -> POST carries "both files" + both files.
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 3c")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    t.picks([("first.txt", "one1".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"first.txt\",\"path\":\"/uploads/a/first.txt\",\"size\":4}"), "upload first.txt 3c")
+    settle()
+    t.picks([("second.txt", "two2".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    t.click(view::Role::TextField)
+    t.type_text("both files")
+    t.key(ui::key_enter)
+    settle()
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"second.txt\",\"path\":\"/uploads/a/second.txt\",\"size\":4}"), "upload second.txt 3c")
+    settle()
+    let post = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing 3c POST") }
+    t.dispose()
+    let parsed = comma_protocol::decode_user_message(r15_flow_str(post, "text", true))
+    debug_assert(parsed.body == "both files" && parsed.files.length() == 2 && parsed.files[0].path == "/uploads/a/first.txt" && parsed.files[1].path == "/uploads/a/second.txt", "3c ctrl POST: " + post)
+  }
+}
+
+test "P1-301 R18-P1: Quick Chat panel recovery settles superseded Home failed card (0 stale Retry POSTs) and direct Home Retry re-uploads missing file without bare-text send" {
+  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+
+  // 1a. Panel recovers partial-upload 403, retries second.txt, sends replacement crid2 -> old crid1 disappears from Home (0 Retry buttons, 0 extra POSTs).
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 18-1a")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+
+    t.picks([("ready.txt", "one1".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt")
+    settle()
+
+    t.picks([("second.txt", "two2".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    t.click(view::Role::TextField)
+    t.type_text("review both")
+    t.key(ui::key_enter)
+    settle()
+    // Second upload fails 403 -> Home shows failed card for crid1, 0 message POSTs.
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}"), "403 second.txt")
+    settle()
+    let crid1 = b.model.quick_chat.state.get().kept_draft_superseded_request_id
+    debug_assert(crid1 != "", "captured crid1")
+    debug_assert(!host.has_request("POST", endpoint), "no message POST on upload 403")
+    debug_assert(b.model.send_failed(crid1).is_some(), "Home tracks failed crid1 before panel recovery")
+
+    // Mount real Home failed card for crid1 -> confirm Retry button is present prior to panel recovery.
+    t.dispose()
+    let th1 = ui::Tester::tree(fn(root : view::View) {
+      comma_app::send_failed_node(root, b.model, "r_1", crid1)
+    }, w=480.0, h=140.0)
+    th1.frame(ms=16.0)
+    debug_assert(th1.query(view::Role::Button, label=comma_app::msg("common_retry")) is Some(_), "Home failed card shows Retry before panel recovery")
+    th1.dispose()
+
+    // Reopen Quick Chat panel, retry second.txt -> 201, submit replacement crid2 -> 200 accepted_message_id.
+    q.open()
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t2.frame(ms=16.0)
+    let restored = b.model.pasted_for(qc_thr).items
+    debug_assert(restored.length() == 2, "restored both files")
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetryAttachment(restored[1].key))))
+    settle()
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"second.txt\",\"path\":\"/uploads/a/second.txt\",\"size\":4}"), "retried second.txt 201")
+    settle()
+    t2.frame(ms=16.0)
+    t2.click(view::Role::TextField)
+    t2.key(ui::key_enter)
+    settle()
+    let post2 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing replacement POST") }
+    let crid2 = r15_flow_str(post2, "client_request_id", false)
+    let parsed2 = comma_protocol::decode_user_message(r15_flow_str(post2, "text", true))
+    debug_assert(crid2 != "" && crid2 != crid1, "replacement uses new crid2")
+    debug_assert(post2.contains("\"message_type\":\"quick_chat\""), "replacement preserves quick_chat message_type")
+    debug_assert(parsed2.body == "review both" && parsed2.files.length() == 2, "replacement carries both files: " + post2)
+    debug_assert(host.respond("POST", endpoint, 200, "{\"id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_ack\"}"), "ack crid2")
+    settle()
+    t2.dispose()
+
+    // Old failed card MUST be gone from Home: no send_failed(crid1), no Retry button, and attempting RetrySend(crid1) yields 0 POSTs!
+    let th2 = ui::Tester::tree(fn(root : view::View) {
+      comma_app::send_failed_node(root, b.model, "r_1", crid1)
+    }, w=480.0, h=140.0)
+    th2.frame(ms=16.0)
+    debug_assert(b.model.send_failed(crid1).is_none(), "superseded crid1 must be cleared from Home failed state")
+    debug_assert(th2.query(view::Role::Button, label=comma_app::msg("common_retry")) is None, "Home failed card must have no Retry button after panel recovery")
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetrySend("r_1", crid1))))
+    settle()
+    debug_assert(!host.has_request("POST", endpoint), "retrying superseded crid1 must produce 0 extra POSTs")
+    th2.dispose()
+  }
+
+  // 1b. Direct Home failed card Retry on partial upload 403 re-uploads second.txt (NEVER sends bare text!) and posts full message with quick_chat type.
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 18-1b")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+
+    t.picks([("ready.txt", "one1".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt 1b")
+    settle()
+    t.picks([("second.txt", "two2".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    t.click(view::Role::TextField)
+    t.type_text("review both")
+    t.key(ui::key_enter)
+    settle()
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}"), "403 second.txt 1b")
+    settle()
+    let crid1 = b.model.quick_chat.state.get().kept_draft_superseded_request_id
+    debug_assert(crid1 != "", "captured crid1 1b")
+
+    // Click real Retry button on Home failed card -> MUST re-upload second.txt with 0 bare-text POSTs!
+    t.dispose()
+    let th = ui::Tester::tree(fn(root : view::View) {
+      comma_app::send_failed_node(root, b.model, "r_1", crid1)
+    }, w=480.0, h=140.0)
+    th.frame(ms=16.0)
+    th.click(view::Role::Button, label=comma_app::msg("common_retry"))
+    settle()
+    debug_assert(!host.has_request("POST", endpoint), "Home Retry MUST NOT send bare text while second.txt is re-uploading")
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"second.txt\",\"path\":\"/uploads/a/second.txt\",\"size\":4}"), "Home Retry re-uploaded second.txt")
+    settle()
+    let post = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing Home Retry POST after re-upload") }
+    let parsed = comma_protocol::decode_user_message(r15_flow_str(post, "text", true))
+    debug_assert(r15_flow_str(post, "client_request_id", false) == crid1, "Home Retry keeps crid1")
+    debug_assert(post.contains("\"message_type\":\"quick_chat\""), "Home Retry preserves quick_chat message_type: " + post)
+    debug_assert(parsed.body == "review both" && parsed.files.length() == 2 && parsed.files[0].path == "/uploads/a/ready.txt" && parsed.files[1].path == "/uploads/a/second.txt", "Home Retry includes both files: " + post)
+    debug_assert(host.respond("POST", endpoint, 200, "{\"id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_home_ack\"}"), "ack Home Retry")
+    settle()
+    debug_assert(b.model.quick_chat.state.get().kept_draft == "", "Home Retry acceptance also clears Quick Chat recovered draft")
+    th.dispose()
+  }
+}
+
+test "P1-301 R18-P2: Home failed card Retry preserves exact Quick Chat POST body byte-for-byte (including message_type: quick_chat), while normal chat Retry omits message_type" {
+  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+
+  // Helper: submit "review attachment" + ready.txt via real registered Quick Chat panel, fail POST with 403,
+  // and return (initial POST body, retry POST body) for either panel retry (use_home=false) or Home Retry button (use_home=true).
+  let run_qc_retry = fn(use_home : Bool) -> (String, String) {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router 18-2")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    t.picks([("ready.txt", "att1".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt 18-2")
+    settle()
+    t.click(view::Role::TextField)
+    t.type_text("review attachment")
+    t.key(ui::key_enter)
+    settle()
+    let post1 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing initial POST") }
+    let crid = r15_flow_str(post1, "client_request_id", false)
+    debug_assert(host.respond("POST", endpoint, 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}"), "403 initial POST")
+    settle()
+    let post2 = if use_home {
+      t.dispose()
+      let th = ui::Tester::tree(fn(root : view::View) {
+        comma_app::send_failed_node(root, b.model, "r_1", crid)
+      }, w=480.0, h=140.0)
+      th.frame(ms=16.0)
+      th.click(view::Role::Button, label=comma_app::msg("common_retry"))
+      settle()
+      let body = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing Home retry POST") }
+      th.dispose()
+      body
+    } else {
+      q.open()
+      t.frame(ms=16.0)
+      t.click(view::Role::TextField)
+      t.key(ui::key_enter)
+      settle()
+      let body = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing panel retry POST") }
+      t.dispose()
+      body
+    }
+    (post1, post2)
+  }
+
+  let (panel_first, panel_retry) = run_qc_retry(false)
+  let (home_first, home_retry) = run_qc_retry(true)
+  debug_assert(panel_first.contains("\"message_type\":\"quick_chat\""), "panel initial has quick_chat")
+  debug_assert(panel_retry == panel_first, "panel retry byte-for-byte matches initial POST")
+  debug_assert(home_retry == home_first, "Home Retry MUST match initial Quick Chat POST byte-for-byte (including message_type: quick_chat): first=" + home_first + " retry=" + home_retry)
+  debug_assert(home_retry.contains("\"message_type\":\"quick_chat\""), "Home Retry includes message_type: quick_chat")
+  let parsed_home = comma_protocol::decode_user_message(r15_flow_str(home_retry, "text", true))
+  debug_assert(parsed_home.body == "review attachment" && parsed_home.files.length() == 1 && parsed_home.files[0].path == "/uploads/a/ready.txt", "Home Retry body+file intact")
+
+  // Paired control: normal Home chat message failed 403 -> Home Retry still omits `message_type`.
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router normal ctrl")
+    settle()
+    b.act(comma_app_state::AppAction::SendTo("r_1", "normal chat message"))
+    settle()
+    let norm1 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing normal initial POST") }
+    let norm_crid = r15_flow_str(norm1, "client_request_id", false)
+    debug_assert(!norm1.contains("\"message_type\""), "normal initial POST must omit message_type: " + norm1)
+    debug_assert(host.respond("POST", endpoint, 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}"), "403 normal POST")
+    settle()
+    let th = ui::Tester::tree(fn(root : view::View) {
+      comma_app::send_failed_node(root, b.model, "r_1", norm_crid)
+    }, w=480.0, h=140.0)
+    th.frame(ms=16.0)
+    th.click(view::Role::Button, label=comma_app::msg("common_retry"))
+    settle()
+    let norm2 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing normal Home Retry POST") }
+    th.dispose()
+    debug_assert(norm2 == norm1, "normal Home Retry matches initial POST byte-for-byte")
+    debug_assert(!norm2.contains("\"message_type\""), "normal Home Retry must omit message_type: " + norm2)
+  }
+}
+
+test "P1-301 R19: Home Retry settlement clears unedited open/closed restored draft (0 duplicate POSTs) while preserving user-edited drafts across all 4 timings" {
+  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let ack_json = "{\"id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_ok\"}"
+
+  // Helper: submit "review attachment" + ready.txt via real registered Quick Chat panel, fail POST with 403,
+  // then click real Home failed card Retry button and verify byte-for-byte identical retry POST with crid1.
+  let setup_home_retry = fn() {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router r19")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    t.picks([("ready.txt", "att1".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt r19")
+    settle()
+    t.click(view::Role::TextField)
+    t.type_text("review attachment")
+    t.key(ui::key_enter)
+    settle()
+    let post1 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing initial POST r19") }
+    let crid1 = r15_flow_str(post1, "client_request_id", false)
+    debug_assert(host.respond("POST", endpoint, 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}"), "403 initial POST r19")
+    settle()
+    t.dispose()
+
+    let th = ui::Tester::tree(fn(root : view::View) {
+      comma_app::send_failed_node(root, b.model, "r_1", crid1)
+    }, w=480.0, h=140.0)
+    th.frame(ms=16.0)
+    th.click(view::Role::Button, label=comma_app::msg("common_retry"))
+    settle()
+    let retry_post = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing Home Retry POST r19") }
+    th.dispose()
+    debug_assert(retry_post == post1 && r15_flow_str(retry_post, "client_request_id", false) == crid1, "Home Retry byte-for-byte matches initial POST")
+    (host, b, settle, q, waits, crid1)
+  }
+
+  // Timing 1 (P1-1): Home Retry -> reopen panel BEFORE 200 (no edit) -> 200 arrives -> editor & staged files cleared, Send yields 0 POSTs.
+  {
+    let (host, b, settle, q, waits, _crid1) = setup_home_retry()
+    let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "review attachment", "Timing 1: restored text visible before ack")
+    debug_assert(b.model.pasted_for(qc_thr).items.length() == 1, "Timing 1: restored ready.txt visible before ack")
+
+    debug_assert(host.respond("POST", endpoint, 200, ack_json), "Timing 1: ack Home Retry")
+    settle()
+    t.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "", "Timing 1: open editor text must be cleared on ack")
+    debug_assert(b.model.pasted_for(qc_thr).items.length() == 0, "Timing 1: staged attachments must be cleared on ack")
+    // Clicking Send button (if mounted) or pressing Enter in the open panel MUST produce 0 new POSTs.
+    if t.query(view::Role::Button, label=comma_app::msg("chat_send")) is Some(_) {
+      t.click(view::Role::Button, label=comma_app::msg("chat_send"))
+    }
+    t.click(view::Role::TextField)
+    t.key(ui::key_enter)
+    settle()
+    debug_assert(!host.has_request("POST", endpoint), "Timing 1: 0 duplicate POSTs after Home Retry ack while panel open")
+    t.dispose()
+  }
+
+  // Timing 2 (Control for P1-1): Home Retry -> 200 arrives FIRST -> reopen panel -> blank editor & 0 POSTs on Send.
+  {
+    let (host, b, settle, q, waits, _crid1) = setup_home_retry()
+    let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+    debug_assert(host.respond("POST", endpoint, 200, ack_json), "Timing 2: ack Home Retry before reopen")
+    settle()
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "", "Timing 2: reopened panel blank after ack")
+    debug_assert(b.model.pasted_for(qc_thr).items.length() == 0, "Timing 2: 0 staged files after ack")
+    t.click(view::Role::TextField)
+    t.key(ui::key_enter)
+    settle()
+    debug_assert(!host.has_request("POST", endpoint), "Timing 2: 0 POSTs after reopen")
+    t.dispose()
+  }
+
+  // Timing 3 (P1-2): Home Retry -> reopen panel BEFORE 200, edit to "review attachment new note", blur/dismiss -> 200 arrives -> reopen preserves new note!
+  {
+    let (host, b, settle, q, waits, _crid1) = setup_home_retry()
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    t.click(view::Role::TextField)
+    t.type_text(" new note")
+    t.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "review attachment new note", "Timing 3: edited text=" + b.model.quick_chat.state.get().text)
+    debug_assert(b.model.quick_chat.state.get().restored_from_id == "", "Timing 3: edit immediately detaches restored_from_id")
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+    settle()
+    t.dispose()
+
+    // Old Home Retry succeeds -> MUST NOT wipe user's edited draft!
+    debug_assert(host.respond("POST", endpoint, 200, ack_json), "Timing 3: ack old Home Retry")
+    settle()
+    debug_assert(b.model.quick_chat.state.get().kept_draft == "review attachment new note", "Timing 3: kept_draft survives old Home Retry ack")
+
+    q.open()
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t2.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "review attachment new note", "Timing 3: reopened panel preserves full edited text")
+    t2.dispose()
+  }
+
+  // Timing 4 (Control for P1-2): Home Retry still pending -> reopen, edit to "review attachment new note", blur/dismiss -> reopen preserves new note.
+  {
+    let (_host, b, settle, q, waits, _crid1) = setup_home_retry()
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    t.click(view::Role::TextField)
+    t.type_text(" new note")
+    t.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "review attachment new note", "Timing 4: edited text=" + b.model.quick_chat.state.get().text)
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+    settle()
+    t.dispose()
+
+    q.open()
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t2.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "review attachment new note", "Timing 4: reopened panel preserves full edited text while pending")
+    t2.dispose()
+  }
+}
+
+test "P1-301 R20: old Home Retry ack never wipes new attachments from paperclip background read queue or native path drop on registered panel" {
+  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let ack_json = "{\"id\":\"r_1\",\"group_id\":\"g_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_ok\"}"
+
+  // R20-1: Paperclip picks held file new.txt into FilesHost background read queue -> old Home Retry 200 arrives BEFORE read completes ->
+  // read + upload complete -> editor text + ready.txt + new.txt all survive and send intact.
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router r20-1")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    t.picks([("ready.txt", "att1".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt r20-1")
+    settle()
+    t.click(view::Role::TextField)
+    t.type_text("review attachment")
+    t.key(ui::key_enter)
+    settle()
+    let post1 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing initial POST r20-1") }
+    let crid1 = r15_flow_str(post1, "client_request_id", false)
+    debug_assert(host.respond("POST", endpoint, 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}"), "403 initial POST r20-1")
+    settle()
+    t.dispose()
+
+    let th = ui::Tester::tree(fn(root : view::View) {
+      comma_app::send_failed_node(root, b.model, "r_1", crid1)
+    }, w=480.0, h=140.0)
+    th.frame(ms=16.0)
+    th.click(view::Role::Button, label=comma_app::msg("common_retry"))
+    settle()
+    let retry_post = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing Home Retry POST r20-1") }
+    th.dispose()
+    debug_assert(retry_post == post1, "r20-1 retry matches initial POST")
+
+    // Reopen panel with controlled FilesHost worker and pick held new.txt into background read queue.
+    let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+    q.open()
+    let held_cmds : Array[(comma_host::FilesCmd, (comma_host::FilesEv) -> Unit)] = []
+    let worker = ui::Worker::inline(fn(c : comma_host::FilesCmd, emit : (comma_host::FilesEv) -> Unit) {
+      held_cmds.push((c, emit))
+    })
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    let fh = comma_host::install_files(b, worker)
+    t2.frame(ms=16.0)
+    t2.picks_held([("new.txt", "newatt".to_bytes(), "")])
+    t2.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t2.frame(ms=40.0) }
+    debug_assert(held_cmds.length() == 1, "r20-1 new.txt queued on FilesHost worker: " + held_cmds.length().to_string())
+    debug_assert(comma_app::preparing_keys_for(qc_thr).length() == 1, "r20-1 preparing item visible before ack")
+
+    // Deliver old Home Retry 200 ack BEFORE background read finishes -> MUST NOT cancel preparing item or wipe editor!
+    debug_assert(host.respond("POST", endpoint, 200, ack_json), "r20-1 ack old Home Retry")
+    settle()
+    t2.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "review attachment", "r20-1 editor text must survive old ack")
+    debug_assert(comma_app::preparing_keys_for(qc_thr).length() == 1, "r20-1 preparing item must survive old ack")
+
+    // Finish background read -> upload new.txt -> submit sends review attachment + ready.txt + new.txt!
+    let (cmd, emit) = held_cmds[0]
+    comma_host::files_step(cmd, emit)
+    for _i in 0..<3 { t2.frame(ms=40.0) }
+    settle()
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"new.txt\",\"path\":\"/uploads/new.txt\",\"size\":6}"), "r20-1 upload new.txt 201")
+    settle()
+    t2.frame(ms=16.0)
+    t2.click(view::Role::TextField)
+    t2.key(ui::key_enter)
+    settle()
+    let post_new = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("r20-1 missing new POST") }
+    let parsed = comma_protocol::decode_user_message(r15_flow_str(post_new, "text", true))
+    debug_assert(parsed.body == "review attachment" && parsed.files.length() == 2 && parsed.files[0].path == "/uploads/a/ready.txt" && parsed.files[1].path == "/uploads/new.txt", "r20-1 POST must carry text + ready.txt + new.txt: " + post_new)
+    fh.close()
+    t2.dispose()
+  }
+
+  // R20-2: Native local path drop onto registered panel root completes 3-step chunked upload ->
+  // old Home Retry 200 arrives -> editor text + ready.txt + /uploads/new.txt survive and send intact.
+  {
+    let (host, b, settle) = r14_quick_host(ws_json)
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Mine\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router r20-2")
+    settle()
+    let waits : Array[comma_host::PickWait] = []
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::Surface(fx) => comma_host::pick_effect(b, waits, fx)
+        _ => ()
+      }
+    })
+    let closed : Array[Int] = []
+    let q = install_quick_chat(b, script_book([], closed), Some(QuickChatShortcut::TapOf(ui::mod_cmd)))
+    q.open()
+    let t = ui::Tester::tree(fn(root : view::View) {
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t.frame(ms=16.0)
+    t.picks([("ready.txt", "att1".to_bytes())])
+    t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+    for _i in 0..<3 { t.frame(ms=40.0) }
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/files", 201, "{\"name\":\"ready.txt\",\"path\":\"/uploads/a/ready.txt\",\"size\":4}"), "upload ready.txt r20-2")
+    settle()
+    t.click(view::Role::TextField)
+    t.type_text("review attachment")
+    t.key(ui::key_enter)
+    settle()
+    let post1 = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing initial POST r20-2") }
+    let crid1 = r15_flow_str(post1, "client_request_id", false)
+    debug_assert(host.respond("POST", endpoint, 403, "{\"error\":{\"code\":\"forbidden\",\"message\":\"denied\"}}"), "403 initial POST r20-2")
+    settle()
+    t.dispose()
+
+    let th = ui::Tester::tree(fn(root : view::View) {
+      comma_app::send_failed_node(root, b.model, "r_1", crid1)
+    }, w=480.0, h=140.0)
+    th.frame(ms=16.0)
+    th.click(view::Role::Button, label=comma_app::msg("common_retry"))
+    settle()
+    let retry_post = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("missing Home Retry POST r20-2") }
+    th.dispose()
+    debug_assert(retry_post == post1, "r20-2 retry matches initial POST")
+
+    // Reopen registered panel with drop host installed, drop native path /tmp/new.txt, complete 3-step chunked upload.
+    host.files.set("/tmp/new.txt", 6L)
+    let qc_thr = comma_app_state::quick_chat_thread_for(b.model.quick_chat_workspace())
+    q.open()
+    let t2 = ui::Tester::tree(fn(root : view::View) {
+      let _ = comma_host::install_drops(root, b)
+      comma_host::follow_picks(b, waits)
+      q.panel_window_tree(root)
+    }, w=640.0, h=420.0)
+    t2.frame(ms=16.0)
+    t2.drop_files(320.0, 200.0, [("new.txt", "newatt".to_bytes())], paths=["/tmp/new.txt"])
+    for _i in 0..<3 { t2.frame(ms=40.0) }
+    settle()
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_new\",\"part_size\":5242880}"), "r20-2 create upload")
+    settle()
+    debug_assert(host.respond("PUT", "/v1/comma/groups/g_1/uploads/up_new/parts/1", 200, "{\"etag\":\"\\\"e1\\\"\"}"), "r20-2 upload part 1")
+    settle()
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_1/uploads/up_new/complete", 201, "{\"path\":\"/uploads/new.txt\",\"name\":\"new.txt\",\"size\":6}"), "r20-2 complete upload")
+    settle()
+
+    // Now deliver old Home Retry 200 ack -> MUST NOT wipe editor text or /uploads/new.txt!
+    debug_assert(host.respond("POST", endpoint, 200, ack_json), "r20-2 ack old Home Retry")
+    settle()
+    t2.frame(ms=16.0)
+    debug_assert(b.model.quick_chat.state.get().text == "review attachment", "r20-2 editor text must survive old ack")
+    debug_assert(b.model.pasted_for(qc_thr).items.length() == 2, "r20-2 both ready.txt and new.txt must survive old ack")
+    t2.click(view::Role::TextField)
+    t2.key(ui::key_enter)
+    settle()
+    let post_new = match host.find("POST", endpoint) { Some(r) => r.req.body.unwrap_or(""); None => panic("r20-2 missing new POST") }
+    let parsed = comma_protocol::decode_user_message(r15_flow_str(post_new, "text", true))
+    debug_assert(parsed.body == "review attachment" && parsed.files.length() == 2 && parsed.files[0].path == "/uploads/a/ready.txt" && parsed.files[1].path == "/uploads/new.txt", "r20-2 POST must carry text + ready.txt + /uploads/new.txt: " + post_new)
+    comma_app::set_composer_path_drop(None)
+    comma_app::set_composer_files_drop(None)
+    t2.dispose()
+  }
+}

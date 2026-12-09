@@ -88,6 +88,17 @@ pub fn locale() -> comma_i18n::Locale {
 }
 
 ///|
+/// A notice's arguments in the reader's words: one written `msg:<key>` is that message (an app's name the model names by
+/// its key, comma_app_state mac_apps.pion), the others as they are.
+pub fn said_args_words(args : Array[(String, String)]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for a in args {
+    out.push((a.0, if a.1.starts_with("msg:") { msg(a.1.slice(4, a.1.length()).to_string()) } else { a.1 }))
+  }
+  out
+}
+
+///|
 /// Comma's message `name` (packages/i18n messages) in the locale now, `args` filled in; the name itself where the
 /// catalogs have none (a page's own words a test would catch).
 pub fn msg(name : String, args~ : Array[(String, String)] = []) -> String {

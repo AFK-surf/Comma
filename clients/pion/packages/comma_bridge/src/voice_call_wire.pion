@@ -1,0 +1,375 @@
+// Desktop Router voice call bridge (`comma_core::VoiceCallView` <-> `comma_app_state::DesktopCallState`, P1-285).
+//
+// - Projects `Core::voice_call()` into UI-shaped `DesktopCallAct::FedCore` (normalizing live captions with
+//   `comma_protocol::caption_text` so `comma_app` never depends on `comma_protocol`).
+// - Fetches voice API call readiness (`ExtraCmd::Open("voice")`) once per personal workspace on desktop so the
+//   sidebar phone entry appears automatically without requiring Settings > Voice to be opened first.
+// - Surfaces `last_end` errors (`billing_unavailable` with "Add credits" action -> Settings > Usage & Billing,
+//   `connection_lost`, `mic_denied`, `mic_unavailable`, and dialling failures) and dismisses them in core.
+// - Opens delegated Tasks in the call's own workspace (`CoreCmd::OpenTaskIn` + route navigation) without ending the call.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+struct VoiceCallWire {
+  mut ver_seen : Int
+  // Separate loaded vs in-flight vs failed states so a transient readiness failure never permanently hides the phone button.
+  mut ready_ws_loaded : String
+  mut ready_ws_inflight : String
+  mut ready_ws_failed : String
+  mut last_live : Bool
+  mut last_session_ver : Int
+  mut last_tasks_ver : Int
+  mut call_ready_seen : Option[Bool]
+  mut last_end_seen : Int
+}
+
+fn VoiceCallWire::new() -> VoiceCallWire {
+  VoiceCallWire::{
+    ver_seen: -1,
+    ready_ws_loaded: "",
+    ready_ws_inflight: "",
+    ready_ws_failed: "",
+    last_live: false,
+    last_session_ver: -1,
+    last_tasks_ver: -1,
+    call_ready_seen: None,
+    last_end_seen: 0,
+  }
+}
+
+fn VoiceCallWire::forget(self : VoiceCallWire) -> Unit {
+  self.ver_seen = -1
+  self.ready_ws_loaded = ""
+  self.ready_ws_inflight = ""
+  self.ready_ws_failed = ""
+  self.last_live = false
+  self.last_session_ver = -1
+  self.last_tasks_ver = -1
+  self.call_ready_seen = None
+  self.last_end_seen = 0
+}
+
+fn desktop_phase_of(p : comma_core::VoiceCallPhase) -> comma_app_state::DesktopCallPhase {
+  match p {
+    comma_core::VoiceCallPhase::Idle => comma_app_state::DesktopCallPhase::CallIdle
+    comma_core::VoiceCallPhase::Calling => comma_app_state::DesktopCallPhase::CallCalling
+    comma_core::VoiceCallPhase::Connected => comma_app_state::DesktopCallPhase::CallConnected
+    comma_core::VoiceCallPhase::Reconnecting => comma_app_state::DesktopCallPhase::CallReconnecting
+  }
+}
+
+fn Bridge::sync_voice_call(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let w = self.wire.voice_call
+  let ver = core.version_voice_call()
+  let vc = core.voice_call()
+
+  // Auto-probe voice integration call readiness for personal workspaces when desktop calling is available.
+  // Separates in-flight from loaded so a transient failure can retry on live reconnect, session retry, or tasks refresh.
+  if self.signed_in && vc.available && !core.is_guest() {
+    let ws_id = core.current_workspace().unwrap_or("")
+    let is_personal = ws_id != "" && core.workspace_kind(ws_id) != "team"
+    let tv = core.tasks_view()
+    let session_ver = core.version_session()
+    let tasks_ver = core.version_tasks()
+    let reconnected = !w.last_live && tv.live
+    let session_changed = w.last_session_ver >= 0 && session_ver != w.last_session_ver
+    let tasks_refreshed = w.last_tasks_ver >= 0 && tasks_ver != w.last_tasks_ver && tv.error.is_none()
+    w.last_live = tv.live
+    w.last_session_ver = session_ver
+    w.last_tasks_ver = tasks_ver
+    if is_personal {
+      if w.ready_ws_loaded != ws_id && w.ready_ws_inflight != ws_id && w.ready_ws_failed != ws_id {
+        // Switched to another workspace: clear stale tracking.
+        w.ready_ws_inflight = ""
+        w.ready_ws_failed = ""
+      }
+      if w.ready_ws_failed == ws_id && (reconnected || session_changed || tasks_refreshed) {
+        w.ready_ws_failed = ""
+      }
+      let extra = core.extra()
+      match extra.voice_line {
+        Some(_) => {
+          w.ready_ws_loaded = ws_id
+          w.ready_ws_inflight = ""
+          w.ready_ws_failed = ""
+        }
+        None => {
+          if extra.voice_error && w.ready_ws_inflight == ws_id {
+            w.ready_ws_inflight = ""
+            w.ready_ws_failed = ws_id
+          }
+          if w.ready_ws_loaded != ws_id && w.ready_ws_inflight != ws_id && w.ready_ws_failed != ws_id {
+            w.ready_ws_inflight = ws_id
+            (self.ports.dispatch)(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("voice")))
+          }
+        }
+      }
+      let ready = match extra.voice_line {
+        Some(line) => line.call_ready
+        None => false
+      }
+      if w.call_ready_seen != Some(ready) {
+        w.call_ready_seen = Some(ready)
+        self.model_do(
+          comma_app_state::AppAction::More(
+            comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedCallReady(ready)),
+          ),
+        )
+      }
+    } else if w.call_ready_seen != Some(false) {
+      w.call_ready_seen = Some(false)
+      self.model_do(
+        comma_app_state::AppAction::More(
+          comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedCallReady(false)),
+        ),
+      )
+    }
+  } else if w.call_ready_seen != Some(false) {
+    w.call_ready_seen = Some(false)
+    self.model_do(
+      comma_app_state::AppAction::More(
+        comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedCallReady(false)),
+      ),
+    )
+  }
+
+  if ver == w.ver_seen {
+    return
+  }
+  w.ver_seen = ver
+
+  let delegations : Array[comma_app_state::DesktopCallDelegation] = []
+  for d in vc.delegations {
+    delegations.push(comma_app_state::DesktopCallDelegation::{
+      id: d.id,
+      status: d.status,
+      summary: d.summary.unwrap_or(""),
+      task_id: d.task_id.unwrap_or(""),
+      task_title: d.task_title.unwrap_or(""),
+    })
+  }
+  let transcripts : Array[comma_app_state::DesktopCallTranscript] = []
+  for t in vc.transcripts {
+    transcripts.push(comma_app_state::DesktopCallTranscript::{
+      id: t.id,
+      role: t.role,
+      text: comma_protocol::caption_text(t.text),
+      is_final: t.final_,
+    })
+  }
+  self.model_do(
+    comma_app_state::AppAction::More(
+      comma_app_state::MoreAct::DesktopCall(
+        comma_app_state::DesktopCallAct::FedCore(
+          vc.available,
+          desktop_phase_of(vc.phase),
+          vc.workspace.unwrap_or(""),
+          "",
+          vc.agent_name.unwrap_or(""),
+          vc.call_state.unwrap_or(""),
+          vc.muted,
+          vc.connected_at.unwrap_or(0L),
+          delegations,
+          transcripts,
+        ),
+      ),
+    ),
+  )
+
+  // Surface one-shot call end notice once per `last_end.id`, matching `DesktopCall.tsx:1176-1203`.
+  match vc.last_end {
+    Some(end) =>
+      if end.id != w.last_end_seen {
+        w.last_end_seen = end.id
+        (self.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::DismissEnd))
+        if end.reason == "billing_unavailable" {
+          let key = if end.phase == "connected" {
+            "voice_call_ended_insufficient_credits"
+          } else {
+            "voice_call_insufficient_credits"
+          }
+          self.model.say(
+            "",
+            said=key,
+            tone=comma_app_state::NoticeTone::NoticeFailed,
+            actions=[("chat_add_credits", comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))],
+            key="voice-call-billing",
+          )
+        } else if end.reason == "connection_lost" {
+          self.model.say("", said="voice_call_connection_lost", tone=comma_app_state::NoticeTone::NoticeFailed)
+        } else if end.reason == "mic_denied" {
+          self.model.say(
+            "Microphone access is required for voice calls",
+            title_zh="语音通话需要麦克风权限",
+            tone=comma_app_state::NoticeTone::NoticeFailed,
+          )
+        } else if end.reason == "mic_unavailable" {
+          self.model.say(
+            "No microphone is available for voice calls",
+            title_zh="未检测到可用于语音通话的麦克风",
+            tone=comma_app_state::NoticeTone::NoticeFailed,
+          )
+        } else if end.phase == "calling" {
+          self.model.say("", said="voice_call_failed", tone=comma_app_state::NoticeTone::NoticeFailed)
+        }
+      }
+    None => ()
+  }
+}
+
+fn Bridge::voice_call_cmd(self : Bridge, cmd : comma_app_state::DesktopCallCmd) -> Unit {
+  let send = self.ports.dispatch
+  match cmd {
+    comma_app_state::DesktopCallCmd::StartCall(ws) =>
+      send(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start(ws)))
+    comma_app_state::DesktopCallCmd::HangUpCall =>
+      send(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::HangUp))
+    comma_app_state::DesktopCallCmd::SetCallMuted(muted) => {
+      send(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::SetMuted(muted)))
+      (self.shell)(comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(cmd)))
+    }
+    comma_app_state::DesktopCallCmd::OpenDelegationTask(ws, task_id) => {
+      // Open the delegated Task in the call's workspace WITHOUT ending the active call.
+      let mut group = ""
+      for w in self.ports.core.workspaces() {
+        if w.id == ws {
+          group = w.group_id
+        }
+      }
+      if group == "" {
+        group = self.ws_group().1
+      }
+      if ws != "" && self.ports.core.current_workspace() != Some(ws) {
+        send(comma_core::CoreCmd::SelectWorkspace(ws))
+      }
+      if group != "" && task_id != "" {
+        self.open_conv = task_id
+        self.chat_seen = []
+        self.title_seen = ("", "")
+        send(comma_core::CoreCmd::OpenTaskIn(group, task_id))
+        self.thread_switched(task_id)
+        let view = signals::untracked(fn() { self.model.tasks_view.get() })
+        self.model_do(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(view, None, Some(task_id))))
+      }
+    }
+    comma_app_state::DesktopCallCmd::OpenAddCredits =>
+      self.model_do(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling))
+    comma_app_state::DesktopCallCmd::RefreshCallDevices
+    | comma_app_state::DesktopCallCmd::SelectCallMic(_)
+    | comma_app_state::DesktopCallCmd::SelectCallSpeaker(_) =>
+      (self.shell)(comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(cmd)))
+  }
+}
+
+test "bridge voice call readiness, delegation open without hangup, and billing toast" {
+  let host = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 11L,
+    google: true,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = Bridge::new(BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(cmd : comma_core::CoreCmd) {
+      host.cmd(cmd)
+      sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  })
+  host.seed_credential("tok-b", "s-1", "u-1", "lin@example.com")
+  host.start()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u-1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond(
+    "GET",
+    "/v1/comma/workspaces",
+    200,
+    "{\"data\":[{\"id\":\"ws-1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"g-1\"}]}",
+  )
+  sigs.apply(host.core)
+  b.sync()
+
+  // Initial readiness request fails transiently (500): must NOT permanently lock out the phone entry!
+  let failed_first = host.respond(
+    "GET",
+    "/v1/comma/workspaces/ws-1/integrations/voice",
+    500,
+    "{\"error\":\"temporary\"}",
+  )
+  debug_assert(failed_first, "bridge fetches voice readiness for desktop personal workspace")
+  sigs.apply(host.core)
+  b.sync()
+  let dc_fail = signals::untracked(fn() { b.model.more.desktop_call.get() })
+  debug_assert(dc_fail.available && !dc_fail.call_ready, "initial readiness failure keeps call_ready false")
+
+  // Refresh / reconnect triggers automatic readiness retry and surfaces the phone button once 200 arrives.
+  let _ = host.respond("GET", "/v1/comma/groups/g-1/conversations?archive=include", 200, "{\"data\":[]}")
+  sigs.apply(host.core)
+  b.sync()
+  let answered_voice = host.respond(
+    "GET",
+    "/v1/comma/workspaces/ws-1/integrations/voice",
+    200,
+    "{\"lines\":[],\"numbers\":[],\"call_readiness\":{\"ready\":true}}",
+  )
+  debug_assert(answered_voice, "bridge retries voice readiness after transient failure")
+  sigs.apply(host.core)
+  b.sync()
+  let dc0 = signals::untracked(fn() { b.model.more.desktop_call.get() })
+  debug_assert(dc0.available && dc0.call_ready, "desktop_call is available and call_ready after retry")
+
+  // Start call from UI action -> mint key -> open socket -> connected -> delegation + caption.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::Start("ws-1"))))
+  let minted = host.respond(
+    "POST",
+    "/v1/comma/workspaces/ws-1/voice-api-keys",
+    200,
+    "{\"key_id\":\"vk-1\",\"name\":\"Desktop call\",\"prefix\":\"vk_\",\"key\":\"sec-1\",\"sessions_url\":\"wss://voice.example.com/sessions\"}",
+  )
+  debug_assert(minted, "minted voice key")
+  let sid = host.voice_opens[0].0
+  host.voice_open(sid)
+  host.voice_msg(sid, "{\"type\":\"session.started\",\"resume_token\":\"rt-1\",\"agent_name\":\"Comma\",\"router_call\":true}")
+  host.voice_msg(sid, "{\"type\":\"transcript\",\"role\":\"agent\",\"text\":\"好了, 任务已创建!\",\"final\":true}")
+  host.voice_msg(sid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d-1\",\"status\":\"started\",\"summary\":\"Drafting report\",\"task_id\":\"t-99\",\"task_title\":\"Q4 Report\"}")
+  sigs.apply(host.core)
+  b.sync()
+
+  let dc1 = signals::untracked(fn() { b.model.more.desktop_call.get() })
+  debug_assert(dc1.phase == comma_app_state::DesktopCallPhase::CallConnected, "call is connected")
+  debug_assert(dc1.transcripts.length() == 1 && dc1.transcripts[0].text == "好了，任务已创建！", "CJK punctuation normalized in bridge")
+  debug_assert(dc1.delegations.length() == 1 && dc1.delegations[0].task_id == "t-99", "delegation projected")
+
+  // Opening delegated task navigates without hanging up the call!
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::OpenTask("t-99"))))
+  sigs.apply(host.core)
+  b.sync()
+  debug_assert(signals::untracked(fn() { b.model.more.desktop_call.get() }).phase == comma_app_state::DesktopCallPhase::CallConnected, "opening task keeps call connected")
+  match signals::untracked(fn() { b.model.route.get() }) {
+    comma_app_state::Route::Tasks(_, _, Some(tid)) => debug_assert(tid == "t-99", "navigated to delegated task")
+    _ => debug_assert(false, "expected Tasks route with t-99")
+  }
+
+  // Server ends call due to billing_unavailable -> toast with Add credits action.
+  host.voice_msg(sid, "{\"type\":\"session.ended\",\"reason\":\"billing_unavailable\"}")
+  host.voice_close(sid, 1000, "")
+  sigs.apply(host.core)
+  b.sync()
+  let notice = signals::untracked(fn() { b.model.ui.notice.get() })
+  match notice {
+    Some(n) => {
+      debug_assert(n.said == "voice_call_ended_insufficient_credits", "billing end toast key")
+      debug_assert(n.actions.length() == 1 && n.actions[0].0 == "chat_add_credits", "add credits action attached")
+    }
+    None => debug_assert(false, "expected billing toast")
+  }
+}

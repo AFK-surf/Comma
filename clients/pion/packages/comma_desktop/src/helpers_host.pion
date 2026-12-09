@@ -122,6 +122,7 @@ pub fn Helper::guide(self : Helper) -> String {
 pub enum HelperIssue {
   NotForThisSystem
   NotInstalled
+  RequiresMacOS14
 }
 
 ///|
@@ -130,6 +131,7 @@ pub fn HelperIssue::code(self : HelperIssue) -> String {
   match self {
     HelperIssue::NotForThisSystem => "not-for-this-system"
     HelperIssue::NotInstalled => "not-installed"
+    HelperIssue::RequiresMacOS14 => "requires-macos-14"
   }
 }
 
@@ -139,6 +141,7 @@ pub fn helper_issue_of(code : String) -> Option[HelperIssue] {
   match code {
     "not-for-this-system" => Some(HelperIssue::NotForThisSystem)
     "not-installed" => Some(HelperIssue::NotInstalled)
+    "requires-macos-14" => Some(HelperIssue::RequiresMacOS14)
     _ => None
   }
 }
@@ -149,7 +152,35 @@ pub fn HelperIssue::words(self : HelperIssue) -> String {
   match self {
     HelperIssue::NotForThisSystem => comma_app::en_zh("Not made for this system", "不适用于此系统")
     HelperIssue::NotInstalled => comma_app::en_zh("Not installed", "未安装")
+    HelperIssue::RequiresMacOS14 => comma_app::en_zh("Requires macOS 14 or later", "需要 macOS 14 或更高版本")
   }
+}
+
+///|
+/// The minimum Darwin kernel major version MacAppsHost requires (`Package.swift` targets `.macOS(.v14)` == Darwin 23;
+/// the main desktop app targets macOS 13.0 == Darwin 22).
+pub let MAC_APPS_MIN_DARWIN_MAJOR : Int = 23
+
+///|
+/// Parse the leading major number from `uname -r` output (e.g. `"23.4.0\n"` -> `Some(23)`).
+pub fn darwin_major_of(release : String) -> Option[Int] {
+  let trimmed = release.trim()
+  if trimmed == "" {
+    return None
+  }
+  let mut end = 0
+  while end < trimmed.length() {
+    let c = trimmed.code_unit_at(end)
+    if c >= 0x30 && c <= 0x39 {
+      end = end + 1
+    } else {
+      break
+    }
+  }
+  if end == 0 {
+    return None
+  }
+  trimmed.slice(0, end).to_int()
 }
 
 ///|
@@ -216,10 +247,17 @@ pub fn helper_candidates(h : Helper, os : DesktopOs, env : String, resources : S
 
 ///|
 /// The helper probed among `candidates` (`exists` the file system's answer): found at the first that is there, else
-/// missing and why. On the desk worker: no words made here.
-pub fn probe_helper(h : Helper, os : DesktopOs, candidates : Array[String], exists : (String) -> Bool) -> HelperState {
+/// missing and why. On macOS, `darwin_major` (from `uname -r`) gates `MacAppsHost` (`minos 14.0`, Darwin 23+) while
+/// the main app keeps macOS 13.0 support. On the desk worker: no words made here.
+pub fn probe_helper(h : Helper, os : DesktopOs, candidates : Array[String], exists : (String) -> Bool, darwin_major~ : Option[Int] = None) -> HelperState {
   if !h.on(os) {
     return HelperState::Missing(HelperIssue::NotForThisSystem)
+  }
+  if h == Helper::MacAppsHost && os == DesktopOs::MacOS {
+    match darwin_major {
+      Some(v) if v < MAC_APPS_MIN_DARWIN_MAJOR => return HelperState::Missing(HelperIssue::RequiresMacOS14)
+      _ => ()
+    }
   }
   for c in candidates {
     if exists(c) {
@@ -253,9 +291,24 @@ pub fn rpc_note(method : String) -> String {
 
 ///|
 /// The answer to request `id` among a server's output lines: its result, or its error's message; a line that is not
-/// JSON, or another id's, passed over. None where it never answered.
-pub fn rpc_answer(output : String, id : Int) -> Option[Result[json::Json, String]] {
-  for raw in output.split("\n") {
+/// JSON, or another id's, passed over. When `framed` is true, only newline-terminated lines are considered so partial
+/// trailing output is never misread. None where it never answered.
+pub fn rpc_answer(output : String, id : Int, framed~ : Bool = false) -> Option[Result[json::Json, String]] {
+  let body = if framed {
+    let mut last_nl = -1
+    for i in 0..<output.length() {
+      if output.code_unit_at(i) == 0x0A {
+        last_nl = i
+      }
+    }
+    if last_nl < 0 {
+      return None
+    }
+    output.slice(0, last_nl)
+  } else {
+    output
+  }
+  for raw in body.split("\n") {
     let line = raw.trim()
     if line == "" {
       continue
@@ -300,22 +353,69 @@ pub fn sh_quote(s : String) -> String {
 }
 
 ///|
-/// One MCP call of the stdio server `program` (run with `args`), its input closed after the call so it ends: the
-/// call's answer, or why there is none. POSIX systems only (the session is piped through `/bin/sh`).
-pub fn helper_rpc(w : World, program : String, args : Array[String], method : String, params : json::Json) -> Result[json::Json, String] {
-  let cmd = StringBuilder::new()
-  cmd.write_string("printf '%s' " + sh_quote(mcp_session(method, params)) + " | " + sh_quote(program))
+/// How long a helper's call is waited on (`mac-apps/engine.ts` REQUEST_TIMEOUT_MS: the server gives a tool 20 s), in
+/// the shell's 50 ms steps.
+pub let HELPER_RPC_STEPS : Int = 500
+
+///|
+/// The shell command that runs one MCP session of `program` (with `args`): starts `program` reading from a FIFO kept
+/// open on fd 3, writes the session asynchronously under the same timeout so large requests never deadlock before the
+/// timer starts, waits until a complete newline-terminated JSON object line with top-level `"id": 2` arrives, the
+/// process exits, or `steps` 50 ms ticks elapse; on timeout (or if it ignores EOF) sends SIGTERM then SIGKILL, reaps
+/// both writer and child, and removes temp files.
+pub fn helper_rpc_command(program : String, args : Array[String], method : String, params : json::Json, steps~ : Int = HELPER_RPC_STEPS) -> String {
+  let run = StringBuilder::new()
+  run.write_string(sh_quote(program))
   for a in args {
-    cmd.write_string(" " + sh_quote(a))
+    run.write_string(" " + sh_quote(a))
   }
-  match proc_exec_capture(w, ["/bin/sh", "-c", cmd.to_string()]) {
+  // Trailing sentinel keeps awk from matching a partial line before its terminating `\n`; top-level depth check
+  // ignores nested `"id": 2` inside other responses so polling matches `rpc_answer(..., framed=true)`.
+  let has_answer =
+    "{ cat \"$d/out\"; printf X; } | awk '" +
+    "function top2(s, d, c, hit) { " +
+    "sub(/^[ \\t]+/, \"\", s); sub(/[ \\t\\015]+$/, \"\", s); " +
+    "if (substr(s,1,1) != \"{\" || substr(s,length(s),1) != \"}\") return 0; " +
+    "d=0; hit=0; " +
+    "while (length(s) > 0) { " +
+    "if (!match(s, /[{}\\[\\]\"]/)) break; " +
+    "c=substr(s,RSTART,1); s=substr(s,RSTART+1); " +
+    "if (c == \"\\\"\") { " +
+    "if (d == 1 && s ~ /^id\"[ \\t]*:[ \\t]*2[ \\t]*[,}]/) hit=1; " +
+    "while (match(s, /[\"\\\\]/)) { if (substr(s,RSTART,1) == \"\\\\\") s=substr(s,RSTART+2); else { s=substr(s,RSTART+1); break } } " +
+    "} else if (c == \"{\" || c == \"[\") { d++ } else { d--; if (d < 0) return 0 } " +
+    "} return (hit && d == 0) } " +
+    "/^[ \\t]*\\{/ && /\\}[ \\t\\015]*$/ && /\"id\"[ \\t]*:[ \\t]*2[ \\t]*[,}]/ { if (top2($0)) { f=1; exit 0 } } END { exit !f }'"
+  "d=$(mktemp -d) || exit 1; " +
+  "trap 'exec 3>&- 2>/dev/null; [ -n \"${wp:-}\" ] && kill -KILL \"$wp\" 2>/dev/null; [ -n \"${p:-}\" ] && kill -KILL \"$p\" 2>/dev/null; rm -rf \"$d\"' INT TERM; " +
+  "mkfifo \"$d/in\" || { rm -rf \"$d\"; exit 1; }; : > \"$d/out\"; " +
+  "exec 3<>\"$d/in\"; " +
+  run.to_string() + " < \"$d/in\" > \"$d/out\" 2>\"$d/err\" 3>&- & p=$!; " +
+  "( printf '%s' " + sh_quote(mcp_session(method, params)) + " >&3 ) >/dev/null 2>&1 & wp=$!; " +
+  "got=0; i=0; while [ $i -lt " + steps.to_string() + " ]; do " +
+  "if " + has_answer + "; then got=1; break; fi; " +
+  "if ! kill -0 \"$p\" 2>/dev/null; then break; fi; " +
+  "sleep 0.05; i=$((i + 1)); done; " +
+  "kill -0 \"$wp\" 2>/dev/null && kill -KILL \"$wp\" 2>/dev/null; wait \"$wp\" 2>/dev/null; exec 3>&-; " +
+  "if [ \"$got\" -eq 1 ]; then g=0; while [ $g -lt 20 ] && kill -0 \"$p\" 2>/dev/null; do sleep 0.05; g=$((g + 1)); done; fi; " +
+  "if kill -0 \"$p\" 2>/dev/null; then kill -TERM \"$p\" 2>/dev/null; k=0; while [ $k -lt 10 ] && kill -0 \"$p\" 2>/dev/null; do sleep 0.05; k=$((k + 1)); done; if kill -0 \"$p\" 2>/dev/null; then kill -KILL \"$p\" 2>/dev/null; fi; fi; " +
+  "wait \"$p\" 2>/dev/null; s=$?; cat \"$d/out\"; if [ $s -ne 0 ] && [ -s \"$d/err\" ]; then cat \"$d/err\" >&2; fi; rm -rf \"$d\"; exit $s"
+}
+
+///|
+/// One MCP call of the stdio server `program` (run with `args`), its input closed once the call is answered so it
+/// ends (`helper_rpc_command`): the call's answer, or why there is none. POSIX systems only (the session is piped
+/// through `/bin/sh`).
+pub fn helper_rpc(w : World, program : String, args : Array[String], method : String, params : json::Json, steps~ : Int = HELPER_RPC_STEPS) -> Result[json::Json, String] {
+  let cmd = helper_rpc_command(program, args, method, params, steps~)
+  match proc_exec_capture(w, ["/bin/sh", "-c", cmd]) {
     Ok(out) =>
-    match rpc_answer(out, 2) {
+    match rpc_answer(out, 2, framed=true) {
       Some(r) => r
       None => Err("the helper did not answer " + method)
     }
     Err(e) =>
-    match rpc_answer(e, 2) {
+    match rpc_answer(e, 2, framed=true) {
       Some(r) => r
       None => Err("the helper failed: " + e.slice(0, if e.length() < 200 { e.length() } else { 200 }))
     }

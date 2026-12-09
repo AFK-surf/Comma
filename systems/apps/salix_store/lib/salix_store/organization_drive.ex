@@ -23,20 +23,43 @@ defmodule SalixStore.OrganizationDrive do
 
   @doc "List paths in a directory or at the exact file path."
   def list(tenant, prefix, limit) do
-    query = from(f in File, where: f.tenant_id == ^tenant, order_by: f.path, select: f.path)
+    tenant
+    |> prefix_query(prefix)
+    |> select([f], f.path)
+    |> limit(^limit)
+    |> Repo.all()
+  end
+
+  @doc "List manifest entries in a directory or at the exact file path, optionally strictly after `after_path`."
+  def list_entries(tenant, prefix, limit, opts \\ []) do
+    query = prefix_query(tenant, prefix)
 
     query =
-      case prefix do
-        "" ->
-          query
+      case Keyword.get(opts, :after) do
+        cursor when is_binary(cursor) and cursor != "" ->
+          where(query, [f], f.path > ^cursor)
 
-        path ->
-          first = path <> "/"
-          next = path <> "0"
-          where(query, [f], f.path == ^path or (f.path >= ^first and f.path < ^next))
+        _ ->
+          query
       end
 
-    Repo.all(limit(query, ^limit))
+    query
+    |> limit(^limit)
+    |> Repo.all()
+  end
+
+  defp prefix_query(tenant, prefix) do
+    query = from(f in File, where: f.tenant_id == ^tenant, order_by: f.path)
+
+    case prefix do
+      "" ->
+        query
+
+      path ->
+        first = path <> "/"
+        next = path <> "0"
+        where(query, [f], f.path == ^path or (f.path >= ^first and f.path < ^next))
+    end
   end
 
   @doc "Publish a new Blob only if the path still has the expected ETag."

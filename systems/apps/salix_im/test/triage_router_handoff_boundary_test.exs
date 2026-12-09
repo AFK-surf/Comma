@@ -955,6 +955,261 @@ defmodule SalixIM.TriageRouterHandoffBoundaryTest do
     assert length(tasks(group)) == 3
   end
 
+  test "mixed activation with two waiting people and a scheduled brief creates unattributed own_work Tasks on both internal and CMFT Routers",
+       %{router: router, session_id: session_id} do
+    SystemsClock.manual()
+    on_exit(&SystemsClock.reset/0)
+
+    group = router["group_id"]
+    router_id = router["agent_id"]
+
+    worker =
+      SalixAgent.TestSupport.create_control_agent_in_group!(router["tenant_id"], group, %{
+        "role" => "worker"
+      })
+
+    overrides = [
+      {:salix_agent, :cmft_inbound_dispatcher, CmftAckDispatcher},
+      {:salix_agent, :im_provider_mod, SalixIM.Provider}
+    ]
+
+    previous =
+      Enum.map(overrides, fn {app, key, value} ->
+        old = SystemsRuntime.fetch_env(app, key)
+        SystemsRuntime.put_env(app, key, value)
+        {app, key, old}
+      end)
+
+    on_exit(fn ->
+      for {app, key, old} <- previous do
+        case old do
+          {:ok, value} -> SystemsRuntime.put_env(app, key, value)
+          :error -> SystemsRuntime.delete_env(app, key)
+        end
+      end
+    end)
+
+    person_a_id = "im_provider:slack:connect-1:EvPersonA"
+    person_b_id = "im_provider:slack:connect-1:EvPersonB"
+    schedule_id = "schedule:sch_pr_brief:1700000100"
+
+    origin_a = %{
+      "provider" => "internal",
+      "conversation_kind" => "direct",
+      "conversation_id" => "cnv_person_a",
+      "source_actor_type" => "user",
+      "participant_id" => "person-a",
+      "source_message_id" => person_a_id,
+      "agent_group_id" => group
+    }
+
+    origin_b = %{
+      "provider" => "internal",
+      "conversation_kind" => "direct",
+      "conversation_id" => "cnv_person_b",
+      "source_actor_type" => "user",
+      "participant_id" => "person-b",
+      "source_message_id" => person_b_id,
+      "agent_group_id" => group
+    }
+
+    schedule_origin = %{
+      "provider" => "schedule",
+      "source_actor_type" => "system",
+      "source_message_id" => schedule_id,
+      "agent_group_id" => group
+    }
+
+    assert SalixAgent.Principal.from_origin(origin_a) == {:comma_user, "person-a"}
+    assert SalixAgent.Principal.from_origin(origin_b) == {:comma_user, "person-b"}
+
+    for {id, origin} <- [
+          {person_a_id, origin_a},
+          {person_b_id, origin_b},
+          {schedule_id, schedule_origin}
+        ] do
+      assert {:ok, :committed, []} =
+               SalixAgent.AgentActor.SessionDelivery.stage(
+                 router_id,
+                 %{
+                   source_message_id: id,
+                   payload: %{
+                     session_id: session_id,
+                     kind: "user",
+                     role: "user",
+                     content: "input " <> id,
+                     trusted_origin: origin
+                   }
+                 },
+                 cmft_check: true
+               )
+    end
+
+    # 1. Salix internal Router path: bare task.create is refused with own_work guidance,
+    #    and retrying with own_work: true persists a Task carrying neither person A nor B.
+    cloud_ctx =
+      %{
+        agent_id: router_id,
+        session_id: session_id,
+        tenant_id: router["tenant_id"],
+        group_id: group,
+        role: "router",
+        runtime_kind: :internal,
+        llm_tool_envelope: true,
+        source_message_ids: [person_a_id, person_b_id, schedule_id],
+        trusted_origins: [origin_a, origin_b, schedule_origin]
+      }
+      |> SalixAgent.TestSupport.with_plugin_projection()
+
+    cloud_ctx =
+      Map.put(
+        cloud_ctx,
+        :tool_disclosure,
+        SalixAgent.ToolDisclosure.materialize("router", :internal, cloud_ctx)
+      )
+
+    bare_params = %{
+      "connect_id" => "internal",
+      "agent_id" => worker["agent_id"],
+      "runs_on" => %{"kind" => "default"},
+      "title" => "Scheduled PR brief (internal)",
+      "content" => "Generate scheduled PR merge brief"
+    }
+
+    assert [%{error: true, error_class: "acting_source_required", content: cloud_err}] =
+             SalixAgent.Tools.execute(
+               [
+                 %{
+                   id: "cloud-bare-brief",
+                   name: "call",
+                   args: %{
+                     "tool" => "im_api.internal.task.create",
+                     "params" => bare_params
+                   }
+                 }
+               ],
+               cloud_ctx
+             )
+
+    assert cloud_err =~ "own_work: true"
+    assert cloud_err =~ person_a_id
+    assert cloud_err =~ person_b_id
+    refute cloud_err =~ "outside script.run"
+
+    # Nested inside an unnamed script.run, guidance directs the Router back to the top level
+    # (nested calls preserve the outer :unnamed binding), where the own_work retry below succeeds.
+    assert {:ok, script_ctx} =
+             SalixAgent.ToolCallProvenance.bind_person(
+               %{name: "script.run", args: %{}},
+               cloud_ctx
+             )
+
+    script_ctx =
+      script_ctx
+      |> Map.delete(:llm_tool_envelope)
+      |> Map.put(:runtime_kind, :script)
+
+    assert [%{error: true, error_class: "acting_source_required", content: script_err}] =
+             SalixAgent.Tools.execute(
+               [
+                 %{
+                   id: "script-bare-brief",
+                   name: "im_api.internal.task.create",
+                   args: bare_params
+                 }
+               ],
+               script_ctx
+             )
+
+    assert script_err =~ "outside script.run"
+    assert script_err =~ "own_work: true"
+
+    assert [%{error: false, content: cloud_ok_json}] =
+             SalixAgent.Tools.execute(
+               [
+                 %{
+                   id: "cloud-own-work-brief",
+                   name: "call",
+                   args: %{
+                     "tool" => "im_api.internal.task.create",
+                     "params" => Map.put(bare_params, "own_work", true)
+                   }
+                 }
+               ],
+               cloud_ctx
+             )
+
+    cloud_task_id = Jason.decode!(cloud_ok_json)["conversation_id"]
+    assert {:ok, cloud_task} = Conversations.get_group_conversation(group, cloud_task_id)
+    assert cloud_task["source_refs"]["ifc_requester"] == nil
+    assert cloud_task["source_refs"]["origin_chat"] == nil
+    assert cloud_task["source_refs"]["task_reply_source"] == nil
+
+    # 2. CMFT Router path (latest dispatch token signed for person B): bare task.create is
+    #    refused with own_work guidance, and retrying with own_work: true persists a Task
+    #    carrying neither person A nor person B.
+    cmft_opts = [
+      role: "router",
+      source_message_ids: [person_a_id, schedule_id, person_b_id],
+      requester_source_message_ids: [person_b_id],
+      origins: %{person_b_id => origin_b}
+    ]
+
+    cmft_bare_params = %{
+      "connect_id" => "internal",
+      "agent_id" => worker["agent_id"],
+      "runs_on" => %{"kind" => "default"},
+      "title" => "Scheduled PR brief (CMFT)",
+      "content" => "Generate scheduled PR merge brief"
+    }
+
+    assert {:ok, %{error: true, error_class: "acting_source_required", content: cmft_err}} =
+             SalixAgent.ExternalToolCall.execute(
+               router_id,
+               session_id,
+               "im_api.internal.task.create",
+               cmft_bare_params,
+               cmft_opts
+             )
+
+    assert cmft_err =~ "own_work: true"
+    assert cmft_err =~ person_a_id
+    assert cmft_err =~ person_b_id
+
+    assert {:ok, %{error: false, content: cmft_ok_json}} =
+             SalixAgent.ExternalToolCall.execute(
+               router_id,
+               session_id,
+               "im_api.internal.task.create",
+               Map.put(cmft_bare_params, "own_work", true),
+               cmft_opts
+             )
+
+    cmft_task_id = Jason.decode!(cmft_ok_json)["conversation_id"]
+    assert {:ok, cmft_task} = Conversations.get_group_conversation(group, cmft_task_id)
+    assert cmft_task["source_refs"]["ifc_requester"] == nil
+    assert cmft_task["source_refs"]["origin_chat"] == nil
+    assert cmft_task["source_refs"]["task_reply_source"] == nil
+
+    # Control: an explicit human Task for person B in the same CMFT turn keeps person B's
+    # requester provenance, proving the fixture would expose requester leakage on own_work.
+    assert {:ok, %{error: false, content: person_b_json}} =
+             SalixAgent.ExternalToolCall.execute(
+               router_id,
+               session_id,
+               "im_api.internal.task.create",
+               Map.merge(cmft_bare_params, %{
+                 "title" => "Person B explicit task",
+                 "source_message_id" => person_b_id
+               }),
+               cmft_opts
+             )
+
+    person_b_task_id = Jason.decode!(person_b_json)["conversation_id"]
+    assert {:ok, person_b_task} = Conversations.get_group_conversation(group, person_b_task_id)
+    assert person_b_task["source_refs"]["ifc_requester"] == "comma_user|person-b"
+  end
+
   defp seed_original!(router, payload_overrides \\ %{}) do
     run_id = "handoff-read-" <> SalixStore.ULID.generate()
     namespace = "handoff-boundary"

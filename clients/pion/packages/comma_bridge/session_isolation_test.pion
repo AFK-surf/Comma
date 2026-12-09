@@ -65,6 +65,7 @@ test "workspace switch: resets workspace-scoped bridge caches and reloads Drive 
     traffic_lights: false,
   }
   let b = Bridge::new(ports)
+  debug_assert(b.model.account.get().workspace == "", "Bridge::new must not seed fixture Smoke Workspace")
   let settle = fn() {
     let _ = signals.apply(host.core)
     b.sync()

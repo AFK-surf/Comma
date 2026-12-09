@@ -30,6 +30,7 @@ set -euo pipefail
 
 out=""
 prebuilt=""
+mac_apps_host="${COMMA_MAC_APPS_HOST:-}"
 notarize_mode="${COMMA_MACOS_NOTARIZE_MODE:-single}"
 channel="${COMMA_CHANNEL:-staging}"
 version="${COMMA_VERSION:-}"
@@ -40,12 +41,13 @@ while [ $# -gt 0 ]; do
     --version) version="${2:?--version needs a value}"; shift 2 ;;
     --version-code) code="${2:?--version-code needs a number}"; shift 2 ;;
     --prebuilt) prebuilt="${2:?--prebuilt needs a file}"; shift 2 ;;
+    --mac-apps-host) mac_apps_host="${2:?--mac-apps-host needs a file}"; shift 2 ;;
     --notarize) notarize_mode="${2:?--notarize needs single or none}"; shift 2 ;;
     -*) echo "package.sh: unknown option $1" >&2; exit 2 ;;
     *) [ -z "$out" ] || { echo "package.sh: one output directory" >&2; exit 2; }; out="$1"; shift ;;
   esac
 done
-[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>] [--notarize single|none]" >&2; exit 2; }
+[ -n "$out" ] || { echo "usage: package.sh <out_dir> [--channel staging|prod] [--version <v>] [--version-code <n>] [--prebuilt <exe>] [--mac-apps-host <exe>] [--notarize single|none]" >&2; exit 2; }
 case "$notarize_mode" in
   single | none) ;;
   *) echo "package.sh: --notarize must be single or none (got '$notarize_mode')" >&2; exit 2 ;;
@@ -96,6 +98,42 @@ cp "$clients/packages/ui/src/fonts/LICENSE.txt" "$fonts/LICENSE.txt"
 sounds="$out/sounds"
 mkdir -p "$sounds"
 cp "$clients/packages/app/src/components/notifications/assets/notification.wav" "$clients/packages/app/src/components/notifications/assets/request.wav" "$sounds/"
+# The onboarding's intro and click (OnboardingSound.tsx), the Electron app's Opus files made 48 kHz stereo 16-bit WAV,
+# played by src/onboarding_window.pion through the host's stream audio. Fail fast if conversion fails or no converter
+# is available so a package is never shipped silently without onboarding audio (parity with package-win.ps1).
+ffmpeg_bin=""
+if [ -n "${COMMA_FFMPEG:-}" ] && [ -x "${COMMA_FFMPEG}" ]; then
+  ffmpeg_bin="$COMMA_FFMPEG"
+elif command -v ffmpeg > /dev/null 2>&1; then
+  ffmpeg_bin="$(command -v ffmpeg)"
+elif [ -x /opt/homebrew/bin/ffmpeg ]; then
+  ffmpeg_bin="/opt/homebrew/bin/ffmpeg"
+elif [ -x /usr/local/bin/ffmpeg ]; then
+  ffmpeg_bin="/usr/local/bin/ffmpeg"
+elif command -v python3 > /dev/null 2>&1; then
+  cand="$(python3 -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())' 2>/dev/null | head -n 1 || true)"
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    ffmpeg_bin="$cand"
+  fi
+fi
+for n in intro click; do
+  src="$clients/packages/app/src/components/onboarding/assets/onboarding-$n.webm"
+  dst="$sounds/onboarding-$n.wav"
+  if [ ! -f "$src" ]; then
+    echo "package.sh: missing onboarding sound source $src" >&2
+    exit 1
+  fi
+  if [ -z "$ffmpeg_bin" ]; then
+    echo "package.sh: no ffmpeg (or python imageio-ffmpeg) found to convert onboarding-$n.webm; refusing to package without onboarding sounds" >&2
+    exit 1
+  fi
+  "$ffmpeg_bin" -v error -y -i "$src" \
+    -ar 48000 -ac 2 -c:a pcm_s16le -map_metadata -1 -fflags +bitexact -flags:a +bitexact "$dst"
+  if [ ! -f "$dst" ] || [ "$(size_of "$dst")" -le 44 ]; then
+    echo "package.sh: packaged onboarding sound is missing or empty: $dst" >&2
+    exit 1
+  fi
+done
 icons="${ICON_DIR:-$clients/apps/electron/build/icons/$channel}"
 
 # The build's identity (src/release.pion), JSON-escaped by Node or Python, whichever is here.
@@ -130,6 +168,24 @@ notarize() {
 
 case "$(uname -s)" in
   Darwin)
+    case "$(uname -m)" in
+      arm64 | aarch64) mac_arch="arm64" ;;
+      x86_64 | amd64) mac_arch="x64" ;;
+      *) mac_arch="$(uname -m)" ;;
+    esac
+    if [ -z "$mac_apps_host" ]; then
+      mac_apps_src="$clients/apps/electron/native/macos/MacAppsHost"
+      if [ ! -f "$mac_apps_src/Package.swift" ]; then
+        echo "package.sh: MacAppsHost source not found at $mac_apps_src" >&2
+        exit 1
+      fi
+      (cd "$mac_apps_src" && swift build -c release)
+      mac_apps_host="$mac_apps_src/.build/release/MacAppsHost"
+    fi
+    if [ ! -f "$mac_apps_host" ]; then
+      echo "package.sh: MacAppsHost binary not found at $mac_apps_host" >&2
+      exit 1
+    fi
     strip -x "$out/comma_desktop"
     app="$out/$app_name.app"
     rm -rf "$app"
@@ -139,6 +195,10 @@ case "$(uname -s)" in
     cp -R "$sounds" "$app/Contents/Resources/sounds"
     cp "$build_json" "$app/Contents/Resources/build.json"
     cp "$icons/icon.icns" "$app/Contents/Resources/AppIcon.icns"
+    mac_apps_dst="$app/Contents/Resources/native/darwin/$mac_arch/MacAppsHost"
+    mkdir -p "$(dirname "$mac_apps_dst")"
+    cp "$mac_apps_host" "$mac_apps_dst"
+    chmod 755 "$mac_apps_dst"
     cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -155,9 +215,15 @@ case "$(uname -s)" in
   <key>CFBundleVersion</key><string>$code</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
-  <!-- what macOS says when it asks for the microphone and the camera (dictation, recordings, a page's call) -->
+  <!-- what macOS says when it asks for the microphone, system audio and the camera (dictation, recordings, a page's call) -->
   <key>NSMicrophoneUsageDescription</key><string>$app_name uses the microphone for dictation and recordings you start.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>$app_name captures system audio to record meetings you start.</string>
   <key>NSCameraUsageDescription</key><string>$app_name lets websites you allow use the camera.</string>
+  <!-- the Mac apps plugins: MacAppsHost runs as Comma's child, so macOS attributes these permissions to Comma -->
+  <key>NSCalendarsFullAccessUsageDescription</key><string>When you turn on Calendar in Plugins, Comma's Agent can read and create events for you.</string>
+  <key>NSRemindersFullAccessUsageDescription</key><string>When you turn on Reminders in Plugins, Comma's Agent can read and create reminders for you.</string>
+  <key>NSContactsUsageDescription</key><string>When you turn on Contacts in Plugins, Comma's Agent can look up people's phone numbers and email addresses for you.</string>
+  <key>NSAppleEventsUsageDescription</key><string>When you turn on Messages, Mail, Notes, Music or System Control in Plugins, Comma's Agent can use that app for you.</string>
   <!-- the channel's links: the host says each to the app -->
   <key>CFBundleURLTypes</key>
   <array>
@@ -178,13 +244,20 @@ PLIST
     ident="${APPLE_SIGN_IDENTITY:-${COMMA_MACOS_SIGN_IDENTITY:-}}"
     notary="${APPLE_NOTARY_PROFILE:-${COMMA_MACOS_NOTARY_PROFILE:-}}"
     if [ -n "$ident" ]; then
+      # Sign nested helpers inside-out before signing the outer .app bundle so hardened runtime & notarization succeed.
+      codesign --force --options runtime --timestamp --entitlements "$here/scripts/entitlements.mac.plist" --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$mac_apps_dst"
       codesign --force --options runtime --timestamp --entitlements "$here/scripts/entitlements.mac.plist" --sign "$ident" ${COMMA_MACOS_KEYCHAIN:+--keychain "$COMMA_MACOS_KEYCHAIN"} "$app"
-      codesign --verify --strict --verbose=2 "$app"
+      codesign --verify --strict --verbose=2 "$mac_apps_dst"
+      codesign --verify --deep --strict --verbose=2 "$app"
       signed="Developer ID"
     else
-      codesign --force --entitlements "$here/scripts/entitlements.mac.plist" --sign - "$app" > /dev/null 2>&1 || true
+      codesign --force --entitlements "$here/scripts/entitlements.mac.plist" --sign - "$mac_apps_dst"
+      codesign --force --entitlements "$here/scripts/entitlements.mac.plist" --sign - "$app"
+      codesign --verify --strict --verbose=2 "$mac_apps_dst"
+      codesign --verify --deep --strict --verbose=2 "$app"
       signed="ad hoc"
     fi
+    bash "$here/scripts/check-package-bundle.sh" "$app" --arch "$mac_arch"
     zip="$out/$mac_stem-$code-arm64-mac.zip"
     tgz="$out/$mac_stem-$code-arm64-mac.tar.gz"
     dmg="$out/$mac_stem-$code-arm64-mac.dmg"
@@ -220,6 +293,7 @@ PLIST
     otool -L "$app/Contents/MacOS/comma_desktop"
     sizes
     echo "signed $signed"
+    echo "mac_apps_host $(size_of "$mac_apps_dst")"
     echo "icon AppIcon.icns $(size_of "$app/Contents/Resources/AppIcon.icns")"
     echo "resources $(du -sk "$app/Contents/Resources" | cut -f1)KiB"
     echo "app_dir $(du -sk "$app" | cut -f1)KiB"
@@ -276,6 +350,7 @@ if command -v xdg-mime > /dev/null 2>&1; then xdg-mime default "$bundle_id.deskt
 echo "$app_name \$(cat "\$dest/VERSION") installed in \$dest"
 INSTALL
     chmod +x "$pkg/install.sh" "$pkg/comma_desktop"
+    bash "$here/scripts/check-package-bundle.sh" "$pkg"
     tgz="$out/$linux_stem-$code-x64-linux.tar.gz"
     rm -f "$tgz"
     if command -v pigz > /dev/null 2>&1; then

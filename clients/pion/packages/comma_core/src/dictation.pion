@@ -34,7 +34,7 @@ pub fn Core::dictation_transcript(self : Core, key : String) -> Option[Dictation
   self.live.dictations.get(key)
 }
 
-fn Core::transcribe_dictation(self : Core, key : String, wav : ImmArray[Byte]) -> Unit {
+fn Core::transcribe_dictation(self : Core, key : String, wav : ImmArray[Byte], wait_for_slot~ : Bool = false) -> Unit {
   let ds = self.live.dictations
   match ds.get(key) {
     Some(DictationTranscript::Transcribing) => return
@@ -43,19 +43,20 @@ fn Core::transcribe_dictation(self : Core, key : String, wav : ImmArray[Byte]) -
   let fail = fn(why : String) {
     ds.set(key, DictationTranscript::TranscribeFailed(why))
     self.bump_drive()
+    self.bump_qc()
   }
-  let mut going = 0
-  for k in ds.keys() {
-    if ds.get(k) == Some(DictationTranscript::Transcribing) {
-      going = going + 1
+  let body = if wav.length() >= 8 && wav[4].to_int() == 0x66 && wav[5].to_int() == 0x74 && wav[6].to_int() == 0x79 && wav[7].to_int() == 0x70 {
+    // Already an ISO BMFF / M4A container (e.g., from `m4a_of_pcm16`).
+    let b = Bytes::new(wav.length())
+    for i in 0..<wav.length() {
+      b[i] = wav[i]
     }
-  }
-  if going >= DICTATIONS_IN_FLIGHT {
-    return fail("busy")
-  }
-  let body = match comma_protocol::m4a_of_wav(wav) {
-    Some(b) => b
-    None => return fail("unexpected")
+    b
+  } else {
+    match comma_protocol::m4a_of_wav(wav) {
+      Some(b) => b
+      None => return fail("unexpected")
+    }
   }
   if body.length() > comma_protocol::DICTATION_MAX_BYTES {
     return fail("too_large")
@@ -64,6 +65,35 @@ fn Core::transcribe_dictation(self : Core, key : String, wav : ImmArray[Byte]) -
     Some(l) => l
     None => return fail("signed_out")
   }
+  let mut going = 0
+  for k in ds.keys() {
+    if ds.get(k) == Some(DictationTranscript::Transcribing) {
+      let mut queued = false
+      for q in self.live.dictation_queue {
+        if q.0 == k {
+          queued = true
+        }
+      }
+      if !queued {
+        going = going + 1
+      }
+    }
+  }
+  if going >= DICTATIONS_IN_FLIGHT {
+    if wait_for_slot {
+      // `purpose: "quick_chat_send"` waits for a dictation slot instead of failing `busy`.
+      self.live.dictation_queue.push((key, body))
+      ds.set(key, DictationTranscript::Transcribing)
+      self.bump_drive()
+      self.bump_qc()
+      return
+    }
+    return fail("busy")
+  }
+  self.send_dictation_body(key, body, lease)
+}
+
+fn Core::send_dictation_body(self : Core, key : String, body : Bytes, lease : comma_protocol::SessionLease) -> Unit {
   let id = self.fresh_id()
   let headers : Array[(String, String)] = [("accept", "text/event-stream")]
   for x in comma_protocol::client_headers(Some(self.info.client)) {
@@ -77,8 +107,35 @@ fn Core::transcribe_dictation(self : Core, key : String, wav : ImmArray[Byte]) -
   self.timeouts.set(id, t)
   // (the body's bytes as they are, as an upload's: the hosts write a body's bytes unchanged)
   self.emit(Effect::Http(id, HttpRequest::{ method: "POST", path: comma_protocol::DICTATION_TRANSCRIBE_PATH, headers, body: Some(body.to_string()), lease: Some(lease), credential: None }, timeout))
-  ds.set(key, DictationTranscript::Transcribing)
+  self.live.dictations.set(key, DictationTranscript::Transcribing)
   self.bump_drive()
+  self.bump_qc()
+}
+
+fn Core::drain_dictation_queue(self : Core) -> Unit {
+  if self.live.dictation_queue.length() == 0 {
+    return
+  }
+  let lease = match self.lease() {
+    Some(l) => l
+    None => {
+      for q in self.live.dictation_queue {
+        self.live.dictations.set(q.0, DictationTranscript::TranscribeFailed("signed_out"))
+      }
+      self.live.dictation_queue.clear()
+      self.bump_drive()
+      self.bump_qc()
+      return
+    }
+  }
+  let next = self.live.dictation_queue[0]
+  let rest : Array[(String, Bytes)] = []
+  for i in 1..<self.live.dictation_queue.length() {
+    rest.push(self.live.dictation_queue[i])
+  }
+  self.live.dictation_queue.clear()
+  self.live.dictation_queue.extend(rest)
+  self.send_dictation_body(next.0, next.1, lease)
 }
 
 fn Core::on_dictation(self : Core, key : String, r : Result[Bytes, String]) -> Unit {
@@ -98,4 +155,6 @@ fn Core::on_dictation(self : Core, key : String, r : Result[Bytes, String]) -> U
   }
   ds.set(key, next)
   self.bump_drive()
+  self.bump_qc()
+  self.drain_dictation_queue()
 }

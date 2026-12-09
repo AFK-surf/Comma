@@ -12,7 +12,7 @@ defmodule CommaWeb.ProactiveMeetingPrep do
   Screening pairs each meeting with zero-cost local cross-source context
   (`memory` + `pool`: attendee notes, recent emails, open PRs/drafts). Routine
   or context-free meetings settle quietly (`briefing`); meetings with concrete
-  cross-source prep context deliver once through the capped `signal` pool.
+  cross-source prep context deliver once through the dedicated `prep` pool.
   """
 
   alias Comma.Data.MemberSourceItem
@@ -67,10 +67,12 @@ defmodule CommaWeb.ProactiveMeetingPrep do
       url = event["htmlLink"] || event["webUrl"] || event["url"] || "calendar://#{event["id"]}"
       title = event["summary"] || event["subject"] || event["title"] || "Upcoming meeting"
       attendees = format_attendees(event["attendees"])
+
       desc =
         SalixMeet.CalendarPreparation.strip_legacy_block(
           event["description"] || event["bodyPreview"] || ""
         )
+
       start_iso = DateTime.from_unix!(start_ms, :millisecond) |> DateTime.to_iso8601()
 
       excerpt =
@@ -117,6 +119,7 @@ defmodule CommaWeb.ProactiveMeetingPrep do
     MemberSourceItems.merge_attention(record, %{
       "prep_start_ms" => start_ms,
       "prep_checked_at" => now_ms,
+      "prep_deferred_start_ms" => nil,
       "prep_deferred_until" => nil
     })
   end

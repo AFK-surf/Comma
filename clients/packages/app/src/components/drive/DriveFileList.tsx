@@ -655,21 +655,24 @@ function DriveEmptyFolder({
             {messages.drive_empty_folder_title()}
           </p>
         </div>
-        <p className="m-0 max-w-[277px] text-sm text-quaternary">
-          {messages.drive_empty_folder_description()}
-        </p>
-        <button
-          className={cx(drivePrimaryButton, "text-sm")}
-          data-testid="drive-empty-upload"
-          disabled={!writable}
-          onClick={onUploadFiles}
-          type="button"
-        >
-          <CloudSimpleUploadIcon aria-hidden className="size-5" />
-          <span className="px-xxs whitespace-nowrap">
-            {messages.drive_empty_folder_upload()}
-          </span>
-        </button>
+        {writable ? (
+          <>
+            <p className="m-0 max-w-[277px] text-sm text-quaternary">
+              {messages.drive_empty_folder_description()}
+            </p>
+            <button
+              className={cx(drivePrimaryButton, "text-sm")}
+              data-testid="drive-empty-upload"
+              onClick={onUploadFiles}
+              type="button"
+            >
+              <CloudSimpleUploadIcon aria-hidden className="size-5" />
+              <span className="px-xxs whitespace-nowrap">
+                {messages.drive_empty_folder_upload()}
+              </span>
+            </button>
+          </>
+        ) : null}
       </div>
     </div>
   );
@@ -694,6 +697,8 @@ function subfoldersOf(files: readonly DriveFile[], prefix: string) {
     .toSorted((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
 }
 
+const DRIVE_LISTING_LIMIT = 50_000;
+
 export function DriveFileList({
   files,
   folderPath,
@@ -714,6 +719,7 @@ export function DriveFileList({
   selecting,
   selectionKeptOffline,
   spaceName,
+  truncated = false,
   writable,
 }: {
   files: readonly DriveFile[];
@@ -745,6 +751,8 @@ export function DriveFileList({
   revealFileId?: string | undefined;
   selectedFileIds: ReadonlySet<string>;
   spaceName: string;
+  /** True when the space listing reached the 50,000-file cap and omitted further files. */
+  truncated?: boolean;
   writable: boolean;
 }) {
   const messages = useCommaMessages();
@@ -890,6 +898,23 @@ export function DriveFileList({
       aria-label={messages.drive_files()}
       className="@container flex min-h-0 min-w-0 flex-1 flex-col"
     >
+      {truncated ? (
+        <div
+          className="flex shrink-0 items-center gap-xs border-b border-secondary bg-secondary px-lg py-xs text-xs text-tertiary"
+          data-testid="drive-listing-truncated"
+          role="status"
+        >
+          <ExclamationTriangleIcon
+            aria-hidden
+            className="size-3.5 shrink-0 text-quaternary"
+          />
+          <span>
+            {files.length >= DRIVE_LISTING_LIMIT
+              ? messages.drive_listing_truncated_limit()
+              : messages.drive_listing_truncated()}
+          </span>
+        </div>
+      ) : null}
       {files.length === 0 ? (
         node.status === "starting" || node.status === "error" ? (
           <DriveNodeState node={node} onRetry={onRetryNode} />

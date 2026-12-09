@@ -59,6 +59,8 @@ const optionsByKey = (data: BftSettingsModels) => {
   data.allowed_models.forEach(add);
   data.default_options.task.forEach(add);
   data.default_options.router.forEach(add);
+  data.platform_options.task.forEach(add);
+  data.platform_options.router.forEach(add);
   add(data.default_task_model);
   add(data.default_router_model);
   return byKey;
@@ -879,15 +881,25 @@ function DefaultModelField({
     ([a], [b]) =>
       vendorRank(a) - vendorRank(b) || vendorName(a).localeCompare(vendorName(b))
   );
+  const platformOptions = data.platform_options[role].toSorted(
+    (a, b) =>
+      vendorRank(vendorIdOf(a)) - vendorRank(vendorIdOf(b)) ||
+      a.label.localeCompare(b.label)
+  );
   const current = value === null ? undefined : optionOf.get(value);
   const currentModel = value === null ? undefined : modelOf.get(value);
+  const isPlatformChoice = current?.choice.kind === "platform";
   const platformLabel = t.platformDefault(data.platform_defaults[role]?.label);
   const hint = unserved ? t.defaultUnserved[role] : locked ? t.defaultsLocked : null;
-  const route = currentModel
-    ? routeOf(currentModel, current?.choice.allow_paid === true, fallback)
-    : current
+  const route = isPlatformChoice
+    ? known && current.served_by === null
       ? t.routes.none
-      : t.routes.platform;
+      : t.routes.platformApi
+    : currentModel
+      ? routeOf(currentModel, current?.choice.allow_paid === true, fallback)
+      : current
+        ? t.routes.none
+        : t.routes.platform;
 
   return (
     <div className="bft-form-field">
@@ -930,6 +942,34 @@ function DefaultModelField({
             >
               {platformLabel}
             </MenuItem>
+            {platformOptions.length > 0 ? (
+              <SubmenuTrigger delay={0}>
+                <MenuItem selected={isPlatformChoice} textValue={t.platformProvided}>
+                  {t.platformProvided}
+                </MenuItem>
+                <MenuPopover
+                  className="bft-menu-popover bft-model-submenu"
+                  offset={0}
+                  placement="right top"
+                >
+                  <Menu aria-label={t.platformProvided}>
+                    {platformOptions.map((option) => (
+                      <MenuItem
+                        icon={<ModelVendorIcon vendor={vendorIdOf(option)} />}
+                        id={option.key}
+                        key={option.key}
+                        note={t.routes.platformApi}
+                        onAction={() => onChange(option.key)}
+                        selected={option.key === value}
+                        textValue={option.label}
+                      >
+                        {option.label}
+                      </MenuItem>
+                    ))}
+                  </Menu>
+                </MenuPopover>
+              </SubmenuTrigger>
+            ) : null}
             {groups.length > 0 ? <MenuSeparator /> : null}
             {groups.map(([vendor, vendorModels]) => (
               <SubmenuTrigger delay={0} key={vendor}>

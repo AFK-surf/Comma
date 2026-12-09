@@ -294,13 +294,19 @@ export function PluginsRoute() {
 
   if (selectedPlugin) {
     const reauthorizingConnectionId = selectedPlugin.reauthorizing;
-    const reauthorize = (connectionId: string, bindingId?: string) => {
+    const reauthorize = (
+      connectionId: string,
+      bindingId?: string,
+      options?: { mode?: "add" | "repair"; accountId?: string }
+    ) => {
       personalSources.cancel();
       void installation.reauthorize({
         pluginId: selectedPlugin.id,
         workspaceId: state.workspace,
         connectionId,
         ...(bindingId ? { bindingId } : {}),
+        ...(options?.mode ? { mode: options.mode } : {}),
+        ...(options?.accountId ? { accountId: options.accountId } : {}),
       });
     };
     const plugin = withMcpGrants(definitionById.get(selectedPlugin.id)!, {

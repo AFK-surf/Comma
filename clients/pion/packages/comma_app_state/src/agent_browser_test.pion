@@ -1,0 +1,54 @@
+// Agent Browser placement geometry, address validation, and Float <-> Dock <-> Close sidebar sync (`agent_browser.pion`).
+
+test "place_agent_browser_window follows content height and narrows in a short chat" {
+  let area = FloatingArea::{ width: 1400.0, height: 900.0, top: 44.0 }
+  let shape = FloatingShape::{ chrome: 100.0, ratio: 16.0 / 9.0 }
+  let placed = place_agent_browser_window(FloatingSpot::{ x: 600.0, y: 0.0, width: 720.0 }, area, shape)
+  debug_assert((placed.x - 600.0).abs() < 0.01 && (placed.y - 60.0).abs() < 0.01, "clamped under header")
+  debug_assert((placed.width - 720.0).abs() < 0.01 && (placed.height - 505.0).abs() < 0.01, "height follows 16:9 content")
+
+  // Shorter chat: narrower so its whole screen stays inside below header.
+  let short_area = FloatingArea::{ width: 1400.0, height: 500.0, top: 44.0 }
+  let short_placed = place_agent_browser_window(FloatingSpot::{ x: 600.0, y: 200.0, width: 720.0 }, short_area, FloatingShape::{ chrome: 200.0, ratio: 16.0 / 9.0 })
+  debug_assert((short_placed.y - 60.0).abs() < 0.01, "starts below header")
+  debug_assert((short_placed.y + short_placed.height - (short_area.height - 16.0)).abs() < 0.1, "bottom inside edge")
+  debug_assert(short_placed.width < 720.0, "narrowed to fit short chat")
+}
+
+test "agent_browser_address_url normalizes bare hosts and rejects non-http schemes" {
+  debug_assert(agent_browser_address_url("example.com") == Some("https://example.com"), "bare host")
+  debug_assert(agent_browser_address_url("localhost:3000/app") == Some("https://localhost:3000/app"), "host:port is bare host")
+  debug_assert(agent_browser_address_url("http://example.com/a") == Some("http://example.com/a"), "http preserved")
+  debug_assert(agent_browser_address_url("javascript:alert(1)") is None, "javascript rejected")
+  debug_assert(agent_browser_address_url("not a url") is None, "whitespace rejected")
+}
+
+test "agent browser float, dock in sidebar, pop out, and close stay synchronized" {
+  let m = AppModel::new()
+  let b = AgentBrowserBinding::{
+    workspace_id: "w_1",
+    agent_id: "ag_1",
+    session_id: "s_1",
+    conversation_id: "c_1",
+    participant_id: "p_1",
+    shared_storage: true,
+  }
+  let _ = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetBinding(Some(b))))
+
+  // Float opens the view.
+  let fx_float = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetPlace(AgentBrowserPlace::Floating)))
+  debug_assert(m.agent_browser.get().place == AgentBrowserPlace::Floating, "floating")
+  debug_assert(fx_float.contains(Effect::AgentBrowser(AgentBrowserFx::OpenView("w_1", "ag_1", "s_1"))), "OpenView emitted")
+
+  // Dock opens Chat Sidebar tab without reopening view.
+  let _ = m.dispatch(AppAction::AgentBrowser(AgentBrowserAct::SetPlace(AgentBrowserPlace::Docked)))
+  debug_assert(m.agent_browser.get().place == AgentBrowserPlace::Docked, "docked")
+  debug_assert(m.right_sidebar_open.get(), "sidebar opened when docked")
+  let tab_id = "agent-browser:" + b.key()
+  debug_assert(m.sidebar.tab_at.get() == tab_id, "agent browser tab active in sidebar")
+
+  // Closing the sidebar tab closes the agent browser and emits CloseView.
+  let fx_close = m.dispatch(AppAction::Sidebar(SidebarAct::CloseTab(tab_id)))
+  debug_assert(m.agent_browser.get().place == AgentBrowserPlace::Closed, "closing sidebar tab closes agent browser")
+  debug_assert(fx_close.contains(Effect::AgentBrowser(AgentBrowserFx::CloseView)), "CloseView emitted on sidebar tab close")
+}

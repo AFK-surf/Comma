@@ -1239,17 +1239,19 @@ pub fn sequence_stepper(parent : view::View, at : () -> (Int, Int), step : (Int)
 
 ///|
 /// The Inbox in `parent`: the rail and the detail pane.
-pub fn inbox_page(parent : view::View, f : Frame) -> Unit {
+pub fn inbox_page(parent : view::View, f : Frame, dialogs~ : Bool = true) -> Unit {
   let m = f.model
   set_chat_layer(f.layer)
-  reset_chat_dialogs()
-  // (the dialogs a Task's conversation opens, as its own page has them: a message sent on to a collaboration, the
-  // Task's public link)
-  let _ = parent.box(fn(d : view::View) -> Unit {
-    let _ = d.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
-    send_to_dialog(f.layer, m)
-    share_dialog(f.layer, m)
-  })
+  if dialogs {
+    reset_chat_dialogs()
+    // (the dialogs a Task's conversation opens, as its own page has them: a message sent on to a collaboration, the
+    // Task's public link)
+    let _ = parent.box(fn(d : view::View) -> Unit {
+      let _ = d.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+      send_to_dialog(f.layer, m)
+      share_dialog(f.layer, m)
+    })
+  }
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.fill().row(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
     let _ = inbox_rail(page, f)
@@ -1292,9 +1294,15 @@ pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ :
   // (the conversation's one scroll: made again only as another is opened)
   let ts = thread_scroll()
   let held = signals::signal(false)
+  let sw = signals::signal(false)
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
-    let _ = comma_ui::file_drop(page, held, fn(pick : ui::Pick) { take_drop(page, m, id, pick) })
+    task_run_dialog(page, f, fn() { id }, sw)
+    task_turn_switch.provide(page, view::Live::Is(Some(fn() {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))
+      comma_ui::cause(fn() { sw.set(true) })
+    })))
+    let _ = drop_on_surface(page, m, id, held)
     let _ = page.box(fn(head : view::View) -> Unit {
       let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).height(view::Live::Is(Some(comma_ui::tw(11.0)))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_lg, 0.0))).shrink(view::Live::Is(0.0))
       // (a Task the list no longer holds, archived or past its pages, keeps the title its conversation was read with)
@@ -1438,14 +1446,7 @@ fn inbox_filtered_non_task_items(m : comma_app_state::AppModel) -> Array[comma_a
                 keep = ids.contains("needs_review")
               } else {
                 let st = match sent_request(sf, rid) {
-                  Some(r) =>
-                    if r.status == "accepted" && r.task_status != "" {
-                      comma_app_state::task_status_bucket_id(r.task_status)
-                    } else if r.status == "pending" || r.status == "accepted" {
-                      "in_progress"
-                    } else {
-                      "cancelled"
-                    }
+                  Some(r) => comma_app_state::sent_status_bucket_id(r)
                   None => ""
                 }
                 keep = st != "" && ids.contains(st)
@@ -1549,9 +1550,22 @@ fn request_status_words(status : String) -> String {
   match status {
     "pending" => msg("task_requests_status_pending")
     "accepted" => msg("task_requests_status_accepted")
+    "replied" => msg("task_requests_status_replied")
+    "completed" => msg("task_requests_status_completed")
+    "cancelled" => msg("task_requests_status_cancelled")
     "declined" => msg("task_requests_status_declined")
     "withdrawn" => msg("task_requests_status_withdrawn")
+    "archived" => msg("task_requests_status_archived")
     _ => msg("task_requests_status_expired")
+  }
+}
+
+fn sent_status_words(r : comma_app_state::SentRequestRow) -> String {
+  let ss = comma_app_state::sent_sender_status(r)
+  if ss == "cancelled" && r.status == "withdrawn" {
+    msg("task_requests_status_withdrawn")
+  } else {
+    request_status_words(ss)
   }
 }
 
@@ -1560,7 +1574,12 @@ fn request_status_words(status : String) -> String {
 fn inbox_request_when(sf : comma_app_state::SettingsFeed, sent : Bool, id : String, at : Int64, now : Int64) -> String {
   if sent {
     match sent_request(sf, id) {
-      Some(r) => if r.status == "declined" || r.status == "expired" { return request_status_words(r.status) }
+      Some(r) => {
+        let ss = comma_app_state::sent_sender_status(r)
+        if ss == "declined" || ss == "expired" || ss == "cancelled" {
+          return sent_status_words(r)
+        }
+      }
       None => ()
     }
   }
@@ -1617,26 +1636,42 @@ fn inbox_request_row(
     on_open()
   }
   if sent {
-    let (status, task_status) = match sent_request(sf, rid) {
-      Some(r) => (r.status, r.task_status)
-      None => ("pending", "")
+    let maybe_sent = sent_request(sf, rid)
+    let (status, ss) = match maybe_sent {
+      Some(r) => (r.status, comma_app_state::sent_sender_status(r))
+      None => ("pending", "pending")
     }
     let _ = inbox_row(parent, t, selected, dot, when, open, layer=f.layer, actions=fn() {
       if status == "pending" {
         [comma_ui::menu_item(msg("task_requests_withdraw_request"), fn() { request_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(rid)) }, icon=ic("ResetIcon"))]
       } else {
-        [comma_ui::menu_item(msg("task_requests_delete_request"), fn() { request_do(m, comma_app_state::SettingsCmd::HideSentRequest(rid)) }, icon=ic("TrashCanIcon"), danger=true)]
+        let items : Array[comma_ui::MenuRow] = []
+        if status == "accepted" && (ss == "accepted" || ss == "replied" || ss == "cancelled") {
+          items.push(comma_ui::menu_item(msg("task_requests_mark_done"), fn() { request_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "complete")) }, icon=ic("CircleCheckIcon")))
+        }
+        if status == "accepted" && (ss == "accepted" || ss == "replied" || ss == "completed") {
+          items.push(comma_ui::menu_item(msg("task_requests_cancel"), fn() { request_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "cancel")) }, icon=ic("CircleXIcon")))
+        }
+        items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { request_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "archive")) }, icon=ic("ArchiveIcon")))
+        items.push(comma_ui::menu_item(msg("task_requests_delete_request"), fn() { request_do(m, comma_app_state::SettingsCmd::HideSentRequest(rid)) }, icon=ic("TrashCanIcon"), danger=true))
+        items
       }
     }, icon=fn(slot : view::View) {
-      if status == "accepted" && task_status != "" {
-        if comma_app_state::task_status_bucket_id(task_status) == "archived" {
-          let _ = comma_ui::icon_node(slot, ic("ArchiveIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
-        } else {
-          let _ = status_glyph_node(slot, comma_app_state::task_status_bucket_state(task_status), comma_tokens::space_2xl)
+      let bucket = match maybe_sent {
+        Some(r) => comma_app_state::sent_status_bucket(r)
+        None => None
+      }
+      match bucket {
+        Some(st) => {
+          let _ = status_glyph_node(slot, st, comma_tokens::space_2xl)
         }
-      } else {
-        let ended = status == "declined" || status == "expired"
-        let _ = comma_ui::icon_node(slot, ic("InviteIcon"), comma_tokens::space_2xl, fn() { if ended { comma_ui::colors().fg_quaternary } else { comma_tokens::palette_orange_500 } })
+        None =>
+          if ss == "archived" {
+            let _ = comma_ui::icon_node(slot, ic("ArchiveIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().text_quaternary })
+          } else {
+            let ended = ss == "declined" || ss == "expired" || ss == "cancelled"
+            let _ = comma_ui::icon_node(slot, ic("InviteIcon"), comma_tokens::space_2xl, fn() { if ended { comma_ui::colors().fg_quaternary } else { comma_tokens::palette_orange_500 } })
+          }
       }
     }, on_menu_open~, register_menu~)
   } else {
@@ -1819,15 +1854,58 @@ fn request_pane_frame(parent : view::View, title : String, tools : (view::View) 
   })
 }
 
-// (the place and model an accepted request's Task runs on, chosen on the request's card: the workspace's default, or
-// Comma's cloud on one of the models a cloud Task can run on)
+// (the place, cloud model (`None` = not manually chosen -> workspace default; `Some("")` = explicitly chose
+// Comma built-in; `Some(id)` = explicitly chose catalog model `id`), and reasoning effort an accepted request's
+// Task runs on)
 struct RequestRun {
   cloud : signals::Signal[Bool]
-  model : signals::Signal[String]
+  model : signals::Signal[Option[String]]
+  effort : signals::Signal[String]
 }
 
-fn RequestRun::place(self : RequestRun) -> comma_app_state::RequestPlace {
-  if signals::untracked(fn() { self.cloud.get() }) { comma_app_state::RequestPlace::RequestCloud(signals::untracked(fn() { self.model.get() })) } else { comma_app_state::RequestPlace::RequestDefault }
+fn RequestRun::active_model(self : RequestRun, m : comma_app_state::AppModel) -> Option[comma_app_state::NewTaskModel] {
+  let models = m.new_task_models.get()
+  if models.length() == 0 {
+    return None
+  }
+  match self.model.get() {
+    Some(id) => {
+      for x in models {
+        if x.id == id {
+          return Some(x)
+        }
+      }
+    }
+    None => ()
+  }
+  Some(models[0])
+}
+
+fn RequestRun::active_effort(self : RequestRun, m : comma_app_state::AppModel) -> String {
+  let eff = self.effort.get()
+  if eff == "" {
+    return ""
+  }
+  match self.active_model(m) {
+    Some(x) => if x.id != "" && x.efforts.contains(eff) { eff } else { "" }
+    None => ""
+  }
+}
+
+fn RequestRun::place(self : RequestRun, m : comma_app_state::AppModel) -> Option[comma_app_state::RequestPlace] {
+  if !signals::untracked(fn() { self.cloud.get() }) {
+    return Some(comma_app_state::RequestPlace::RequestDefault)
+  }
+  match signals::untracked(fn() { self.active_model(m) }) {
+    Some(x) =>
+      if x.id == "" && !x.explicit {
+        Some(comma_app_state::RequestPlace::RequestCloudImplicit)
+      } else {
+        let eff = signals::untracked(fn() { self.active_effort(m) })
+        Some(comma_app_state::RequestPlace::RequestCloud(x.id, eff))
+      }
+    None => None
+  }
 }
 
 fn request_run_chips(parent : view::View, f : Frame, run : RequestRun) -> Unit {
@@ -1843,32 +1921,42 @@ fn request_run_chips(parent : view::View, f : Frame, run : RequestRun) -> Unit {
   }, label=msg("station_task_machine"), width=comma_ui::tw(56.0), ground_first=true)
   parent.show(fn() { run.cloud.get() }, fn(v : view::View) -> Unit {
     let model_open = signals::signal(false)
-    let name = fn() -> String {
-      let id = run.model.get()
-      for x in m.new_task_models.get() {
-        if x.id == id && id != "" {
-          return x.name
+    v.switch_by(fn() { run.active_model(m) is Some(_) }, fn(slot : view::View, has_models : Bool) -> Unit {
+      if !has_models {
+        disabled_model_chip(slot)
+        return
+      }
+      let name = fn() -> String {
+        match run.active_model(m) {
+          Some(x) => if x.id == "" { msg("station_task_builtin_model") } else { x.name }
+          None => msg("station_task_model")
         }
       }
-      msg("station_task_builtin_model")
-    }
-    let chip = property_chip(v, name, msg("station_task_model"), fn() { comma_ui::cause(fn() { model_open.set(!signals::untracked(fn() { model_open.get() })) }) })
-    chip_menu(f.layer, chip, model_open, fn() {
-      let now = run.model.get()
-      let rows : Array[comma_ui::MenuRow] = []
-      let mut builtin = false
-      for x in m.new_task_models.get() {
-        let id = x.id
-        if id == "" {
-          builtin = true
+      let vendor_now = fn() -> String {
+        match run.active_model(m) {
+          Some(x) => if x.id == "" { "comma" } else if x.vendor != "" { x.vendor } else { comma_icons::worker_vendor("", x.id) }
+          None => "comma"
         }
-        rows.push(comma_ui::menu_item(if id == "" { msg("station_task_builtin_model") } else { x.name }, fn() { comma_ui::cause(fn() { run.model.set(id) }) }, checked=id == now))
       }
-      if !builtin {
-        rows.push(comma_ui::menu_item(msg("station_task_builtin_model"), fn() { comma_ui::cause(fn() { run.model.set("") }) }, checked=now == ""))
-      }
-      rows
-    }, label=msg("station_task_model"), width=comma_ui::tw(60.0), ground_first=true)
+      let chip = property_chip(slot, name, msg("station_task_model"), fn() { comma_ui::cause(fn() { model_open.set(!signals::untracked(fn() { model_open.get() })) }) }, note=fn() { run.active_effort(m) }, lead=fn(l : view::View) {
+        let _ = l.box(fn(icon_slot : view::View) -> Unit {
+          let _ = icon_slot.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          icon_slot.switch_by(vendor_now, fn(g : view::View, vend : String) -> Unit {
+            let _ = comma_ui::model_vendor_icon_node(g, if vend == "" { "comma" } else { vend }, side=comma_tokens::space_xl, ink=fn() { comma_ui::colors().button_secondary_fg })
+          })
+        })
+      })
+      chip_menu(f.layer, chip, model_open, fn() {
+        let now_id = match run.active_model(m) { Some(x) => x.id; None => "-" }
+        let now_eff = run.active_effort(m)
+        cloud_model_menu_rows(m.new_task_models.get(), now_id, now_eff, fn(id : String, effort : String) {
+          comma_ui::cause(fn() {
+            run.model.set(Some(id))
+            run.effort.set(if id == "" { "" } else { effort })
+          })
+        })
+      }, label=msg("station_task_model"), width=comma_ui::tw(80.0), ground_first=true)
+    })
   })
 }
 
@@ -1879,7 +1967,7 @@ fn waiting_request_pane(parent : view::View, f : Frame, r : comma_app_state::Inc
   let m = f.model
   let key = "task_request:" + r.id
   let busy = fn() { m.settings_feed.get().busy.contains(key) }
-  let run = RequestRun::{ cloud: signals::signal(false), model: signals::signal("") }
+  let run = RequestRun::{ cloud: signals::signal(false), model: signals::signal(None), effort: signals::signal("") }
   request_pane_frame(parent, r.title, fn(_h : view::View) { () }, fn(col : view::View) {
     let _ = col.box(fn(preview : view::View) -> Unit {
       let _ = preview.gap(view::Live::Is(comma_tokens::space_lg)).points(view::Live::Is(false))
@@ -1933,7 +2021,13 @@ fn waiting_request_pane(parent : view::View, f : Frame, r : comma_app_state::Inc
           let _ = foot.box(fn(acts : view::View) -> Unit {
             let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
             let _ = comma_ui::button_node(acts, fn() { msg("task_requests_decline") }, fn() { request_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(r.id, "")) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=busy)
-            let _ = comma_ui::button_node(acts, fn() { msg("station_task_create") }, fn() { request_do(m, comma_app_state::SettingsCmd::AcceptTaskRequestOn(r.id, run.place())) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=busy)
+            let create_disabled = fn() { busy() || (run.cloud.get() && run.active_model(m) is None) }
+            let _ = comma_ui::button_node(acts, fn() { msg("station_task_create") }, fn() {
+              match run.place(m) {
+                Some(place) => request_do(m, comma_app_state::SettingsCmd::AcceptTaskRequestOn(r.id, place))
+                None => ()
+              }
+            }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Sm, disabled=create_disabled)
           })
         })
       })
@@ -1984,12 +2078,22 @@ fn sent_request_pane(parent : view::View, f : Frame, r : comma_app_state::SentRe
     }, hierarchy=comma_ui::Hierarchy::Destructive)
   })
   request_pane_frame(parent, r.title, fn(h : view::View) {
+    let ss = comma_app_state::sent_sender_status(r)
     let more = comma_ui::button_node(h, fn() { msg("inbox_item_actions") }, fn() { comma_ui::cause(fn() { menu_open.set(!signals::untracked(fn() { menu_open.get() })) }) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Xs, leading=ic("MoreHorizontalIcon"), icon_only=true, disabled=busy)
     chip_menu(f.layer, more, menu_open, fn() {
       if r.status == "pending" {
         [comma_ui::menu_item(msg("task_requests_withdraw_request"), fn() { request_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(r.id)) }, icon=ic("ResetIcon"))]
       } else {
-        [comma_ui::menu_item(msg("task_requests_delete_request"), fn() { comma_ui::cause(fn() { asking.set(true) }) }, icon=ic("TrashCanIcon"), danger=true)]
+        let items : Array[comma_ui::MenuRow] = []
+        if r.status == "accepted" && (ss == "accepted" || ss == "replied" || ss == "cancelled") {
+          items.push(comma_ui::menu_item(msg("task_requests_mark_done"), fn() { request_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(r.id, "complete")) }, icon=ic("CircleCheckIcon")))
+        }
+        if r.status == "accepted" && (ss == "accepted" || ss == "replied" || ss == "completed") {
+          items.push(comma_ui::menu_item(msg("task_requests_cancel"), fn() { request_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(r.id, "cancel")) }, icon=ic("CircleXIcon")))
+        }
+        items.push(comma_ui::menu_item(msg("task_requests_archive_request"), fn() { request_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(r.id, "archive")) }, icon=ic("ArchiveIcon")))
+        items.push(comma_ui::menu_item(msg("task_requests_delete_request"), fn() { comma_ui::cause(fn() { asking.set(true) }) }, icon=ic("TrashCanIcon"), danger=true))
+        items
       }
     }, label=msg("inbox_item_actions"), width=comma_ui::tw(44.0), ground_first=true)
   }, fn(col : view::View) {
@@ -2002,16 +2106,7 @@ fn sent_request_pane(parent : view::View, f : Frame, r : comma_app_state::SentRe
       let _ = words_node(col, fn() { msg("task_requests_no_result") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, wrap=true)
     }
   }, fn(side : view::View) {
-    let status = if r.status == "accepted" && r.task_status != "" {
-      if comma_app_state::task_status_bucket_id(r.task_status) == "archived" {
-        msg("tasks_archived")
-      } else {
-        status_of(comma_app_state::task_status_bucket_state(r.task_status)).label(locale())
-      }
-    } else {
-      request_status_words(r.status)
-    }
-    request_property(side, msg("task_panel_properties"), status)
+    request_property(side, msg("task_panel_properties"), sent_status_words(r))
     request_property(side, msg("task_panel_to"), to, note=r.decline_reason)
   })
 }

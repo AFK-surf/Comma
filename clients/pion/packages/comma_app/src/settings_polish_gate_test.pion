@@ -320,7 +320,7 @@ test "P2-229: the system prompt refused says so; the reply style is off till it 
   let t = page(m)
   t.run_shown(800.0)
   debug_assert(shows(t, msg("settings_system_prompt_load_failed")) && !shows(t, msg("settings_system_prompt_description")), "said: \{joined(drawn_words(t))}")
-  let style = msg("settings_reply_style") + ": " + msg("settings_reply_style_default")
+  let style = msg("settings_reply_style") + ": " + msg("settings_reply_style_chat")
   let press = fn() {
     spg_tap(t, ssa_node(t, view::Role::Button, style))
     t.run_shown(400.0)

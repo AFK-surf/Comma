@@ -1,0 +1,928 @@
+// Desktop voice call to the Router (`comma.voice.v1`), 1:1 with `clients/packages/core/src/voice-call.ts`.
+//
+// - Single active call at a time; team workspaces and missing workspaces are refused before any HTTP request
+//   (`forbidden` / `not_found`). Non-desktop hosts (`ClientKind != Electron`) expose `available = false`.
+// - Mints a 1-hour voice API key (`POST /v1/comma/workspaces/{ws}/voice-api-keys`) and deletes it best-effort when the
+//   call ends (`DELETE .../voice-api-keys/{key_id}`). Neither the key nor `resume_token` ever enters `VoiceCallView`.
+// - Mid-call drops (non-final close codes/reasons) enter `Reconnecting` and reopen with `session.resume` using backoff
+//   [500, 1500, 3000] ms over a 15 s window. `VoiceCallClose` is NOT emitted across reconnects so desktop audio devices
+//   stay open without restarting; it IS emitted whenever the call finishes (user hang-up, server end, final close, or
+//   15 s expiry).
+// - Sends `client.metrics` every 10 s while connected and once before `session.end` on hang-up.
+
+import "comma_protocol"
+import "json"
+
+pub let VOICE_RESUME_WINDOW_MS : Int64 = 15000L
+
+pub let VOICE_METRICS_EVERY_MS : Int64 = 10000L
+
+pub let VOICE_RESUME_BACKOFF_MS : FixedArray[Int64] = [500L, 1500L, 3000L]
+
+#derive(Eq, Debug)
+pub enum VoiceCallPhase {
+  Idle
+  Calling
+  Connected
+  Reconnecting
+}
+
+#derive(Eq, Debug)
+pub struct VoiceCallTranscript {
+  pub id : Int
+  // "caller" | "agent"
+  pub role : String
+  pub text : String
+  pub final_ : Bool
+}
+
+#derive(Eq, Debug)
+pub struct VoiceCallDelegation {
+  pub id : String
+  // "started" | "progress" | "done" | "failed"
+  pub status : String
+  pub summary : Option[String]
+  pub task_id : Option[String]
+  pub task_title : Option[String]
+}
+
+#derive(Eq, Debug)
+pub struct VoiceCallLastEnd {
+  pub id : Int
+  // "calling" | "connected"
+  pub phase : String
+  pub reason : String
+}
+
+///|
+/// Public reactive snapshot of the desktop voice call (`VoiceCallValue` in `contract.ts`).
+/// Contains NO secrets (`key`, `key_id`, `sessions_url`, `resume_token` are strictly private to `Core`).
+#derive(Eq, Debug)
+pub struct VoiceCallView {
+  pub available : Bool
+  pub call_gen : Int
+  pub phase : VoiceCallPhase
+  pub workspace : Option[String]
+  pub muted : Bool
+  pub connected_at : Option[Int64]
+  pub agent_name : Option[String]
+  pub router_call : Option[Bool]
+  // "listening" | "speaking" | "thinking" | "working"
+  pub call_state : Option[String]
+  pub transcripts : Array[VoiceCallTranscript]
+  pub delegations : Array[VoiceCallDelegation]
+  pub last_end : Option[VoiceCallLastEnd]
+}
+
+pub enum VoiceCallCmd {
+  // Start a call in this workspace ("" = current workspace).
+  Start(String)
+  HangUp
+  SetMuted(Bool)
+  DismissEnd
+  ReportAudio(comma_protocol::VoiceCallAudioStats)
+  // Desktop media layer could not start capture/playback (e.g. "mic_denied", "mic_unavailable").
+  MediaFailed(String)
+}
+
+enum VoiceCallReq {
+  MintKey(Int, String)
+  DeleteKey
+}
+
+enum VoiceCallTimer {
+  Reconnect(Int)
+  ResumeDeadline(Int)
+  Metrics(Int)
+}
+
+struct VoiceCallState {
+  mut view : VoiceCallView
+  mut ver : Int
+  mut generation : Int
+  mut conn_id : Int
+  // Private key/socket state (never exposed in `VoiceCallView`).
+  mut key_ws : String
+  mut key_id : String
+  mut socket_url : String
+  mut socket_key : String
+  mut resume_token : String
+  mut last_reason : Option[String]
+  mut end_seq : Int
+  mut drop_deadline : Int64
+  mut drop_attempts : Int
+  mut resume_timer : Option[Int]
+  mut deadline_timer : Option[Int]
+  mut metrics_timer : Option[Int]
+  mut stats : Option[comma_protocol::VoiceCallAudioStats]
+  mut transcript_seq : Int
+  mut interim_len : Int
+}
+
+fn idle_voice_view(available : Bool, last_end : Option[VoiceCallLastEnd]) -> VoiceCallView {
+  VoiceCallView::{
+    available,
+    call_gen: 0,
+    phase: VoiceCallPhase::Idle,
+    workspace: None,
+    muted: false,
+    connected_at: None,
+    agent_name: None,
+    router_call: None,
+    call_state: None,
+    transcripts: [],
+    delegations: [],
+    last_end,
+  }
+}
+
+fn new_voice_call_state(available : Bool) -> VoiceCallState {
+  VoiceCallState::{
+    view: idle_voice_view(available, None),
+    ver: 0,
+    generation: 0,
+    conn_id: 0,
+    key_ws: "",
+    key_id: "",
+    socket_url: "",
+    socket_key: "",
+    resume_token: "",
+    last_reason: None,
+    end_seq: 0,
+    drop_deadline: 0L,
+    drop_attempts: 0,
+    resume_timer: None,
+    deadline_timer: None,
+    metrics_timer: None,
+    stats: None,
+    transcript_seq: 0,
+    interim_len: 0,
+  }
+}
+
+pub fn Core::voice_call(self : Core) -> VoiceCallView {
+  self.voice_call.view
+}
+
+pub fn Core::version_voice_call(self : Core) -> Int {
+  self.voice_call.ver
+}
+
+fn Core::set_voice_view(self : Core, next : VoiceCallView) -> Unit {
+  self.voice_call.view = next
+  self.voice_call.ver = self.voice_call.ver + 1
+}
+
+fn Core::on_voice_call_cmd(self : Core, cmd : VoiceCallCmd) -> Unit {
+  match cmd {
+    VoiceCallCmd::Start(ws) => self.voice_call_start(ws)
+    VoiceCallCmd::HangUp => self.voice_call_hang_up()
+    VoiceCallCmd::SetMuted(muted) => self.voice_call_set_muted(muted)
+    VoiceCallCmd::DismissEnd => self.voice_call_dismiss_end()
+    VoiceCallCmd::ReportAudio(stats) => self.voice_call_report_audio(stats)
+    VoiceCallCmd::MediaFailed(reason) => self.voice_call_media_failed(reason)
+  }
+}
+
+fn Core::voice_call_start(self : Core, raw_ws : String) -> Unit {
+  let vc = self.voice_call
+  if !vc.view.available {
+    return
+  }
+  if vc.view.phase != VoiceCallPhase::Idle {
+    return
+  }
+  let ws = if raw_ws != "" {
+    raw_ws
+  } else {
+    match self.current_workspace {
+      Some(id) => id
+      None => ""
+    }
+  }
+  if ws == "" || self.lease().is_none() {
+    self.voice_call_fail_start("not_found")
+    return
+  }
+  if self.workspace(ws).is_none() {
+    self.voice_call_fail_start("not_found")
+    return
+  }
+  match self.ws_meta.get(ws) {
+    Some((kind, _, _)) => if kind == "team" {
+      self.voice_call_fail_start("forbidden")
+      return
+    }
+    None => ()
+  }
+  vc.generation = vc.generation + 1
+  let gen = vc.generation
+  vc.conn_id = 0
+  vc.key_ws = ""
+  vc.key_id = ""
+  vc.socket_url = ""
+  vc.socket_key = ""
+  vc.resume_token = ""
+  vc.last_reason = None
+  vc.drop_deadline = 0L
+  vc.drop_attempts = 0
+  vc.stats = None
+  vc.interim_len = 0
+  self.set_voice_view(VoiceCallView::{
+    available: true,
+    call_gen: gen,
+    phase: VoiceCallPhase::Calling,
+    workspace: Some(ws),
+    muted: false,
+    connected_at: None,
+    agent_name: None,
+    router_call: None,
+    call_state: None,
+    transcripts: [],
+    delegations: [],
+    last_end: None,
+  })
+  let path = comma_protocol::voice_keys_path(ws)
+  let body = comma_protocol::voice_call_key_create_body("Desktop call", self.now + comma_protocol::VOICE_KEY_TTL_MS)
+  let lgen = self.lease_gen()
+  if self.api_request("POST", path, Some(body), Pending::VoiceCall(lgen, VoiceCallReq::MintKey(gen, ws))).is_none() {
+    self.voice_call_finish(Some(self.make_voice_end("calling", "unauthorized")), false)
+  }
+}
+
+fn Core::voice_call_fail_start(self : Core, reason : String) -> Unit {
+  let end = self.make_voice_end("calling", reason)
+  self.set_voice_view(idle_voice_view(self.voice_call.view.available, Some(end)))
+}
+
+fn Core::make_voice_end(self : Core, phase : String, reason : String) -> VoiceCallLastEnd {
+  self.voice_call.end_seq = self.voice_call.end_seq + 1
+  VoiceCallLastEnd::{ id: self.voice_call.end_seq, phase, reason }
+}
+
+fn Core::voice_call_set_muted(self : Core, muted : Bool) -> Unit {
+  let vc = self.voice_call
+  if !vc.view.available || vc.view.phase == VoiceCallPhase::Idle {
+    return
+  }
+  if vc.view.muted == muted {
+    return
+  }
+  self.set_voice_view(VoiceCallView::{ ..vc.view, muted })
+}
+
+fn Core::voice_call_dismiss_end(self : Core) -> Unit {
+  let vc = self.voice_call
+  if vc.view.last_end.is_some() {
+    self.set_voice_view(VoiceCallView::{ ..vc.view, last_end: None })
+  }
+}
+
+fn Core::voice_call_report_audio(self : Core, stats : comma_protocol::VoiceCallAudioStats) -> Unit {
+  let vc = self.voice_call
+  if !vc.view.available || vc.view.phase == VoiceCallPhase::Idle {
+    return
+  }
+  vc.stats = Some(stats)
+}
+
+fn Core::voice_call_media_failed(self : Core, reason : String) -> Unit {
+  let vc = self.voice_call
+  if vc.view.phase == VoiceCallPhase::Idle {
+    return
+  }
+  let phase_s = if vc.view.phase == VoiceCallPhase::Calling { "calling" } else { "connected" }
+  if vc.view.phase == VoiceCallPhase::Connected && vc.conn_id > 0 {
+    self.voice_call_send_metrics()
+    self.emit(Effect::VoiceCallSend(vc.conn_id, comma_protocol::encode_voice_end()))
+  }
+  let r = if reason != "" { reason } else { "mic_unavailable" }
+  self.voice_call_finish(Some(self.make_voice_end(phase_s, r)), vc.view.phase == VoiceCallPhase::Connected)
+}
+
+fn Core::voice_call_hang_up(self : Core) -> Unit {
+  let vc = self.voice_call
+  if vc.view.phase == VoiceCallPhase::Idle {
+    if vc.view.last_end.is_some() {
+      self.set_voice_view(idle_voice_view(vc.view.available, None))
+    }
+    return
+  }
+  let graceful = vc.view.phase == VoiceCallPhase::Connected && vc.conn_id > 0
+  if graceful {
+    self.voice_call_send_metrics()
+    self.emit(Effect::VoiceCallSend(vc.conn_id, comma_protocol::encode_voice_end()))
+  }
+  self.voice_call_finish(None, graceful)
+}
+
+fn Core::forget_voice_call(self : Core) -> Unit {
+  if self.voice_call.view.phase != VoiceCallPhase::Idle {
+    self.voice_call_hang_up()
+  } else if self.voice_call.view.last_end.is_some() {
+    self.set_voice_view(idle_voice_view(self.voice_call.view.available, None))
+  }
+}
+
+fn Core::on_voice_call_http(self : Core, gen : Int, req : VoiceCallReq, r : HttpResult, timed_out : Bool) -> Unit {
+  match req {
+    VoiceCallReq::DeleteKey => ()
+    VoiceCallReq::MintKey(call_gen, ws) => {
+      self.on_product(
+        gen,
+        r,
+        timed_out,
+        fn(v : json::Json) -> Unit {
+          match comma_protocol::decode_voice_key_created(v, "voice_key") {
+            Err(_) => {
+              if call_gen == self.voice_call.generation && self.voice_call.view.phase == VoiceCallPhase::Calling {
+                self.voice_call_finish(Some(self.make_voice_end("calling", "bad_response")), false)
+              }
+            }
+            Ok(created) => {
+              if call_gen != self.voice_call.generation || self.voice_call.view.phase != VoiceCallPhase::Calling {
+                // User hung up while the key was being minted: delete it immediately.
+                self.voice_call_delete_key(ws, created.key_id)
+                return
+              }
+              let vc = self.voice_call
+              vc.key_ws = ws
+              vc.key_id = created.key_id
+              vc.socket_url = created.sessions_url
+              vc.socket_key = created.key
+              let cid = self.fresh_id()
+              vc.conn_id = cid
+              let first = comma_protocol::encode_voice_start(
+                comma_protocol::VOICE_AUDIO_FORMAT,
+                comma_protocol::VOICE_CLIENT,
+              )
+              self.emit(Effect::VoiceCallOpen(cid, vc.generation, created.sessions_url, created.key, first))
+            }
+          }
+        },
+        fn(err : comma_protocol::ApiError) -> Unit {
+          if call_gen != self.voice_call.generation || self.voice_call.view.phase != VoiceCallPhase::Calling {
+            return
+          }
+          let reason = if err.code == "billing_unavailable" || err.code == "insufficient_credits" || err.status == Some(402) {
+            "billing_unavailable"
+          } else if err.code != "" {
+            err.code
+          } else {
+            "failed"
+          }
+          self.voice_call_finish(Some(self.make_voice_end("calling", reason)), false)
+        },
+      )
+    }
+  }
+}
+
+fn Core::voice_call_delete_key(self : Core, ws : String, key_id : String) -> Unit {
+  if ws == "" || key_id == "" {
+    return
+  }
+  let lgen = self.lease_gen()
+  if lgen < 0 {
+    return
+  }
+  let path = comma_protocol::voice_key_path(ws, key_id)
+  let _ = self.api_request("DELETE", path, None, Pending::VoiceCall(lgen, VoiceCallReq::DeleteKey))
+}
+
+fn Core::on_voice_call_opened(self : Core, conn_id : Int) -> Unit {
+  // First frame (`session.start` or `session.resume`) was sent on open by the host.
+  let _ = conn_id
+}
+
+fn Core::on_voice_call_message(self : Core, conn_id : Int, text : String) -> Unit {
+  let vc = self.voice_call
+  if conn_id != vc.conn_id || vc.view.phase == VoiceCallPhase::Idle {
+    return
+  }
+  let frame = match comma_protocol::decode_voice_server_frame(text) {
+    Some(f) => f
+    None => return
+  }
+  match frame {
+    comma_protocol::VoiceServerFrame::SessionStarted(token, agent_name, router_call, _resumed) => {
+      match token {
+        Some(t) => vc.resume_token = t
+        None => ()
+      }
+      let next_agent = match agent_name {
+        Some(n) => Some(n)
+        None => vc.view.agent_name
+      }
+      let next_router = match router_call {
+        Some(b) => Some(b)
+        None => vc.view.router_call
+      }
+      if vc.view.phase == VoiceCallPhase::Calling {
+        self.set_voice_view(VoiceCallView::{
+          ..vc.view,
+          phase: VoiceCallPhase::Connected,
+          connected_at: Some(self.now),
+          agent_name: next_agent,
+          router_call: next_router,
+        })
+        self.voice_call_start_metrics()
+      } else if vc.view.phase == VoiceCallPhase::Reconnecting {
+        self.voice_call_stop_resume(true)
+        self.set_voice_view(VoiceCallView::{
+          ..vc.view,
+          phase: VoiceCallPhase::Connected,
+          agent_name: next_agent,
+          router_call: next_router,
+        })
+        self.voice_call_start_metrics()
+      }
+    }
+    comma_protocol::VoiceServerFrame::SessionEnded(reason) => {
+      match reason {
+        Some(r) => vc.last_reason = Some(r)
+        None => ()
+      }
+    }
+    comma_protocol::VoiceServerFrame::CallIdentity(agent_name, router_call) => {
+      let next_agent = match agent_name {
+        Some(n) => Some(n)
+        None => vc.view.agent_name
+      }
+      let next_router = match router_call {
+        Some(b) => Some(b)
+        None => vc.view.router_call
+      }
+      if next_agent != vc.view.agent_name || next_router != vc.view.router_call {
+        self.set_voice_view(VoiceCallView::{ ..vc.view, agent_name: next_agent, router_call: next_router })
+      }
+    }
+    comma_protocol::VoiceServerFrame::CallState(st) => {
+      if vc.view.call_state != Some(st) {
+        self.set_voice_view(VoiceCallView::{ ..vc.view, call_state: Some(st) })
+      }
+    }
+    comma_protocol::VoiceServerFrame::DelegationUpdated(d) => self.voice_call_apply_delegation(d)
+    comma_protocol::VoiceServerFrame::Transcript(role, body, is_final) => self.voice_call_apply_transcript(role, body, is_final)
+    comma_protocol::VoiceServerFrame::OutputMark(_)
+    | comma_protocol::VoiceServerFrame::OutputClear
+    | comma_protocol::VoiceServerFrame::Unknown(_) => ()
+  }
+}
+
+fn is_final_close_code(code : Int) -> Bool {
+  code == 1000 || code == 4400 || code == 4401 || code == 4404 || code == 4409 || code == 4503
+}
+
+fn is_final_close_reason(reason : String) -> Bool {
+  reason == "idle_timeout" || reason == "start_timeout" || reason == "unsupported" || reason == "bad_url"
+}
+
+fn is_normal_end_reason(reason : String) -> Bool {
+  reason == "completed" || reason == "caller_hangup" || reason == "agent_hangup" || reason == "max_duration"
+}
+
+fn should_report_end(phase : VoiceCallPhase, reason : String) -> Bool {
+  if reason == "billing_unavailable" || reason == "insufficient_credits" {
+    return true
+  }
+  phase == VoiceCallPhase::Calling && !is_normal_end_reason(reason)
+}
+
+fn Core::on_voice_call_closed(self : Core, conn_id : Int, code : Int, close_reason : String) -> Unit {
+  let vc = self.voice_call
+  if conn_id != vc.conn_id || vc.view.phase == VoiceCallPhase::Idle {
+    return
+  }
+  let phase = vc.view.phase
+  let reason = match vc.last_reason {
+    Some(r) => r
+    None => close_reason
+  }
+  if (phase == VoiceCallPhase::Connected || phase == VoiceCallPhase::Reconnecting) &&
+    vc.last_reason.is_none() &&
+    vc.resume_token != "" &&
+    vc.socket_url != "" &&
+    !is_final_close_code(code) &&
+    !is_final_close_reason(close_reason) {
+    self.voice_call_reconnect()
+    return
+  }
+  if phase == VoiceCallPhase::Reconnecting {
+    self.voice_call_finish(Some(self.make_voice_end("connected", "connection_lost")), false)
+    return
+  }
+  let norm_reason = if reason == "insufficient_credits" { "billing_unavailable" } else { reason }
+  let last_end = if norm_reason != "" && should_report_end(phase, norm_reason) {
+    let phase_s = if phase == VoiceCallPhase::Calling { "calling" } else { "connected" }
+    Some(self.make_voice_end(phase_s, norm_reason))
+  } else {
+    None
+  }
+  self.voice_call_finish(last_end, false)
+}
+
+fn Core::voice_call_reconnect(self : Core) -> Unit {
+  let vc = self.voice_call
+  let now = self.now
+  if vc.drop_deadline == 0L {
+    vc.drop_deadline = now + VOICE_RESUME_WINDOW_MS
+    vc.drop_attempts = 0
+    self.voice_call_stop_metrics()
+    self.set_voice_view(VoiceCallView::{ ..vc.view, phase: VoiceCallPhase::Reconnecting, call_state: None })
+  }
+  let idx = if vc.drop_attempts < VOICE_RESUME_BACKOFF_MS.length() {
+    vc.drop_attempts
+  } else {
+    VOICE_RESUME_BACKOFF_MS.length() - 1
+  }
+  let wait = VOICE_RESUME_BACKOFF_MS[idx]
+  let gen = vc.generation
+  self.voice_call_stop_resume(false)
+  if now + wait >= vc.drop_deadline {
+    let rem = if vc.drop_deadline > now { vc.drop_deadline - now } else { 0L }
+    vc.deadline_timer = Some(self.set_timer(Timer::VoiceCall(VoiceCallTimer::ResumeDeadline(gen)), rem))
+    return
+  }
+  vc.drop_attempts = vc.drop_attempts + 1
+  vc.resume_timer = Some(self.set_timer(Timer::VoiceCall(VoiceCallTimer::Reconnect(gen)), wait))
+}
+
+fn Core::on_voice_call_timer(self : Core, t : VoiceCallTimer) -> Unit {
+  let vc = self.voice_call
+  match t {
+    VoiceCallTimer::Reconnect(gen) => {
+      vc.resume_timer = None
+      if gen != vc.generation || vc.view.phase != VoiceCallPhase::Reconnecting || vc.socket_url == "" {
+        return
+      }
+      let cid = self.fresh_id()
+      vc.conn_id = cid
+      let first = comma_protocol::encode_voice_resume(
+        vc.resume_token,
+        comma_protocol::VOICE_AUDIO_FORMAT,
+        comma_protocol::VOICE_CLIENT,
+      )
+      self.emit(Effect::VoiceCallOpen(cid, vc.generation, vc.socket_url, vc.socket_key, first))
+      let rem = if vc.drop_deadline > self.now { vc.drop_deadline - self.now } else { 0L }
+      vc.deadline_timer = Some(self.set_timer(Timer::VoiceCall(VoiceCallTimer::ResumeDeadline(gen)), rem))
+    }
+    VoiceCallTimer::ResumeDeadline(gen) => {
+      vc.deadline_timer = None
+      if gen != vc.generation || vc.view.phase != VoiceCallPhase::Reconnecting {
+        return
+      }
+      self.voice_call_finish(Some(self.make_voice_end("connected", "connection_lost")), false)
+    }
+    VoiceCallTimer::Metrics(gen) => {
+      vc.metrics_timer = None
+      if gen != vc.generation || vc.view.phase != VoiceCallPhase::Connected {
+        return
+      }
+      self.voice_call_send_metrics()
+      vc.metrics_timer = Some(self.set_timer(Timer::VoiceCall(VoiceCallTimer::Metrics(gen)), VOICE_METRICS_EVERY_MS))
+    }
+  }
+}
+
+fn Core::voice_call_finish(self : Core, last_end : Option[VoiceCallLastEnd], graceful : Bool) -> Unit {
+  let vc = self.voice_call
+  let close_id = vc.conn_id
+  let key_ws = vc.key_ws
+  let key_id = vc.key_id
+  vc.generation = vc.generation + 1
+  vc.conn_id = 0
+  vc.last_reason = None
+  self.voice_call_stop_resume(true)
+  self.voice_call_stop_metrics()
+  vc.stats = None
+  vc.resume_token = ""
+  vc.socket_url = ""
+  vc.socket_key = ""
+  vc.key_ws = ""
+  vc.key_id = ""
+  vc.interim_len = 0
+  if key_ws != "" && key_id != "" {
+    self.voice_call_delete_key(key_ws, key_id)
+  }
+  self.emit(Effect::VoiceCallClose(close_id, graceful))
+  self.set_voice_view(idle_voice_view(vc.view.available, last_end))
+}
+
+fn Core::voice_call_stop_resume(self : Core, clear_drop : Bool) -> Unit {
+  let vc = self.voice_call
+  match vc.resume_timer {
+    Some(tid) => {
+      vc.resume_timer = None
+      self.cancel_timer(tid)
+    }
+    None => ()
+  }
+  match vc.deadline_timer {
+    Some(tid) => {
+      vc.deadline_timer = None
+      self.cancel_timer(tid)
+    }
+    None => ()
+  }
+  if clear_drop {
+    vc.drop_deadline = 0L
+    vc.drop_attempts = 0
+  }
+}
+
+fn Core::voice_call_start_metrics(self : Core) -> Unit {
+  self.voice_call_stop_metrics()
+  let gen = self.voice_call.generation
+  self.voice_call.metrics_timer = Some(
+    self.set_timer(Timer::VoiceCall(VoiceCallTimer::Metrics(gen)), VOICE_METRICS_EVERY_MS),
+  )
+}
+
+fn Core::voice_call_stop_metrics(self : Core) -> Unit {
+  match self.voice_call.metrics_timer {
+    Some(tid) => {
+      self.voice_call.metrics_timer = None
+      self.cancel_timer(tid)
+    }
+    None => ()
+  }
+}
+
+fn Core::voice_call_send_metrics(self : Core) -> Unit {
+  let vc = self.voice_call
+  if vc.conn_id <= 0 {
+    return
+  }
+  match vc.stats {
+    Some(s) => self.emit(Effect::VoiceCallSend(vc.conn_id, comma_protocol::encode_voice_client_metrics(s)))
+    None => ()
+  }
+}
+
+fn bound_voice_delegations(list : Array[VoiceCallDelegation]) -> Array[VoiceCallDelegation] {
+  let mut finished = 0
+  for d in list {
+    if d.status == "done" || d.status == "failed" {
+      finished = finished + 1
+    }
+  }
+  if finished <= comma_protocol::VOICE_MAX_FINISHED_DELEGATIONS {
+    return list
+  }
+  let out : Array[VoiceCallDelegation] = []
+  let mut rem_finished = finished
+  for d in list {
+    if d.status != "done" && d.status != "failed" {
+      out.push(d)
+    } else {
+      if rem_finished <= comma_protocol::VOICE_MAX_FINISHED_DELEGATIONS {
+        out.push(d)
+      }
+      rem_finished = rem_finished - 1
+    }
+  }
+  out
+}
+
+fn Core::voice_call_apply_delegation(self : Core, d : comma_protocol::VoiceDelegationUpdate) -> Unit {
+  let vc = self.voice_call
+  let list = vc.view.delegations.copy()
+  let mut idx = -1
+  for i, cur in list {
+    if cur.id == d.id {
+      idx = i
+      break
+    }
+  }
+  if idx >= 0 {
+    let cur = list[idx]
+    let merged = VoiceCallDelegation::{
+      id: d.id,
+      status: d.status,
+      summary: match d.summary { Some(s) => Some(s); None => cur.summary },
+      task_id: match d.task_id { Some(s) => Some(s); None => cur.task_id },
+      task_title: match d.task_title { Some(s) => Some(s); None => cur.task_title },
+    }
+    if merged == cur {
+      return
+    }
+    list[idx] = merged
+  } else {
+    list.push(VoiceCallDelegation::{
+      id: d.id,
+      status: d.status,
+      summary: d.summary,
+      task_id: d.task_id,
+      task_title: d.task_title,
+    })
+  }
+  self.set_voice_view(VoiceCallView::{ ..vc.view, delegations: bound_voice_delegations(list) })
+}
+
+fn Core::voice_call_apply_transcript(self : Core, role : String, text : String, is_final : Bool) -> Unit {
+  let vc = self.voice_call
+  let list = vc.view.transcripts.copy()
+  let n = list.length()
+  if n > 0 && list[n - 1].role == role {
+    let last = list[n - 1]
+    let keep_len = if last.text.length() >= vc.interim_len { last.text.length() - vc.interim_len } else { 0 }
+    let committed = last.text.slice(0, keep_len)
+    let combined = comma_protocol::voice_tail_str(committed + text, comma_protocol::VOICE_MAX_TRANSCRIPT_CHARS)
+    vc.interim_len = if is_final { 0 } else { text.length() }
+    list[n - 1] = VoiceCallTranscript::{ id: last.id, role, text: combined, final_: is_final }
+  } else {
+    vc.transcript_seq = vc.transcript_seq + 1
+    vc.interim_len = if is_final { 0 } else { text.length() }
+    let bounded = comma_protocol::voice_tail_str(text, comma_protocol::VOICE_MAX_TRANSCRIPT_CHARS)
+    list.push(VoiceCallTranscript::{ id: vc.transcript_seq, role, text: bounded, final_: is_final })
+    while list.length() > comma_protocol::VOICE_MAX_TRANSCRIPTS {
+      let _ = list.remove(0)
+    }
+  }
+  self.set_voice_view(VoiceCallView::{ ..vc.view, transcripts: list })
+}
+
+// --- Unit Tests (mirroring `clients/packages/core/test/voice-call.test.ts`) -------------------------------------------
+
+fn vc_signed_in_host(team~ : Bool = false) -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok-vc", "s_1", "u_1", "lin@example.com")
+  h.start()
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let ws_json = if team {
+    "{\"data\":[{\"id\":\"ws_1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"grp_1\"},{\"id\":\"ws_team\",\"name\":\"Acme\",\"kind\":\"team\",\"group_id\":\"grp_t\"}]}"
+  } else {
+    "{\"data\":[{\"id\":\"ws_1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"grp_1\"}]}"
+  }
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, ws_json)
+  h
+}
+
+fn vc_eq[T : Eq](a : T, b : T) -> Unit {
+  debug_assert(a == b, "assert_eq failed")
+}
+
+fn vc_ok(ok : Bool) -> Unit {
+  debug_assert(ok, "assert_true failed")
+}
+
+test "voice_call lifecycle: start, mint, session.started, captions, delegations, metrics, hangup & delete key" {
+  let h = vc_signed_in_host()
+  vc_ok(h.core.voice_call().available)
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Idle)
+
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_1")))
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Calling)
+  vc_eq(h.core.voice_call().workspace, Some("ws_1"))
+
+  let _ = h.respond(
+    "POST",
+    "/v1/comma/workspaces/ws_1/voice-api-keys",
+    200,
+    "{\"key_id\":\"vk_1\",\"name\":\"Desktop call\",\"prefix\":\"vk_\",\"key\":\"secret_voice_key_1\",\"sessions_url\":\"wss://voice.example.com/sessions\"}",
+  )
+  vc_eq(h.voice_opens.length(), 1)
+  vc_eq(h.voice_opens[0].1, "wss://voice.example.com/sessions")
+  vc_eq(h.voice_opens[0].2, "secret_voice_key_1")
+  vc_ok(h.voice_opens[0].3.contains("\"type\":\"session.start\""))
+  let cid = h.voice_opens[0].0
+
+  h.voice_open(cid)
+  h.voice_msg(cid, "{\"type\":\"session.started\",\"resume_token\":\"rt_secret_1\",\"agent_name\":\"Comma\",\"router_call\":true}")
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Connected)
+  vc_eq(h.core.voice_call().agent_name, Some("Comma"))
+  vc_eq(h.core.voice_call().router_call, Some(true))
+  vc_ok(h.core.voice_call().connected_at.is_some())
+
+  // Interim transcript replacement + role switch
+  h.voice_msg(cid, "{\"type\":\"transcript\",\"role\":\"caller\",\"text\":\"Hel\",\"final\":false}")
+  h.voice_msg(cid, "{\"type\":\"transcript\",\"role\":\"caller\",\"text\":\"Hello there\",\"final\":true}")
+  h.voice_msg(cid, "{\"type\":\"transcript\",\"role\":\"agent\",\"text\":\"Hi!\",\"final\":true}")
+  vc_eq(h.core.voice_call().transcripts.length(), 2)
+  vc_eq(h.core.voice_call().transcripts[0].text, "Hello there")
+  vc_eq(h.core.voice_call().transcripts[1].role, "agent")
+
+  // Delegation merge & bounding (8 finished + all running)
+  h.voice_msg(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d_run\",\"status\":\"started\",\"summary\":\"Searching\",\"task_id\":\"t_1\",\"task_title\":\"Flights\"}")
+  h.voice_msg(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d_run\",\"status\":\"progress\",\"summary\":\"Comparing\"}")
+  vc_eq(h.core.voice_call().delegations.length(), 1)
+  vc_eq(h.core.voice_call().delegations[0].task_title, Some("Flights"))
+  vc_eq(h.core.voice_call().delegations[0].summary, Some("Comparing"))
+  for i in 0..<10 {
+    h.voice_msg(cid, "{\"type\":\"delegation.updated\",\"delegation_id\":\"d_fin_" + i.to_string() + "\",\"status\":\"done\",\"summary\":\"ok\"}")
+  }
+  vc_eq(h.core.voice_call().delegations.length(), 9)
+
+  // Periodic 10s metrics + final metrics + session.end on hangup + key delete
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::ReportAudio(comma_protocol::VoiceCallAudioStats::{ underruns: 1, buffer_ms: 110, jitter_ms: 6 })))
+  h.advance(10000L)
+  vc_eq(h.voice_sends.length(), 1)
+  vc_ok(h.voice_sends[0].1.contains("\"type\":\"client.metrics\""))
+  vc_ok(h.voice_sends[0].1.contains("\"underruns\":1"))
+
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::SetMuted(true)))
+  vc_ok(h.core.voice_call().muted)
+
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::HangUp))
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Idle)
+  vc_eq(h.voice_closes.length(), 1)
+  vc_eq(h.voice_sends.length(), 3)
+  vc_ok(h.voice_sends[1].1.contains("\"type\":\"client.metrics\""))
+  vc_eq(h.voice_sends[2].1, "{\"type\":\"session.end\"}")
+  // Key deleted via DELETE
+  let mut deleted = false
+  for req in h.sent {
+    if req.req.method == "DELETE" && req.req.path == "/v1/comma/workspaces/ws_1/voice-api-keys/vk_1" {
+      deleted = true
+    }
+  }
+  vc_ok(deleted)
+}
+
+test "voice_call refuses team and missing workspace before any HTTP request" {
+  let h = vc_signed_in_host(team=true)
+  let before = h.sent.length()
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_team")))
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Idle)
+  vc_eq(h.sent.length(), before)
+  match h.core.voice_call().last_end {
+    Some(e) => vc_eq(e.reason, "forbidden")
+    None => debug_assert(false, "expected forbidden")
+  }
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_missing")))
+  vc_eq(h.sent.length(), before)
+  match h.core.voice_call().last_end {
+    Some(e) => vc_eq(e.reason, "not_found")
+    None => debug_assert(false, "expected not_found")
+  }
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::DismissEnd))
+  vc_eq(h.core.voice_call().last_end, None)
+}
+
+test "voice_call reconnect backoff & resume without emitting VoiceCallClose mid-reconnect" {
+  let h = vc_signed_in_host()
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_1")))
+  let _ = h.respond(
+    "POST",
+    "/v1/comma/workspaces/ws_1/voice-api-keys",
+    200,
+    "{\"key_id\":\"vk_2\",\"name\":\"Desktop call\",\"prefix\":\"vk_\",\"key\":\"secret_2\",\"sessions_url\":\"wss://voice.example.com/sessions\"}",
+  )
+  let cid1 = h.voice_opens[0].0
+  h.voice_open(cid1)
+  h.voice_msg(cid1, "{\"type\":\"session.started\",\"resume_token\":\"rt_2\"}")
+  let started_at = h.core.voice_call().connected_at
+
+  // Drop with non-final 1006 -> Reconnecting, NO VoiceCallClose emitted!
+  h.voice_close(cid1, 1006, "")
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Reconnecting)
+  vc_eq(h.voice_closes.length(), 0)
+
+  // First backoff: 500ms -> reopens with session.resume
+  h.advance(500L)
+  vc_eq(h.voice_opens.length(), 2)
+  vc_ok(h.voice_opens[1].3.contains("\"type\":\"session.resume\""))
+  vc_ok(h.voice_opens[1].3.contains("\"resume_token\":\"rt_2\""))
+  let cid2 = h.voice_opens[1].0
+  h.voice_open(cid2)
+  h.voice_msg(cid2, "{\"type\":\"session.started\",\"resume_token\":\"rt_3\",\"resumed\":true}")
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Connected)
+  vc_eq(h.core.voice_call().connected_at, started_at)
+  vc_eq(h.voice_closes.length(), 0)
+
+  // Drop again and let 15s window expire -> connection_lost + VoiceCallClose emitted
+  h.voice_close(cid2, 1006, "")
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Reconnecting)
+  h.advance(16000L)
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Idle)
+  vc_eq(h.voice_closes.length(), 1)
+  match h.core.voice_call().last_end {
+    Some(e) => vc_eq(e.reason, "connection_lost")
+    None => debug_assert(false, "expected connection_lost")
+  }
+}
+
+test "voice_call unavailable on web client and cleanly hangs up on sign out" {
+  let web_info = HostInfo::{ ..test_host_info(), client_kind: comma_protocol::ClientKind::Web }
+  let hw = FakeHost::new(web_info)
+  hw.start()
+  vc_eq(hw.core.voice_call().available, false)
+
+  let h = vc_signed_in_host()
+  h.cmd(CoreCmd::VoiceCall(VoiceCallCmd::Start("ws_1")))
+  let _ = h.respond(
+    "POST",
+    "/v1/comma/workspaces/ws_1/voice-api-keys",
+    200,
+    "{\"key_id\":\"vk_3\",\"name\":\"Desktop call\",\"prefix\":\"vk_\",\"key\":\"secret_3\",\"sessions_url\":\"wss://voice.example.com/sessions\"}",
+  )
+  let cid = h.voice_opens[0].0
+  h.voice_open(cid)
+  h.voice_msg(cid, "{\"type\":\"session.started\",\"resume_token\":\"rt_3\"}")
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Connected)
+
+  h.cmd(CoreCmd::SignOut)
+  vc_eq(h.core.voice_call().phase, VoiceCallPhase::Idle)
+  vc_eq(h.voice_closes.length(), 1)
+}

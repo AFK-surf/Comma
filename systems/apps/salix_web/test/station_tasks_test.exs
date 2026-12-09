@@ -1198,6 +1198,13 @@ defmodule SalixWeb.StationTasksTest do
     assert {:ok, _} = StationTasks.post(context.view, Map.put(failed, "turn_failed", "exited"))
     assert_received {:interrupted, %{kind: :device, reason: :turn_exited}}
 
+    assert %{
+             "metadata" => %{
+               "message_type" => "task_turn_failed",
+               "task_turn_failed" => %{"reason" => "exited"}
+             }
+           } = List.last(FakeTask.messages())
+
     # The station asks again with the same key when no answer came: one Message, counted once.
     assert {:ok, _} = StationTasks.post(context.view, Map.put(failed, "turn_failed", "exited"))
     refute_received {:interrupted, _}
@@ -1206,6 +1213,13 @@ defmodule SalixWeb.StationTasksTest do
     unknown = %{failed | "key" => "k3"}
     assert {:ok, _} = StationTasks.post(context.view, Map.put(unknown, "turn_failed", "cnv_task"))
     assert_received {:interrupted, %{kind: :device, reason: :other}}
+
+    assert %{
+             "metadata" => %{
+               "message_type" => "task_turn_failed",
+               "task_turn_failed" => %{"reason" => "other"}
+             }
+           } = List.last(FakeTask.messages())
 
     notice = fn key ->
       StationTasks.notice(

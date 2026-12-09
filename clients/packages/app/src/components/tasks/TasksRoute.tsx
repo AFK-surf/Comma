@@ -1,7 +1,10 @@
 import { countTaskLoopRules, taskLoopRuleKey } from "@comma/core/task-loop-filter";
 import { openTaskTarget } from "./openTaskTarget";
 import { NewStationTaskDialog } from "./station/NewStationTaskDialog";
-import { useNewTaskDialog } from "./station/NewTaskDialogContext";
+import {
+  useNewTaskDialog,
+  useRegisterInlineNewTask,
+} from "./station/NewTaskDialogContext";
 import { TaskInboxDetailPane } from "./TaskInboxDetailPane";
 import { useTaskFeed } from "./useTaskFeed";
 import { useTaskLoopRuleFilter } from "./useTaskLoopRuleFilter";
@@ -653,6 +656,29 @@ export function TasksRoute() {
     setInboxSelection(undefined);
   }, [shownWorkspace]);
 
+  useEffect(() => {
+    if (!inboxSelection) return;
+    const matched = tasks.find(
+      (task) =>
+        (inboxSelection.id !== undefined && task.id === inboxSelection.id) ||
+        task.conversationId === inboxSelection.conversationId
+    );
+    if (matched) {
+      if (inboxSelection.pendingCreated || inboxSelection.id !== matched.id) {
+        setInboxSelection({
+          conversationId: matched.conversationId,
+          groupId: matched.groupId,
+          id: matched.id,
+          workspaceId: matched.workspaceId,
+        });
+      }
+      return;
+    }
+    if (!inboxSelection.pendingCreated && !loading) {
+      setInboxSelection(undefined);
+    }
+  }, [inboxSelection, loading, tasks]);
+
   useOptionalRegisterChatSidebarHost(
     activeView === "inbox" && inboxSelection ? undefined : tasksSidebarHost
   );
@@ -1058,9 +1084,9 @@ export function TasksRoute() {
     () =>
       shownWorkspace
         ? () => (
-            <div className="flex w-full max-w-[600px] flex-col items-center gap-xl">
+            <div className="grid min-h-full w-full max-w-[600px] grid-rows-[1fr_auto_1fr] items-center justify-items-center gap-y-xl">
               <header
-                className="comma-inbox-empty-header flex max-w-[600px] flex-col items-center gap-xs text-center"
+                className="comma-inbox-empty-header flex max-w-[600px] flex-col items-center gap-xs self-end text-center"
                 data-testid="tasks-inbox-empty-header"
               >
                 <h2 className="m-0 text-lg font-semibold text-primary">
@@ -1105,6 +1131,19 @@ export function TasksRoute() {
     );
   }, [activeView, inboxSelection, workspaceTasks]);
 
+  const [inlineNewTaskFocusRequest, setInlineNewTaskFocusRequest] = useState(0);
+  const closeFloatingRouterForInlineNewTask = useCallback(() => {
+    if (routerFloating?.enabled) routerFloating.close();
+  }, [routerFloating]);
+  const showInlineNewTask = useCallback(() => {
+    setInboxSelection(undefined);
+    closeFloatingRouterForInlineNewTask();
+    setInlineNewTaskFocusRequest((count) => count + 1);
+  }, [closeFloatingRouterForInlineNewTask]);
+  useRegisterInlineNewTask(
+    activeView === "inbox" && shownWorkspace ? showInlineNewTask : undefined
+  );
+
   // Running cards show their Workers' latest steps.
   return (
     <TaskSequenceSourceProvider>
@@ -1113,6 +1152,7 @@ export function TasksRoute() {
           key={statusParam ?? "all"}
           feed={feedProps}
           inboxDetailOverride={inboxDetailOverride}
+          inboxNewTaskFocusRequest={inlineNewTaskFocusRequest}
           inboxSelectedTaskId={inboxSelection?.id ?? inboxSelection?.conversationId}
           initialStatus={statusParam as TaskStatusBucket | undefined}
           initialView={activeView}
@@ -1129,6 +1169,7 @@ export function TasksRoute() {
           onAskComma={askComma}
           onChatWithComma={openCommaHome}
           onInboxSelectTask={handleInboxSelectTask}
+          onShowInlineNewTask={closeFloatingRouterForInlineNewTask}
           onLoadMore={loadMore}
           onOpenTask={openTask}
           onPrepareView={prepareTaskView}

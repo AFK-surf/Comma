@@ -102,7 +102,7 @@ test "people tasks: a Task together and a request from the person count two, in 
   let sf = comma_app_state::SettingsFeed::{
     ..pp_feed([p1]),
     incoming_requests: Some([
-      comma_app_state::IncomingRequestRow::{ id: "rq1", sender_id: "p1", task: "", sender: "Pat Lee", email: "p1@example.com", title: "Check the deck", content: "Please", status: "pending", created_ms: comma_app_state::fixture_now_ms - 60000L, decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{ id: "rq1", sender_id: "p1", task: "", sender: "Pat Lee", email: "p1@example.com", title: "Check the deck", content: "Please", status: "pending", task_status: "", created_ms: comma_app_state::fixture_now_ms - 60000L, decline_reason: "", cft: None },
     ]),
   }
   pp_load(m, sf)
@@ -119,6 +119,65 @@ test "people tasks: a Task together and a request from the person count two, in 
   t.click(view::Role::Button, label=msg("people_tasks_requests"))
   t.run_shown(250.0)
   debug_assert(shows(t, "Check the deck") && !shows(t, "Plan the offsite"), "requests only")
+  t.dispose()
+}
+
+test "people tasks: right-click gates archive on finished tasks, rolls back on failure, and cancels replied sent requests" {
+  let m = pp_model()
+  let fx = effects_of(m)
+  let p1 = pp_person("p1", "Pat Lee", sends=Some(("g_p1", false)))
+  let sf = comma_app_state::SettingsFeed::{
+    ..pp_feed([p1]),
+    incoming_requests: Some([
+      comma_app_state::IncomingRequestRow::{ id: "rq_router", sender_id: "p1", task: "", sender: "Pat Lee", email: "p1@example.com", title: "Router handoff", content: "Via router", status: "accepted", task_status: "", created_ms: comma_app_state::fixture_now_ms - 50000L, decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{ id: "rq_unloaded", sender_id: "p1", task: "t_unloaded", sender: "Pat Lee", email: "p1@example.com", title: "Unloaded incoming", content: "Missing task", status: "accepted", task_status: "completed", created_ms: comma_app_state::fixture_now_ms - 45000L, decline_reason: "", cft: None },
+    ]),
+    sent_requests: Some([
+      comma_app_state::SentRequestRow::{ id: "sr_done", to_id: "p1", to: "Pat Lee", email: "p1@example.com", title: "Check weather", content: "Weather?", status: "accepted", sender_status: "replied", decline_reason: "", task_status: "completed", reply: "Sunny", updated_ms: comma_app_state::fixture_now_ms - 30000L },
+    ]),
+  }
+  pp_load(m, sf)
+  let running = comma_app_state::TaskItem::{ id: "t_run", title: "Running offsite", state: comma_app_state::TaskState::InProgress, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms - 100000L, report: "" }
+  let done_task = comma_app_state::TaskItem::{ id: "t_tog", title: "Plan the offsite", state: comma_app_state::TaskState::Done, assignee: "", priority: 0, updated_ms: comma_app_state::fixture_now_ms - 120000L, report: "" }
+  m.act(comma_app_state::AppAction::TasksLoaded([running, done_task]))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ id: "t_run", activity: "running", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
+    comma_app_state::TaskMeta::{ id: "t_tog", activity: "idle", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
+  ]))))
+  m.act(comma_app_state::AppAction::OpenPerson(Some("p1")))
+  let t = page(m)
+  t.run_shown(400.0)
+  // Running hosted task, router-accepted incoming request, and unloaded incoming task do NOT expose Archive.
+  let run_rect = t.get(view::Role::Button, label="Running offsite").rect
+  t.right_click(run_rect.0 + run_rect.2 / 2.0, run_rect.1 + run_rect.3 / 2.0)
+  t.run_shown(250.0)
+  debug_assert(!shows(t, msg("tasks_archive")), "running hosted task exposes no Archive menu")
+  let router_rect = t.get(view::Role::Button, label="Router handoff").rect
+  t.right_click(router_rect.0 + router_rect.2 / 2.0, router_rect.1 + router_rect.3 / 2.0)
+  t.run_shown(250.0)
+  debug_assert(!shows(t, msg("task_requests_archive")) && !shows(t, msg("tasks_archive")), "router-accepted incoming request exposes no Archive menu")
+  let unloaded_rect = t.get(view::Role::Button, label="Unloaded incoming").rect
+  t.right_click(unloaded_rect.0 + unloaded_rect.2 / 2.0, unloaded_rect.1 + unloaded_rect.3 / 2.0)
+  t.run_shown(250.0)
+  debug_assert(!shows(t, msg("tasks_archive")), "unloaded incoming task exposes no Archive menu")
+  // Finished hosted task exposes Archive, hides optimistically, and restores on archive failure.
+  let host_rect = t.get(view::Role::Button, label="Plan the offsite").rect
+  t.right_click(host_rect.0 + host_rect.2 / 2.0, host_rect.1 + host_rect.3 / 2.0)
+  t.run_shown(300.0)
+  t.tap_text(msg("tasks_archive"))
+  t.run_shown(300.0)
+  debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::ArchiveTask("t_tog")), "right-click archives finished hosted task")
+  debug_assert(!shows(t, "Plan the offsite"), "archived task hides optimistically")
+  pp_load(m, comma_app_state::SettingsFeed::{ ..sf, failed: Some(("archive:t_tog", "not_finished")) })
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Plan the offsite"), "failed archive rolls back optimistic hide")
+  // Right-click the replied sent request and Cancel it (even after recipient replied/completed).
+  let sent_rect = t.get(view::Role::Button, label="Check weather").rect
+  t.right_click(sent_rect.0 + sent_rect.2 / 2.0, sent_rect.1 + sent_rect.3 / 2.0)
+  t.run_shown(300.0)
+  t.tap_text(msg("task_requests_cancel"))
+  t.run_shown(300.0)
+  debug_assert(pp_settings(fx).contains(comma_app_state::SettingsCmd::UpdateSentRequest("sr_done", "cancel")), "right-click cancels replied sent request")
   t.dispose()
 }
 

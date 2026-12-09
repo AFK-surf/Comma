@@ -393,9 +393,14 @@ def replyContext (state args : Term) : KernelM Term := do
     let telegram ← people.filterMapM (fun entry => do
       let scope ← telegramEntry entry
       return if scope.isMap then some scope else none)
-    if targets.isEmpty && telegram.isEmpty then return nil
-    return .map ([(b "kind", b "ledger"), (b "targets", list targets), (b "telegram", list telegram),
-      (b "eligible", Term.bool settle)] ++ common)
+    if !(targets.isEmpty && telegram.isEmpty) then
+      return .map ([(b "kind", b "ledger"), (b "targets", list targets), (b "telegram", list telegram),
+        (b "eligible", Term.bool settle)] ++ common)
+    let systemHome := RoundQuery.internalSystemReplyTargets origin
+    if systemHome != list [] then
+      return .map ([(b "kind", b "internal_system"), (b "targets", systemHome),
+        (b "eligible", Term.bool settle)] ++ common)
+    return nil
   -- A Worker reports to the Task it was given; that report can end its turn.
   let task := RoundQuery.taskReplyTargets origin
   if key "role" == b "worker" && task != list [] then

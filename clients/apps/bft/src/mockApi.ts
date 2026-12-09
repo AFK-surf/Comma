@@ -1651,16 +1651,49 @@ const mockCatalog: MockModelOption[] = [
   catalogOption("deepseek-v4-flash", "DeepSeek V4 Flash", "deepseek"),
 ];
 
+const platformOption = (
+  tier: "router" | "worker",
+  model: string,
+  label: string,
+  vendor: string
+) => ({
+  key: `platform:${tier}:${model}`,
+  choice: { kind: "platform", tier, model },
+  label,
+  vendor,
+  served_by: "platform" as const,
+  plans: [] as string[],
+});
+
+const mockPlatformOptions = {
+  router: [
+    platformOption("router", "claude-sonnet-4-6", "Claude Sonnet 4.6", "anthropic"),
+    platformOption("router", "claude-opus-4-8", "Claude Opus 4.8", "anthropic"),
+    platformOption("router", "gpt-5.5", "GPT-5.5", "openai"),
+    platformOption("router", "gemini-3-pro", "Gemini 3 Pro", "google"),
+  ],
+  task: [
+    platformOption("worker", "claude-sonnet-4-6", "Claude Sonnet 4.6", "anthropic"),
+    platformOption("worker", "claude-opus-4-8", "Claude Opus 4.8", "anthropic"),
+    platformOption("worker", "gpt-5.5", "GPT-5.5", "openai"),
+    platformOption("worker", "gemini-3-pro", "Gemini 3 Pro", "google"),
+  ],
+};
+
 /** The mock's stand-in for the server's option keys. */
 const mockOptionOf = (choice: MockModelChoice): MockModelOption => {
   const key =
     choice.kind === "catalog"
       ? `catalog:${String(choice.model)}`
       : choice.kind === "platform"
-        ? `platform:${String(choice.tier)}`
+        ? choice.model
+          ? `platform:${String(choice.tier)}:${String(choice.model)}`
+          : `platform:${String(choice.tier)}`
         : `${choice.kind}:${String(choice.provider)}:${String(choice.model)}`;
   return (
-    mockCatalog.find((option) => option.key === key) ?? {
+    mockCatalog.find((option) => option.key === key) ??
+    mockPlatformOptions.router.find((option) => option.key === key) ??
+    mockPlatformOptions.task.find((option) => option.key === key) ?? {
       key,
       choice,
       label: String(choice.model ?? choice.tier ?? key),
@@ -1718,6 +1751,7 @@ const settings = {
       router: mockCatalog.slice(0, 2),
       task: mockCatalog.slice(0, 2),
     },
+    platform_options: mockPlatformOptions,
     platform_defaults: {
       router: { label: "Claude Haiku", model_icon: null },
       task: { label: "Claude Sonnet", model_icon: null },

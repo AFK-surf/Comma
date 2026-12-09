@@ -63,6 +63,57 @@ export const STATION_RUNTIME_VENDORS = {
   copilot: "github-copilot",
 } as const satisfies Record<(typeof RUNTIMES)[number], string>;
 
+/** Normalizes a model spelling the same way `comma_profiles::model_key` does for catalog lookups. */
+function normalizeModelKey(spelled: string): string {
+  const id = spelled.trim().toLowerCase();
+  const bracket = id.indexOf("[");
+  const base = bracket >= 0 ? id.slice(0, bracket) : id;
+  const context = bracket >= 0 ? id.slice(bracket) : "";
+  const afterSlash = base.split("/").at(-1) ?? "";
+  let model = afterSlash.split("@")[0] ?? "";
+  while (true) {
+    const dot = model.indexOf(".");
+    if (dot <= 0 || dot === model.length - 1) break;
+    const head = model.slice(0, dot);
+    if (!/^[a-z]+$/.test(head)) break;
+    model = model.slice(dot + 1);
+  }
+  const versionAt = model.lastIndexOf("-v");
+  if (versionAt >= 0 && /^[0-9]+(?::[0-9]+)?$/.test(model.slice(versionAt + 2))) {
+    model = model.slice(0, versionAt);
+  }
+  return `${model}${context}`;
+}
+
+/**
+ * Reasoning efforts a station runtime model offers: as the station's check reported them (an empty list: none),
+ * else the runtime's standard levels (matching `systems/station/src/sessions/pool.ts`).
+ */
+export function stationRunEfforts(
+  runtime: string | undefined,
+  model: string | null | undefined,
+  catalog?: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>> | null
+): readonly string[] {
+  if (!runtime) return [];
+  const models = catalog?.[runtime];
+  if (model !== null && model !== undefined && models) {
+    const exact = models[model];
+    if (exact) return exact;
+    const key = normalizeModelKey(model);
+    for (const [id, levels] of Object.entries(models)) {
+      if (normalizeModelKey(id) === key) return levels;
+    }
+  }
+  if (runtime === "agy" || runtime === "kiro" || runtime === "copilot")
+    return ["low", "medium", "high"];
+  if (runtime === "hermes" || runtime === "cursor") return [];
+  if (runtime === "dsh") return ["low", "medium", "high", "max"];
+  if (runtime === "pi") return ["minimal", "low", "medium", "high", "xhigh", "max"];
+  return runtime === "codex"
+    ? ["minimal", "low", "medium", "high", "xhigh"]
+    : ["low", "medium", "high", "xhigh", "max"];
+}
+
 /** A computer takes a Task now: connected, and its station speaks the Tasks protocol. */
 const takesTasks = (device: ShownDevice) =>
   device.status === "connected" &&

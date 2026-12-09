@@ -485,12 +485,14 @@ describe("Stations", () => {
             station_id: onlineMac,
             device_id: "dev_online",
             name: "Work MacBook",
+            alias: "Default workspace Station",
             status: "connected",
           },
           {
             station_id: offlineMac,
             device_id: "dev_offline",
-            name: "Home iMac",
+            name: "",
+            alias: "Home iMac",
             status: "disconnected",
           },
           {
@@ -867,5 +869,98 @@ describe("Stations", () => {
     expect(
       t.api.seen("POST", credentialPath(WS)).map((r) => r.lease.sessionId)
     ).toEqual(["session-user-1", "session-user-2"]);
+  });
+
+  it("updates a station runtime by device id and reads progress from overview", async () => {
+    const t = setup();
+    const stationId = "a".repeat(64);
+    const a = t.stations.station(stationId, WS);
+    let requestedLang: string | undefined;
+    a.on("POST", "/updates", (request, body) => {
+      requestedLang = request.headers.find(
+        ([k]) => k.toLowerCase() === "comma-station-lang"
+      )?.[1];
+      const id = (body as { id?: string }).id;
+      const updating = {
+        id: id ?? "claude",
+        name: "Claude Code",
+        installed: true,
+        version: "2.1.72",
+        latest: "2.1.337",
+        newer: true,
+        updatable: true,
+        state: "updating",
+        progress: "Downloading",
+        percent: 45,
+      };
+      a.updates = [updating];
+      return {
+        status: 200,
+        headers: [["content-type", "application/json"]],
+        body: new TextEncoder().encode(JSON.stringify([updating])),
+      };
+    });
+    t.api.on("GET", `/v1/comma/workspaces/${WS}/devices/dev_mac`, {
+      device_id: "dev_mac",
+      name: "Mac Studio",
+      status: "connected",
+      allows_operations: true,
+      station_id: stationId,
+    });
+
+    const started = await t.client.call("stations.updateRuntime", {
+      workspace: WS,
+      device: "dev_mac",
+      runtime: "claude",
+      lang: "zh-CN",
+    });
+    expect(requestedLang).toBe("zh-CN");
+    expect(started).toEqual({
+      station: stationId,
+      item: {
+        id: "claude",
+        name: "Claude Code",
+        installed: true,
+        version: "2.1.72",
+        latest: "2.1.337",
+        newer: true,
+        updatable: true,
+        state: "updating",
+        progress: "Downloading",
+        percent: 45,
+      },
+    });
+
+    a.updates = [
+      {
+        id: "claude",
+        name: "Claude Code",
+        installed: true,
+        version: "2.1.337",
+        latest: "2.1.337",
+        newer: false,
+        updatable: true,
+        state: "idle",
+      },
+    ];
+    const finished = await t.client.call("stations.runtimeUpdateStatus", {
+      workspace: WS,
+      station: stationId,
+      runtime: "claude",
+      lang: "zh-CN",
+    });
+    expect(finished).toEqual({
+      station: stationId,
+      item: {
+        id: "claude",
+        name: "Claude Code",
+        installed: true,
+        version: "2.1.337",
+        latest: "2.1.337",
+        newer: false,
+        updatable: true,
+        state: "idle",
+      },
+    });
   });
 });

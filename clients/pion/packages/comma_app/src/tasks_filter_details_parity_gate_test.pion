@@ -141,7 +141,7 @@ fn tfd_task_page(w : Double, id~ : String = "t-q4") -> (comma_app_state::AppMode
 }
 
 fn tfd_detail(id : String) -> comma_app_state::TaskDetail {
-  comma_app_state::TaskDetail::{ id, status: "", labels_busy: false, labels_failed: false, run: None, workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, blocked: None, activity: [], files: [], files_status: "ready" }
+  comma_app_state::TaskDetail::{ id, status: "", labels_busy: false, labels_failed: false, run: None, workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, blocked: None, turn_failed: None, activity: [], files: [], files_status: "ready" }
 }
 
 fn tfd_fed(m : comma_app_state::AppModel, d : comma_app_state::TaskDetail) -> Unit {

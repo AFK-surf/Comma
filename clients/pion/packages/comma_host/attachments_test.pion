@@ -27,12 +27,25 @@ fn size_of_jpeg(b : Bytes) -> (Int, Int) {
   }
 }
 
-test "attachments: an upload's bound is 10,000,000 bytes, decimal" {
-  debug_assert(ATTACH_FILE_MAX == 10000000, "10,000,000")
-  let a = admit_files(0, [("report.bin", Bytes::new(10200000)), ("edge.bin", Bytes::new(10000001)), ("exact.bin", Bytes::new(10000000))])
-  debug_assert(a.refused.contains(Refusal::TooLarge("report.bin", 10200000)), "10,200,000 bytes are too large")
-  debug_assert(a.refused.contains(Refusal::TooLarge("edge.bin", 10000001)), "one byte past is too large (it was taken under 10 MiB)")
-  debug_assert(a.taken.length() == 1 && a.taken[0].0 == "exact.bin", "exactly 10,000,000 is taken")
+test "attachments: image target is 10 MB; chunked upload ceiling is 512 MiB and accepts >10 MB binaries and 50 files" {
+  debug_assert(ATTACH_FILE_MAX == 10000000, "10,000,000 image fit target")
+  debug_assert(ATTACH_STREAM_MAX == 536870912L, "512 MiB chunked ceiling")
+  debug_assert(ATTACH_FILES_MAX == 50, "50 files per message")
+  // Files over 10 MB (e.g. 10.2 MB .dmg) are now admitted for chunked upload
+  let a = admit_files(0, [("installer.dmg", Bytes::new(10200000)), ("exact.bin", Bytes::new(10000000))])
+  debug_assert(a.refused.length() == 0 && a.taken.length() == 2, "both >10 MB .dmg and 10 MB .bin admitted")
+  // Local-path admission enforces 512 MiB ceiling and 50-file cap without reading bytes
+  let (taken, refused) = admit_local_paths(0, [
+    LocalDroppedFile::{ name: "ok-512.dmg", path: "/tmp/ok-512.dmg", size: ATTACH_STREAM_MAX, dir: false },
+    LocalDroppedFile::{ name: "too-big.iso", path: "/tmp/too-big.iso", size: ATTACH_STREAM_MAX + 1L, dir: false },
+    LocalDroppedFile::{ name: "dir/", path: "/tmp/dir", size: 0L, dir: true },
+    LocalDroppedFile::{ name: "zero.zip", path: "/tmp/zero.zip", size: 0L, dir: false },
+  ])
+  debug_assert(taken.length() == 1 && taken[0].name == "ok-512.dmg", "exact 512 MiB accepted")
+  debug_assert(refused.contains(Refusal::TooLarge("too-big.iso", ATTACH_STREAM_MAX + 1L)), ">512 MiB refused honestly")
+  debug_assert(refused.contains(Refusal::Folder("dir/")) && refused.contains(Refusal::Empty("zero.zip")), "folder and empty refused")
+  debug_assert(file_basename("/Users/lin/Downloads/release-v2.tar.gz") == "release-v2.tar.gz", "POSIX basename")
+  debug_assert(file_basename("C:\\Users\\lin\\archive.zip") == "archive.zip", "Windows basename")
 }
 
 test "attachments: a picture past 4096 px and 10,000,000 bytes is scaled and encoded to fit, then taken" {
@@ -84,7 +97,7 @@ fn file(name : String, size : Int64) -> PickedPath {
   PickedPath::{ name, path: "/Users/lin/Downloads/" + name, size, folder: false, readable: true }
 }
 
-test "attachments: a pick takes 50 local files and 8 pictures; a 200 MB archive goes by its path" {
+test "attachments: a pick takes up to 50 local files and 50 pictures; a 200 MB archive goes by its path" {
   let quota = match pick_quota(0, 0, 0L) {
     Some(q) => q
     None => {
@@ -99,11 +112,11 @@ test "attachments: a pick takes 50 local files and 8 pictures; a 200 MB archive 
   let a = admit_pick(quota, LocalPathMode::PathsNone, twenty)
   debug_assert(a.items.length() == 20 && a.refused.length() == 0, "20 small files all taken")
   let pics : Array[PickedPath] = []
-  for i in 0..<9 {
+  for i in 0..<51 {
     pics.push(file("p" + i.to_string() + ".png", 100L))
   }
   let b = admit_pick(quota, LocalPathMode::PathsRouted, pics)
-  debug_assert(b.items.length() == 8 && b.refused == [PickRefusal::PickTooMany("p8.png")], "8 pictures upload, the 9th is refused")
+  debug_assert(b.items.length() == 50 && b.refused == [PickRefusal::PickTooMany("p50.png")], "50 pictures upload, the 51st is refused")
   let zip = file("backup.zip", 200000000L)
   let c = admit_pick(quota, LocalPathMode::PathsRouted, [zip])
   debug_assert(c.items == [PickItem::PickLocalPath("backup.zip", "/Users/lin/Downloads/backup.zip", 200000000L)], "named by its path")
@@ -113,9 +126,9 @@ test "attachments: a pick takes 50 local files and 8 pictures; a 200 MB archive 
   debug_assert(e.items == [PickItem::PickLocalPath("big.bin", "/Users/lin/Downloads/big.bin", 700000000L), PickItem::PickLocalPath("backup.zip", "/Users/lin/Downloads/backup.zip", 200000000L), PickItem::PickLocalPath("bigger.bin", "/Users/lin/Downloads/bigger.bin", 700000000L), PickItem::PickLocalPath("after.bin", "/Users/lin/Downloads/after.bin", 10L)], "by their path, no 1 GiB bound applies")
   let f = admit_pick(quota, LocalPathMode::PathsNone, [file("a.txt", 700000000L), file("b.txt", 700000000L), file("c.txt", 10L)])
   debug_assert(f.items.length() == 0 && f.refused == [PickRefusal::PickTooLarge("b.txt"), PickRefusal::PickTooLarge("c.txt")], "past 1 GiB kept, the pick's kept files are let go")
-  debug_assert(pick_quota(8, 50, 0L) is None, "a full draft has no room")
+  debug_assert(pick_quota(50, 50, 0L) is None, "a full draft has no room")
   match pick_quota(3, 10, 1000L) {
-    Some(q) => debug_assert(q.max_files == 40 && q.max_upload_files == 5 && q.max_total_size == LOCAL_FILES_TOTAL_MAX - 1000L, "the room left")
+    Some(q) => debug_assert(q.max_files == 40 && q.max_upload_files == 47 && q.max_total_size == LOCAL_FILES_TOTAL_MAX - 1000L, "the room left")
     None => debug_assert(false, "room left")
   }
 }

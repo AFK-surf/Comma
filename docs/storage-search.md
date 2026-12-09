@@ -249,7 +249,8 @@ Streams renew it every two seconds. Other viewers are read-only.
 Disconnect never resumes the agent. After expiry, another authorized viewer can take control.
 Return releases modifiers and buttons, reads the page, saves storage, and restores agent control.
 Authorized close permits recovery during pending operations or handoff.
-Mouse, wheel, key, and text commands serialize in 32 queue slots. Text supports paste and IME.
+Mouse, wheel, key, text, and http(s) `navigate` commands serialize in 32 queue slots. Text supports paste and IME.
+After `navigate`, the viewer rereads tabs.
 Input failure stops the queue and reports uncertainty.
 
 See [browser verification](testing.md#browser-run).

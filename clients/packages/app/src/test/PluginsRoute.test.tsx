@@ -2411,8 +2411,10 @@ describe("PluginsRoute Google Colab", () => {
     expect(screen.getByText("alice@gmail.com")).toBeVisible();
     expect(screen.queryByText(/\d CU/)).toBeNull();
 
-    // Reconnect forwards bindingId and routes Step 2 to plugin.reauthorize
-    await user.click(screen.getByRole("button", { name: "Reconnect alice@gmail.com" }));
+    // Reauthorize forwards bindingId and routes Step 2 to plugin.reauthorize
+    await user.click(
+      screen.getByRole("button", { name: "Reauthorize alice@gmail.com" })
+    );
     await flush();
     await flush();
     expect(core.sentTo("plugin.reauthorize")[0]).toEqual({
@@ -2611,7 +2613,9 @@ describe("PluginsRoute Google Colab", () => {
       new Error("shell failed")
     );
 
-    await user.click(screen.getByRole("button", { name: "Reconnect Google Calendar" }));
+    await user.click(
+      screen.getByRole("button", { name: "Reauthorize Google Calendar" })
+    );
     await flush();
     await flush();
     expect(await screen.findByText("Couldn’t reconnect this account.")).toBeVisible();
@@ -2693,7 +2697,7 @@ describe("PluginsRoute Google Colab", () => {
           resolveReauthorize = resolve;
         });
 
-      await user.click(screen.getByRole("button", { name: "Reconnect Gmail" }));
+      await user.click(screen.getByRole("button", { name: "Reauthorize Gmail" }));
       expect(open).toHaveBeenCalledWith("about:blank", "_blank");
       expect(popup.opener).toBeNull();
       expect(popup.location.href).toBe("about:blank");
@@ -2716,7 +2720,7 @@ describe("PluginsRoute Google Colab", () => {
       answers["plugin.cancel"] = () => null;
 
       await user.click(
-        screen.getByRole("button", { name: "Reconnect Google Calendar" })
+        screen.getByRole("button", { name: "Reauthorize Google Calendar" })
       );
       await flush();
       await flush();
@@ -2808,10 +2812,12 @@ describe("PluginsRoute Google Colab", () => {
     );
     await flush();
 
-    // Start Gmail reconnect (its openExternal stays pending), then switch to Calendar reconnect.
-    await user.click(screen.getByRole("button", { name: "Reconnect Gmail" }));
+    // Start Gmail reauthorize (its openExternal stays pending), then switch to Calendar reauthorize.
+    await user.click(screen.getByRole("button", { name: "Reauthorize Gmail" }));
     await flush();
-    await user.click(screen.getByRole("button", { name: "Reconnect Google Calendar" }));
+    await user.click(
+      screen.getByRole("button", { name: "Reauthorize Google Calendar" })
+    );
     await flush();
 
     // Now Gmail's delayed openExternal rejects: it sends only Gmail's state to cancel and shows no stale error toast.
@@ -2823,5 +2829,96 @@ describe("PluginsRoute Google Colab", () => {
       { plugin: "google", workspace: WS, state: "st-gmail-stale" },
     ]);
     expect(screen.queryByText("Couldn’t reconnect this account.")).toBeNull();
+  });
+
+  it("renders multiple connected accounts with Add account, per-account Reconnect, and Remove actions", async () => {
+    const user = setupUser();
+    const googlePlugin: CommaPlugin = {
+      brand: "google",
+      category: "Integrations",
+      description: "Gmail and Google Calendar.",
+      id: "google",
+      installed: true,
+      locked: false,
+      mcps: [{ id: "mcp-google", name: "google-workspace" }],
+      name: "Google Workspace",
+      skills: [],
+      summary: "Gmail and Google Calendar.",
+    };
+    script.catalog = [googlePlugin];
+    script.personalSources = {
+      sources: [
+        {
+          connectionId: "gmail-composio",
+          toolkit: "gmail",
+          kind: "composio",
+          state: "ready",
+          selectedAccountId: "ca_work",
+          accountLabels: ["work@example.com", "personal@example.com"],
+          accounts: [
+            { id: "ca_work", label: "work@example.com", state: "ready" },
+            {
+              id: "ca_personal",
+              label: "personal@example.com",
+              state: "needs_reauthorization",
+            },
+          ],
+          candidates: [],
+        },
+      ],
+      error: null,
+      confirmation: null,
+      pending: null,
+    };
+    answers["plugin.reauthorize"] = () => ({});
+    answers["plugin.sources.remove"] = () => null;
+
+    render(
+      <>
+        <Toaster />
+        <PluginsRoute />
+      </>
+    );
+    await flush();
+
+    await user.click(
+      screen.getByRole("button", { name: "View Google Workspace plugin details" })
+    );
+    await flush();
+
+    expect(screen.getByText("work@example.com")).toBeVisible();
+    expect(screen.getByText("personal@example.com")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Add Gmail account" }));
+    await flush();
+    expect(core.sentTo("plugin.reauthorize")).toContainEqual({
+      connection: "gmail-composio",
+      mode: "add",
+      plugin: "google",
+      workspace: WS,
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "Reconnect personal@example.com" })
+    );
+    await flush();
+    expect(core.sentTo("plugin.reauthorize")).toContainEqual({
+      accountId: "ca_personal",
+      connection: "gmail-composio",
+      mode: "repair",
+      plugin: "google",
+      workspace: WS,
+    });
+
+    await user.click(
+      screen.getByRole("button", { name: "Remove personal@example.com" })
+    );
+    await flush();
+    expect(core.sentTo("plugin.sources.remove")).toContainEqual({
+      account: "ca_personal",
+      plugin: "google",
+      toolkit: "gmail",
+      workspace: WS,
+    });
   });
 });

@@ -145,8 +145,15 @@ defmodule Comma.TeamModelPolicy do
   @spec default_for(policy(), String.t()) :: choice() | nil
   def default_for(policy, role) when is_map(policy) do
     case policy[default_key(role)] do
-      %{"kind" => "catalog"} = choice -> if allows?(policy, choice), do: normalize(choice)
-      _none -> nil
+      %{"kind" => "catalog"} = choice ->
+        if allows?(policy, choice), do: normalize(choice)
+
+      %{"kind" => "platform", "tier" => tier, "model" => model} = choice
+      when is_binary(tier) and is_binary(model) ->
+        if SalixAgent.PlatformModels.platform_model_choice?(choice), do: choice
+
+      _none ->
+        nil
     end
   end
 

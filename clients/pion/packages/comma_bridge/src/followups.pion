@@ -30,7 +30,7 @@ import "signals"
 pub let TASK_DEVICES_PLUGIN : String = "stillfail"
 
 // (`NON_REPLY_MESSAGE_TYPES`, useChatSuggestions.ts: no follow-ups under these)
-let NON_REPLY_TYPES : Array[String] = ["task_run_blocked", "sandbox_notice", "cloud_vm_notice"]
+let NON_REPLY_TYPES : Array[String] = ["task_run_blocked", "task_turn_failed", "sandbox_notice", "cloud_vm_notice"]
 
 struct FollowLink {
   // The turn whose suggestions the core is asked for: group, conversation, message, locale ("" none).
@@ -46,6 +46,8 @@ struct FollowLink {
   // last counted.
   mut meta_seen : Array[comma_app_state::TaskMeta]
   mut steps_seen : Array[(String, String)]
+  // The Workers last asked to be followed, under the lease generation they were asked in.
+  mut asks_seen : (Int, Array[comma_core::WorkerAsk])
   mut load_seen : comma_app_state::TasksLoad
   mut order_failures : Int
   mut hits_seen : Option[Array[String]]
@@ -81,6 +83,7 @@ fn FollowLink::new() -> FollowLink {
     paging_seen: comma_app_state::TaskPaging::{ has_more: false, loading_more: false },
     meta_seen: [],
     steps_seen: [],
+    asks_seen: (-1, []),
     load_seen: comma_app_state::tasks_load_none,
     order_failures: 0,
     hits_seen: None,
@@ -111,6 +114,7 @@ fn FollowLink::forget(self : FollowLink) -> Unit {
   self.paging_seen = comma_app_state::TaskPaging::{ has_more: false, loading_more: false }
   self.meta_seen = []
   self.steps_seen = []
+  self.asks_seen = (-1, [])
   self.load_seen = comma_app_state::tasks_load_none
   self.hits_seen = None
   self.options_seen = comma_app_state::task_facet_options_none
@@ -167,6 +171,9 @@ pub fn settled_reply(v : comma_core::ChatView, cards : comma_core::ChatCards) ->
       match comma_protocol::message_type(m) {
         Some(t) => if NON_REPLY_TYPES.contains(t) { return None }
         None => ()
+      }
+      if comma_protocol::parse_salix_turn_failure(m) is Some(_) {
+        return None
       }
       Some(m.message_id)
     }
@@ -381,7 +388,10 @@ fn Bridge::task_place_of(self : Bridge, key : String, t : comma_app_state::NewTa
   }
   let place = match t {
     comma_app_state::NewTaskTarget::TargetCloud => comma_protocol::TaskPlace::CloudPlace
-    comma_app_state::NewTaskTarget::TargetStation(d, s) => comma_protocol::TaskPlace::StationPlace(d, s)
+    comma_app_state::NewTaskTarget::TargetStation(d, s) => {
+      let (provider, model) = signals::untracked(fn() { self.model.stillfail_run_now(d) })
+      comma_protocol::TaskPlace::StationPlace(d, s, provider, model)
+    }
     comma_app_state::NewTaskTarget::TargetComputer(_) => return None
     comma_app_state::NewTaskTarget::TargetRepo(o, n, b) => {
       let core = self.ports.core
@@ -405,7 +415,7 @@ fn Bridge::task_place_of(self : Bridge, key : String, t : comma_app_state::NewTa
     }
   }
   match place {
-    comma_protocol::TaskPlace::SandboxPlace(_, _, _, _, _, _) | comma_protocol::TaskPlace::RepoPlace(_, _, _) => self.follow.places_sent.set(key, place)
+    comma_protocol::TaskPlace::SandboxPlace(_, _, _, _, _, _) | comma_protocol::TaskPlace::RepoPlace(_, _, _) | comma_protocol::TaskPlace::StationPlace(_, _, _, _) => self.follow.places_sent.set(key, place)
     _ => ()
   }
   Some(place)
@@ -414,11 +424,12 @@ fn Bridge::task_place_of(self : Bridge, key : String, t : comma_app_state::NewTa
 fn Bridge::followups_from_model(self : Bridge, route : comma_app_state::Route) -> Unit {
   let f = self.follow
   let send = self.ports.dispatch
-  // (Routines read while Home is shown, on this device's time zone)
+  // (Routines read while Home is shown, on this device's time zone; keep f.recs_seen intact across
+  // same-workspace re-entry so an unchanged cached feed triggers no redundant model write; workspace
+  // switch / sign-out resets f.recs_seen in FollowLink::forget)
   let home = route == comma_app_state::Route::Home && self.workspace_seen != ""
   if home && !f.recs_open {
     f.recs_open = true
-    f.recs_seen = None
     send(comma_core::CoreCmd::OpenRecommendations("", ""))
   } else if !home && f.recs_open {
     f.recs_open = false
@@ -538,6 +549,10 @@ fn Bridge::followups_effect(self : Bridge, e : comma_app_state::Effect) -> Unit 
   match e {
     comma_app_state::Effect::SendReply(thread, words, reply_to) =>
     if thread == "home" {
+      let target = self.resolve_thread_conv("home")
+      if target != "" {
+        send(comma_core::CoreCmd::SetReplyTo(target, Some(reply_to)))
+      }
       send(comma_core::CoreCmd::SendHomeMessage(words))
     } else {
       send(comma_core::CoreCmd::SetReplyTo(thread, Some(reply_to)))
@@ -629,6 +644,7 @@ fn task_devices(v : comma_core::TaskDevicesView) -> Array[comma_app_state::NewTa
       },
       own_station: d.own_station,
       stations,
+      task_models: d.task_models,
     })
   }
   out
@@ -702,7 +718,7 @@ fn routine_detail(e : comma_protocol::RecommendationEnvelope, c : comma_protocol
 
 pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::RoutinesFeed {
   let cards : Array[comma_app_state::RoutineCard] = []
-  let (state, last_error, summary) = match v.envelope {
+  let (state, has_snapshot, last_error, summary) = match v.envelope {
     Some(e) => {
       match e.snapshot {
         Some(s) => {
@@ -729,13 +745,14 @@ pub fn routines_feed(v : comma_core::RecommendationsView) -> comma_app_state::Ro
         }
         None => ()
       }
-      (e.state, e.last_error.unwrap_or(""), match e.snapshot { Some(s) => s.summary; None => "" })
+      (e.state, e.snapshot.is_some(), e.last_error.unwrap_or(""), match e.snapshot { Some(s) => s.summary; None => "" })
     }
-    None => ("", "", "")
+    None => ("", false, "", "")
   }
   comma_app_state::RoutinesFeed::{
     workspace: v.workspace,
     state,
+    has_snapshot,
     last_error,
     summary,
     cards,
@@ -766,15 +783,24 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
     f.meta_seen = metas
     self.fed(comma_app_state::MoreFeed::TaskMeta(metas))
   }
-  // (a Task's Worker listed and active works now: the server leaves a waiting one out, conversations.ex:959)
+  // The running Tasks' Workers, followed while the Tasks page shows their cards, or always on the desktop as the
+  // Notch follows them (NotchTaskSync.tsx), and each one's step in the reader's words (TaskSteps).
+  let watched = match signals::untracked(fn() { self.model.route.get() }) {
+    comma_app_state::Route::Tasks(_, _, _) => true
+    _ => false
+  }
+  let asks = if watched || core.follows_workers_unwatched() { worker_asks(self.tasks_seen) } else { [] }
+  let gen = match core.lease() {
+    Some(l) => l.generation
+    None => -1
+  }
+  if (gen, asks) != f.asks_seen {
+    f.asks_seen = (gen, asks)
+    (self.ports.dispatch)(comma_core::CoreCmd::FollowWorkers(asks.to_imm()))
+  }
   let steps : Array[(String, String)] = []
-  for p in core.all_task_participants() {
-    if p.actor_role == "worker" && p.state == "active" {
-      let words = step_words(p.status)
-      if words != "" {
-        steps.push((p.conversation_id, words))
-      }
-    }
+  for x in core.worker_steps() {
+    steps.push((x.0, worker_step_words(x.1)))
   }
   if steps != f.steps_seen {
     f.steps_seen = steps
@@ -789,16 +815,97 @@ fn Bridge::task_cards_from_core(self : Bridge, tv : comma_core::TasksView) -> Un
   }
 }
 
-// (what a Worker does now, in the reader's words: the server's four phrases for its name (session_activity.ex:48,
-// "is thinking...") as the activity they are (task-status.ts taskActivityLabel); any other step as it is written)
-fn step_words(status : String) -> String {
-  match status.trim(" ").to_string() {
-    "is thinking..." => comma_app::msg("chat_activity_thinking")
-    "is executing a tool..." => comma_app::msg("chat_activity_executing")
-    "is composing a message..." => comma_app::msg("tasks_activity_messaging")
-    "is working..." | "working" => comma_app::msg("tasks_activity_working")
-    other => other
+// The Tasks whose Workers the cards follow (NotchTaskSync.tsx `notchStepFeedTasks`): the running one-shot Tasks, then
+// the active Tasks together and Loops waiting between runs, each the newest first (each kind the newest
+// MAX_NOTCH_TASKS), the first 2. The core reads each one's participant feed for its bound Worker. A Task Comma's server
+// does not keep has no Worker of Comma's.
+fn worker_asks(tasks : Array[comma_protocol::TaskConversation]) -> Array[comma_core::WorkerAsk] {
+  // (the Task, whether it is a Task together)
+  let running : Array[(comma_protocol::TaskConversation, Bool)] = []
+  let between : Array[(comma_protocol::TaskConversation, Bool)] = []
+  for t in tasks {
+    if t.station_host.is_some() {
+      continue
+    }
+    match state_of(t) {
+      Some(comma_app_state::TaskState::InProgress) =>
+        if t.together.length() == 0 { running.push((t, false)) } else { between.push((t, true)) }
+      Some(comma_app_state::TaskState::Loops) =>
+        match t.task_loop {
+          Some(l) if l.state == "active" => between.push((t, false))
+          _ => ()
+        }
+      _ => ()
+    }
   }
+  // (single-pass stable top-K by `updatedAt`, newest first: keeps at most k items without O(N^2) sorting)
+  let top_k = fn(xs : Array[(comma_protocol::TaskConversation, Bool)], k : Int) -> Array[(comma_protocol::TaskConversation, Bool)] {
+    let best : Array[(comma_protocol::TaskConversation, Bool)] = []
+    for item in xs {
+      let ts = ms_of(item.0.updated_at)
+      let mut pos = best.length()
+      for i in 0..<best.length() {
+        if ts > ms_of(best[i].0.updated_at) {
+          pos = i
+          break
+        }
+      }
+      if pos < k {
+        if best.length() < k {
+          best.push(item)
+        }
+        let mut j = best.length() - 1
+        while j > pos {
+          best[j] = best[j - 1]
+          j = j - 1
+        }
+        best[pos] = item
+      }
+    }
+    best
+  }
+  let asks : Array[comma_core::WorkerAsk] = []
+  for x in top_k(running, comma_core::MAX_WORKER_FOLLOWS) {
+    asks.push(comma_core::WorkerAsk::{ task: x.0.id, group: x.0.group_id, collaborative: x.1, while_working: false })
+  }
+  let rem = comma_core::MAX_WORKER_FOLLOWS - asks.length()
+  if rem > 0 {
+    for x in top_k(between, rem) {
+      asks.push(comma_core::WorkerAsk::{ task: x.0.id, group: x.0.group_id, collaborative: x.1, while_working: true })
+    }
+  }
+  asks
+}
+
+// (useWorkerSteps.ts `stepWords`: a command shows only the description the Worker wrote for people; finished steps
+// read in the past tense; the step in progress says what it does only when the Worker described it)
+fn worker_step_words(s : comma_core::WorkerShown) -> String {
+  if s.kind == "thinking" {
+    return comma_app::msg("chat_activity_thinking")
+  }
+  let with_failure = fn(words : String) -> String {
+    if s.failed { words + " · " + comma_app::msg("chat_activity_step_failed") } else { words }
+  }
+  if s.kind == "command" && s.detail != "" {
+    return with_failure(s.detail)
+  }
+  if s.current {
+    return comma_app::msg("chat_activity_step_other")
+  }
+  let d = s.detail
+  let words = match s.kind {
+    "command" => comma_app::msg("chat_activity_step_command")
+    "read" => if d != "" { comma_app::msg("chat_activity_step_read", args=[("file", d)]) } else { comma_app::msg("chat_activity_step_browse") }
+    "write" => if d != "" { comma_app::msg("chat_activity_step_write", args=[("file", d)]) } else { comma_app::msg("chat_activity_step_organize") }
+    "edit" => if d != "" { comma_app::msg("chat_activity_step_edit", args=[("file", d)]) } else { comma_app::msg("chat_activity_step_organize") }
+    "delete" => if d != "" { comma_app::msg("chat_activity_step_delete", args=[("file", d)]) } else { comma_app::msg("chat_activity_step_organize") }
+    "browse" => comma_app::msg("chat_activity_step_browse")
+    "organize" => comma_app::msg("chat_activity_step_organize")
+    "search" => if d != "" { comma_app::msg("chat_activity_step_search", args=[("query", d)]) } else { comma_app::msg("chat_activity_step_search_any") }
+    "update" => if d != "" { comma_app::msg("chat_activity_step_update", args=[("text", d)]) } else { comma_app::msg("chat_activity_step_update_any") }
+    _ => comma_app::msg("chat_activity_step_other")
+  }
+  with_failure(words)
 }
 
 fn task_meta(t : comma_protocol::TaskConversation) -> comma_app_state::TaskMeta {

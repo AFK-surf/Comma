@@ -1268,17 +1268,26 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                     description: replyStyle.error
                       ? m.settings_reply_style_failed()
                       : withWorkspaceScopeNote(m.settings_reply_style_description()),
-                    keywords: ["tone", "style", "concise", "语气", "风格", "简洁"],
+                    keywords: [
+                      "tone",
+                      "style",
+                      "chat",
+                      "standard",
+                      "语气",
+                      "风格",
+                      "聊天感",
+                      "标准",
+                    ],
                     control: {
                       type: "dropdown",
                       ariaLabel: m.settings_reply_style(),
                       // Empty until the Router is read.
                       value: replyStyle.value ?? "",
                       disabled: replyStyle.disabled,
-                      placeholder: m.settings_reply_style_default(),
+                      placeholder: m.settings_reply_style_chat(),
                       items: [
-                        { id: "default", label: m.settings_reply_style_default() },
-                        { id: "concise", label: m.settings_reply_style_concise() },
+                        { id: "chat", label: m.settings_reply_style_chat() },
+                        { id: "default", label: m.settings_reply_style_standard() },
                       ],
                       onChange: (value) => {
                         if (isReplyStyle(value)) replyStyle.set(value);

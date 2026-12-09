@@ -1,0 +1,68 @@
+import "json"
+
+test "quick chat protocol: ticket decoding, socket URL, send body, and M4A from PCM16" {
+  let raw = json::parse("{\"url\":\"wss://api.example.com/v1/comma/dictation\",\"ticket\":\"tk_1+2\",\"expires_at\":1796762500}").unwrap_or(json::Json::Null)
+  match decode_dictation_ticket(raw, "$") {
+    Ok(t) => {
+      debug_assert(t.url == "wss://api.example.com/v1/comma/dictation" && t.ticket == "tk_1+2" && t.expires_at == 1796762500L, "ticket decoded")
+      debug_assert(dictation_socket_url(t) == "wss://api.example.com/v1/comma/dictation?ticket=tk_1%2B2", "ticket URL percent-encoded")
+    }
+    Err(e) => panic("ticket decode failed: " + e.to_string())
+  }
+  let body = encode(quick_chat_send_body("hello world", "qc_req_1234567890", Some("Asia/Shanghai")))
+  debug_assert(body.contains("\"message_type\":\"quick_chat\""), "message_type quick_chat")
+  debug_assert(body.contains("\"client_request_id\":\"qc_req_1234567890\""), "client_request_id preserved")
+  debug_assert(quick_chat_assistant_chat_path("g_1") == "/v1/comma/groups/g_1/assistant-chat?message_limit=1", "assistant chat path")
+  let pcm = Bytes::new(640)
+  for i in 0..<320 {
+    pcm[i * 2] = (i % 128).to_byte()
+    pcm[i * 2 + 1] = 0.to_byte()
+  }
+  match m4a_of_pcm16(pcm, 16000, 1) {
+    Some(m4a) => debug_assert(m4a.to_string().contains("ftypM4A ") && m4a.to_string().contains("sowt"), "m4a_of_pcm16 produces valid M4A")
+    None => panic("expected valid M4A")
+  }
+}
+
+test "quick chat protocol: DictationSocketEvent, SpeechPause, SpeechText, TranscriptFit, TranscriptScroll, QuickChatSends" {
+  debug_assert(parse_dictation_event("{\"type\":\"partial\",\"segment\":0,\"text\":\"hel\"}") == Some(DictationSocketEvent::Partial(0, "hel")), "partial")
+  debug_assert(parse_dictation_event("{\"type\":\"final\",\"segment\":1,\"text\":\"hello\"}") == Some(DictationSocketEvent::Final(1, "hello")), "final")
+  debug_assert(parse_dictation_event("{\"type\":\"done\"}") == Some(DictationSocketEvent::Done), "done")
+  debug_assert(parse_dictation_event("{\"type\":\"unknown\"}") is None, "unknown ignored")
+
+  let pause = SpeechPause::new()
+  debug_assert(!pause.hear(-60.0, 0.2), "floor established")
+  debug_assert(!pause.hear(-30.0, 0.2), "speech heard")
+  debug_assert(!pause.hear(-60.0, 0.3), "short gap is not pause")
+  debug_assert(pause.hear(-60.0, 0.35), "0.65s quiet completes pause")
+  debug_assert(!pause.hear(-60.0, 1.0), "pause fires once per speech burst")
+
+  debug_assert(speech_join("hello", "world") == "hello world", "latin join adds space")
+  debug_assert(speech_join("你好", "世界") == "你好世界", "CJK join adds no space")
+  debug_assert(speech_join("用", "Comma") == "用 Comma", "CJK + Latin adds space")
+  debug_assert(speech_normalize("然后，呃，用Comma 看看") == "然后，用 Comma 看看", "fillers stripped and spacing normalized")
+  debug_assert(speech_normalize("um, hello world") == "hello world", "English filler stripped")
+  debug_assert(speech_normalize("UM is a name") == "UM is a name", "uppercase acronym kept")
+
+  let fit = transcript_fit(93.0, 24.0, 15.0, fn(sz : Double) { sz * 5.0 })
+  debug_assert(fit.font_size == 18.5 && fit.overflow == 0.0, "binary search finds largest fitting size")
+  let big = transcript_fit(93.0, 24.0, 15.0, fn(sz : Double) { sz * 10.0 })
+  debug_assert(big.font_size == 15.0 && big.overflow == 57.0, "overflow computed at minimum size")
+
+  let sc = TranscriptScroll::new()
+  sc.set_overflow(40.0)
+  debug_assert(sc.offset == 0.0 && sc.hidden_above() == 40.0 && sc.hidden_below() == 0.0, "follows bottom by default")
+  sc.scroll(15.0)
+  sc.set_overflow(60.0)
+  debug_assert(sc.offset == 35.0 && sc.hidden_above() == 25.0, "scrolled back stays pinned as new lines append")
+
+  let sends = QuickChatSends::new()
+  sends.send("req_1")
+  debug_assert(!sends.result("req_1", true), "ok send is not failure")
+  sends.send("req_2")
+  debug_assert(sends.result("req_2", false), "failed pending send reported once")
+  debug_assert(!sends.result("req_2", false), "duplicate failure ignored")
+  sends.keep("first part")
+  sends.keep("second part")
+  debug_assert(sends.take_draft() == "first part second part" && sends.take_draft() == "", "kept draft consumed once")
+}

@@ -315,6 +315,14 @@ fn AppModel::apply_tasks_split(self : AppModel, act : TasksSplitAct) -> Array[Ef
       if target is NewTaskTarget::TargetComputer(_) {
         return none
       }
+      let cloud_chosen = match target {
+        NewTaskTarget::TargetCloud =>
+          match signals::untracked(fn() { self.new_task_model_now() }) {
+            Some(x) => Some(x)
+            None => return none
+          }
+        _ => None
+      }
       let sent = compose_with_attachments(trimmed, files)
       self.new_tasks = self.new_tasks + 1
       let key = "split-new-task-" + signals::untracked(fn() { self.clock.get() }).to_string() + "-" + self.new_tasks.to_string()
@@ -322,9 +330,12 @@ fn AppModel::apply_tasks_split(self : AppModel, act : TasksSplitAct) -> Array[Ef
       self.split.inline_stage.set(NewTaskStage::NewTaskStarting)
       match target {
         NewTaskTarget::TargetCloud =>
-          match signals::untracked(fn() { self.new_task_model_now() }) {
-            Some(x) => if x.id != "" || x.explicit { [Effect::StartCloudTask(key, sent, x.id)] } else { [Effect::StartTask(key, sent)] }
-            None => [Effect::StartTask(key, sent)]
+          match cloud_chosen {
+            Some(x) => {
+              let eff = signals::untracked(fn() { self.new_task_effort_now() })
+              if x.id != "" || x.explicit { [Effect::StartCloudTask(key, sent, x.id, eff)] } else { [Effect::StartTask(key, sent)] }
+            }
+            None => none
           }
         t => [Effect::StartTaskAt(key, sent, t)]
       }

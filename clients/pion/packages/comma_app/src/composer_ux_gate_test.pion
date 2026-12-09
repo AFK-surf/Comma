@@ -273,7 +273,7 @@ test "P1-034: in Home `@` is worked from the keyboard: ↓ twice lights the thir
   let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4", "claude-haiku-4"] }, comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p2", name: "Lab", source: "openai", models: ["gpt-5"] }] }),
+    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", listed: true, profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4", "claude-haiku-4"] }, comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p2", name: "Lab", source: "openai", models: ["gpt-5"] }], models: [comma_app_state::PickModel::{ id: "claude-opus-4", name: "Claude Opus 4", family: "Claude", vendor: "anthropic", efforts: [], serving: ["p1"] }, comma_app_state::PickModel::{ id: "claude-haiku-4", name: "Claude Haiku 4", family: "Claude", vendor: "anthropic", efforts: [], serving: ["p1"] }, comma_app_state::PickModel::{ id: "gpt-5", name: "Gpt 5", family: "OpenAI", vendor: "openai", efforts: [], serving: ["p2"] }] }),
   })))
   let fx = effects_of(m)
   let t = page(m)
@@ -420,4 +420,63 @@ test "Home's chat: a running Task's cards turn their status glyph, one, two or a
     debug_assert(rest == 0.0 && turn("等待审阅") == 0.0, "the one at rest is still: \{rest}")
     t.dispose()
   }
+}
+
+test "P1-301 R12: pressing Enter while preparing immediately hands frozen snapshot to Core SendAfterUploads, isolating subsequent edits and files" {
+  // 1. Happy path: Enter while preparing immediately emits SendAfterUploads with prep key, clears composer, and hides claimed chip
+  let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
+  let fx = effects_of(m)
+  set_preparing_files([PreparingFile::{ thread: "home", key: "prep-1", name: "wide.png", size: 12000L }])
+  let t = cp_page(m)
+  t.type_text("look here")
+  t.key(ui::key_enter)
+  t.run_shown(16.0)
+  let queued : Array[(String, Array[(String, String)])] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendAfterUploads(_, words, files) => queued.push((words, files))
+      _ => ()
+    }
+  }
+  debug_assert(queued.length() == 1 && queued[0].0 == "look here" && queued[0].1 == [("wide.png", "prep-1")] && cp_value(t) == "", "queued straight to Core on Enter")
+  debug_assert(preparing_for("home").length() == 0, "claimed preparing chip hidden from composer")
+  set_preparing_files([])
+  t.dispose()
+
+  // 2. Post-Enter edits and later.txt stay in next draft and NEVER leak into first SendAfterUploads
+  let m3 = comma_app_state::AppModel::new(chat=[said_msg("m1", "hi")])
+  let fx3 = effects_of(m3)
+  set_preparing_files([PreparingFile::{ thread: "home", key: "prep-3", name: "wide.png", size: 12000L }])
+  let t3 = cp_page(m3)
+  t3.type_text("send this")
+  t3.key(ui::key_enter)
+  t3.type_text(" writing next")
+  cg_pasted(m3, ["later.txt"])
+  set_preparing_files([])
+  t3.run_shown(16.0)
+  let q3 : Array[(String, Array[(String, String)])] = []
+  for e in fx3 {
+    match e {
+      comma_app_state::Effect::SendAfterUploads(_, words, files) => q3.push((words, files))
+      _ => ()
+    }
+  }
+  let draft3 = cp_value(t3)
+  let left3 = m3.pasted_for("home").items
+  t3.dispose()
+  debug_assert(
+    q3.length() == 1 && q3[0].0 == "send this" && q3[0].1 == [("wide.png", "prep-3")] && draft3 == " writing next" && left3.length() == 1 && left3[0].name == "later.txt",
+    "post-Enter isolation: q=" + q3.length().to_string() + " draft=[" + draft3 + "]",
+  )
+
+  // 3. P2 #5: 64 completed preparing items leave zero net entries in preparing_outcomes and claimed_preparing_keys
+  let before = preparing_outcomes.keys().length()
+  for i in 0..<64 {
+    let k = "r12-completed-" + i.to_string()
+    set_preparing_files([PreparingFile::{ thread: "home", key: k, name: "report.png", size: 100L }])
+    report_preparing_outcome(k, PreparingOutcome::ReadyPicked(i, "report.png"))
+    set_preparing_files([])
+  }
+  let delta = preparing_outcomes.keys().length() - before
+  debug_assert(delta == 0 && signals::untracked(fn() { claimed_preparing_keys.get() }).length() == 0, "terminal preparing records leaked=" + delta.to_string())
 }

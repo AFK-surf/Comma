@@ -131,13 +131,19 @@ fn install_phone_host(b : comma_bridge::Bridge) -> Unit {
   comma_host::install_picker(b)
 }
 
-fn demo() -> Int {
+fn demo(w : World) -> Int {
   let (_app, b) = comma_mobile::mobile_demo(open_url=fn(u : String) { let _ = hostapi::open_url(u) })
+  let (files_worker, files_ctx) : (ui::Worker[comma_host::FilesCmd, comma_host::FilesEv], ui::WorkerCtx[comma_host::FilesCmd, comma_host::FilesEv]) = ui::Worker::pair()
+  let files_host = comma_host::install_files(b, files_worker)
   install_phone_host(b)
   let nav = comma_mobile::MobileNav::new()
   open_page(b, nav, ui::env("COMMA_MOBILE_PAGE"))
   set_look()
-  ui::run("Comma", fn(root : view::View) { comma_mobile::mobile_app(root, b, nav, platforms=comma_mobile::fixture_platforms()) }, theme=comma_ui::ui_theme)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit { files_ctx.run_loop(fn(cmd : comma_host::FilesCmd, emit : (comma_host::FilesEv) -> Unit) { comma_host::files_step(cmd, emit) }) })
+    ui::run("Comma", fn(root : view::View) { comma_mobile::mobile_app(root, b, nav, platforms=comma_mobile::fixture_platforms()) }, theme=comma_ui::ui_theme)
+    files_host.close()
+  })
   0
 }
 
@@ -168,13 +174,17 @@ fn live(w : World, channel : comma_protocol::CommaChannel) -> Int {
   b.model.version = comma_mobile::mobile_bundle_version
   app.on_step(fn() { b.sync() })
   let _ = ui::on_before_frame(fn() { let _ = queue.drain(fn(ev : comma_net::NetEvent) { app.receive(ev) }) })
+  let (files_worker, files_ctx) : (ui::Worker[comma_host::FilesCmd, comma_host::FilesEv], ui::WorkerCtx[comma_host::FilesCmd, comma_host::FilesEv]) = ui::Worker::pair()
+  let files_host = comma_host::install_files(b, files_worker)
   follow_push(b)
   install_phone_host(b)
   let nav = comma_mobile::MobileNav::new()
   set_look()
   scope(w, fn(s : Scope) -> Unit {
     spawn(s, fn() -> Unit { comma_host::run_net(w, calls, comma_host::Sink::Frames(queue), place) })
+    spawn(s, fn() -> Unit { files_ctx.run_loop(fn(cmd : comma_host::FilesCmd, emit : (comma_host::FilesEv) -> Unit) { comma_host::files_step(cmd, emit) }) })
     ui::run("Comma", fn(root : view::View) { comma_mobile::mobile_app(root, b, nav) }, theme=comma_ui::ui_theme)
+    files_host.close()
     app.quit()
   })
   0
@@ -188,6 +198,6 @@ pub fn main(world : World) -> Int {
   } else if env == "prod" {
     live(world, comma_protocol::CommaChannel::Prod)
   } else {
-    demo()
+    demo(world)
   }
 }

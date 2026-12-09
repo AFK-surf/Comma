@@ -6222,7 +6222,7 @@ defmodule CommaWeb.RouterTest do
   end
 
   @tag :byok
-  test "the Router's reply style is the default until the owner picks concise" do
+  test "the Router's reply style defaults to chat until the owner picks standard (and echoes legacy concise)" do
     login = email_login!("reply-style@example.com")
     token = login["token"]
     workspace = create_ready_workspace!(login["user"])
@@ -6244,19 +6244,26 @@ defmodule CommaWeb.RouterTest do
       |> call()
     end
 
-    assert router.()["reply_style"] == "default"
-
-    assert "concise" |> put.() |> expect_json(200) == %{"reply_style" => "concise"}
-    assert router.()["reply_style"] == "concise"
-
-    assert {:ok, %{"reply_style" => "concise"}} =
-             SalixAgent.Control.get(router.()["agent_id"], workspace["salix_tenant_id"])
-
-    "terse" |> put.() |> expect_json(400)
-    assert router.()["reply_style"] == "concise"
+    assert router.()["reply_style"] == "chat"
 
     assert "default" |> put.() |> expect_json(200) == %{"reply_style" => "default"}
     assert router.()["reply_style"] == "default"
+
+    assert {:ok, %{"reply_style" => "default"}} =
+             SalixAgent.Control.get(router.()["agent_id"], workspace["salix_tenant_id"])
+
+    "terse" |> put.() |> expect_json(400)
+    assert router.()["reply_style"] == "default"
+
+    # Legacy clients writing "concise" get "concise" echoed back while the Router stores "chat".
+    assert "concise" |> put.() |> expect_json(200) == %{"reply_style" => "concise"}
+    assert router.()["reply_style"] == "chat"
+
+    assert {:ok, %{"reply_style" => "chat"}} =
+             SalixAgent.Control.get(router.()["agent_id"], workspace["salix_tenant_id"])
+
+    assert "chat" |> put.() |> expect_json(200) == %{"reply_style" => "chat"}
+    assert router.()["reply_style"] == "chat"
   end
 
   @tag :byok

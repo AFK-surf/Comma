@@ -64,6 +64,7 @@ fn fr_feed(items : Array[comma_app_state::RoutineItem]) -> comma_app_state::Rout
     ..comma_app_state::routines_none,
     workspace: "w",
     state: "fresh",
+    has_snapshot: true,
     cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items }],
   }
 }
@@ -479,5 +480,112 @@ test "floating Router opened on a just-sent user turn keeps that turn in view as
   m.act(comma_app_state::AppAction::ChatLoaded("home", next))
   t.run_shown(200.0)
   debug_assert(fr_shows(t, "Sent ask") && fr_shows(t, "Reply start."), "just-sent turn keeps user ask and reply start in view")
+  t.dispose()
+}
+
+test "home desk: scheduled and loop tasks show under In progress and the entire connected apps footer opens Plugins" {
+  let tasks = [
+    comma_app_state::TaskItem::{ id: "t-run", title: "Ship release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Drafting summary" },
+    comma_app_state::TaskItem::{ id: "t-loop-cron", title: "Morning PR triage digest", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" },
+    comma_app_state::TaskItem::{ id: "t-loop-watch", title: "Watch crash alerts", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+    comma_app_state::TaskItem::{ id: "t-loop-paused", title: "Weekly billing check", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 500L, report: "" },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta([
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-cron"), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 9 * * 1-5", "UTC"), next_run_ms: 0L }) },
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-watch"), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Events("On new GitHub issues"), next_run_ms: 0L }) },
+    comma_app_state::TaskMeta::{ ..tbp_meta("t-loop-paused"), repeats: Some(comma_app_state::TaskLoop::{ state: "paused", reason: "waiting", cadence: comma_app_state::LoopCadence::EveryMinutes(60), next_run_ms: 0L }) },
+  ]))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    briefing: Some(comma_app_state::BriefingView::{
+      member: true,
+      auto_sources: true,
+      schedule_on: true,
+      hour: 8,
+      minute: 0,
+      timezone: "UTC",
+      sources: [("c-gh", "GitHub", true), ("c-gmail", "Gmail", true), ("c-cal", "Google Calendar", true)],
+    }),
+  })))
+  let t = fr_page(m)
+  t.run_shown(400.0)
+  debug_assert(fr_shows(t, msg("home_daily_loops")), "Scheduled & Loops heading shown: " + fr_words(t).join(" | "))
+  let (_tx, ty, _tw, _th) = fr_at(t, msg("home_daily_todos"))
+  let (_lx, ly, _lw, _lh) = fr_at(t, msg("home_daily_loops"))
+  debug_assert(ly > ty, "Scheduled & Loops sits below In progress: \{ty} < \{ly}")
+  let (_x1, y1, _w1, _h1) = fr_at(t, "Watch crash alerts")
+  let (_x2, y2, _w2, _h2) = fr_at(t, "Weekly billing check")
+  let (_x3, y3, _w3, _h3) = fr_at(t, "Morning PR triage digest")
+  debug_assert(y1 < y2 && y2 < y3, "loops ordered newest first: \{y1}, \{y2}, \{y3}")
+  debug_assert(fr_shows(t, "On new GitHub issues") && fr_shows(t, msg("task_loop_paused_waiting")) && fr_shows(t, "Every weekday at 9:00 AM"), "loop cadence and stop meta shown: " + fr_words(t).join(" | "))
+  // (tapping a loop row opens that task)
+  t.tap_text("Morning PR triage digest")
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Tasks(signals::untracked(fn() { m.tasks_view.get() }), None, Some("t-loop-cron")), "loop row opens task")
+  // (go back home and verify the entire footer bar including the left logo area is one clickable button)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_shown(300.0)
+  let footer_btn = t.get(view::Role::Button, label=msg("home_daily_sources_manage"))
+  let (fx, fy, fw, fh) = footer_btn.rect
+  debug_assert(fw > 240.0, "footer button spans the entire column width, not just Manage: w=\{fw}")
+  // (tap near the left edge over the provider logos, far left of the Manage text)
+  t.tap(fx + 18.0, fy + fh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::Plugins), "tapping the left logo area of the footer opens Plugins")
+  t.dispose()
+}
+
+test "home desk: two-column overflow scrolls only the middle reminder lists while greeting header and connected apps footer stay pinned" {
+  let tasks : Array[comma_app_state::TaskItem] = []
+  let metas : Array[comma_app_state::TaskMeta] = []
+  for i in 0..<5 {
+    let tid = "t-run-\{i}"
+    tasks.push(comma_app_state::TaskItem::{ id: tid, title: "Running task \{i + 1}", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - i.to_int64() * 1000L, report: "Working on step \{i + 1}" })
+    let lid = "t-loop-\{i}"
+    tasks.push(comma_app_state::TaskItem::{ id: lid, title: "Scheduled loop \{i + 1}", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - i.to_int64() * 1000L, report: "" })
+    metas.push(comma_app_state::TaskMeta::{ ..tbp_meta(lid), repeats: Some(comma_app_state::TaskLoop::{ state: "active", reason: "", cadence: comma_app_state::LoopCadence::Cron("0 9 * * 1-5", "UTC"), next_run_ms: 0L }) })
+  }
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms, w=1440.0, h=720.0)
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskMeta(metas))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..m.settings_feed.get(),
+    briefing: Some(comma_app_state::BriefingView::{
+      member: true,
+      auto_sources: true,
+      schedule_on: true,
+      hour: 8,
+      minute: 0,
+      timezone: "UTC",
+      sources: [("c-cal", "Google Calendar", true), ("c-gh", "GitHub", true)],
+    }),
+  })))
+  let meetings : Array[comma_app_state::RoutineItem] = []
+  for i in 0..<4 {
+    meetings.push(fr_row("r-m-\{i}", "Sync \{i + 1} at \{10 + i}:00", "https://calendar.google.com/calendar/event?eid=m\{i}", comma_app_state::RoutineDetail::{
+      ..comma_app_state::routine_detail_none,
+      app_id: "googlecalendar",
+      source_name: "Google Calendar",
+      origin: comma_app_state::RoutineOrigin::{ ..comma_app_state::routine_origin_none, relationship: "invited_you", occurred_at: comma_app_state::fixture_now_ms },
+    }))
+  }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(fr_feed(meetings)))
+  let t = fr_page(m, w=1440.0, h=720.0)
+  t.run_shown(400.0)
+  let (_gx0, gy0, _gw0, _gh0) = fr_at(t, "Good morning, Lin.")
+  let (fx0, fy0, fw0, fh0) = t.get(view::Role::Button, label=msg("home_daily_sources_manage")).rect
+  let (mx0, my0, _mw0, _mh0) = fr_at(t, "Sync 1 at 10:00")
+  debug_assert(fy0 + fh0 <= 720.0 && fy0 > 600.0, "footer pinned inside 720px viewport despite 14 overflowing rows: y=\{fy0}, h=\{fh0}")
+  // (scroll down inside the middle lists)
+  t.wheel(mx0 + 40.0, my0 + 40.0, 1200.0)
+  t.run_shown(300.0)
+  let (_gx1, gy1, _gw1, _gh1) = fr_at(t, "Good morning, Lin.")
+  let (_fx1, fy1, _fw1, _fh1) = t.get(view::Role::Button, label=msg("home_daily_sources_manage")).rect
+  let (_lx1, ly1, _lw1, _lh1) = fr_at(t, "Scheduled loop 5")
+  debug_assert((gy1 - gy0).abs() < 0.5, "greeting stayed pinned while scrolling: \{gy0} -> \{gy1}")
+  debug_assert((fy1 - fy0).abs() < 0.5 && fw0 > 240.0, "footer stayed pinned while scrolling: \{fy0} -> \{fy1}")
+  debug_assert(ly1 < fy1 && ly1 > gy1, "bottom loop item scrolled into view between greeting and footer: \{ly1} (greeting=\{gy1}, footer=\{fy1})")
+  let (_mx1, my1, _mw1, _mh1) = fr_at(t, "Sync 1 at 10:00")
+  debug_assert(my1 < my0 - 200.0 && my1 < gy1, "top meeting scrolled up above the middle viewport: \{my0} -> \{my1} (greeting=\{gy1})")
   t.dispose()
 }

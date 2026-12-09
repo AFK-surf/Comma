@@ -10,11 +10,11 @@ fn np_model() -> comma_app_state::AppModel {
   let sf = comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
     incoming_requests: Some([
-      comma_app_state::IncomingRequestRow::{ id: "req-in-1", sender_id: "u-alex", sender: "Alex", email: "alex@example.com", title: "Review RFC", content: "Please check", status: "pending", created_ms: 1_700_000_050_000L, task: "", decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{ id: "req-in-1", sender_id: "u-alex", sender: "Alex", email: "alex@example.com", title: "Review RFC", content: "Please check", status: "pending", task_status: "", created_ms: 1_700_000_050_000L, task: "", decline_reason: "", cft: None },
     ]),
     sent_requests: Some([
-      comma_app_state::SentRequestRow::{ id: "req-sent-p", to_id: "u-kai", to: "Kai", email: "kai@example.com", title: "Pending sent", content: "", status: "pending", task_status: "", reply: "", decline_reason: "", updated_ms: 1_700_000_040_000L },
-      comma_app_state::SentRequestRow::{ id: "req-sent-d", to_id: "u-kai", to: "Kai", email: "kai@example.com", title: "Declined sent", content: "", status: "declined", task_status: "", reply: "", decline_reason: "", updated_ms: 1_700_000_030_000L },
+      comma_app_state::SentRequestRow::{ id: "req-sent-p", to_id: "u-kai", to: "Kai", email: "kai@example.com", title: "Pending sent", content: "", status: "pending", sender_status: "", task_status: "", reply: "", decline_reason: "", updated_ms: 1_700_000_040_000L },
+      comma_app_state::SentRequestRow::{ id: "req-sent-d", to_id: "u-kai", to: "Kai", email: "kai@example.com", title: "Declined sent", content: "", status: "declined", sender_status: "", task_status: "", reply: "", decline_reason: "", updated_ms: 1_700_000_030_000L },
     ]),
     collabs: Some([
       comma_app_state::CollabRow::{ id: "col-1", invited: true, title: "Collab invite", task: "t-col-1", group: "g-col-1", workspace: "ws-1", host: "u-host", host_name: "Maya", host_avatar: "", members: ["u-peer"], member_people: [("u-peer", "Bo", "")], at_ms: 1_700_000_045_000L },
@@ -370,12 +370,10 @@ test "R3Bucket/DeltaR4: accepted sent request status buckets align with comma_pr
   let t = astra6872_ui(m)
   let base_sf = m.settings_feed.get()
   let cases : Array[(String, String, Bool)] = [
-    ("done", "done", true),
-    ("closed", "done", true),
-    ("ready_for_review", "needs_review", true),
-    ("error", "cancelled", true),
-    ("waiting", "in_progress", true),
-    ("waiting_review", "in_progress", true),
+    ("accepted", "in_progress", true),
+    ("replied", "done", true),
+    ("completed", "done", true),
+    ("cancelled", "cancelled", true),
     ("archived", "in_progress", false),
   ]
   for c in cases {
@@ -389,7 +387,8 @@ test "R3Bucket/DeltaR4: accepted sent request status buckets align with comma_pr
       title,
       content: "",
       status: "accepted",
-      task_status: raw,
+      sender_status: raw,
+      task_status: "",
       reply: "",
       decline_reason: "",
       updated_ms: 100L,
@@ -398,6 +397,10 @@ test "R3Bucket/DeltaR4: accepted sent request status buckets align with comma_pr
     m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered()))
     m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(sf)))
     t.run_shown(60.0)
+    if raw == "archived" {
+      debug_assert(t.query(view::Role::Button, label=title) is None, "archived sent row hidden from Inbox")
+      continue
+    }
     debug_assert(t.query(view::Role::Button, label=title) is Some(_), "fixture visible before filter: " + raw)
     m.act(comma_app_state::AppAction::SetInboxFilters(comma_app_state::inbox_unfiltered().put(comma_app_state::inbox_by_status, Some([wanted]))))
     t.run_shown(80.0)

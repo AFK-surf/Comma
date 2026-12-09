@@ -301,52 +301,178 @@ pub fn session_record_start_time(r : SessionHistoryRichRecord) -> Option[Int64] 
   }
 }
 
-fn sh_entry_order_key(id : String) -> String {
+fn sh_is_decimal_seq(id : String) -> Bool {
   let n = id.length()
   if n == 0 || n > 20 {
-    return id
+    return false
   }
   for i in 0..<n {
     let c = id.code_unit_at(i)
     if c < 48 || c > 57 {
-      return id
+      return false
     }
   }
-  let sb = StringBuilder::new()
-  for _ in 0..<(32 - n) {
-    sb.write_char('0')
-  }
-  sb.write_string(id)
-  sb.to_string()
+  true
 }
 
+fn sh_compare_decimal_seqs(a : String, b : String) -> Int {
+  let la = a.length()
+  let lb = b.length()
+  let mut sa = 0
+  while sa < la && a.code_unit_at(sa) == 48 {
+    sa = sa + 1
+  }
+  let mut sb = 0
+  while sb < lb && b.code_unit_at(sb) == 48 {
+    sb = sb + 1
+  }
+  let ra = la - sa
+  let rb = lb - sb
+  if ra != rb {
+    return if ra < rb { -1 } else { 1 }
+  }
+  for i in 0..<ra {
+    let x = a.code_unit_at(sa + i)
+    let y = b.code_unit_at(sb + i)
+    if x != y {
+      return if x < y { -1 } else { 1 }
+    }
+  }
+  0
+}
+
+fn sh_key_unit(id : String, decimal : Bool, i : Int) -> Int {
+  if !decimal {
+    return id.code_unit_at(i)
+  }
+  let pad = 32 - id.length()
+  if i < pad { 48 } else { id.code_unit_at(i - pad) }
+}
+
+// Zero-allocation comparison matching 32-digit zero-padded decimal keys vs raw non-decimal ids.
+fn sh_compare_entry_ids(a : String, b : String) -> Int {
+  let da = sh_is_decimal_seq(a)
+  let db = sh_is_decimal_seq(b)
+  if da && db {
+    return sh_compare_decimal_seqs(a, b)
+  }
+  if !da && !db {
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+  }
+  let la = if da { 32 } else { a.length() }
+  let lb = if db { 32 } else { b.length() }
+  let n = if la < lb { la } else { lb }
+  for i in 0..<n {
+    let x = sh_key_unit(a, da, i)
+    let y = sh_key_unit(b, db, i)
+    if x != y {
+      return if x < y { -1 } else { 1 }
+    }
+  }
+  if la < lb { -1 } else if la > lb { 1 } else { 0 }
+}
+
+// Single-scratch-buffer iterative bottom-up stable merge sort with O(N) already-sorted fast path.
 fn sh_mergesort[T](arr : Array[T], cmp : (T, T) -> Int) -> Array[T] {
   let n = arr.length()
   if n <= 1 {
     return arr.copy()
   }
-  let mid = n / 2
-  let left : Array[T] = []
-  let right : Array[T] = []
-  for i in 0..<mid { left.push(arr[i]) }
-  for i in mid..<n { right.push(arr[i]) }
-  let sl = sh_mergesort(left, cmp)
-  let sr = sh_mergesort(right, cmp)
-  let out : Array[T] = []
-  let mut i = 0
-  let mut j = 0
-  while i < sl.length() && j < sr.length() {
-    if cmp(sl[i], sr[j]) <= 0 {
-      out.push(sl[i])
-      i = i + 1
-    } else {
-      out.push(sr[j])
-      j = j + 1
+  let mut already_sorted = true
+  for i in 1..<n {
+    if cmp(arr[i - 1], arr[i]) > 0 {
+      already_sorted = false
+      break
     }
   }
-  while i < sl.length() { out.push(sl[i]); i = i + 1 }
-  while j < sr.length() { out.push(sr[j]); j = j + 1 }
-  out
+  if already_sorted {
+    return arr.copy()
+  }
+  let mut src = arr.copy()
+  let run = 16
+  let mut start = 0
+  while start < n {
+    let end = if start + run < n { start + run } else { n }
+    let mut i = start + 1
+    while i < end {
+      let cur = src[i]
+      let mut j = i
+      while j > start && cmp(src[j - 1], cur) > 0 {
+        src[j] = src[j - 1]
+        j = j - 1
+      }
+      src[j] = cur
+      i = i + 1
+    }
+    start = start + run
+  }
+  if n <= run {
+    return src
+  }
+  let mut dst = src.copy()
+  let mut width = run
+  while width < n {
+    let mut lo = 0
+    while lo < n {
+      let mid = if lo + width < n { lo + width } else { n }
+      let hi = if mid + width < n { mid + width } else { n }
+      if mid >= hi || cmp(src[mid - 1], src[mid]) <= 0 {
+        for k in lo..<hi {
+          dst[k] = src[k]
+        }
+      } else {
+        let mut i = lo
+        let mut j = mid
+        let mut k = lo
+        while i < mid && j < hi {
+          if cmp(src[i], src[j]) <= 0 {
+            dst[k] = src[i]
+            i = i + 1
+          } else {
+            dst[k] = src[j]
+            j = j + 1
+          }
+          k = k + 1
+        }
+        while i < mid {
+          dst[k] = src[i]
+          i = i + 1
+          k = k + 1
+        }
+        while j < hi {
+          dst[k] = src[j]
+          j = j + 1
+          k = k + 1
+        }
+      }
+      lo = hi
+    }
+    let tmp = src
+    src = dst
+    dst = tmp
+    width = width * 2
+  }
+  src
+}
+
+// Like `sh_mergesort`, but returns `arr` directly without copying when already non-decreasing (for read-only callers).
+fn sh_sorted_view[T](arr : Array[T], cmp : (T, T) -> Int) -> Array[T] {
+  let n = arr.length()
+  if n <= 1 {
+    return arr
+  }
+  let mut already_sorted = true
+  for i in 1..<n {
+    if cmp(arr[i - 1], arr[i]) > 0 {
+      already_sorted = false
+      break
+    }
+  }
+  if already_sorted {
+    arr
+  } else {
+    sh_mergesort(arr, cmp)
+  }
 }
 
 ///|
@@ -416,7 +542,7 @@ pub fn project_session_history_entries(records : Array[SessionHistoryRichRecord]
       }
     }
   }
-  let entries : Array[SessionHistoryEntry] = []
+  let entries : Array[SessionHistoryEntry] = Array::with_capacity(records.length())
   // Map call_id -> index in `entries`.
   let tool_idx : Map[String, Int] = Map::new()
   for rec in records {
@@ -562,13 +688,12 @@ pub fn project_session_history_entries(records : Array[SessionHistoryRichRecord]
       }
       Some(idx) => {
         let ex = entries[idx]
-        let rids = ex.record_ids.copy()
-        rids.push(rec.id)
-        let dbg = ex.debug_records.copy()
-        dbg.push(rec)
+        // `ex.record_ids` and `ex.debug_records` are freshly allocated inside this function and not shared.
+        ex.record_ids.push(rec.id)
+        ex.debug_records.push(rec)
         // A delayed receipt cannot replace a terminal result already observed in this window.
         if ex.record.kind != "assistant" && ex.kind != "running" && ex.kind != "call" && rec.event_kind == "running" {
-          entries[idx] = SessionHistoryEntry::{ ..ex, record_ids: rids, debug_records: dbg }
+          ()
         } else {
           entries[idx] = SessionHistoryEntry::{
             id: ex.id,
@@ -582,15 +707,15 @@ pub fn project_session_history_entries(records : Array[SessionHistoryRichRecord]
             action: if act != "" { act } else { ex.action },
             dest_id: if did != "" || dname != "" { did } else { ex.dest_id },
             dest_name: if did != "" || dname != "" { dname } else { ex.dest_name },
-            record_ids: rids,
-            debug_records: dbg,
+            record_ids: ex.record_ids,
+            debug_records: ex.debug_records,
             tool: true,
           }
         }
       }
     }
   }
-  sh_mergesort(entries, fn(a, b) {
+  sh_sorted_view(entries, fn(a, b) {
     let ta = session_record_start_time(a.record)
     let tb = session_record_start_time(b.record)
     let cmp_t = match (ta, tb) {
@@ -602,9 +727,7 @@ pub fn project_session_history_entries(records : Array[SessionHistoryRichRecord]
     if cmp_t != 0 {
       cmp_t
     } else {
-      let ka = sh_entry_order_key(a.id)
-      let kb = sh_entry_order_key(b.id)
-      if ka < kb { -1 } else if ka > kb { 1 } else { 0 }
+      sh_compare_entry_ids(a.id, b.id)
     }
   })
 }
@@ -613,7 +736,8 @@ pub fn project_session_history_entries(records : Array[SessionHistoryRichRecord]
 /// Build the 3-swim-lane timeline model (`sessionHistoryTimelineModel.ts` `sessionTimeline`, P2-220).
 /// Lane 0 = input/other, Lane 1 = model/thinking, Lane 2 = tool.
 pub fn session_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) -> SessionTimelineModel {
-  let spans : Array[SessionTimelineSpan] = []
+  let spans : Array[SessionTimelineSpan] = Array::with_capacity(entries.length())
+  let lane_indices : Array[Array[Int]] = [[], [], []]
   for entry in entries {
     let rec = entry.record
     if entry.tool && rec.kind == "assistant" {
@@ -621,7 +745,8 @@ pub fn session_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) ->
     }
     let is_model = rec.kind == "assistant" || entry.kind == "model" || entry.kind == "thinking"
     let lane = if entry.tool || rec.kind == "tool" { 2 } else if is_model { 1 } else { 0 }
-    let rids : Array[String] = [entry.id]
+    let rids : Array[String] = Array::with_capacity(entry.record_ids.length() + 1)
+    rids.push(entry.id)
     for rid in entry.record_ids {
       if rid != entry.id {
         rids.push(rid)
@@ -631,6 +756,7 @@ pub fn session_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) ->
       Some(ex) => {
         let end_i = if ex.live && now_ms > ex.observed_at_ms { now_ms } else { ex.observed_at_ms }
         let shape = if ex.completed_at_ms.is_none() { "open" } else { "interval" }
+        lane_indices[lane].push(spans.length())
         spans.push(SessionTimelineSpan::{
           id: if entry.tool { entry.id } else { "record:" + rec.id },
           target_id: entry.id,
@@ -646,6 +772,7 @@ pub fn session_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) ->
       None =>
         if rec.timestamp_ms > 0L {
           let t = rec.timestamp_ms.to_double()
+          lane_indices[lane].push(spans.length())
           spans.push(SessionTimelineSpan::{
             id: if entry.tool { entry.id } else { "record:" + rec.id },
             target_id: entry.id,
@@ -663,13 +790,8 @@ pub fn session_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) ->
   // Stable interval partitioning per lane.
   let tracks : Array[Int] = [1, 1, 1]
   for lane in 0..<3 {
-    let indices : Array[Int] = []
-    for i, sp in spans {
-      if sp.lane == lane {
-        indices.push(i)
-      }
-    }
-    let sorted_idx = sh_mergesort(indices, fn(ia, ib) {
+    let indices = lane_indices[lane]
+    let sorted_idx = sh_sorted_view(indices, fn(ia, ib) {
       let a = spans[ia]
       let b = spans[ib]
       if a.start_ms < b.start_ms { -1 } else if a.start_ms > b.start_ms { 1 }
@@ -691,7 +813,9 @@ pub fn session_timeline(entries : Array[SessionHistoryEntry], now_ms : Int64) ->
       } else {
         ends[found] = (sp.end_ms, sp.start_ms == sp.end_ms)
       }
-      spans[idx] = SessionTimelineSpan::{ ..sp, track: found }
+      if found != 0 {
+        spans[idx] = SessionTimelineSpan::{ ..sp, track: found }
+      }
     }
     tracks[lane] = if ends.length() > 1 { ends.length() } else { 1 }
   }
@@ -719,16 +843,16 @@ pub fn session_timeline_axis(model : SessionTimelineModel) -> SessionTimelineAxi
       input_times.push(sp.start_ms)
     }
   }
-  let sorted_inputs = sh_mergesort(input_times, fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })
+  let sorted_inputs = sh_sorted_view(input_times, fn(a, b) { if a < b { -1 } else if a > b { 1 } else { 0 } })
   // Deduplicate sorted input times.
-  let inputs : Array[Double] = []
+  let inputs : Array[Double] = Array::with_capacity(sorted_inputs.length())
   for t in sorted_inputs {
     if inputs.length() == 0 || inputs[inputs.length() - 1] != t {
       inputs.push(t)
     }
   }
-  let by_end = sh_mergesort(model.spans, fn(a, b) { if a.end_ms < b.end_ms { -1 } else if a.end_ms > b.end_ms { 1 } else { 0 } })
-  let by_start = sh_mergesort(model.spans, fn(a, b) { if a.start_ms < b.start_ms { -1 } else if a.start_ms > b.start_ms { 1 } else { 0 } })
+  let by_end = sh_sorted_view(model.spans, fn(a, b) { if a.end_ms < b.end_ms { -1 } else if a.end_ms > b.end_ms { 1 } else { 0 } })
+  let by_start = sh_sorted_view(model.spans, fn(a, b) { if a.start_ms < b.start_ms { -1 } else if a.start_ms > b.start_ms { 1 } else { 0 } })
   let mut end_idx = 0
   let mut start_idx = 0
   let mut last_end = -1.0e30

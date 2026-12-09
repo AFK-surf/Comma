@@ -82,6 +82,16 @@ defmodule SalixAgent.PlatformModels do
 
   def routed_model?(_choice), do: false
 
+  @doc "Whether `choice` is a platform-served catalog model for an Agent tier."
+  @spec platform_model_choice?(term()) :: boolean()
+  def platform_model_choice?(%{"kind" => "platform", "tier" => tier, "model" => model} = choice)
+      when tier in @agent_tiers do
+    Map.keys(choice) -- ~w(kind tier model reasoning_effort) == [] and text?(model) and
+      optional(choice["reasoning_effort"], &(text?(&1) and byte_size(&1) <= 32))
+  end
+
+  def platform_model_choice?(_choice), do: false
+
   defp validate_routing(nil), do: :ok
 
   defp validate_routing(%{"mode" => "routes", "entries" => entries} = policy)
@@ -256,10 +266,11 @@ defmodule SalixAgent.PlatformModels do
   `record/1`, it has no `tenant_id`, so its calls are platform-funded and
   members see only the platform model's name.
   """
-  @spec routed_record(String.t(), String.t() | nil) :: {:ok, map()} | {:error, term()}
-  def routed_record(model, effort \\ nil)
+  @spec routed_record(String.t(), String.t() | nil, String.t()) ::
+          {:ok, map()} | {:error, term()}
+  def routed_record(model, effort \\ nil, tier \\ "worker")
 
-  def routed_record(model, effort) when is_binary(model) do
+  def routed_record(model, effort, tier) when is_binary(model) and tier in @agent_tiers do
     platform = AccountPool.platform_tenant()
 
     with {:ok, info} <- model_info(platform, model),
@@ -273,7 +284,7 @@ defmodule SalixAgent.PlatformModels do
        %{
          "name" => name(),
          "model" => request,
-         "platform_tier" => "worker",
+         "platform_tier" => tier,
          "platform_model" => model,
          "provider" => if(key["source"] != "custom", do: key["source"]),
          "provider_config" =>
@@ -291,7 +302,7 @@ defmodule SalixAgent.PlatformModels do
     end
   end
 
-  def routed_record(_model, _effort), do: {:error, :invalid_model_configuration}
+  def routed_record(_model, _effort, _tier), do: {:error, :invalid_model_configuration}
 
   @doc """
   What the platform knows of a model its keys may serve: the catalog entry,

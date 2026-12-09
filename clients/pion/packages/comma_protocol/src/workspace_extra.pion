@@ -403,9 +403,24 @@ pub struct BillingGrant {
   pub id : String
   pub package_code : Option[String]
   pub package_version : Option[String]
+  pub original_credits : Option[Int64]
   pub remaining_credits : Int64
   pub expires_at : String
   pub source_type : String
+  pub has_next_cycle : Option[Bool]
+}
+
+///|
+/// Monthly subscription credit usage (`billing.ts` `planUsage`): how much of the active cycle grant(s) has been used,
+/// credits left outside the cycle grant(s), and when the cycle ends (`ends_kind`: `"resets"`, `"ends"`, `"expires"`,
+/// or `""`; `ends_epoch_sec` or `ends_iso`).
+#derive(Eq, Debug)
+pub struct PlanUsage {
+  pub used_percent : Int
+  pub other_credits : Int64
+  pub ends_kind : String
+  pub ends_epoch_sec : Option[Double]
+  pub ends_iso : String
 }
 
 // `billingSummarySchema` (the fields Settings › Usage & billing and credit warnings show).
@@ -484,9 +499,11 @@ pub fn decode_billing_summary(v : json::Json, path : String) -> Result[BillingSu
           id: opt_str(g, "id", p)?.unwrap_or(""),
           package_code: nullish_str(g, "package_code", p)?,
           package_version: nullish_str(g, "package_version", p)?,
+          original_credits: credits(g, "original_credits", p)?,
           remaining_credits: credits(g, "remaining_credits", p)?.unwrap_or(0L),
           expires_at: nullish_str(g, "expires_at", p)?.unwrap_or(""),
           source_type: opt_str(g, "source_type", p)?.unwrap_or(""),
+          has_next_cycle: opt_bool(g, "has_next_cycle", p)?,
         })
       }
     }
@@ -556,6 +573,92 @@ pub fn credit_allowance(s : BillingSummary, plans : Array[BillingPlan]) -> Optio
   let ratio = s.current_credits.to_double() / total.to_double()
   let clamped = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
   Some(((clamped * 100.0).round().to_int(), total))
+}
+
+///|
+/// Monthly cycle usage of `s` (`clients/packages/core/src/billing.ts` `planUsage`): aggregates active
+/// `subscription_cycle` / `redeem_subscription_cycle` grants when every cycle grant reports `original_credits`.
+/// Picks the earliest-expiring grant with positive remaining credits (or earliest cycle grant as fallback) and
+/// classifies reset/end/expiry 1:1 with `billing.ts` `cycleEnds`.
+pub fn plan_usage(s : BillingSummary) -> Option[PlanUsage] {
+  let mut total = 0L
+  let mut remaining = 0L
+  let mut active_grant : Option[BillingGrant] = None
+  let mut active_expiry_ms : Option[Int64] = None
+  let mut fallback_grant : Option[BillingGrant] = None
+  let mut fallback_expiry_ms : Option[Int64] = None
+  for g in s.grants {
+    if g.source_type != "subscription_cycle" && g.source_type != "redeem_subscription_cycle" {
+      continue
+    }
+    match g.original_credits {
+      Some(orig) => total = total + orig
+      None => return None
+    }
+    remaining = remaining + g.remaining_credits
+    match iso_epoch_ms(g.expires_at) {
+      Some(exp) => {
+        let better_fb = match fallback_expiry_ms {
+          Some(cur) => exp < cur
+          None => true
+        }
+        if better_fb {
+          fallback_expiry_ms = Some(exp)
+          fallback_grant = Some(g)
+        }
+        if g.remaining_credits > 0L {
+          let better_act = match active_expiry_ms {
+            Some(cur) => exp < cur
+            None => true
+          }
+          if better_act {
+            active_expiry_ms = Some(exp)
+            active_grant = Some(g)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if total <= 0L {
+    return None
+  }
+  let (chosen_grant, resets_at_ms) = match active_grant {
+    Some(g) => (Some(g), active_expiry_ms)
+    None => (fallback_grant, fallback_expiry_ms)
+  }
+  let ends_iso = match chosen_grant {
+    Some(g) => g.expires_at
+    None => ""
+  }
+  let used_raw = total - remaining
+  let used = if used_raw < 0L { 0L } else if used_raw > total { total } else { used_raw }
+  let pct_raw = (used.to_double() / total.to_double() * 100.0).round().to_int()
+  let used_percent = if pct_raw < 0 { 0 } else if pct_raw > 100 { 100 } else { pct_raw }
+  let other_raw = s.current_credits - remaining
+  let other_credits = if other_raw > 0L { other_raw } else { 0L }
+  let ends_kind = match chosen_grant {
+    None => "resets"
+    Some(g) =>
+      if g.source_type == "redeem_subscription_cycle" {
+        match g.has_next_cycle {
+          Some(true) => "resets"
+          Some(false) => "ends"
+          None => "expires"
+        }
+      } else {
+        let is_ending = match (s.subscription, resets_at_ms) {
+          (Some(sub), Some(r_ms)) if sub.cancel_at_period_end =>
+            match sub.current_period_end {
+              Some(period_end_sec) => r_ms >= (period_end_sec * 1000.0).round().to_int64()
+              None => false
+            }
+          _ => false
+        }
+        if is_ending { "ends" } else { "resets" }
+      }
+  }
+  Some(PlanUsage::{ used_percent, other_credits, ends_kind, ends_epoch_sec: None, ends_iso })
 }
 
 ///|
@@ -1386,6 +1489,7 @@ pub struct IncomingTaskRequest {
   pub status : String
   pub task_id : Option[String]
   pub task_group_id : Option[String]
+  pub task_status : Option[String]
   pub created_at : Option[Double]
   // Why the owner declined it (`decline_reason`).
   pub decline_reason : Option[String]
@@ -1467,6 +1571,7 @@ pub fn decode_incoming_task_request(v : json::Json, path : String) -> Result[Inc
     status: req_enum(v, "status", path, ["pending", "accepted", "declined", "withdrawn", "expired"])?,
     task_id,
     task_group_id,
+    task_status: nullish_str(v, "task_status", path)?,
     created_at: nullish_num(v, "created_at", path)?,
     decline_reason: nullish_str(v, "decline_reason", path)?,
     cft: match v.get("cft") {
@@ -1494,6 +1599,10 @@ pub fn decode_incoming_task_page(v : json::Json, path : String) -> Result[(Array
 
 pub fn incoming_task_request_path(workspace : String, request : String) -> String {
   "/v1/comma/workspaces/" + enc(workspace) + "/task-requests/" + enc(request)
+}
+
+pub fn incoming_task_request_archive_path(workspace : String, request : String) -> String {
+  incoming_task_request_path(workspace, request) + "/archive"
 }
 
 // `taskRequests.cftReply` (task-requests.ts:731): `publish` (also the retry and the confirmation) or `suppress`.
@@ -1533,7 +1642,10 @@ pub fn cft_reply_body(a : CftReplyAction) -> json::Json {
 #derive(Eq, Debug)
 pub enum AcceptPlace {
   PlaceDefault
-  PlaceCloud(String)
+  // Implicit Comma built-in in a personal workspace (`explicit == false`): omits `model`, sends `runs_on: {kind: salix}`.
+  PlaceCloudImplicit
+  // Cloud catalog model (`model`, `effort`: "" = default; `model == ""` = explicit built-in `{kind: platform, tier: worker}`).
+  PlaceCloud(String, String)
 }
 
 // `taskRequests.accept`'s body (task-requests.ts:716): `to: "task"` and the placement.
@@ -1541,11 +1653,15 @@ pub fn accept_task_request_body_on(place : AcceptPlace, personal_billing : Bool)
   let pairs = [("to", jstr("task"))]
   match place {
     AcceptPlace::PlaceDefault => ()
-    AcceptPlace::PlaceCloud(model) =>
+    AcceptPlace::PlaceCloudImplicit => pairs.push(("runs_on", jobj([("kind", jstr("salix"))])))
+    AcceptPlace::PlaceCloud(model, effort) =>
     if model == "" {
       pairs.push(("model", jobj([("kind", jstr("platform")), ("tier", jstr("worker"))])))
     } else {
       let m = [("kind", jstr("catalog")), ("model", jstr(model))]
+      if effort != "" {
+        m.push(("reasoning_effort", jstr(effort)))
+      }
       if personal_billing {
         m.push(("allow_paid", json::Json::Bool(true)))
       }
@@ -1568,6 +1684,7 @@ pub struct SentTaskRequest {
   pub title : String
   pub content : String
   pub status : String
+  pub sender_status : Option[String]
   pub decline_reason : Option[String]
   pub task_status : Option[String]
   pub reply : Option[String]
@@ -1599,6 +1716,7 @@ pub fn decode_sent_task_request(v : json::Json, path : String) -> Result[SentTas
     title: req_str(v, "title", path)?,
     content: req_str(v, "content", path)?,
     status: req_enum(v, "status", path, ["pending", "accepted", "declined", "withdrawn", "expired"])?,
+    sender_status: nullish_str(v, "sender_status", path)?,
     decline_reason: nullish_str(v, "decline_reason", path)?,
     task_status: nullish_str(v, "task_status", path)?,
     reply: nullish_str(v, "reply", path)?,
@@ -1633,6 +1751,10 @@ pub fn sent_task_request_withdraw_path(request : String, workspace : String) -> 
 
 pub fn sent_task_request_path(request : String, workspace : String) -> String {
   "/v1/comma/sent-task-requests/" + enc(request) + sent_scope(workspace)
+}
+
+pub fn sent_task_request_update_body(action : String) -> json::Json {
+  jobj([("action", jstr(action))])
 }
 
 pub fn request_mode_body(auto : Bool) -> json::Json {
@@ -2025,7 +2147,7 @@ pub fn decode_agent_models(v : json::Json, path : String) -> Result[AgentModels,
   }
   Ok(AgentModels::{
     router_agent: req_str(router, "agent_id", rp)?,
-    reply_style: match router.get_str("reply_style") { Some("concise") => "concise"; _ => "default" },
+    reply_style: match router.get_str("reply_style") { Some("default") => "default"; _ => "chat" },
     router: decode_choice(router.get("selection"), rp + ".selection")?,
     task: decode_choice(task.get("selection"), path + ".task_model.selection")?,
     place,
@@ -2061,6 +2183,7 @@ pub struct ModelProfile {
   // connection.protocol: anthropic_messages | openai_completions | openai_responses ("" none)
   pub protocol : String
   pub plan : String
+  pub observed_at : String
   pub windows : Array[QuotaWindow]
 }
 
@@ -2095,6 +2218,7 @@ pub fn decode_model_profile(v : json::Json, path : String) -> Result[ModelProfil
     disabled_models: opt_str_array(v, "disabled_models", path)?.unwrap_or([]),
     protocol: match v.get("connection") { Some(c) => c.get_str("protocol").unwrap_or(""); None => "" },
     plan: match quota { Some(q) => q.get_str("plan_type").unwrap_or(""); None => "" },
+    observed_at: match quota { Some(q) => q.get_str("observed_at").unwrap_or(""); None => "" },
     windows,
   })
 }

@@ -28,7 +28,7 @@ import "ui"
 /// What the bridge keeps of the surfaces: the bytes picked waiting for their ids, the attachments sent (model id to
 /// the core's key), the saves waiting on a read (transfer, file, name), the Drive version and workspaces last given.
 pub struct SurfaceLink {
-  waiting : Array[(String, Bytes)]
+  waiting : Array[(String, Bytes, String)]
   sent : Map[Int, String]
   saves : Array[(Int, String, String)]
   mut drive_ver : Int
@@ -45,6 +45,8 @@ pub struct SurfaceLink {
   mut keep : Option[(String, Bytes, (Result[String, String]) -> Unit) -> Unit]
   // Each Drive file's modified time and size as last listed: a change lets go of its text read before.
   drive_stamps : Map[String, (Int64, Int64)]
+  // In-flight hosted Drive uploads: (core write key, UI transfer id).
+  drive_uploads : Array[(String, Int)]
 }
 
 ///|
@@ -62,12 +64,14 @@ pub fn SurfaceLink::new() -> SurfaceLink {
     streams: false,
     keep: None,
     drive_stamps: Map::new(),
+    drive_uploads: [],
   }
 }
 
 fn SurfaceLink::forget(self : SurfaceLink) -> Unit {
   self.waiting.clear()
   self.sent.clear()
+  self.drive_uploads.clear()
   self.saves.clear()
   self.drive_ver = -1
   self.workspaces_seen = []
@@ -102,8 +106,13 @@ let card_pick_serial : signals::Ref[Int] = signals::ref_new(0)
 ///|
 /// Files the host's picker gave for `p`, with their bytes: listed in the model, then sent (attachments) or refused
 /// (Drive); a question card's images held under the card.
-
 pub fn Bridge::picked(self : Bridge, p : comma_app_state::PickFor, files : Array[(String, Bytes)]) -> Unit {
+  self.picked_for(self.model.thread_now(), p, files)
+}
+
+///|
+/// Files picked for `p` explicitly bound to `thread` (never relying on whichever route is open when the picker returns).
+pub fn Bridge::picked_for(self : Bridge, thread : String, p : comma_app_state::PickFor, files : Array[(String, Bytes)]) -> Unit {
   match p {
     // (a question card's Other images: the pictures among them, held under the card, never a composer's)
     comma_app_state::PickFor::PickCardImages(card) => {
@@ -150,15 +159,104 @@ pub fn Bridge::picked(self : Bridge, p : comma_app_state::PickFor, files : Array
       }
       return
     }
+    comma_app_state::PickFor::PickAttach if thread == comma_app_state::new_task_thread => {
+      let held : Array[(String, String, Bytes)] = []
+      for f in files {
+        card_pick_serial.v = card_pick_serial.v + 1
+        held.push(("new-task-drop-" + card_pick_serial.v.to_string(), f.0, f.1))
+      }
+      if held.length() > 0 {
+        self.attach(comma_app_state::new_task_thread, held, false)
+      }
+      return
+    }
+    comma_app_state::PickFor::PickAttach if thread == comma_app_state::split_new_task_thread => {
+      let held : Array[(String, String, Bytes)] = []
+      for f in files {
+        card_pick_serial.v = card_pick_serial.v + 1
+        held.push(("split-new-task-drop-" + card_pick_serial.v.to_string(), f.0, f.1))
+      }
+      if held.length() > 0 {
+        self.attach(comma_app_state::split_new_task_thread, held, false)
+      }
+      return
+    }
+    comma_app_state::PickFor::PickRebindAttachment(conv, crid, att_id) => {
+      if files.length() > 0 {
+        self.rebind_send_attachment_bytes(conv, crid, att_id, files[0].0, files[0].1)
+      }
+      return
+    }
     _ => ()
   }
+  let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
   let listed : Array[comma_app_state::PickedFile] = []
+  let mut used_bytes = self.more.buffered_bytes()
+  let mut skipped_mem = 0
   for f in files {
-    self.surf.waiting.push(f)
-    listed.push(comma_app_state::PickedFile::{ name: f.0, size: f.1.length().to_int64() })
+    let sz = f.1.length().to_int64()
+    if p == comma_app_state::PickFor::PickAttach && used_bytes + sz > BYTE_BUFFER_MAX {
+      skipped_mem = skipped_mem + 1
+      continue
+    }
+    if p == comma_app_state::PickFor::PickAttach {
+      used_bytes = used_bytes + sz
+    }
+    self.surf.waiting.push((f.0, f.1, explicit_ws))
+    listed.push(comma_app_state::PickedFile::{ name: f.0, size: sz })
   }
-  self.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Picked(p, listed)))
+  if listed.length() > 0 {
+    self.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::PickedFor(thread, p, listed)))
+  }
+  if skipped_mem > 0 {
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+      comma_app::en_zh(
+        "Skipped " + skipped_mem.to_string() + (if skipped_mem == 1 { " file" } else { " files" }) + " (in-memory attachment budget 128 MB exceeded)",
+        "已跳过 " + skipped_mem.to_string() + " 个文件（超出内存附件 128 MB 预算）",
+      ),
+      "",
+      comma_app_state::NoticeTone::NoticeFailed,
+    )))
+  }
   self.surf.waiting.clear()
+}
+
+fn Bridge::attachment_still_missing(self : Bridge, target_conv : String, crid : String, att_id : String) -> Bool {
+  for m in self.ports.core.missing_send_attachments(target_conv, crid) {
+    if m.0 == att_id {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Explicitly rebinds one missing attachment (`att_id`) on failed send (`crid` in `conv`) to a freshly picked local
+/// disk file streamed zero-copy via `CoreCmd::UploadGroupFilePath`.
+pub fn Bridge::rebind_send_attachment_path(self : Bridge, conv : String, crid : String, att_id : String, name : String, path : String, size : Int64) -> Unit {
+  let target = self.resolve_thread_conv(conv)
+  if target == "" || crid == "" || att_id == "" || path == "" || size <= 0L || !self.attachment_still_missing(target, crid, att_id) {
+    return
+  }
+  let ws = self.ports.core.current_workspace().unwrap_or("")
+  card_pick_serial.v = card_pick_serial.v + 1
+  let key = "rebind-" + card_pick_serial.v.to_string()
+  (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, ws, name, path, size))
+  (self.ports.dispatch)(comma_core::CoreCmd::RebindSendAttachment(target, crid, att_id, name, key))
+}
+
+///|
+/// Explicitly rebinds one missing attachment (`att_id`) on failed send (`crid` in `conv`) to freshly picked bytes
+/// uploaded via `CoreCmd::UploadGroupFile`.
+pub fn Bridge::rebind_send_attachment_bytes(self : Bridge, conv : String, crid : String, att_id : String, name : String, bytes : Bytes) -> Unit {
+  let target = self.resolve_thread_conv(conv)
+  if target == "" || crid == "" || att_id == "" || bytes.length() == 0 || !self.attachment_still_missing(target, crid, att_id) {
+    return
+  }
+  card_pick_serial.v = card_pick_serial.v + 1
+  let key = "rebind-" + card_pick_serial.v.to_string()
+  (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, name, to_imm(bytes)))
+  (self.ports.dispatch)(comma_core::CoreCmd::RebindSendAttachment(target, crid, att_id, name, key))
 }
 
 fn to_imm(b : Bytes) -> ImmArray[Byte] {
@@ -172,7 +270,9 @@ fn to_imm(b : Bytes) -> ImmArray[Byte] {
 // The words for why a file could not be sent or read (an API error's code).
 fn upload_words(code : String) -> String {
   if code == "too_large" {
-    comma_app::msg("chat_attachment_too_large", args=[("limit", "10 MB")])
+    comma_app::msg("chat_attachment_too_large", args=[("limit", "512 MB")])
+  } else if code == "local_read" {
+    comma_app::en_zh("Could not read file from disk", "无法从磁盘读取文件")
   } else if code == "signed_out" || code == "no_workspace" {
     comma_app::msg("chat_attachment_admission_failed")
   } else {
@@ -188,16 +288,58 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
     comma_app_state::SurfaceFx::UploadAttachments(ids) => {
       for i, id in ids {
         if i < self.surf.waiting.length() {
-          let (name, bytes) = self.surf.waiting[i]
-          let key = "attach-" + id.to_string()
+          let (name, bytes, explicit_ws) = self.surf.waiting[i]
+          let key = comma_app_state::picked_key(id)
           self.surf.sent.set(id, key)
-          send(comma_core::CoreCmd::UploadGroupFile(key, name, to_imm(bytes)))
+          if explicit_ws != "" {
+            send(comma_core::CoreCmd::UploadGroupFileIn(key, explicit_ws, name, to_imm(bytes)))
+          } else {
+            send(comma_core::CoreCmd::UploadGroupFile(key, name, to_imm(bytes)))
+          }
         }
       }
     }
-    comma_app_state::SurfaceFx::UploadFiles(_, _, ids) => {
-      for id in ids {
-        self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Refused(comma_app::en_zh("This Drive is read-only here: Agents publish files into it", "这个 Drive 在此只读：文件由 Agent 发布进来")))))
+    comma_app_state::SurfaceFx::CancelAttachment(id) => {
+      let key = match self.surf.sent.get(id) {
+        Some(k) => {
+          self.surf.sent.remove(id)
+          k
+        }
+        None => comma_app_state::picked_key(id)
+      }
+      send(comma_core::CoreCmd::CancelGroupUpload(key))
+    }
+    comma_app_state::SurfaceFx::UploadFiles(space, path, ids) => {
+      let mut hosted_writable = false
+      if space == "comma-drive" {
+        for sp in self.ports.core.drive().spaces {
+          if sp.id == "comma-drive" && sp.writable {
+            hosted_writable = true
+            break
+          }
+        }
+      }
+      if !hosted_writable {
+        for id in ids {
+          self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Refused(comma_app::en_zh("This Drive is read-only here: Agents publish files into it", "这个 Drive 在此只读：文件由 Agent 发布进来")))))
+        }
+      } else {
+        let dir = path.join("/")
+        for i, id in ids {
+          if i < self.surf.waiting.length() {
+            let (raw_name, bytes, _) = self.surf.waiting[i]
+            let name = raw_name.trim("/").to_string()
+            let rel_path = if dir != "" { dir + "/" + name } else { name }
+            if bytes.length() > comma_protocol::DRIVE_HOSTED_UPLOAD_MAX {
+              self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Refused(comma_app::en_zh("File exceeds the 50 MB limit", "文件超过 50 MB 限制")))))
+            } else {
+              let key = "drv-up:" + id.to_string()
+              self.surf.drive_uploads.push((key, id))
+              self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(id, comma_app_state::TransferStage::Moving)))
+              send(comma_core::CoreCmd::UploadDriveFile(key, rel_path, to_imm(bytes), None))
+            }
+          }
+        }
       }
     }
     comma_app_state::SurfaceFx::SaveFile(tid, fid, name) => {
@@ -226,7 +368,7 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
     comma_app_state::SurfaceFx::OpenUrl(url) => (self.ports.open_url)(url)
     comma_app_state::SurfaceFx::CopyTaskLink(id) => ui::clipboard_set(self.task_link(id))
     // (the picker and the microphone are the host's)
-    comma_app_state::SurfaceFx::PickFiles(_) | comma_app_state::SurfaceFx::StartVoice | comma_app_state::SurfaceFx::StopVoice =>
+    comma_app_state::SurfaceFx::PickFiles(_) | comma_app_state::SurfaceFx::PickFilesFor(_, _) | comma_app_state::SurfaceFx::StartVoice | comma_app_state::SurfaceFx::StopVoice =>
       if self.surf.has_shell {
         (self.shell)(comma_app_state::Effect::Surface(fx))
       } else {
@@ -238,7 +380,7 @@ pub fn Bridge::surface_effect(self : Bridge, fx : comma_app_state::SurfaceFx) ->
 // (no host shell (the browser, the phone): what it cannot do here said in a notice, the voice button stood down)
 fn Bridge::no_host(self : Bridge, fx : comma_app_state::SurfaceFx) -> Unit {
   match fx {
-    comma_app_state::SurfaceFx::PickFiles(_) => self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Adding files isn't available in this app yet", "此应用暂不支持添加文件"), "", comma_app_state::NoticeTone::NoticeFailed)))
+    comma_app_state::SurfaceFx::PickFiles(_) | comma_app_state::SurfaceFx::PickFilesFor(_, _) => self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("Adding files isn't available in this app yet", "此应用暂不支持添加文件"), "", comma_app_state::NoticeTone::NoticeFailed)))
     comma_app_state::SurfaceFx::StartVoice => self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable(comma_app::en_zh("This app takes no microphone input; type the message instead.", "此应用不使用麦克风输入，请直接输入文字。")))))
     _ => ()
   }
@@ -359,10 +501,9 @@ pub fn Bridge::surfaces_from_core(self : Bridge) -> Unit {
 }
 
 ///|
-/// The previews' bytes read through this bridge (comma_app's `set_file_reader`), and asked for before a preview opens
-/// (`set_file_asker`: a picture's thumbnail in Drive's list, read through the core unless it holds it). No Drive writer
-/// or Open with is given: the core's Drive takes no change from a client, and listing the system's apps is a native
-/// shell's.
+/// The previews' bytes read through this bridge (comma_app's `set_file_reader`), asked for before a preview opens
+/// (`set_file_asker`: a picture's thumbnail in Drive's list, read through the core unless it holds it), and
+/// `set_drive_writer` so writable hosted Organization Drive spaces delete through the core (`CoreCmd::DeleteDriveFile`).
 pub fn Bridge::read_files(self : Bridge) -> Unit {
   comma_app::set_file_asker(Some(fn(id : String) {
     if !self.document_here(id) {
@@ -376,6 +517,28 @@ pub fn Bridge::read_files(self : Bridge) -> Unit {
       None => None
     }
   }))
+  comma_app::set_drive_writer(Some(comma_app::DriveWriter::{
+    delete: fn(ids : Array[String]) {
+      for id in ids {
+        (self.ports.dispatch)(comma_core::CoreCmd::DeleteDriveFile("del:" + id, id, None))
+      }
+    },
+    new_folder: fn(_space : String, _path : Array[String], _name : String) { () },
+    delete_with_etag: Some(fn(items : Array[(String, String)]) {
+      for item in items {
+        let (id, etag) = item
+        let expected = if etag == "" { None } else { Some(etag) }
+        (self.ports.dispatch)(comma_core::CoreCmd::DeleteDriveFile("del:" + id, id, expected))
+      }
+    }),
+    can_new_folder: false,
+  }))
+}
+
+///|
+/// Uploads raw file bytes into a writable hosted Drive space (Team Workspace Organization Drive) at `relative_path`.
+pub fn Bridge::upload_drive_file(self : Bridge, key : String, relative_path : String, bytes : Bytes, expected_etag~ : Option[String] = None) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::UploadDriveFile(key, relative_path, to_imm(bytes), expected_etag))
 }
 
 

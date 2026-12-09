@@ -30,6 +30,7 @@ const teamCapabilities = [
   "orgPeople",
   "orgPlugins",
   "isolatedBrowser",
+  "personalRecommendations",
 ] as const;
 
 export type WorkspaceCapability =

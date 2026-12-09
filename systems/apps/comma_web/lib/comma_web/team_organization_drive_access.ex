@@ -39,11 +39,52 @@ defmodule CommaWeb.TeamOrganizationDriveAccess do
     end
   end
 
-  defp authorize_member(ctx, %{"id" => id, "owner_user_id" => user_id, "org_id" => org_id})
+  @doc """
+  Resolves the Organization Drive Salix tenant for a Comma user accessing a
+  Team Workspace's own Group over HTTP (`/v1/comma/groups/:group_id/drive/*`).
+
+  Returns `{:ok, tenant_id}` for an active Team Workspace whose owner holds an
+  active membership in an active CFT Organization, `{:error, :forbidden}` for an
+  inactive or unauthorized Team Workspace, and `:not_team` for personal or
+  non-workspace Groups.
+  """
+  @spec authorize_user_group(String.t(), String.t()) ::
+          {:ok, String.t()} | {:error, :forbidden} | :not_team
+  def authorize_user_group(user_id, group_id)
+      when is_binary(user_id) and is_binary(group_id) do
+    case Workspaces.get_by_group(group_id) do
+      {:ok, %{"kind" => "team", "status" => "active"} = workspace} ->
+        authorize_workspace_member(user_id, "comma_client", workspace)
+
+      {:ok, %{"kind" => "team"}} ->
+        {:error, :forbidden}
+
+      _other ->
+        :not_team
+    end
+  end
+
+  def authorize_user_group(_user_id, _group_id), do: {:error, :forbidden}
+
+  defp authorize_member(ctx, %{"owner_user_id" => user_id} = workspace) do
+    with {:ok, {:comma_user, ^user_id}} <- Principal.decode(OAuthCredentials.acting_for(ctx)) do
+      authorize_workspace_member(user_id, "comma_agent", workspace)
+    else
+      _ -> {:error, :forbidden}
+    end
+  end
+
+  defp authorize_member(_ctx, _workspace), do: {:error, :forbidden}
+
+  defp authorize_workspace_member(
+         user_id,
+         source,
+         %{"id" => id, "owner_user_id" => user_id, "org_id" => org_id}
+       )
        when is_binary(org_id) and org_id != "" do
-    with {:ok, {:comma_user, ^user_id}} <- Principal.decode(OAuthCredentials.acting_for(ctx)),
-         {:ok, principal} <- TeamWorkspaceAdminAuth.verified_principal(user_id, "comma_agent"),
-         {:ok, %{org_status: "active", org_salix_tenant_id: tenant}} <-
+    with {:ok, principal} <- TeamWorkspaceAdminAuth.verified_principal(user_id, source),
+         {:ok, %{org_status: "active", org_salix_tenant_id: tenant}}
+         when is_binary(tenant) and tenant != "" <-
            CftBridge.resolve_member_context(principal, %{workspace_id: id, org_id: org_id}) do
       {:ok, tenant}
     else
@@ -51,7 +92,7 @@ defmodule CommaWeb.TeamOrganizationDriveAccess do
     end
   end
 
-  defp authorize_member(_ctx, _workspace), do: {:error, :forbidden}
+  defp authorize_workspace_member(_user_id, _source, _workspace), do: {:error, :forbidden}
 
   defp authorize_collaboration(ctx, group_id) do
     with {:ok, %{"purpose" => "collaboration", "tenant_id" => tenant_id} = group} <-

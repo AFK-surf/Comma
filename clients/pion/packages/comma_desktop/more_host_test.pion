@@ -38,25 +38,13 @@ test "meeting: a microphone that never starts fails the recording; one stopped l
   more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(61000L)))
   h.effect(comma_app_state::MoreCmd::StopMeeting)
   debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::Uploading(60000L), "stopping")
-  // (1) local WAV > 10 MB (empty small bytes) must NOT falsely report Saved; retains local path and fails honestly
+  // (what it kept goes to its Task through the meeting lane: src/meeting_host_test.pion)
   a.heard(AudioEv::Saved("/tmp/comma-meeting-test/recording-big.wav", 60000L, [].to_imm()))
   h.tick()
-  debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::UploadFailed("too_large", 60000L) && !h.waits(), "oversized local WAV fails honestly, never Saved")
-  debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == "/tmp/comma-meeting-test/recording-big.wav", "local path retained for reveal")
+  debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::Uploading(60000L), "kept: uploading, never Saved before its Task took it")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == "/tmp/comma-meeting-test/recording-big.wav", "local path kept for reveal")
   more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard))
   h.effect(comma_app_state::MoreCmd::DiscardMeeting)
-  // (2) normal recording uploads to cloud files via CoreCmd::UploadGroupFile and transitions to Saved(cloud_path)
-  let wav_bytes : Array[Byte] = [b'R', b'I', b'F', b'F', b'0', b'0', b'0', b'0']
-  more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1500L)))
-  h.effect(comma_app_state::MoreCmd::RecordMeeting)
-  a.heard(AudioEv::Started(48000, 1))
-  more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(16500L)))
-  h.effect(comma_app_state::MoreCmd::StopMeeting)
-  a.heard(AudioEv::Saved("/tmp/comma-meeting-test/recording-1.wav", 15000L, wav_bytes.to_imm()))
-  h.tick()
-  debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::Saved("/uploads/demo-plan.txt") && !h.waits(), "saved only after cloud upload confirms path")
-  debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == "/tmp/comma-meeting-test/recording-1.wav", "local WAV path also available")
-  more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Acknowledge))
   // (3) recording while signed out must NOT leak into a later signed-in session; offline failure within a session retries cleanly
   b.act(comma_app_state::AppAction::SignOut)
   debug_assert(signals::untracked(fn() { b.model.more.meeting_local_path.get() }) == "", "sign-out clears meeting_local_path")
@@ -72,144 +60,28 @@ test "meeting: a microphone that never starts fails the recording; one stopped l
   debug_assert(meeting_now(b) == comma_app_state::MeetingRecorder::UploadFailed("denied", 0L), "denied: said")
 }
 
-fn meeting_rig(hold : Array[Int], paths : Array[String]) -> (comma_bridge::Bridge, comma_bridge::DemoApp) {
-  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
-  let p = app.ports(fn(_u : String) { () }, platform_now(), false)
-  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{ ..p, dispatch: fn(c : comma_core::CoreCmd) {
-    match c {
-      comma_core::CoreCmd::UploadGroupFile(_, _, _) | comma_core::CoreCmd::UploadGroupFileIn(_, _, _, _) => {
-        app.host.cmd(c)
-        for r in app.host.waiting() {
-          if r.req.method == "POST" && r.req.path.ends_with("/files") { paths.push(r.req.path) }
-        }
-        if hold[0] == 1 { let _ = app.host.fail("POST", paths[paths.length() - 1], "offline") }
-        if hold[0] == 0 { app.settle() }
-      }
-      _ => app.dispatch(c)
-    }
-  } })
-  app.on_step(fn() { b.sync() })
-  app.start()
+test "meeting security: a capture left running across a sign-out is cancelled and never finalized into the next session" {
+  let b = signed_in_bridge()
+  more_act(b, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"])))
+  let (w, _c) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let a = AudioHost::new(b, w, "/tmp/comma-r5", scripted=4800)
+  let h = MoreHost::new(b, audio=a)
+  more_act(b, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
+  h.effect(comma_app_state::MoreCmd::RecordMeeting)
+  a.heard(AudioEv::Started(48000, 1))
+  let key = h.meeting_key
+  debug_assert(key.starts_with("manual:") && b.ports.core.meeting_occurrence(key) != "", "the meeting entered in the lane")
+  b.act(comma_app_state::AppAction::SignOut)
+  h.tick()
+  debug_assert(!h.meeting && h.meeting_key == "", "the capture let go with the session")
   b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
   b.act(comma_app_state::AppAction::SubmitEmail)
   b.act(comma_app_state::AppAction::TypeCode("424242"))
-  more_act(b, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"])))
-  (b, app)
-}
-
-test "meeting security: offline retry, sign-out isolation, in-flight cancel, and workspace pinning" {
-  let wav : Array[Byte] = [b'R', b'I', b'F', b'F']
-  // R0: offline failure then retry in same session succeeds
-  let hold0 = [1]
-  let paths0 : Array[String] = []
-  let (b0, _app0) = meeting_rig(hold0, paths0)
-  let (w0, _c0) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
-  let a0 = AudioHost::new(b0, w0, "/tmp/comma-r0", scripted=4800)
-  let h0 = MoreHost::new(b0, audio=a0)
-  more_act(b0, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
-  h0.effect(comma_app_state::MoreCmd::RecordMeeting)
-  a0.heard(AudioEv::Started(48000, 1))
-  more_act(b0, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(11000L)))
-  h0.effect(comma_app_state::MoreCmd::StopMeeting)
-  a0.heard(AudioEv::Saved("/tmp/r0.wav", 10000L, wav.to_imm()))
-  h0.tick()
-  let r0_failed = match meeting_now(b0) { comma_app_state::MeetingRecorder::UploadFailed(_, len) => len == 10000L; _ => false }
-  debug_assert(r0_failed && paths0.length() == 1, "R0 failed offline")
-  hold0[0] = 0
-  more_act(b0, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Retry))
-  h0.effect(comma_app_state::MoreCmd::RetryMeeting)
-  h0.tick()
-  debug_assert(meeting_now(b0) == comma_app_state::MeetingRecorder::Saved("/uploads/demo-plan.txt") && paths0.length() == 2, "R0 retried to Saved")
-
-  // R1a + R1b: sign-out clears local path and next session's mic denial cannot retry earlier recording
-  let hold1 = [1]
-  let paths1 : Array[String] = []
-  let (b1, _app1) = meeting_rig(hold1, paths1)
-  let (w1, _c1) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
-  let a1 = AudioHost::new(b1, w1, "/tmp/comma-r1", scripted=4800)
-  let h1 = MoreHost::new(b1, audio=a1)
-  more_act(b1, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
-  h1.effect(comma_app_state::MoreCmd::RecordMeeting)
-  a1.heard(AudioEv::Started(48000, 1))
-  more_act(b1, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(11000L)))
-  h1.effect(comma_app_state::MoreCmd::StopMeeting)
-  a1.heard(AudioEv::Saved("/tmp/account-a.wav", 10000L, wav.to_imm()))
-  h1.tick()
-  b1.act(comma_app_state::AppAction::SignOut)
-  debug_assert(meeting_now(b1) == comma_app_state::MeetingRecorder::NotRecording, "R1a recorder reset")
-  debug_assert(signals::untracked(fn() { b1.model.more.meeting_local_path.get() }) == "", "R1a local path cleared")
-  b1.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
-  b1.act(comma_app_state::AppAction::SubmitEmail)
-  b1.act(comma_app_state::AppAction::TypeCode("424242"))
-  more_act(b1, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"])))
-  hold1[0] = 0
-  more_act(b1, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(2000L)))
-  h1.effect(comma_app_state::MoreCmd::RecordMeeting)
-  a1.heard(AudioEv::Denied)
-  h1.tick()
-  let before1 = paths1.length()
-  more_act(b1, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Retry))
-  h1.effect(comma_app_state::MoreCmd::RetryMeeting)
-  debug_assert(paths1.length() == before1, "R1b earlier recording never uploaded by next session")
-
-  // R2: sign-out while upload in flight terminates host waits() immediately
-  let (b2, _app2) = meeting_rig([2], [])
-  let (w2, _c2) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
-  let a2 = AudioHost::new(b2, w2, "/tmp/comma-r2", scripted=4800)
-  let h2 = MoreHost::new(b2, audio=a2)
-  more_act(b2, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
-  h2.effect(comma_app_state::MoreCmd::RecordMeeting)
-  a2.heard(AudioEv::Started(48000, 1))
-  more_act(b2, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(11000L)))
-  h2.effect(comma_app_state::MoreCmd::StopMeeting)
-  a2.heard(AudioEv::Saved("/tmp/r2.wav", 10000L, wav.to_imm()))
-  h2.tick()
-  debug_assert(h2.waits(), "R2 in flight")
-  b2.act(comma_app_state::AppAction::SignOut)
-  h2.tick()
-  debug_assert(!h2.waits(), "R2 waits ended after sign-out")
-
-  // R3: recording started in ws_demo retries into g_demo/files even after switching to ws_team
-  let hold3 = [1]
-  let paths3 : Array[String] = []
-  let (b3, app3) = meeting_rig(hold3, paths3)
-  let (w3, _c3) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
-  let a3 = AudioHost::new(b3, w3, "/tmp/comma-r3", scripted=4800)
-  let h3 = MoreHost::new(b3, audio=a3)
-  app3.dispatch(comma_core::CoreCmd::Team(comma_core::TeamCmd::CreateTeam("Smoke Team", "smoke-team")))
-  app3.dispatch(comma_core::CoreCmd::SelectWorkspace("ws_demo"))
-  more_act(b3, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
-  h3.effect(comma_app_state::MoreCmd::RecordMeeting)
-  a3.heard(AudioEv::Started(48000, 1))
-  more_act(b3, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(11000L)))
-  h3.effect(comma_app_state::MoreCmd::StopMeeting)
-  a3.heard(AudioEv::Saved("/tmp/private.wav", 10000L, wav.to_imm()))
-  h3.tick()
-  app3.dispatch(comma_core::CoreCmd::SelectWorkspace("ws_team"))
-  debug_assert(b3.ports.core.current_workspace() == Some("ws_team"), "R3 switched to ws_team")
-  hold3[0] = 0
-  more_act(b3, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Retry))
-  h3.effect(comma_app_state::MoreCmd::RetryMeeting)
-  h3.tick()
-  debug_assert(paths3.length() == 2 && paths3[0] == paths3[1], "R3 retried to same workspace: " + paths3.join(" vs "))
-
-  // R5: active capture left running across sign-out never uploads into the next session
-  let paths5 : Array[String] = []
-  let (b5, _app5) = meeting_rig([0], paths5)
-  let (w5, _c5) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
-  let a5 = AudioHost::new(b5, w5, "/tmp/comma-r5", scripted=4800)
-  let h5 = MoreHost::new(b5, audio=a5)
-  more_act(b5, comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(1000L)))
-  h5.effect(comma_app_state::MoreCmd::RecordMeeting)
-  a5.heard(AudioEv::Started(48000, 1))
-  b5.act(comma_app_state::AppAction::SignOut)
-  b5.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
-  b5.act(comma_app_state::AppAction::SubmitEmail)
-  b5.act(comma_app_state::AppAction::TypeCode("424242"))
-  more_act(b5, comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"])))
-  a5.heard(AudioEv::Saved("/tmp/account-a.wav", 10000L, wav.to_imm()))
-  h5.tick()
-  debug_assert(paths5.length() == 0, "R5 capture over sign-out never uploads into next session")
+  a.heard(AudioEv::Saved("/tmp/account-a.wav", 10000L, [].to_imm()))
+  h.tick()
+  for e in b.ports.core.meeting_entries() {
+    debug_assert(e.final_.is_none(), "never finalized into the next session")
+  }
 }
 
 test "reset: Ask, Confirm, the desk's reset, then back to Idle; the model's steps end at Idle without a new run" {

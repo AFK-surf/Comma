@@ -1487,12 +1487,20 @@ defmodule BridgeForTeams.Salix.Erpc do
   end
 
   @impl true
+  def platform_catalog_models do
+    with {:ok, models} <- model_catalog() do
+      call(SalixAgent.AccountPool, :platform_catalog_models, [models])
+    end
+  end
+
+  @impl true
   def servable_models(tenant_id),
     do: call(SalixAgent.AccountPool, :servable_models, [tenant_id, [limit: 500]], hint: tenant_id)
 
   @impl true
   def choose_model(choice, tenant_id),
-    do: call(@model_choice, :choose, [choice, tenant_id], hint: tenant_id)
+    do:
+      call(@model_choice, :choose, [choice, tenant_id, [platform_models: true]], hint: tenant_id)
 
   @impl true
   def public_model(choice, tenant_id),
@@ -1557,14 +1565,25 @@ defmodule BridgeForTeams.Salix.Erpc do
     attrs =
       attrs |> Map.put("management_purpose", attrs["purpose"] || "") |> Map.delete("purpose")
 
-    call(@agent_control, :create_owned_preallocated, [attrs, tenant, agent_id], hint: tenant)
+    call(
+      @agent_control,
+      :create_owned_preallocated,
+      agent_model_args([attrs, tenant, agent_id], attrs),
+      hint: tenant
+    )
   end
 
   @impl true
   def create_agent(attrs) do
     {tenant, attrs} = pop_tenant(attrs)
     {agent_id, attrs} = Map.pop(attrs, "agent_id")
-    call(@agent_control, :create_preallocated, [attrs, tenant, agent_id], hint: tenant)
+
+    call(
+      @agent_control,
+      :create_preallocated,
+      agent_model_args([attrs, tenant, agent_id], attrs),
+      hint: tenant
+    )
   end
 
   @impl true
@@ -1595,11 +1614,23 @@ defmodule BridgeForTeams.Salix.Erpc do
 
   @impl true
   def configure_agent(agent_id, tenant_id, attrs),
-    do: call(@agent_control, :configure, [agent_id, attrs, tenant_id], hint: tenant_id)
+    do:
+      call(
+        @agent_control,
+        :configure,
+        agent_model_args([agent_id, attrs, tenant_id], attrs),
+        hint: tenant_id
+      )
 
   @impl true
   def update_agent(agent_id, tenant_id, attrs),
-    do: call(@agent_control, :update, [agent_id, attrs, tenant_id], hint: tenant_id)
+    do:
+      call(
+        @agent_control,
+        :update,
+        agent_model_args([agent_id, attrs, tenant_id], attrs),
+        hint: tenant_id
+      )
 
   @impl true
   def get_agent(agent_id, tenant_id),
@@ -1612,6 +1643,18 @@ defmodule BridgeForTeams.Salix.Erpc do
   defp pop_tenant(attrs) do
     {Map.get(attrs, "tenant_id"), Map.delete(attrs, "tenant_id")}
   end
+
+  defp agent_model_args(args, attrs) when is_map(attrs) do
+    case Map.get(attrs, "model") || Map.get(attrs, :model) do
+      %{"kind" => "platform", "model" => model} when is_binary(model) ->
+        args ++ [[platform_models: true]]
+
+      _other ->
+        args
+    end
+  end
+
+  defp agent_model_args(args, _attrs), do: args
 
   # ---- Agent runtime ----
   @impl true

@@ -5046,7 +5046,12 @@ defmodule SalixIM.ProviderHTTP do
     message = event["message"] || %{}
 
     sender_name =
-      first_nonblank([sender_id["open_id"], sender_id["user_id"], sender["sender_type"]])
+      first_nonblank([
+        sender_id["open_id"],
+        sender_id["user_id"],
+        sender_id["app_id"],
+        sender["sender_type"]
+      ])
 
     text = feishu_message_text(connect, message)
     "Feishu message from #{sender_name} in #{trim(message["chat_id"])}:\n" <> text
@@ -5081,6 +5086,12 @@ defmodule SalixIM.ProviderHTTP do
       "bot_mentioned" => feishu_bot_mentioned?(connect, message),
       "structured_mentions" => feishu_structured_mentions(connect, message)
     }
+    |> then(fn metadata ->
+      case trim(sender_id["app_id"]) do
+        "" -> metadata
+        app_id -> Map.put(metadata, "sender_app_id", app_id)
+      end
+    end)
     |> then(fn metadata ->
       if sender_type == "app", do: Map.put(metadata, "app_authored", true), else: metadata
     end)

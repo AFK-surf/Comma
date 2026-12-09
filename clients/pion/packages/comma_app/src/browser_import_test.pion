@@ -1,0 +1,391 @@
+// Browser sign-in import UI parity & lifecycle tests (BrowserImportDialog.tsx, useBrowserSettingsCategory.tsx,
+// SitePermissionMenuApp.tsx, ChatSidebar.tsx):
+// - Settings › Browser section & search entry gated by `browser_imports()`
+// - Browser sidebar empty state, More actions menu, and dismissible offer banner
+// - Dialog selection, permission-required row, pending state, Done outcomes & plural/zh-CN messages
+// - Honest keychain-denied / permission-required / busy / failed reporting
+// - Escape/Cancel, workspace switch, and sign-out cancel in-flight imports and ignore late callbacks
+
+import "comma_app_state"
+import "comma_i18n"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+struct ScriptedImporter {
+  mut list_calls : Int
+  mut import_calls : Array[(Array[BrowserImportProfileRef], Option[Int])]
+  mut cancels : Int
+  mut list_cb : Option[(Result[Array[BrowserImportProfile], String]) -> Unit]
+  mut import_cb : Option[(BrowserImportResult) -> Unit]
+  mut auto_profiles : Option[Array[BrowserImportProfile]]
+}
+
+fn scripted_importer(auto_profiles~ : Option[Array[BrowserImportProfile]] = None) -> ScriptedImporter {
+  let imp = ScriptedImporter::{
+    list_calls: 0,
+    import_calls: [],
+    cancels: 0,
+    list_cb: None,
+    import_cb: None,
+    auto_profiles,
+  }
+  set_browser_import(Some(BrowserImportPort::{
+    list_profiles: fn(cb : (Result[Array[BrowserImportProfile], String]) -> Unit) {
+      imp.list_calls = imp.list_calls + 1
+      match imp.auto_profiles {
+        Some(list) => cb(Ok(list))
+        None => imp.list_cb = Some(cb)
+      }
+    },
+    import_cookies: fn(refs : Array[BrowserImportProfileRef], tab : Option[Int], cb : (BrowserImportResult) -> Unit) {
+      imp.import_calls.push((refs, tab))
+      imp.import_cb = Some(cb)
+    },
+    cancel: fn() {
+      imp.cancels = imp.cancels + 1
+      imp.list_cb = None
+      imp.import_cb = None
+    },
+  }))
+  imp
+}
+
+fn bg_host_with_imports() -> ScriptedBrowser {
+  let h = bg_host()
+  match browser_view() {
+    Some(p) => set_browser_view(Some(BrowserPort::{ ..p, imports: true }))
+    None => ()
+  }
+  h
+}
+
+fn sample_import_profiles() -> Array[BrowserImportProfile] {
+  let png = pixels::png(4, 4, FixedArray::make(64, b'\x44'))
+  [
+    BrowserImportProfile::{
+      source: "chrome",
+      app_name: "Google Chrome",
+      profile_directory: "Default",
+      profile_name: "Person 1",
+      user_name: "ada@example.com",
+      icon_png: png,
+      status: "ready",
+    },
+    BrowserImportProfile::{
+      source: "arc",
+      app_name: "Arc",
+      profile_directory: "Default",
+      profile_name: "Personal",
+      user_name: "",
+      icon_png: Bytes::new(0),
+      status: "ready",
+    },
+    BrowserImportProfile::{
+      source: "brave",
+      app_name: "Brave",
+      profile_directory: "Default",
+      profile_name: "Brave",
+      user_name: "",
+      icon_png: Bytes::new(0),
+      status: "permission-required",
+    },
+  ]
+}
+
+test "browser import P1-194: Settings Browser shows Import section when host supports it, runs full selection -> import -> outcomes flow" {
+  let _host = bg_host_with_imports()
+  let imp = scripted_importer()
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Browser)
+  debug_assert(shows(t, msg("settings_browser_import_title")) && shows(t, msg("settings_browser_import_action")), "import section shown in Settings Browser")
+  debug_assert(t.query(view::Role::Button, label=msg("settings_browser_import_button")) is Some(_), "Import… button shown")
+
+  // Open dialog -> loading state while discovery runs.
+  t.click(view::Role::Button, label=msg("settings_browser_import_button"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is Some(_), "dialog opens")
+  debug_assert(imp.list_calls == 1 && shows(t, msg("common_loading")), "loading state shown while probing profiles")
+  debug_assert(t.get(view::Role::Button, label=msg("browser_import_confirm")).disabled, "Import disabled before profiles load")
+
+  // Deliver discovered profiles: ready profiles start checked, permission-required unchecked & disabled.
+  match imp.list_cb {
+    Some(cb) => cb(Ok(sample_import_profiles()))
+    None => debug_assert(false, "list_cb expected")
+  }
+  t.run_shown(250.0)
+  let chrome_cb = t.get(view::Role::Checkbox, label="Google Chrome — Person 1 · ada@example.com")
+  let arc_cb = t.get(view::Role::Checkbox, label="Arc — Personal")
+  let brave_cb = t.get(view::Role::Checkbox, label="Brave — " + msg("browser_import_needs_permission"))
+  debug_assert(chrome_cb.check == Some(view::Check::On) && !chrome_cb.disabled, "Chrome starts checked")
+  debug_assert(arc_cb.check == Some(view::Check::On) && !arc_cb.disabled, "Arc starts checked")
+  debug_assert(brave_cb.check != Some(view::Check::On) && brave_cb.disabled, "Brave permission-required disabled")
+  debug_assert(!t.get(view::Role::Button, label=msg("browser_import_confirm")).disabled, "Import enabled with selected profiles")
+
+  // Uncheck both ready profiles -> Import disabled; re-check both -> enabled.
+  t.click(view::Role::Checkbox, label="Google Chrome — Person 1 · ada@example.com")
+  t.click(view::Role::Checkbox, label="Arc — Personal")
+  t.run_shown(150.0)
+  debug_assert(t.get(view::Role::Button, label=msg("browser_import_confirm")).disabled, "Import disabled when nothing selected")
+  t.click(view::Role::Checkbox, label="Google Chrome — Person 1 · ada@example.com")
+  t.click(view::Role::Checkbox, label="Arc — Personal")
+  t.run_shown(150.0)
+
+  // Trigger import -> pending disables Import button while keeping Cancel available.
+  t.click(view::Role::Button, label=msg("browser_import_confirm"))
+  t.run_shown(150.0)
+  debug_assert(imp.import_calls.length() == 1 && imp.import_calls[0].0.length() == 2 && imp.import_calls[0].1 is None, "dispatched 2 selected profiles with no sidebar tab")
+  debug_assert(t.get(view::Role::Button, label=msg("browser_import_confirm")).disabled && !t.get(view::Role::Button, label=msg("settings_profile_cancel")).disabled, "pending disables confirm and allows cancel")
+
+  // First simulate Keychain denied -> stays in selection view with honest error message.
+  match imp.import_cb {
+    Some(cb) => cb(browser_import_status_result("keychain-denied"))
+    None => debug_assert(false, "import_cb expected")
+  }
+  t.run_shown(200.0)
+  debug_assert(shows(t, msg("settings_browser_import_keychain_denied")), "keychain denied message shown")
+  debug_assert(t.query(view::Role::Button, label=msg("browser_import_done")) is None, "stays in selection view on keychain-denied")
+
+  // Retry -> succeed with Chrome imported (2 sites, 1 kept) and Arc keychain-denied in unread.
+  t.click(view::Role::Button, label=msg("browser_import_confirm"))
+  t.run_shown(150.0)
+  match imp.import_cb {
+    Some(cb) =>
+      cb(BrowserImportResult::{
+        status: "imported",
+        imported: 5,
+        imported_sites: 2,
+        kept_sites: 1,
+        unchanged_sites: 0,
+        unchanged: 0,
+        skipped_existing: 1,
+        skipped_expired: 1,
+        skipped_unsupported: 0,
+        failed: 0,
+        profiles: [
+          BrowserImportProfileOutcome::{
+            read: true,
+            source: "chrome",
+            profile_directory: "Default",
+            imported_sites: 2,
+            kept_sites: 1,
+            unchanged_sites: 0,
+            status: "imported",
+          },
+        ],
+        unread: [
+          BrowserImportProfileOutcome::{
+            read: false,
+            source: "arc",
+            profile_directory: "Default",
+            imported_sites: 0,
+            kept_sites: 0,
+            unchanged_sites: 0,
+            status: "keychain-denied",
+          },
+        ],
+        truncated: false,
+      })
+    None => debug_assert(false, "import_cb expected")
+  }
+  t.run_shown(250.0)
+  debug_assert(shows(t, "Imported sign-ins for 2 sites. 1 site where you signed in to Comma was left as it is."), "summary message shows imported + kept sites")
+  debug_assert(shows(t, "2 sites") && shows(t, msg("browser_import_row_keychain")), "outcome rows show per-profile results")
+  debug_assert(t.query(view::Role::Button, label=msg("browser_import_done")) is Some(_), "Done button shown")
+
+  t.click(view::Role::Button, label=msg("browser_import_done"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is None, "Done closes dialog")
+
+  // Settings search finds Browser import by keyword "chrome".
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Search("chrome")))
+  t.run_shown(250.0)
+  debug_assert(shows(t, msg("settings_browser_import_action")), "Settings search finds browser import row")
+
+  t.dispose()
+  set_browser_import(None)
+  set_browser_view(None)
+}
+
+test "browser import P1-194: sidebar offer banner, More actions menu, empty state entry, dismiss persistence, and reload on import" {
+  let host = bg_host_with_imports()
+  let imp = scripted_importer(auto_profiles=Some(sample_import_profiles()))
+  let m = comma_app_state::AppModel::new()
+  rs_page(m, "https://example.com/")
+  let id = bg_tab(m).id
+  let t = page(m)
+  t.run_shown(400.0)
+
+  // Offer banner visible above browser page.
+  debug_assert(shows(t, msg("browser_import_offer")), "offer banner visible when profiles detected")
+
+  // More actions menu has "Import sign-ins" row.
+  t.click(view::Role::Button, label=msg("browser_more_actions"))
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Button, label=msg("browser_import_sign_ins")) is Some(_), "More actions has Import sign-ins")
+  t.click(view::Role::Button, label=msg("browser_import_sign_ins"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is Some(_), "dialog opened from More actions")
+
+  // Complete import -> passes originating sidebar tab id, auto-dismisses offer banner, and reloads that tab!
+  t.click(view::Role::Button, label=msg("browser_import_confirm"))
+  t.run_shown(150.0)
+  debug_assert(imp.import_calls.length() == 1 && imp.import_calls[0].1 == Some(id), "sidebar import binds originating tab id")
+  match imp.import_cb {
+    Some(cb) =>
+      cb(BrowserImportResult::{
+        status: "imported",
+        imported: 1,
+        imported_sites: 1,
+        kept_sites: 0,
+        unchanged_sites: 0,
+        unchanged: 0,
+        skipped_existing: 0,
+        skipped_expired: 0,
+        skipped_unsupported: 0,
+        failed: 0,
+        profiles: [
+          BrowserImportProfileOutcome::{
+            read: true,
+            source: "chrome",
+            profile_directory: "Default",
+            imported_sites: 1,
+            kept_sites: 0,
+            unchanged_sites: 0,
+            status: "imported",
+          },
+        ],
+        unread: [],
+        truncated: false,
+      })
+    None => debug_assert(false, "import_cb expected")
+  }
+  t.run_shown(250.0)
+  debug_assert(m.pref(browser_import_offer_dismissed_pref, "") == "1", "import dismisses offer banner")
+  debug_assert(host.steps.contains((id, BrowserGo::GoReload)), "successful sidebar import reloads current tab")
+  t.click(view::Role::Button, label=msg("browser_import_done"))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("browser_import_offer")), "offer banner stays hidden after import")
+
+  // Close tab on Home (no Task context) -> sidebar empty state shows "Import sign-ins" button.
+  m.act(comma_app_state::AppAction::Sidebar(comma_app_state::SidebarAct::CloseTab("page:\{id}")))
+  if !m.right_sidebar_open.get() {
+    m.act(comma_app_state::AppAction::ToggleRightSidebar)
+  }
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=msg("browser_import_sign_ins")) is Some(_), "empty state offers Import sign-ins")
+
+  t.dispose()
+  set_browser_import(None)
+  set_browser_view(None)
+}
+
+test "browser import P1-194: workspace switch, sign-out, Escape cancel in-flight import; empty profiles & zh-CN formatting" {
+  let _host = bg_host_with_imports()
+  let imp = scripted_importer(auto_profiles=Some(sample_import_profiles()))
+  let (m, t, _fx) = opened(comma_app_state::SettingsTab::Browser)
+
+  // Open -> start import -> switch workspace -> cancels & closes dialog!
+  t.click(view::Role::Button, label=msg("settings_browser_import_button"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("browser_import_confirm"))
+  t.run_shown(150.0)
+  let late_cb = imp.import_cb
+  let cancels_before = imp.cancels
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-team-2", name: "Team 2", kind: "team", org_name: "Acme", icon_hash: "" },
+  ], "ws-team-2")))
+  t.run_shown(300.0)
+  debug_assert(imp.cancels > cancels_before, "workspace switch cancels in-flight import")
+  debug_assert(t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is None, "dialog closed on workspace switch")
+  // Firing stale callback after cancel has no effect.
+  match late_cb {
+    Some(cb) => cb(browser_import_status_result("failed"))
+    None => ()
+  }
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is None, "late callback ignored")
+
+  // 2. Real in-flight Escape cancellation with delayed completion!
+  t.click(view::Role::Button, label=msg("settings_browser_import_button"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("browser_import_confirm"))
+  t.run_shown(150.0)
+  let esc_late_cb = imp.import_cb
+  debug_assert(esc_late_cb is Some(_) && t.get(view::Role::Button, label=msg("browser_import_confirm")).disabled, "import is genuinely in-flight before Escape")
+  let c_esc = imp.cancels
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(imp.cancels > c_esc && t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is None, "Escape cancels in-flight import and closes dialog")
+  match esc_late_cb {
+    Some(cb) => cb(BrowserImportResult::{ ..browser_import_status_result("imported"), imported: 3, imported_sites: 1 })
+    None => debug_assert(false, "esc_late_cb expected")
+  }
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is None, "delayed completion after Escape ignored")
+
+  // 3. Real in-flight sign-out cancellation with delayed completion!
+  t.click(view::Role::Button, label=msg("settings_browser_import_button"))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("browser_import_confirm"))
+  t.run_shown(150.0)
+  let signout_late_cb = imp.import_cb
+  debug_assert(signout_late_cb is Some(_), "import is genuinely in-flight before sign-out")
+  let c_so = imp.cancels
+  m.act(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateSigningOut, false))
+  t.run_shown(300.0)
+  debug_assert(imp.cancels > c_so && t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is None, "sign-out cancels in-flight import and closes dialog")
+  match signout_late_cb {
+    Some(cb) => cb(BrowserImportResult::{ ..browser_import_status_result("imported"), imported: 4, imported_sites: 2 })
+    None => debug_assert(false, "signout_late_cb expected")
+  }
+  t.run_shown(100.0)
+  debug_assert(t.query(view::Role::Dialog, label=msg("browser_import_sign_ins")) is None, "delayed completion after sign-out ignored")
+  m.act(comma_app_state::AppAction::SessionShown(comma_app_state::SessionGate::GateOpen, false))
+  m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Browser))
+  t.run_shown(300.0)
+
+  // 4. Open again with empty browser list -> shows "No supported browser found".
+  imp.auto_profiles = Some([])
+  t.click(view::Role::Button, label=msg("settings_browser_import_button"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("settings_browser_import_none")), "no supported browser message shown")
+  debug_assert(t.get(view::Role::Button, label=msg("browser_import_confirm")).disabled, "Import disabled when none found")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+
+  // 5. Production vector brand icons exist for all 6 Chromium browsers; truncation & unsupported-encryption messages render cleanly.
+  for src in ["chrome", "arc", "brave", "edge", "dia", "comet"] {
+    debug_assert(browser_source_svg(src).contains("<svg"), "built-in vector icon for " + src)
+  }
+  let trunc_msg = browser_import_result_message(BrowserImportResult::{ ..browser_import_status_result("imported"), imported: 10, imported_sites: 2, truncated: true })
+  debug_assert(trunc_msg.contains("safety limit"), "truncation reported explicitly: " + trunc_msg)
+  let unsup_msg = browser_import_result_message(browser_import_status_result("unsupported-encryption"))
+  debug_assert(unsup_msg.contains("encryption"), "unsupported encryption reported explicitly: " + unsup_msg)
+  let (unsup_tone, unsup_lbl) = browser_import_outcome_status(BrowserImportProfileOutcome::{ read: false, source: "edge", profile_directory: "Default", imported_sites: 0, kept_sites: 0, unchanged_sites: 0, status: "unsupported-encryption" })
+  debug_assert(unsup_tone == "warning" && unsup_lbl.contains("Unsupported"), "per-profile unsupported encryption badge: " + unsup_lbl)
+
+  // Chinese result message concatenates without space (BrowserImportDialog.tsx:94).
+  set_locale(comma_i18n::Locale::ZhCn)
+  let zh_msg = browser_import_result_message(BrowserImportResult::{
+    status: "imported",
+    imported: 2,
+    imported_sites: 2,
+    kept_sites: 1,
+    unchanged_sites: 0,
+    unchanged: 0,
+    skipped_existing: 1,
+    skipped_expired: 0,
+    skipped_unsupported: 0,
+    failed: 0,
+    profiles: [],
+    unread: [],
+    truncated: false,
+  })
+  debug_assert(zh_msg.contains("2") && zh_msg.contains("1") && !zh_msg.contains("。 "), "Chinese sentences have no space between them: " + zh_msg)
+  set_locale(comma_i18n::Locale::En)
+
+  t.dispose()
+  set_browser_import(None)
+  set_browser_view(None)
+}

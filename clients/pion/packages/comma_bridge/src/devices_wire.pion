@@ -1,0 +1,236 @@
+// Settings › Devices between comma_app's model and the core (comma_core settings_devices.pion):
+// - model → core: the page shown is a visit (`DevicesCmd::Open` with this computer's id, again when the workspace
+//   changes under it), left it is closed (nothing read while it does not show); each device command of the page
+//   becomes its `DevicesCmd` (a removal says whether the computer is a Comma device, whose voice keys go first);
+// - core → model: the core's `SettingsDevicesView` as the model's `DevicesFeed`, each time it changes (a runtime is
+//   fresh while its readiness holds past the core's clock).
+//
+// This computer is the one a host's own Connector runs as (useCommaConnectorScope's `deviceId`): a host with one says
+// its id through `Bridge::set_local_device`; without one (as the React app in a browser) none of the list is this
+// computer.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+
+///|
+/// What the bridge last saw of Settings › Devices.
+pub struct DevicesBridge {
+  mut seen : Int
+  mut open : Bool
+  mut ws : String
+  mut local : String
+  mut local_resolving : Bool
+  mut local_scope : Option[(String, String) -> Result[Unit, String]]
+  mut local_access_err : String
+  mut local_access_ws : String
+}
+
+pub fn DevicesBridge::new() -> DevicesBridge {
+  DevicesBridge::{ seen: -1, open: false, ws: "", local: "", local_resolving: false, local_scope: None, local_access_err: "", local_access_ws: "" }
+}
+
+fn DevicesBridge::forget(self : DevicesBridge) -> Unit {
+  self.seen = -1
+  self.open = false
+  self.ws = ""
+  self.local_access_err = ""
+  self.local_access_ws = ""
+}
+
+///|
+/// Tell the bridge whether desktop local device identity resolution is in flight (fail-closed protection while true).
+pub fn Bridge::set_local_device_resolving(self : Bridge, resolving : Bool) -> Unit {
+  let x = self.extra.devices
+  if x.local_resolving == resolving {
+    return
+  }
+  x.local_resolving = resolving
+  (self.ports.dispatch)(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Devices(comma_core::DevicesCmd::SetLocal(x.local, resolving))))
+}
+
+///|
+/// Register the host's local Connector `setScope(workspace_id, scope)` handler for offline local computer access changes
+/// (`scope` is `""` for Full or `"local_file_read"` for Read; returning `Err(reason)` surfaces an honest local error
+/// with 0 remote PUTs).
+pub fn Bridge::on_local_connector_scope(self : Bridge, f : (String, String) -> Result[Unit, String]) -> Unit {
+  self.extra.devices.local_scope = Some(f)
+}
+
+///|
+/// This computer's id as the host's Connector knows it ("" none): Settings › Devices reads it with the list and never
+/// offers to remove it. Clears `local_resolving`.
+pub fn Bridge::set_local_device(self : Bridge, id : String) -> Unit {
+  let x = self.extra.devices
+  if x.local == id && !x.local_resolving {
+    return
+  }
+  x.local = id
+  x.local_resolving = false
+  (self.ports.dispatch)(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Devices(comma_core::DevicesCmd::SetLocal(id, false))))
+}
+
+fn device_kind(d : comma_protocol::DeviceRecord) -> String {
+  if d.kind == "stillfail" {
+    "stillfail"
+  } else if comma_protocol::is_comma_device_source(d.source) {
+    "comma"
+  } else {
+    "computer"
+  }
+}
+
+fn device_row(d : comma_protocol::DeviceRecord, now : Int64) -> comma_app_state::DeviceRow {
+  let runtimes : Array[comma_app_state::DeviceRuntimeRow] = []
+  for r in d.runtimes {
+    runtimes.push(comma_app_state::DeviceRuntimeRow::{
+      id: r.id,
+      provider: r.provider,
+      status: r.status,
+      issue: r.issue,
+      message: r.message,
+      version: r.version,
+      fresh: r.valid_until > 0.0 && r.valid_until * 1000.0 > now.to_double(),
+    })
+  }
+  comma_app_state::DeviceRow::{
+    id: d.id,
+    name: d.name,
+    kind: device_kind(d),
+    connected: d.connected,
+    access: d.access,
+    station_id: d.station_id,
+    screen_view: d.screen_view,
+    tasks_readiness: d.tasks_readiness,
+    task_models: d.task_models,
+    os: d.os,
+    source: d.source,
+    hostname: d.hostname,
+    cpu_model: d.cpu_model,
+    // (`Math.round(memory_total / 1024 ** 3)` GB)
+    memory_gb: (d.memory_total / 1073741824.0 + 0.5).to_int(),
+    os_version: d.os_version,
+    disconnected_at: (d.disconnected_at * 1000.0).to_int64(),
+    runtimes,
+  }
+}
+
+///|
+/// Settings › Devices' part of the model as the core holds it.
+pub fn devices_feed_of(v : comma_core::SettingsDevicesView) -> comma_app_state::DevicesFeed {
+  let rows : Array[comma_app_state::DeviceRow] = []
+  for d in v.devices {
+    rows.push(device_row(d, v.now))
+  }
+  comma_app_state::DevicesFeed::{
+    workspace: v.workspace,
+    local: v.local,
+    local_resolving: v.local_resolving,
+    rows,
+    cloud: match v.cloud { Some(c) => Some(device_row(c, v.now)); None => None },
+    has_more: v.has_more,
+    loaded: !v.loading,
+    loading: v.loading,
+    more_loading: v.more_loading,
+    failed: v.failed,
+    checks: v.checks,
+    access_busy: v.access_busy,
+    access_failed: v.access_failed,
+    access_error: "",
+    manage_busy: v.manage_busy,
+    manage_done: v.manage_done,
+    manage_error: v.manage_error,
+  }
+}
+
+// The core's Devices into the model, as they change.
+fn Bridge::devices_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  let x = self.extra.devices
+  let ver = core.version_settings_devices()
+  if ver == x.seen {
+    return
+  }
+  x.seen = ver
+  let base = devices_feed_of(core.settings_devices())
+  let feed = if x.local_access_err != "" && x.local_access_ws == base.workspace && !base.access_failed {
+    comma_app_state::DevicesFeed::{ ..base, access_failed: true, access_error: x.local_access_err }
+  } else {
+    base
+  }
+  if feed != self.model.devices.untracked() {
+    self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(feed)))
+  }
+}
+
+// Settings › Devices shown: a visit, again in another workspace; left, closed.
+fn Bridge::devices_from_model(self : Bridge, tab : Option[comma_app_state::SettingsTab]) -> Unit {
+  let x = self.extra.devices
+  let open = tab == Some(comma_app_state::SettingsTab::Devices)
+  let ws = self.ports.core.current_workspace().unwrap_or("")
+  if open == x.open && (!open || ws == x.ws) {
+    return
+  }
+  if ws != x.ws {
+    x.local_access_err = ""
+    x.local_access_ws = ""
+  }
+  x.open = open
+  x.ws = ws
+  if open {
+    (self.ports.dispatch)(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Devices(comma_core::DevicesCmd::SetLocal(x.local, x.local_resolving))))
+  }
+  let cmd = if open { comma_core::DevicesCmd::Open(x.local) } else { comma_core::DevicesCmd::Close }
+  (self.ports.dispatch)(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Devices(cmd)))
+}
+
+// A device command of the page as the core's.
+fn Bridge::devices_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> Unit {
+  let x = self.extra.devices
+  match c {
+    comma_app_state::SettingsCmd::SetLocalConnectorScope(sc) => {
+      let ws = self.ports.core.current_workspace().unwrap_or("")
+      let res = match x.local_scope {
+        Some(f) => f(ws, sc)
+        None => Err("local_connector_unavailable")
+      }
+      match res {
+        Ok(_) => {
+          x.local_access_err = ""
+          x.local_access_ws = ""
+          let access = if sc == "" { "full" } else { "read" }
+          self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalDeviceAccessResult(x.local, access, "")))
+        }
+        Err(reason) => {
+          let err = if reason == "" { "local_connector_unavailable" } else { reason }
+          x.local_access_err = err
+          x.local_access_ws = ws
+          self.model_do(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalDeviceAccessResult(x.local, "", err)))
+        }
+      }
+      return
+    }
+    comma_app_state::SettingsCmd::SetDeviceAccess(_, _) => {
+      x.local_access_err = ""
+      x.local_access_ws = ""
+    }
+    _ => ()
+  }
+  let cmd = match c {
+    comma_app_state::SettingsCmd::RefreshDevices => comma_core::DevicesCmd::Refresh
+    comma_app_state::SettingsCmd::MoreDevices => comma_core::DevicesCmd::More
+    comma_app_state::SettingsCmd::CheckDevice(id) => comma_core::DevicesCmd::Check(id)
+    comma_app_state::SettingsCmd::SetDeviceAccess(id, level) => comma_core::DevicesCmd::SetAccess(id, level)
+    comma_app_state::SettingsCmd::RenameDevice(id, name) => comma_core::DevicesCmd::Rename(id, name)
+    comma_app_state::SettingsCmd::RemoveDevice(id) => {
+      let comma = match self.model.devices.untracked().row(id) {
+        Some(r) => r.kind == "comma"
+        None => false
+      }
+      comma_core::DevicesCmd::Remove(id, comma)
+    }
+    comma_app_state::SettingsCmd::ClearDeviceError => comma_core::DevicesCmd::ClearError
+    _ => return
+  }
+  (self.ports.dispatch)(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Devices(cmd)))
+}

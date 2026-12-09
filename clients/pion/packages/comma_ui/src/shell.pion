@@ -118,23 +118,14 @@ fn rail_item_node(parent : view::View, item : RailItem, selected : () -> Bool, p
         .ring(view::Live::By(fn() { if window_translucency_translucent_now() { (0.0, 0.0, 0L) } else { (1.5, 0.0, colors().bg_window) } }))
       })
     })
-    // (notifications-popover.css:98-103: `.comma-sidebar-link-long-label` when label.length > 8:
-    // 10px / tracking -0.015em, width +8 / inline margin -4 so "Notifications" fits without clipping)
-    let long_label = fn() { (item.label)().length() > 8 }
-    let long_role = comma_tokens::TypeRole::{ size: 10.0, line: comma_tokens::type_mini.line, tracking: -0.015 }
     let _ = v.box(fn(w : view::View) -> Unit {
       let _ = w
-      .margin(view::Live::By(fn() { if long_label() { (-4.0, 0.0, -4.0, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } }))
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      w.switch_by(long_label, fn(t : view::View, is_long : Bool) -> Unit {
-        let role = if is_long { long_role } else { comma_tokens::type_mini }
-        let _ = t
-        .words(view::Live::By(item.label), look=words_in(role, weight=comma_tokens::weight_medium, max_lines=1))
-        .ink(view::Live::By(fn() {
-          let c = colors()
-          if selected() { c.sidebar_text_highlight } else if window_acrylic_active() { c.text_tertiary } else { c.text_quaternary }
-        }))
-      })
+      .words(view::Live::By(item.label), look=words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium, max_lines=1))
+      .ink(view::Live::By(fn() {
+        let c = colors()
+        if selected() { c.sidebar_text_highlight } else if window_acrylic_active() { c.text_tertiary } else { c.text_quaternary }
+      }))
     })
     ring_node(v, ink=focus_ink_gray())
   })

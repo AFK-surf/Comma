@@ -144,6 +144,8 @@ export interface CollabGuestMessage {
   text: string;
   miniApps: CollabGuestMiniAppBlock[];
   attachments: CollabGuestAttachmentBlock[];
+  replyToMessageId?: string | undefined;
+  threadRootMessageId?: string | undefined;
   streaming?: boolean | undefined;
 }
 
@@ -364,6 +366,19 @@ export function normalizeGuestMessage(
     }
   }
 
+  const replyToMessageId =
+    typeof obj.reply_to_message_id === "string" && obj.reply_to_message_id.trim()
+      ? obj.reply_to_message_id.trim()
+      : typeof obj.replyToMessageId === "string" && obj.replyToMessageId.trim()
+        ? obj.replyToMessageId.trim()
+        : undefined;
+  const threadRootMessageId =
+    typeof obj.thread_root_message_id === "string" && obj.thread_root_message_id.trim()
+      ? obj.thread_root_message_id.trim()
+      : typeof obj.threadRootMessageId === "string" && obj.threadRootMessageId.trim()
+        ? obj.threadRootMessageId.trim()
+        : undefined;
+
   return {
     id,
     role,
@@ -374,6 +389,8 @@ export function normalizeGuestMessage(
     text: textParts.join("\n\n").trim(),
     miniApps,
     attachments,
+    ...(replyToMessageId ? { replyToMessageId } : {}),
+    ...(threadRootMessageId ? { threadRootMessageId } : {}),
     streaming: obj.streaming === true,
   };
 }

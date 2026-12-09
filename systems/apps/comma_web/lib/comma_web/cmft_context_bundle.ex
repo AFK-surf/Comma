@@ -168,8 +168,8 @@ defmodule CommaWeb.CmftContextBundle do
     :exit, _ -> fallback_prompt(role)
   end
 
-  # A Worker writes in the style the workspace owner chose on the Group's
-  # Router (`SalixAgent.RoundConfig`), else the Worker default.
+  # Forward the Router's stored reply style onto Worker prompts; `ToolPolicy`
+  # applies reply styles to the Router only so Workers stay on the Task default.
   defp worker_reply_style(prompts, "worker", router_agent_id) do
     style =
       with id when is_binary(id) <- router_agent_id,

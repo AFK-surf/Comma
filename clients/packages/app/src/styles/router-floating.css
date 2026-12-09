@@ -14,18 +14,61 @@
    - The launcher has no hover motion.
    ========================================================================== */
 
-/* When the Right Sidebar is open beside a route-level chat (Tasks Inbox detail,
-   Task route, Inbox), reserve trailing clearance in the composer zone so the
-   send/voice action never sits beneath the bottom-right Floating Router FAB
-   (16px inset + 44px FAB + 12px breathing room = 72px). The floating Router's
-   own conversation sits inside the floating layer and keeps symmetric padding. */
-.comma-content-split[data-chat-sidebar-open="true"]
-  .comma-route-outlet[data-floating-router="true"]
+/* Reserve bottom-right clearance for the Floating Router FAB (16px inset +
+   44px FAB + 12px breathing room = 72px) on route-level composers inside
+   `.comma-route-outlet[data-floating-router="true"]`, whether or not the
+   Right Sidebar is open.
+   Because `.comma-chat-composer-frame` (max-width: 744px) is centered inside
+   `.comma-chat-composer-zone`, percentage `padding-inline-end` resolves
+   against the zone's content box (W - 2*inset):
+   - Wide panes (W >= 744 + 2*clearance): extra padding clamps to 0, keeping
+     the composer aligned with `.comma-chat-column` above it.
+   - Narrow / split panes (W < 744 + 2*clearance): extra padding grows up to
+     `clearance - edgeOffset - zoneInset`, keeping the composer's leading edge
+     aligned with messages while its trailing Send/Voice control stays 12px
+     clear of the FAB.
+   The floating Router's own conversation sits inside
+   `.comma-router-floating-layer` and keeps symmetric padding. */
+.comma-route-outlet[data-floating-router="true"]
   .comma-chat-route:not([data-variant="floating"]):not(.comma-router-floating-layer *)
-  .comma-chat-composer-zone {
-  padding-inline-end: calc(
+  .comma-chat-composer-frame {
+  --comma-composer-zone-inset: var(--spacing-3xl);
+  --comma-composer-edge-offset: var(--spacing-none);
+  --comma-router-fab-clearance: calc(
     var(--spacing-xl) + var(--router-fab-size, 44px) + var(--spacing-lg)
   );
+  --comma-composer-fab-extra: max(
+    var(--spacing-none),
+    calc(
+      var(--comma-router-fab-clearance) - var(--comma-composer-edge-offset) -
+        var(--comma-composer-zone-inset)
+    )
+  );
+  padding-inline-end: clamp(
+    var(--spacing-none),
+    calc(var(--comma-composer-fab-extra) + 744px / 2 - 50%),
+    var(--comma-composer-fab-extra)
+  );
+}
+
+.comma-route-outlet[data-floating-router="true"]
+  .comma-chat-route[data-variant="rail"]:not(.comma-router-floating-layer *)
+  .comma-chat-composer-frame {
+  --comma-composer-zone-inset: var(--spacing-xl);
+}
+
+.comma-route-outlet[data-floating-router="true"]
+  [data-slot="task-feed-narrow-view"]
+  .comma-chat-route[data-variant="rail"]
+  .comma-chat-composer-frame {
+  --comma-composer-edge-offset: var(--spacing-lg);
+}
+
+.comma-route-outlet[data-floating-router="true"]
+  [data-slot="task-feed-desktop-deck"]
+  .comma-chat-route[data-variant="rail"]
+  .comma-chat-composer-frame {
+  --comma-composer-edge-offset: var(--spacing-2xl);
 }
 
 .comma-router-floating-layer {

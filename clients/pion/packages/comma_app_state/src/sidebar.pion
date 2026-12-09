@@ -84,10 +84,11 @@ pub enum SideTab {
   Screen(ScreenTab)
   Changes(ChangesTab)
   Link(LinkTab)
+  AgentBrowser(AgentBrowserSideTab)
 }
 
 ///|
-/// Its id in the strip: one tab per Task, app, Device, branch and link.
+/// Its id in the strip: one tab per Task, app, Device, branch, link and docked agent browser.
 pub fn SideTab::id(self : SideTab) -> String {
   match self {
     SideTab::Task(t) => "task:" + t.task
@@ -95,6 +96,7 @@ pub fn SideTab::id(self : SideTab) -> String {
     SideTab::Screen(s) => "screen:" + s.device
     SideTab::Changes(c) => "changes:" + c.task
     SideTab::Link(l) => l.kind + ":" + l.href
+    SideTab::AgentBrowser(ab) => "agent-browser:" + ab.id
   }
 }
 
@@ -103,10 +105,11 @@ pub fn SideTab::id(self : SideTab) -> String {
 fn SideTab::kind(self : SideTab) -> Int {
   match self {
     SideTab::Task(_) => 0
-    SideTab::App(_) => 1
-    SideTab::Screen(_) => 2
-    SideTab::Changes(_) => 3
-    SideTab::Link(l) => if l.kind == "stillfail" { 4 } else { 5 }
+    SideTab::AgentBrowser(_) => 1
+    SideTab::App(_) => 2
+    SideTab::Screen(_) => 3
+    SideTab::Changes(_) => 4
+    SideTab::Link(l) => if l.kind == "stillfail" { 5 } else { 6 }
   }
 }
 
@@ -307,13 +310,13 @@ pub fn AppModel::sidebar_items(self : AppModel) -> Array[SidebarItem] {
   for k in self.more.preview_tabs.get().tabs {
     all.push(SidebarItem::SideFile(k))
   }
-  of_kinds(1, 2)
+  of_kinds(1, 3)
   if self.session_history_enabled() {
     for h in self.sidebar.histories.get() {
       all.push(SidebarItem::SideHistory(h))
     }
   }
-  of_kinds(3, 5)
+  of_kinds(4, 6)
   for p in self.ui.browser_tabs.get() {
     all.push(SidebarItem::SidePage(p))
   }
@@ -493,6 +496,24 @@ fn AppModel::sidebar_close(self : AppModel, ids : Array[String]) -> Array[Effect
         self.sidebar.tabs.set(keep)
         if signals::untracked(fn() { self.sidebar.tab_at.get() }) == i.id() {
           self.sidebar.tab_at.set(match after_closed(kin, at) { Some(x) => x.id(); None => "" })
+        }
+        match t {
+          SideTab::AgentBrowser(ab) => {
+            let cur = signals::untracked(fn() { self.agent_browser.get() })
+            let docked = ab_docked_without(cur.docked_bindings, ab.id)
+            if cur.place == AgentBrowserPlace::Docked {
+              match cur.binding {
+                Some(b) if b.key() == ab.id => {
+                  self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked, place: AgentBrowserPlace::Closed })
+                  fx.push(Effect::AgentBrowser(AgentBrowserFx::CloseView))
+                }
+                _ => self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked })
+              }
+            } else {
+              self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked })
+            }
+          }
+          _ => ()
         }
       }
     }
@@ -949,10 +970,52 @@ fn partition_part(id : String) -> String {
 }
 
 ///|
+/// Whether the active workspace is known to be a Team workspace, consulting the server-provided workspace list
+/// (`ui.workspaces`) and `workspace_team` even before Settings summary (`settings_feed`) has arrived.
+pub fn AppModel::browser_partition_team_now(self : AppModel) -> Bool {
+  let ws_id = self.ui.workspace_id.get()
+  if ws_id != "" {
+    for w in self.ui.workspaces.get() {
+      if w.id == ws_id {
+        return w.kind == "team" || self.workspace_team.get() || self.settings_feed.get().team
+      }
+    }
+  }
+  self.workspace_team.get() || self.settings_feed.get().team
+}
+
+///|
+/// Confirmed `(workspace_id, workspace_kind, partition)` for sensitive operations such as browser cookie import.
+/// Returns `None` (fail-closed) whenever workspace identity or kind is not yet resolved from the workspace list, or
+/// when `workspace_team` / `settings_feed.team` contradicts a non-team `WorkspaceRef.kind`.
+pub fn AppModel::browser_partition_resolved(self : AppModel) -> Option[(String, String, String)] {
+  let ws_id = self.ui.workspace_id.get()
+  if ws_id == "" {
+    return None
+  }
+  let mut found_kind = ""
+  for w in self.ui.workspaces.get() {
+    if w.id == ws_id {
+      found_kind = w.kind
+      break
+    }
+  }
+  if found_kind == "" {
+    return None
+  }
+  let is_team = found_kind == "team"
+  if !is_team && (self.workspace_team.get() || self.settings_feed.get().team) {
+    return None
+  }
+  let partition = browser_partition_of(ws_id, is_team, self.pref_on("browserIsolated", false), self.sidebar.host.get())
+  Some((ws_id, found_kind, partition))
+}
+
+///|
 /// The partition a web page opened beside the route now keeps its data in (`browser_partition_of`; Settings › Browser's
 /// "Separate sign-ins per Task" is this device's `browserIsolated`, off unless turned on).
 pub fn AppModel::browser_partition(self : AppModel) -> String {
-  browser_partition_of(self.ui.workspace_id.get(), self.settings_feed.get().team, self.pref_on("browserIsolated", false), self.sidebar.host.get())
+  browser_partition_of(self.ui.workspace_id.get(), self.browser_partition_team_now(), self.pref_on("browserIsolated", false), self.sidebar.host.get())
 }
 
 // (a key of the sidebar's tabs, taken only while the sidebar is open with a tab to close, or with two to go between:

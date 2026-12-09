@@ -3230,6 +3230,11 @@ defmodule CommaWeb.Router do
     CommaWeb.TaskRequestEndpoints.decline(conn, workspace_id, request_id)
   end
 
+  post "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/archive",
+    workspace_policy: :operation do
+    CommaWeb.TaskRequestEndpoints.archive_incoming(conn, workspace_id, request_id)
+  end
+
   post "/v1/comma/workspaces/:workspace_id/task-requests/:request_id/cft-reply/publish",
     workspace_policy: :operation do
     CommaWeb.TaskRequestEndpoints.publish_cft_reply(conn, workspace_id, request_id)
@@ -3286,6 +3291,10 @@ defmodule CommaWeb.Router do
 
   get "/v1/comma/sent-task-requests/:request_id/recipient-avatar/:avatar_id" do
     CommaWeb.TaskRequestEndpoints.recipient_avatar(conn, request_id, avatar_id)
+  end
+
+  patch "/v1/comma/sent-task-requests/:request_id" do
+    CommaWeb.TaskRequestEndpoints.update_sent(conn, request_id)
   end
 
   post "/v1/comma/sent-task-requests/:request_id/withdraw" do
@@ -4681,6 +4690,17 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  get "/v1/comma/groups/:group_id/upcoming-meetings" do
+    with_user(conn, fn user, session ->
+      limit = parse_int(conn.query_params["limit"], 20)
+
+      case CommaWeb.UpcomingMeetings.list(user, session, group_id, limit: limit) do
+        {:ok, result} -> send_json(conn, 200, result)
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
   post "/v1/comma/workspaces/:workspace_id/local-file-refs",
     private: %{workspace_capability: :local_computers} do
     with_user(conn, fn user, session ->
@@ -5473,9 +5493,36 @@ defmodule CommaWeb.Router do
                workspace_id,
                plugin_id,
                conn.body_params["toolkit"],
-               conn.body_params["connection_id"]
+               conn.body_params["connection_id"],
+               conn.body_params || %{}
              ) do
         send_json(conn, 200, confirmation)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  delete "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/personal-sources/accounts/:account_id",
+    workspace_policy: :operation do
+    with_user(conn, fn user, session ->
+      opts =
+        Map.merge(
+          if(is_map(conn.query_params), do: conn.query_params, else: %{}),
+          if(is_map(conn.body_params), do: conn.body_params, else: %{})
+        )
+
+      with :ok <- full_workspace_session(session),
+           {:ok, result} <-
+             CommaWeb.PluginConnections.remove_personal_source_account(
+               user,
+               session,
+               workspace_id,
+               plugin_id,
+               account_id,
+               opts
+             ) do
+        send_json(conn, 200, result)
       else
         {:error, reason} -> comma_error(conn, reason)
       end
@@ -5906,20 +5953,40 @@ defmodule CommaWeb.Router do
     end)
   end
 
-  # Read-only Drive for clients without a Synchronicity node: the hosted
-  # replica's tree and bytes, through the Workspace's Drive binding.
+  # Hosted Drive access: for active Team Workspaces this serves the live
+  # Organization Drive (readable and writable); for personal Workspaces without
+  # a Synchronicity node it reads the hosted replica through the Drive binding.
   get "/v1/comma/groups/:group_id/drive/tree" do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, _group_scope} <- Comma.Workspaces.authorize_group(user, session, group_id) do
-        case CommaWeb.DriveBrowse.tree(group_id) do
-          {:ok, tree} ->
-            conn
-            |> put_resp_header("cache-control", "private, no-store")
-            |> send_json(200, tree)
+        case CommaWeb.TeamOrganizationDriveAccess.authorize_user_group(user["id"], group_id) do
+          {:ok, tenant} ->
+            case CommaWeb.OrganizationDriveBrowse.tree(tenant,
+                   cursor: conn.query_params["cursor"]
+                 ) do
+              {:ok, tree} ->
+                conn
+                |> put_resp_header("cache-control", "private, no-store")
+                |> send_json(200, tree)
+
+              {:error, reason} ->
+                drive_error(conn, reason)
+            end
 
           {:error, reason} ->
-            drive_error(conn, reason)
+            comma_error(conn, reason)
+
+          :not_team ->
+            case CommaWeb.DriveBrowse.tree(group_id) do
+              {:ok, tree} ->
+                conn
+                |> put_resp_header("cache-control", "private, no-store")
+                |> send_json(200, tree)
+
+              {:error, reason} ->
+                drive_error(conn, reason)
+            end
         end
       else
         {:error, reason} -> comma_error(conn, reason)
@@ -5931,9 +5998,98 @@ defmodule CommaWeb.Router do
     with_user(conn, fn user, session ->
       with :ok <- full_workspace_session(session),
            {:ok, _group_scope} <- Comma.Workspaces.authorize_group(user, session, group_id) do
-        case CommaWeb.DriveBrowse.open_file(group_id, conn.query_params["path"]) do
-          {:ok, stream, _size} -> send_drive_file(conn, stream)
-          {:error, reason} -> drive_error(conn, reason)
+        case CommaWeb.TeamOrganizationDriveAccess.authorize_user_group(user["id"], group_id) do
+          {:ok, tenant} ->
+            case CommaWeb.OrganizationDriveBrowse.open_file(tenant, conn.query_params["path"]) do
+              {:ok, stream, _size} -> send_drive_file(conn, stream)
+              {:error, reason} -> drive_error(conn, reason)
+            end
+
+          {:error, reason} ->
+            comma_error(conn, reason)
+
+          :not_team ->
+            case CommaWeb.DriveBrowse.open_file(group_id, conn.query_params["path"]) do
+              {:ok, stream, _size} -> send_drive_file(conn, stream)
+              {:error, reason} -> drive_error(conn, reason)
+            end
+        end
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  put "/v1/comma/groups/:group_id/drive/file" do
+    with_user(conn, fn user, session ->
+      with :ok <- full_workspace_session(session),
+           {:ok, _group_scope} <- Comma.Workspaces.authorize_group(user, session, group_id) do
+        key = {__MODULE__, :org_drive_upload_conn}
+        Process.put(key, conn)
+
+        try do
+          result =
+            CommaWeb.OrganizationDriveBrowse.write_file(
+              user["id"],
+              group_id,
+              conn.query_params["path"],
+              org_drive_upload_body(key),
+              expected_etag: conn.query_params["expected_etag"]
+            )
+
+          conn = Process.get(key)
+
+          case result do
+            {:ok, file} ->
+              conn
+              |> put_resp_header("cache-control", "private, no-store")
+              |> send_json(200, file)
+
+            :not_team ->
+              send_error(conn, 403, :forbidden)
+
+            {:error, :changed} ->
+              send_error(conn, 409, :changed)
+
+            {:error, reason} when reason in [:file_too_large, :upload_incomplete, :forbidden] ->
+              comma_error(conn, reason)
+
+            {:error, reason} ->
+              drive_error(conn, reason)
+          end
+        after
+          Process.delete(key)
+        end
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  delete "/v1/comma/groups/:group_id/drive/file" do
+    with_user(conn, fn user, session ->
+      with :ok <- full_workspace_session(session),
+           {:ok, _group_scope} <- Comma.Workspaces.authorize_group(user, session, group_id) do
+        case CommaWeb.OrganizationDriveBrowse.delete_file(
+               user["id"],
+               group_id,
+               conn.query_params["path"],
+               expected_etag: conn.query_params["expected_etag"]
+             ) do
+          {:ok, result} ->
+            send_json(conn, 200, result)
+
+          :not_team ->
+            send_error(conn, 403, :forbidden)
+
+          {:error, :changed} ->
+            send_error(conn, 409, :changed)
+
+          {:error, :forbidden} ->
+            comma_error(conn, :forbidden)
+
+          {:error, reason} ->
+            drive_error(conn, reason)
         end
       else
         {:error, reason} -> comma_error(conn, reason)
@@ -8750,6 +8906,35 @@ defmodule CommaWeb.Router do
       {:more, _partial, _conn} -> {:error, :file_too_large}
       {:error, _reason} -> {:error, :upload_incomplete}
     end
+  end
+
+  defp org_drive_upload_body(key) do
+    Stream.resource(
+      fn -> :more end,
+      fn
+        :done ->
+          {:halt, :done}
+
+        :more ->
+          case Plug.Conn.read_body(Process.get(key),
+                 length: 1_048_576,
+                 read_length: 1_048_576,
+                 read_timeout: 60_000
+               ) do
+            {:ok, chunk, conn} ->
+              Process.put(key, conn)
+              {[chunk], :done}
+
+            {:more, chunk, conn} ->
+              Process.put(key, conn)
+              {[chunk], :more}
+
+            {:error, _reason} ->
+              {[{:error, :upload_incomplete}], :done}
+          end
+      end,
+      fn _ -> :ok end
+    )
   end
 
   # Read where the body is stored, in this request's process: the connection

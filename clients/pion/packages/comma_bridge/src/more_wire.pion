@@ -112,6 +112,8 @@ struct MoreWire {
   mut together : Array[String]
   // A Task's work beside its conversation (task_work.pion).
   work : WorkLink
+  // Desktop Router voice call projection (voice_call_wire.pion).
+  voice_call : VoiceCallWire
 }
 
 fn MoreWire::new() -> MoreWire {
@@ -190,6 +192,7 @@ fn MoreWire::new() -> MoreWire {
     drive_attach_serial: 0,
     together: [],
     work: WorkLink::new(),
+    voice_call: VoiceCallWire::new(),
   }
 }
 
@@ -226,6 +229,7 @@ fn MoreWire::forget(self : MoreWire) -> Unit {
   self.drive_attach = []
   self.together = []
   self.work.forget()
+  self.voice_call.forget()
   self.mention_for = ("", "")
   self.search = None
   self.files = []
@@ -606,8 +610,22 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
       x.collab_pending.push((id, answer, task, group, cws))
       chat(comma_core::ChatMoreCmd::AnswerCollaboration(id, answer))
     }
-    comma_app_state::MoreCmd::RetrySend(t, id) => (self.ports.dispatch)(comma_core::CoreCmd::RetrySend(t, id))
-    comma_app_state::MoreCmd::DiscardSend(t, id) => (self.ports.dispatch)(comma_core::CoreCmd::DiscardSend(t, id))
+    comma_app_state::MoreCmd::RetrySend(t, id) => {
+      let conv = self.resolve_thread_conv(t)
+      if conv != "" {
+        (self.ports.dispatch)(comma_core::CoreCmd::RetrySend(conv, id))
+      }
+    }
+    comma_app_state::MoreCmd::DiscardSend(t, id) => {
+      let conv = self.resolve_thread_conv(t)
+      if conv != "" {
+        let keys = self.ports.core.send_upload_keys(conv, id)
+        (self.ports.dispatch)(comma_core::CoreCmd::DiscardSend(conv, id))
+        if keys.length() > 0 {
+          comma_app::cancel_preparing_keys(keys)
+        }
+      }
+    }
     comma_app_state::MoreCmd::Attach(thread, files, pasted) => self.attach(thread, files, pasted)
     comma_app_state::MoreCmd::RemoveAttachment(key) => self.remove_attachment(key)
     comma_app_state::MoreCmd::RetryAttachment(key) => self.retry_attachment(key)
@@ -628,8 +646,9 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     // (the host's own: the desktop shell carries them out)
     comma_app_state::MoreCmd::Reveal(_) | comma_app_state::MoreCmd::OpenWindow(_) | comma_app_state::MoreCmd::CaptureBrowser(_) |
     comma_app_state::MoreCmd::SitePermission(_, _, _) | comma_app_state::MoreCmd::ResetStep(_) | comma_app_state::MoreCmd::RecordMeeting |
+    comma_app_state::MoreCmd::RecordMeetingManual | comma_app_state::MoreCmd::RecordMeetingFor(_, _) |
     comma_app_state::MoreCmd::StopMeeting | comma_app_state::MoreCmd::PauseMeeting(_) | comma_app_state::MoreCmd::RetryMeeting |
-    comma_app_state::MoreCmd::DiscardMeeting | comma_app_state::MoreCmd::OpenRecordingsFolder | comma_app_state::MoreCmd::RetryPendingSync(_, _) |
+    comma_app_state::MoreCmd::DiscardMeeting | comma_app_state::MoreCmd::DismissMeeting | comma_app_state::MoreCmd::DismissMeetingFor(_) | comma_app_state::MoreCmd::OpenRecordingsFolder | comma_app_state::MoreCmd::RetryPendingSync(_, _) |
     comma_app_state::MoreCmd::DiscardPendingSync(_) | comma_app_state::MoreCmd::ListMeetingMics | comma_app_state::MoreCmd::SelectMeetingMic(_) |
     comma_app_state::MoreCmd::RevealPath(_) | comma_app_state::MoreCmd::SaveSkillMarkdown(_, _, _) => (self.shell)(comma_app_state::Effect::More(c))
     // IM guest claim: anonymous preview + authenticated redemption via comma_core.
@@ -687,9 +706,19 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
       let b = if binding_id == "" { None } else { Some(binding_id) }
       (self.ports.dispatch)(comma_core::CoreCmd::ReauthorizePluginSource(plugin_id, conn_id, b))
     }
+    comma_app_state::MoreCmd::AddPluginSourceAccount(plugin_id, conn_id) => {
+      x.plugin_detail_for = plugin_id
+      (self.ports.dispatch)(comma_core::CoreCmd::AddPluginSourceAccount(plugin_id, conn_id))
+    }
+    comma_app_state::MoreCmd::RepairPluginSourceAccount(plugin_id, conn_id, account_id) => {
+      x.plugin_detail_for = plugin_id
+      (self.ports.dispatch)(comma_core::CoreCmd::RepairPluginSourceAccount(plugin_id, conn_id, account_id))
+    }
     comma_app_state::MoreCmd::PreparePluginSource(plugin_id, toolkit, account) => (self.ports.dispatch)(comma_core::CoreCmd::PreparePluginSource(plugin_id, toolkit, account))
+    comma_app_state::MoreCmd::PreparePluginSourceWithMode(plugin_id, toolkit, account, mode) => (self.ports.dispatch)(comma_core::CoreCmd::PreparePluginSourceWithMode(plugin_id, toolkit, account, mode))
     comma_app_state::MoreCmd::ConfirmPluginSource(plugin_id) => (self.ports.dispatch)(comma_core::CoreCmd::ConfirmPluginSource(plugin_id))
     comma_app_state::MoreCmd::CancelPluginSource(plugin_id) => (self.ports.dispatch)(comma_core::CoreCmd::CancelPluginSource(plugin_id))
+    comma_app_state::MoreCmd::RemovePluginSourceAccount(plugin_id, toolkit, account_id) => (self.ports.dispatch)(comma_core::CoreCmd::RemovePluginSourceAccount(plugin_id, toolkit, account_id))
     comma_app_state::MoreCmd::SubmitPluginCredentials(plugin_id, value) => (self.ports.dispatch)(comma_core::CoreCmd::SubmitPluginCredentials(plugin_id, value))
     comma_app_state::MoreCmd::ClosePluginCredentials => (self.ports.dispatch)(comma_core::CoreCmd::ClosePluginCredentials)
     comma_app_state::MoreCmd::CancelPluginInstall(plugin_id) => (self.ports.dispatch)(comma_core::CoreCmd::CancelPluginInstall(plugin_id))
@@ -729,6 +758,7 @@ fn Bridge::more_effect(self : Bridge, c : comma_app_state::MoreCmd) -> Unit {
     comma_app_state::MoreCmd::FeedShow(_) | comma_app_state::MoreCmd::FeedHide | comma_app_state::MoreCmd::FeedRefresh | comma_app_state::MoreCmd::FeedLoadMore | comma_app_state::MoreCmd::FeedMarkSeen(_) | comma_app_state::MoreCmd::FeedAccept(_, _, _) | comma_app_state::MoreCmd::FeedReply(_, _, _) => self.task_feed_effect(c)
     // (a Task's work beside its conversation: task_work.pion)
     comma_app_state::MoreCmd::Work(w) => self.task_work_effect(w)
+    comma_app_state::MoreCmd::DesktopCall(vc) => self.voice_call_cmd(vc)
   }
   self.again = true
 }
@@ -2646,41 +2676,102 @@ fn Bridge::public_from_core(self : Bridge) -> Unit {
   }
 }
 
-// The open Task's sends that failed (each `send:<id>` once it fails, sent again: sending).
+// Resolves a logical UI thread name ("home" -> resolved Home conversation ID) to the real Core conversation ID.
+fn Bridge::resolve_thread_conv(self : Bridge, thread : String) -> String {
+  if thread == "home" {
+    self.ports.core.home_chat().conversation_id.unwrap_or("")
+  } else {
+    thread
+  }
+}
+
+// All visible conversations' sends that failed (each `send:<id>` once it fails, sent again: sending), plus any
+// missing attachments requiring explicit user re-selection — covering Home, floating Home, open task/chat, and side chat.
 fn Bridge::sends_from_core(self : Bridge) -> Unit {
-  match self.ports.core.chat_view(self.open_conv) {
-    Some(v) => {
-      for r in v.rows {
-        match r {
-          comma_core::ChatRow::Outgoing(p) => {
-            let st = match p.status {
-              comma_core::SendStatus::Failed(why) => "failed:" + why
-              comma_core::SendStatus::Sending => "sending"
-              comma_core::SendStatus::Accepted(_) => "sent"
-            }
-            let key = "send:" + p.client_request_id
-            let mut known = ""
-            for c in self.wire.changes {
-              if c.0 == key {
-                known = c.2
-              }
-            }
-            if st != known && (st.starts_with("failed:") || known != "") {
-              self.wire.note_change(key, key)
-              for i, c in self.wire.changes {
-                if c.0 == key {
-                  self.wire.changes[i] = (key, key, st)
-                }
-              }
-              self.fed(comma_app_state::MoreFeed::Change(key, st))
+  let missing_all : Array[(String, Array[(String, String)])] = []
+  let views : Array[(String, comma_core::ChatView)] = []
+  let seen_convs : Array[String] = []
+  for c in self.shown_chat_convs() {
+    if !seen_convs.contains(c.1) {
+      seen_convs.push(c.1)
+      views.push((c.1, c.2))
+    }
+  }
+  let side = self.wire.work.side
+  if side != "" && !seen_convs.contains(side) {
+    match self.ports.core.chat_view(side) {
+      Some(v) => {
+        seen_convs.push(side)
+        views.push((side, v))
+      }
+      None => ()
+    }
+  }
+  let active_send_keys : Array[String] = []
+  for entry in views {
+    let (conv_id, v) = entry
+    for r in v.rows {
+      match r {
+        comma_core::ChatRow::Outgoing(p) => {
+          let st = match p.status {
+            comma_core::SendStatus::Failed(why) => "failed:" + why
+            comma_core::SendStatus::Sending => "sending"
+            comma_core::SendStatus::Accepted(_) => "sent"
+          }
+          let key = "send:" + p.client_request_id
+          if !active_send_keys.contains(key) {
+            active_send_keys.push(key)
+          }
+          let mut known = ""
+          for c in self.wire.changes {
+            if c.0 == key {
+              known = c.2
             }
           }
-          _ => ()
+          if st != known && (st.starts_with("failed:") || known != "") {
+            self.wire.note_change(key, conv_id)
+            for i, c in self.wire.changes {
+              if c.0 == key {
+                self.wire.changes[i] = (key, conv_id, st)
+              }
+            }
+            self.fed(comma_app_state::MoreFeed::Change(key, st))
+          }
+          let miss = self.ports.core.missing_send_attachments(conv_id, p.client_request_id)
+          if miss.length() > 0 {
+            missing_all.push((p.client_request_id, miss))
+          }
         }
+        _ => ()
       }
     }
-    None => ()
   }
+  for i, c in self.wire.changes {
+    if c.0.starts_with("send:") && c.2 != "" && !active_send_keys.contains(c.0) {
+      let mut still_present = false
+      if !seen_convs.contains(c.1) && c.1 != "" {
+        match self.ports.core.chat_view(c.1) {
+          Some(v) => {
+            for r in v.rows {
+              match r {
+                comma_core::ChatRow::Outgoing(p) if "send:" + p.client_request_id == c.0 => {
+                  still_present = true
+                  break
+                }
+                _ => ()
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      if !still_present {
+        self.wire.changes[i] = (c.0, c.1, "")
+        self.fed(comma_app_state::MoreFeed::Change(c.0, ""))
+      }
+    }
+  }
+  self.fed(comma_app_state::MoreFeed::SendMissing(missing_all))
 }
 
 // The voice the host gives steps dictation: listening is its ticket, idle again its end, unavailable its error.
@@ -2855,6 +2946,14 @@ fn Bridge::plugin_detail_from_core(self : Bridge) -> Unit {
   }
   let sources : Array[comma_app_state::PluginSourceRow] = []
   for src in d.sources {
+    let accounts : Array[comma_app_state::PluginSourceAccountRow] = []
+    for a in src.accounts {
+      accounts.push(comma_app_state::PluginSourceAccountRow::{
+        id: a.id,
+        label: a.label.unwrap_or(""),
+        state: a.state,
+      })
+    }
     sources.push(comma_app_state::PluginSourceRow::{
       connection_id: src.connection_id,
       binding_id: src.binding_id.unwrap_or(""),
@@ -2863,6 +2962,7 @@ fn Bridge::plugin_detail_from_core(self : Bridge) -> Unit {
       state: src.state,
       selected_account_id: src.selected_account_id.unwrap_or(""),
       account_labels: src.account_labels,
+      accounts,
       candidates: src.candidates,
       mcp_ids: src.mcp_ids,
       missing_scopes: src.missing_scopes,
@@ -3171,6 +3271,10 @@ fn Bridge::detail_of_task(self : Bridge, task : String) -> comma_app_state::Task
     refusal_words: e.refusal_words,
     switched: e.switched,
     blocked: core.task_run_blocked(task),
+    turn_failed: match core.task_turn_failed(task) {
+      Some((mid, tf)) => Some((mid, comma_app_state::TurnFailure::{ reason: tf.reason, error: tf.error, code: tf.code }))
+      None => None
+    },
     activity,
     files,
     files_status: e.files_status,
@@ -3184,7 +3288,7 @@ fn Bridge::task_detail_from_core(self : Bridge) -> Unit {
   let x = self.wire
   let core = self.ports.core
   let open = match signals::untracked(fn() { self.model.route.get() }) {
-    comma_app_state::Route::Tasks(_, _, Some(id)) => id
+    comma_app_state::Route::Tasks(_, _, Some(id)) | comma_app_state::Route::InboxOpen(id) => id
     comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, _, None) =>
       match signals::untracked(fn() { self.model.split.selected.get() }) {
         Some(id) => id
@@ -3260,6 +3364,7 @@ fn Bridge::wire_from_core(self : Bridge) -> Unit {
   self.together_from_core()
   self.life_from_core()
   self.dictation_from_model()
+  self.sync_voice_call()
 }
 
 // (whether the model waits on a change under one of these keys' prefixes)

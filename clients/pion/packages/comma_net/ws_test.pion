@@ -1,0 +1,282 @@
+// Unit tests for the pure-Pion RFC 6455 WebSocket handshake and frame codec used by Quick Chat live dictation.
+
+test "ws: RFC 6455 accept key and URL parsing" {
+  // RFC 6455 section 1.3 canonical test vector
+  debug_assert(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "RFC 6455 test vector")
+  match parse_ws_url("wss://api.example.com/v1/comma/dictation?ticket=abc") {
+    Ok(ep) => {
+      debug_assert(ep.origin.scheme == "https" && ep.origin.host == "api.example.com" && ep.origin.port == 443, "wss origin")
+      debug_assert(ep.target == "/v1/comma/dictation?ticket=abc", "wss target")
+    }
+    Err(e) => panic("parse_ws_url failed: " + e)
+  }
+  match parse_ws_url("ws://127.0.0.1:4567/socket/dictation?ticket=tk1") {
+    Ok(ep) => {
+      debug_assert(ep.origin.scheme == "http" && ep.origin.host == "127.0.0.1" && ep.origin.port == 4567, "ws loopback origin")
+      debug_assert(ep.target == "/socket/dictation?ticket=tk1", "ws loopback target")
+    }
+    Err(e) => panic("loopback parse_ws_url failed: " + e)
+  }
+  debug_assert(parse_ws_url("https://example.com") is Err(_), "non-ws scheme rejected")
+  let req = ws_handshake_request(
+    "api.example.com",
+    "/v1/realtime",
+    "dGhlIHNhbXBsZSBub25jZQ==",
+    headers=[("authorization", "Bearer tok")],
+    subprotocols=["realtime", "json.v1"],
+  )
+  debug_assert(req.contains("sec-websocket-protocol: realtime, json.v1\r\n"), "subprotocols header encoded")
+  debug_assert(req.contains("authorization: Bearer tok\r\n"), "custom header encoded")
+}
+
+test "ws: RFC 6455 client masked frame encoding for small text and medium 16kHz PCM binary frames" {
+  let mask = Bytes::new(4)
+  mask[0] = 0x37.to_byte()
+  mask[1] = 0xFA.to_byte()
+  mask[2] = 0x21.to_byte()
+  mask[3] = 0x3D.to_byte()
+
+  // Small text frame (< 126 bytes): `{"type":"end"}`
+  let text_payload = "{\"type\":\"end\"}".to_bytes()
+  let tf = ws_encode_client_frame(1, text_payload, mask)
+  debug_assert(tf.length() == 2 + 4 + text_payload.length(), "small frame length")
+  debug_assert(tf[0].to_int() == 0x81, "FIN + text opcode")
+  debug_assert(tf[1].to_int() == (0x80 | text_payload.length()), "masked small length")
+  for i in 0..<text_payload.length() {
+    let unmasked = (tf[6 + i].to_int() ^ mask[i % 4].to_int()).to_byte()
+    debug_assert(unmasked == text_payload[i], "text payload round-trips cleanly")
+  }
+
+  // Medium binary frame (4096 bytes = 128 ms of 16 kHz mono s16le PCM)
+  let pcm = Bytes::new(4096)
+  for i in 0..<4096 {
+    pcm[i] = ((i * 7) % 256).to_byte()
+  }
+  let bf = ws_encode_client_frame(2, pcm, mask)
+  debug_assert(bf.length() == 4 + 4 + 4096, "medium frame length")
+  debug_assert(bf[0].to_int() == 0x82, "FIN + binary opcode")
+  debug_assert(bf[1].to_int() == (0x80 | 126), "masked 16-bit length marker")
+  debug_assert(((bf[2].to_int() << 8) | bf[3].to_int()) == 4096, "encoded 16-bit payload length")
+  for i in 0..<4096 {
+    let unmasked = (bf[8 + i].to_int() ^ mask[i % 4].to_int()).to_byte()
+    debug_assert(unmasked == pcm[i], "PCM byte round-trips cleanly")
+  }
+}
+
+fn server_frame(fin : Bool, opcode : Int, masked : Bool, payload : Bytes) -> Bytes {
+  let n = payload.length()
+  let mut hdr_len = 2
+  if n >= 126 {
+    hdr_len = 4
+  }
+  let mask_len = if masked { 4 } else { 0 }
+  let out = Bytes::new(hdr_len + mask_len + n)
+  out[0] = ((if fin { 0x80 } else { 0 }) | (opcode & 0x0F)).to_byte()
+  let mbit = if masked { 0x80 } else { 0 }
+  if n < 126 {
+    out[1] = (mbit | n).to_byte()
+  } else {
+    out[1] = (mbit | 126).to_byte()
+    out[2] = ((n >> 8) & 0xFF).to_byte()
+    out[3] = (n & 0xFF).to_byte()
+  }
+  for i in 0..<n {
+    out[hdr_len + mask_len + i] = payload[i]
+  }
+  out
+}
+
+test "ws: strict RFC 6455 handshake validation (Upgrade, Connection, subprotocol)" {
+  let accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+  let good = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\nSec-WebSocket-Protocol: json.v1"
+  debug_assert(ws_validate_handshake(good, accept, ["realtime", "json.v1"]) == Ok("json.v1"), "valid handshake + negotiated subprotocol")
+  debug_assert(ws_validate_handshake(good, accept, []) is Err(_), "unrequested subprotocol rejected")
+  debug_assert(ws_validate_handshake(good, accept, ["other"]) is Err(_), "mismatched subprotocol rejected")
+  let no_upgrade = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept
+  debug_assert(ws_validate_handshake(no_upgrade, accept, []) is Err(_), "missing Upgrade rejected")
+  let no_conn = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: " + accept
+  debug_assert(ws_validate_handshake(no_conn, accept, []) is Err(_), "missing Connection: Upgrade rejected")
+}
+
+test "ws: stateful parser handles fragmented text interleaved with Ping/Pong across steps and rejects invalid frames" {
+  // Valid fragmented Text message ("hello " + "world") interleaved with Ping and Pong (cross-call state).
+  let p = WsParser::new(max_message_bytes=64)
+  p.feed(server_frame(false, 1, false, "hello ".to_bytes()))
+  p.feed(server_frame(true, 9, false, "hi".to_bytes()))
+  p.feed(server_frame(true, 10, false, "ok".to_bytes()))
+  p.feed(server_frame(true, 0, false, "world".to_bytes()))
+  debug_assert(p.step() == Ok(WsParseStep::ConsumedContinue), "fragment 1 consumed -> ConsumedContinue (never forces conn_read)")
+  debug_assert(p.step() == Ok(WsParseStep::Ping("hi".to_bytes())), "interleaved Ping surfaced")
+  debug_assert(p.step() == Ok(WsParseStep::Pong("ok".to_bytes())), "interleaved Pong surfaced without losing frag state")
+  debug_assert(p.step() == Ok(WsParseStep::Frame(WsFrame::Text("hello world"))), "reassembled text across control frames")
+  debug_assert(p.step() == Ok(WsParseStep::NeedMoreBytes), "empty buffer returns NeedMoreBytes")
+
+  // Coalesced two-fragment text in a single buffer: ConsumedContinue then immediate Frame without any extra feed.
+  let p_coal = WsParser::new()
+  p_coal.feed(server_frame(false, 1, false, "part1-".to_bytes()).concat(server_frame(true, 0, false, "part2".to_bytes())))
+  debug_assert(p_coal.step() == Ok(WsParseStep::ConsumedContinue), "first fragment returns ConsumedContinue")
+  debug_assert(p_coal.step() == Ok(WsParseStep::Frame(WsFrame::Text("part1-part2"))), "second fragment immediately completes without reading")
+
+  // Masked server frame -> 1002 protocol error
+  let p_mask = WsParser::new()
+  p_mask.feed(server_frame(true, 1, true, "bad".to_bytes()))
+  debug_assert(p_mask.step() is Err((1002, _)), "masked server frame rejected")
+
+  // Fragmented control frame (FIN=0 ping) -> 1002
+  let p_frag_ctl = WsParser::new()
+  p_frag_ctl.feed(server_frame(false, 9, false, "x".to_bytes()))
+  debug_assert(p_frag_ctl.step() is Err((1002, _)), "fragmented control frame rejected")
+
+  // Oversized control frame (>125 bytes) -> 1002
+  let p_big_ctl = WsParser::new()
+  p_big_ctl.feed(server_frame(true, 9, false, Bytes::new(126)))
+  debug_assert(p_big_ctl.step() is Err((1002, _)), "control frame >125 bytes rejected")
+
+  // Unexpected continuation -> 1002
+  let p_cont = WsParser::new()
+  p_cont.feed(server_frame(true, 0, false, "orphan".to_bytes()))
+  debug_assert(p_cont.step() is Err((1002, _)), "unexpected continuation rejected")
+
+  // Interleaved data frame mid-fragment -> 1002
+  let p_inter = WsParser::new()
+  p_inter.feed(server_frame(false, 1, false, "a".to_bytes()))
+  p_inter.feed(server_frame(true, 1, false, "b".to_bytes()))
+  debug_assert(p_inter.step() == Ok(WsParseStep::ConsumedContinue), "first frag consumed")
+  debug_assert(p_inter.step() is Err((1002, _)), "interleaved data frame rejected")
+
+  // Total fragmented message exceeding max_message_bytes -> 1009
+  let p_cap = WsParser::new(max_message_bytes=10)
+  p_cap.feed(server_frame(false, 1, false, "123456".to_bytes()))
+  p_cap.feed(server_frame(true, 0, false, "78901".to_bytes()))
+  debug_assert(p_cap.step() == Ok(WsParseStep::ConsumedContinue), "6 bytes buffered")
+  debug_assert(p_cap.step() is Err((1009, _)), "total > max_message_bytes rejected with 1009")
+}
+
+test "ws: RFC 6455 strict conformance (minimal length, close codes, UTF-8 text and close reason)" {
+  // Non-minimal 16-bit length encoding (len7=126 with payload length 5 < 126) -> 1002
+  let nm16 = Bytes::new(9)
+  nm16[0] = 0x81.to_byte()
+  nm16[1] = 126.to_byte()
+  nm16[2] = 0.to_byte()
+  nm16[3] = 5.to_byte()
+  for i in 0..<5 { nm16[4 + i] = 0x61.to_byte() }
+  let p_nm16 = WsParser::new()
+  p_nm16.feed(nm16)
+  debug_assert(p_nm16.step() is Err((1002, _)), "non-minimal 16-bit length rejected with 1002")
+
+  // Non-minimal 64-bit length encoding (len7=127 with payload length 200 < 65536) -> 1002
+  let nm64 = Bytes::new(10 + 200)
+  nm64[0] = 0x82.to_byte()
+  nm64[1] = 127.to_byte()
+  nm64[9] = 200.to_byte()
+  let p_nm64 = WsParser::new()
+  p_nm64.feed(nm64)
+  debug_assert(p_nm64.step() is Err((1002, _)), "non-minimal 64-bit length rejected with 1002")
+
+  // Close codes: valid (1000, 1001, 1012, 4000) vs invalid wire codes (999, 1004, 1005, 1006, 1015, 2000, 5000)
+  debug_assert(ws_is_valid_close_code(1000) && ws_is_valid_close_code(1001) && ws_is_valid_close_code(1012) && ws_is_valid_close_code(4000), "valid close codes")
+  for bad_code in [999, 1004, 1005, 1006, 1015, 2000, 5000] {
+    let cb = Bytes::new(2)
+    cb[0] = ((bad_code >> 8) & 0xFF).to_byte()
+    cb[1] = (bad_code & 0xFF).to_byte()
+    let pc = WsParser::new()
+    pc.feed(server_frame(true, 8, false, cb))
+    debug_assert(pc.step() is Err((1002, _)), "invalid close code rejected with 1002")
+  }
+
+  // Invalid UTF-8 in Text frame (overlong C0 AF, UTF-16 surrogate ED A0 80, truncated E2 82) -> 1007
+  let overlong = Bytes::new(2)
+  overlong[0] = 0xC0.to_byte()
+  overlong[1] = 0xAF.to_byte()
+  let p_ol = WsParser::new()
+  p_ol.feed(server_frame(true, 1, false, overlong))
+  debug_assert(p_ol.step() is Err((1007, _)), "overlong UTF-8 text rejected with 1007")
+
+  let surr = Bytes::new(3)
+  surr[0] = 0xED.to_byte()
+  surr[1] = 0xA0.to_byte()
+  surr[2] = 0x80.to_byte()
+  let p_surr = WsParser::new()
+  p_surr.feed(server_frame(true, 1, false, surr))
+  debug_assert(p_surr.step() is Err((1007, _)), "UTF-16 surrogate text rejected with 1007")
+
+  // Invalid UTF-8 in Close reason -> 1007
+  let bad_close = Bytes::new(4)
+  bad_close[0] = 0x03.to_byte()
+  bad_close[1] = 0xE8.to_byte() // 1000
+  bad_close[2] = 0xFF.to_byte()
+  bad_close[3] = 0xFE.to_byte()
+  let p_bc = WsParser::new()
+  p_bc.feed(server_frame(true, 8, false, bad_close))
+  debug_assert(p_bc.step() is Err((1007, _)), "invalid UTF-8 close reason rejected with 1007")
+
+  // Valid multi-byte UTF-8 (Chinese + emoji) passes
+  let p_utf8 = WsParser::new()
+  p_utf8.feed(server_frame(true, 1, false, "你好 Quick Chat 🚀".to_bytes()))
+  debug_assert(p_utf8.step() == Ok(WsParseStep::Frame(WsFrame::Text("你好 Quick Chat 🚀"))), "valid multibyte UTF-8 text accepted")
+}
+
+test "ws R4 P2-4: empty Close reports RFC 6455 §7.1.5 code 1005 and handshake rejects duplicate Accept and unrequested extensions" {
+  // Astra R3 Probe #11: Valid empty Close (0x88 0x00) MUST report local code 1005 (No Status Rcvd), NOT 1000!
+  let empty_close = Bytes::new(2)
+  empty_close[0] = 0x88.to_byte()
+  empty_close[1] = 0x00.to_byte()
+  let p_empty = WsParser::new(initial=empty_close)
+  debug_assert(p_empty.step() == Ok(WsParseStep::Frame(WsFrame::Closed(1005, ""))), "empty Close reports peer-omitted status 1005")
+
+  // Handshake validation: valid single Sec-WebSocket-Accept passes; duplicate Accept rejected; unrequested extension rejected.
+  let key = "dGhlIHNhbXBsZSBub25jZQ=="
+  let accept = ws_accept_key(key)
+  let ok_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+  debug_assert(ws_validate_handshake(ok_resp, accept, []) is Ok(_), "valid handshake passes")
+
+  let dup_accept = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: bogus\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+  debug_assert(ws_validate_handshake(dup_accept, accept, []) is Err(_), "duplicate Sec-WebSocket-Accept rejected")
+
+  let dup_same = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+  debug_assert(ws_validate_handshake(dup_same, accept, []) is Err(_), "even identical duplicate Sec-WebSocket-Accept rejected")
+
+  let unreq_ext = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+  debug_assert(ws_validate_handshake(unreq_ext, accept, []) is Err(_), "unrequested Sec-WebSocket-Extensions rejected")
+}
+
+test "ws R7 P2-3: bracketed IPv6 literal URL parsing, dial host vs bracketed Host header, default/explicit ports and query" {
+  // 1. Loopback IPv6 with explicit port and path
+  match parse_ws_url("ws://[::1]:9000/sessions?a=1") {
+    Ok(ep) => {
+      debug_assert(ep.origin.scheme == "http" && ep.origin.host == "::1" && ep.origin.port == 9000, "bare IPv6 dial host + port")
+      debug_assert(ep.origin.host_header() == "[::1]:9000", "bracketed IPv6 Host header with port: \{ep.origin.host_header()}")
+      debug_assert(ep.target == "/sessions?a=1", "query preserved")
+    }
+    Err(e) => debug_assert(false, "expected ws://[::1]:9000/sessions?a=1 to parse: \{e}")
+  }
+  match parse_voice_ws_url("ws://[::1]:9000/sessions") {
+    Ok((o, target)) => {
+      debug_assert(o.host == "::1" && o.port == 9000 && o.host_header() == "[::1]:9000" && target == "/sessions", "voice loopback IPv6 parsed")
+    }
+    Err(e) => debug_assert(false, "expected voice ws://[::1]:9000/sessions to parse: \{e}")
+  }
+
+  // 2. Remote WSS IPv6 literal with default port (443) and explicit port (8443)
+  match parse_voice_ws_url("wss://[2001:db8::1]/v1/sessions?q=2") {
+    Ok((o, target)) => {
+      debug_assert(o.scheme == "https" && o.host == "2001:db8::1" && o.port == 443, "WSS IPv6 default port 443")
+      debug_assert(o.host_header() == "[2001:db8::1]", "WSS IPv6 default-port Host header omits :443: \{o.host_header()}")
+      debug_assert(target == "/v1/sessions?q=2", "WSS IPv6 target + query preserved")
+    }
+    Err(e) => debug_assert(false, "expected wss://[2001:db8::1]/v1/sessions?q=2 to parse: \{e}")
+  }
+  match parse_ws_url("wss://[2001:db8::1]:8443?x=1") {
+    Ok(ep) => {
+      debug_assert(ep.origin.host == "2001:db8::1" && ep.origin.port == 8443 && ep.origin.host_header() == "[2001:db8::1]:8443" && ep.target == "/?x=1", "explicit port + root query")
+    }
+    Err(e) => debug_assert(false, "expected wss://[2001:db8::1]:8443?x=1 to parse: \{e}")
+  }
+  // Plain ws:// to non-loopback IPv6 still rejected by voice URL guard
+  debug_assert(parse_voice_ws_url("ws://[2001:db8::1]:9000/sessions") is Err("bad_url"), "non-loopback plain ws:// IPv6 rejected for voice")
+
+  // 3. Invalid bracketed/unbracketed IPv6 rejected cleanly
+  for bad in ["ws://[::1/sessions", "ws://[]/sessions", "ws://[::1]extra/sessions", "ws://[::1]:0/sessions", "ws://[::1]:70000/sessions", "ws://::1:9000/sessions", "ws://[example.com]/sessions", "http://:8080/a"] {
+    debug_assert(parse_ws_url(bad) is Err(_) && parse_origin(bad) is Err(_), "malformed URL rejected: \{bad}")
+  }
+}

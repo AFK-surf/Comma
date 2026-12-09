@@ -102,6 +102,18 @@ defmodule CommaWeb.DriveBrowseTest do
     # A path the control plane refuses (a directory) is the caller's mistake.
     assert %{"error" => "invalid_drive_path"} =
              get(session["token"], drive_file(group_id, "Comma")) |> json(400)
+
+    # Personal Workspace hosted Drive remains read-only over HTTP.
+    assert conn(:put, drive_file(group_id, "notes.md"), "blocked")
+           |> put_req_header("authorization", "Bearer #{session["token"]}")
+           |> put_req_header("content-type", "application/octet-stream")
+           |> call()
+           |> json(403)
+
+    assert conn(:delete, drive_file(group_id, "notes.md"))
+           |> put_req_header("authorization", "Bearer #{session["token"]}")
+           |> call()
+           |> json(403)
   end
 
   test "a tree past its budget says it is truncated instead of listing on" do

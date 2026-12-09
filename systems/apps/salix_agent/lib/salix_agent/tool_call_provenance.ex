@@ -55,6 +55,10 @@ defmodule SalixAgent.ToolCallProvenance do
   @person_bound_prefixes ~w(oauth. device. calendar.)
   @person_bound_tools ~w(schedule.create loop.create im_api.internal.apps.create)
 
+  defp task_own_work?(call) do
+    value(call, :name) == @task_create and value(value(call, :args) || %{}, :own_work) == true
+  end
+
   defp person_bound?(call) do
     name = to_string(value(call, :name) || "")
     args = value(call, :args) || %{}
@@ -95,6 +99,13 @@ defmodule SalixAgent.ToolCallProvenance do
           [] -> {:error, "acting_source_unknown"}
           _ -> {:error, "acting_source_ambiguous"}
         end
+
+      # An `own_work: true` Task belongs to no waiting person: clear person
+      # origins and bind `:none` so neither Salix internal turns (`:unnamed`)
+      # nor CMFT turns (signed to whoever wrote last) fail or leak a person's
+      # requester identity onto Router-owned work.
+      task_own_work?(call) ->
+        {:ok, context |> nobody(people, :none) |> Map.delete(:reply_origin)}
 
       # A caller that bound the requester itself (the CMFT gateway's signed
       # dispatch token, `SessionToolExecution.bind_requester/3`) decides the
@@ -301,11 +312,34 @@ defmodule SalixAgent.ToolCallProvenance do
           "(call {tool, params, source_message_id}): #{Enum.join(ids, ", ")}."
 
       {"acting_source_required", ids} when ids != [] ->
-        unnamed_person_guidance() <>
-          " (acting_source_required) Valid source_message_id values in this activation: #{Enum.join(ids, ", ")}."
+        (unnamed_person_guidance() <>
+           " (acting_source_required) Valid source_message_id values in this activation: #{Enum.join(ids, ", ")}.")
+        |> maybe_append_task_own_work_hint(call, context)
+
+      {"acting_source_required", []} ->
+        (unnamed_person_guidance() <> " (acting_source_required)")
+        |> maybe_append_task_own_work_hint(call, context)
 
       _ ->
         unnamed_person_guidance() <> " (" <> reason <> ")"
+    end
+  end
+
+  defp maybe_append_task_own_work_hint(guidance, call, context) do
+    origins = origins(context)
+
+    if to_string(value(call, :name) || "") == @task_create and
+         not Enum.any?(origins, &proactive_handoff?/1) and
+         not (truncated?(context) and has_triage_source?(origins, context)) do
+      if Map.get(context, :acting_bound) == true do
+        guidance <>
+          " For your own scheduled or background work that nobody in this activation requested, call im_api.internal.task.create directly at the top level (outside script.run) with own_work: true in params instead."
+      else
+        guidance <>
+          " For your own scheduled or background work that nobody in this activation requested, pass own_work: true in params instead."
+      end
+    else
+      guidance
     end
   end
 
@@ -365,7 +399,9 @@ defmodule SalixAgent.ToolCallProvenance do
           not is_nil(source) and not is_nil(ref) ->
             {:error, "task_source_conflict"}
 
-          own_work? and (not is_nil(source) or not is_nil(ref)) ->
+          own_work? and
+              (not is_nil(source) or not is_nil(ref) or
+                 present?(value(call, :acting_source_message_id))) ->
             {:error, "task_source_conflict"}
 
           not is_nil(source) ->

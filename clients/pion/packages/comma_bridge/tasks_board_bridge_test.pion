@@ -2,12 +2,13 @@
 // `…/task-order`, a save not taken said and the cards kept where they were dropped; the list's first read loading,
 // failed and read again, a later failure said over the Tasks kept; its next page read by its cursor, a failed one
 // read again by Retry; a card's label, origin, pull request and Loop off the list's own fields and its Worker's step
-// off its participants' status; the view last chosen kept on the device; Ask Comma's mentions in the message sent.
+// off its Session history, followed live while bound; the view last chosen kept on the device; Ask Comma's mentions in the message sent.
 
 import "comma_app"
 import "comma_app_state"
 import "comma_core"
 import "comma_i18n"
+import "comma_protocol"
 import "comma_ui"
 import "signals"
 import "ui"
@@ -27,6 +28,21 @@ fn tbb_demo(more : Array[String]) -> (DemoApp, Bridge) {
   b.act(comma_app_state::AppAction::SubmitEmail)
   b.act(comma_app_state::AppAction::TypeCode("424242"))
   (app, b)
+}
+
+// (a Task's participant feed's snapshot: its bound Worker and the participants it lists)
+fn tbb_worker(conv : String, participant : String, participants : String) -> String {
+  "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"" + conv + "\",\"bound_worker\":{\"participant_id\":\"" + participant + "\",\"name\":\"Kai\"},\"participants\":" + participants + "}\n\n"
+}
+
+// (a tool's record of the Session history: its call, its status, its arguments; live: the owner's overlay of it running)
+fn tbb_tool(id : String, call : String, tool : String, status : String, input : String, live : Bool) -> String {
+  let done = if live { "null" } else { "1720000002000" }
+  "{\"id\":\"" + id + "\",\"kind\":\"tool\",\"timestamp_ms\":1720000001000,\"content\":{\"tool_call_id\":\"" + call + "\",\"tool_name\":\"" + tool + "\",\"status\":\"" + status + "\",\"input\":" + input + "},\"execution\":{\"id\":\"" + call + "\",\"lane\":\"tool\",\"started_at_ms\":1720000001000,\"observed_at_ms\":1720000002000,\"completed_at_ms\":" + done + ",\"duration_ms\":1000,\"live\":" + live.to_string() + "}}"
+}
+
+fn tbb_frame(records : String, live : String) -> String {
+  "event: history\ndata: {\"conversation_id\":\"t-a\",\"participant_id\":\"w-a\",\"records\":" + records + ",\"live_records\":" + live + ",\"server_time_ms\":1720000003000,\"phase\":\"update\",\"checkpoint\":null}\n\n"
 }
 
 fn tbb_tree(b : Bridge) -> ui::Tester {
@@ -175,7 +191,7 @@ test "Tasks P1-064: short columns read the next page by its cursor; a failed pag
   t.dispose()
 }
 
-test "Tasks P1-023, P1-024, P1-025: a card's chips and Loop off the list's fields, its Worker's step off its participants' status; a label's chip leaves only its Tasks" {
+test "Tasks P1-023, P1-024, P1-025: a card's chips and Loop off the list's fields, its Worker's step off its Session history live; a label's chip leaves only its Tasks" {
   let labelled = tbb_task("t-a", "Fix login", "active", 1719999990, more=",\"labels\":[\"lb-bug\"],\"origin\":\"slack\",\"pull_request\":{\"number\":12,\"state\":\"open\",\"url\":\"https://github.com/example/repo/pull/12\"}")
   let looping = tbb_task("t-l", "Daily digest", "active", 1719999985, more=",\"labels\":[],\"loop\":{\"state\":\"paused\",\"reason\":\"failed\",\"cadence\":{\"cron\":\"0 9 * * *\",\"timezone\":\"Asia/Shanghai\"},\"started_at\":1719000000000,\"wake_count\":3}")
   let (app, b) = tbb_demo([labelled, looping])
@@ -189,15 +205,52 @@ test "Tasks P1-023, P1-024, P1-025: a card's chips and Loop off the list's field
     debug_assert(tbb_shows(t, words), "the chip " + words + " on the card")
   }
   debug_assert(tbb_shows(t, comma_app::msg("task_loop_paused_failed")) && tbb_shows(t, comma_app::msg("task_loop_scheduled")), "the Loop stopped on an error says so, its chip its trigger")
-  // (its Worker's status comes: the card's second line)
-  debug_assert(app.host.stream_push("/v1/comma/groups/g_demo/conversations/events", "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"t-a\",\"participants\":[{\"conversation_id\":\"t-a\",\"participant_id\":\"w-a\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"Running tests\",\"updated_at\":1720000000}]}\n\n"), "the status sent")
+  // (the Task's own participant feed binds its Worker: the core follows its Session history, the latest page and the
+  // live stream)
+  let feed = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-a"
+  let history = "/v1/comma/groups/g_demo/conversations/t-a/participants/w-a/history"
+  debug_assert(app.host.stream_open(feed) && !app.host.stream_open(history + "/events"), "the Task's feed read, no Worker bound yet")
+  debug_assert(app.host.stream_push(feed, tbb_worker("t-a", "w-a", "[{\"conversation_id\":\"t-a\",\"participant_id\":\"w-a\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"is executing a tool...\",\"updated_at\":1720000000}]")), "the Worker bound")
+  app.settle()
+  debug_assert(app.host.stream_accept(history + "/events", 200, ""), "its history's stream opened")
+  t.run_shown(600.0)
+  debug_assert(!tbb_shows(t, comma_app::msg("chat_activity_executing")), "the server's phrase for its name is not the card's step")
+  // (a command the Worker described runs: its words, shimmering, in place of the status)
+  debug_assert(app.host.stream_push(history + "/events", tbb_frame("[]", "[" + tbb_tool("live-1", "call_1", "env.exec", "running", "{\"description\":\"Running   the\\nunit tests\",\"command\":\"pnpm test\"}", true) + "]")), "a live step sent")
   app.settle()
   t.run_shown(600.0)
-  debug_assert(tbb_shows(t, "Running tests"), "the card says its Worker's step")
-  debug_assert(app.host.stream_push("/v1/comma/groups/g_demo/conversations/events", "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"t-a\",\"participants\":[{\"conversation_id\":\"t-a\",\"participant_id\":\"w-a\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"is thinking...\",\"updated_at\":1720000001}]}\n\n"), "the next status sent")
+  debug_assert(tbb_shows(t, "Running the unit tests") && !tbb_shows(t, "pnpm test"), "the card says what its Worker does now, never the raw command")
+  // (the Worker waits: the feed leaves it out of its participants but keeps it bound, so its history stays followed and
+  // the in-progress step stays held over the 1.5 s gap)
+  debug_assert(app.host.stream_push(feed, tbb_worker("t-a", "w-a", "[]")), "the Worker waits")
+  debug_assert(app.host.stream_push(history + "/events", tbb_frame("[]", "[]")), "live overlay cleared during wait gap")
+  app.settle()
+  debug_assert(app.host.stream_open(history + "/events"), "its history still followed while it waits")
+  app.host.advance(1499L)
+  app.settle()
+  t.run_shown(200.0)
+  debug_assert(tbb_shows(t, "Running the unit tests"), "held over the 1.5 s waiting gap")
+  // (it finished; a file is read: the last finished step, in the past tense, with only the file's name)
+  debug_assert(app.host.stream_push(history + "/events", tbb_frame("[" + tbb_tool("11", "call_1", "env.exec", "completed", "{\"description\":\"Running the unit tests\"}", false) + "," + tbb_tool("12", "call_2", "fs.read_file", "completed", "{\"path\":\"src/app/main.ts\"}", false) + "]", "[]")), "two finished steps sent")
   app.settle()
   t.run_shown(600.0)
-  debug_assert(tbb_shows(t, comma_app::msg("chat_activity_thinking")) && !tbb_shows(t, "is thinking..."), "the server's phrase for its name is said as the activity it is")
+  debug_assert(tbb_shows(t, comma_app::msg("chat_activity_step_read", args=[("file", "main.ts")])) && !tbb_shows(t, "Running the unit tests"), "the newest finished step: " + comma_app::msg("chat_activity_step_read", args=[("file", "main.ts")]))
+  // (switching locale immediately re-words the card's Worker step without waiting for another core event)
+  let en_read = comma_app::msg("chat_activity_step_read", args=[("file", "main.ts")])
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLanguage("zh-CN"))))
+  app.settle()
+  t.run_shown(200.0)
+  let zh_read = comma_app::msg("chat_activity_step_read", args=[("file", "main.ts")])
+  debug_assert(zh_read != en_read && tbb_shows(t, zh_read), "step re-worded immediately on locale switch: " + zh_read)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetLanguage("en"))))
+  app.settle()
+  t.run_shown(200.0)
+  // (no Worker bound any more: its history's stream closes, its card says its status again)
+  debug_assert(app.host.stream_push(feed, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"t-a\",\"bound_worker\":null,\"participants\":[]}\n\n"), "the Worker let go")
+  app.settle()
+  t.run_shown(600.0)
+  debug_assert(!app.host.stream_open(history + "/events") && app.host.stream_open(feed), "its history's stream closed, its feed kept")
+  debug_assert(!tbb_shows(t, comma_app::msg("chat_activity_step_read", args=[("file", "main.ts")])) && tbb_shows(t, comma_app::msg("tasks_in_progress")), "the card says In progress again")
   // (the label's chip: the core narrows the list, only its Tasks left)
   let (bx, by) = match t.drawn_of("Bug") { Some(p) => p; None => (0.0, 0.0) }
   t.tap(bx + 2.0, by + 2.0)
@@ -206,6 +259,10 @@ test "Tasks P1-023, P1-024, P1-025: a card's chips and Loop off the list's field
   debug_assert(t.query(view::Role::Button, label="Fix login") is Some(_) && t.query(view::Role::Button, label="Daily digest") is None && t.query(view::Role::Button, label="整理 Q4 季度报告") is None, "only the labelled Task is left")
   debug_assert(signals::untracked(fn() { m.route.get() }) == TBB_BOARD, "the card not opened")
   t.dispose()
+  // (on the desktop the Workers stay followed off the Tasks page, as the Notch follows them)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  app.settle()
+  debug_assert(app.host.stream_open(feed), "the desktop keeps the feed")
 }
 
 test "Tasks P2-363: the Tasks view last chosen is kept on the device and is the one after a restart" {
@@ -250,4 +307,23 @@ test "Tasks P1-276: Ask Comma's Tasks are in the message Home sends, after the d
   }
   debug_assert(sent_it, "the message sent carries [Fix login](comma:task/t1)")
   t.dispose()
+}
+
+test "Tasks P1-023b: in the browser the running Tasks' Workers are followed only while the Tasks page shows" {
+  let app = DemoApp::new(comma_core::HostInfo::{ channel: comma_protocol::CommaChannel::Staging, client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("0.1.0") }, client_kind: comma_protocol::ClientKind::Web, seed: 9L, google: false, timezone: None }, fn(_s : comma_core::Settings) { () })
+  let b = Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  app.settle()
+  let feed = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-q4"
+  debug_assert(!app.host.stream_open(feed), "not followed at Home")
+  b.act(comma_app_state::AppAction::Navigate(TBB_BOARD))
+  app.settle()
+  debug_assert(app.host.stream_open(feed) && app.host.stream_open("/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-trip"), "the board's 2 running Tasks followed")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  app.settle()
+  debug_assert(!app.host.stream_open(feed), "the feed closed as the board goes")
 }

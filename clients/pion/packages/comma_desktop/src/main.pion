@@ -14,6 +14,7 @@ import "comma_host"
 import "comma_protocol"
 import "comma_net"
 import "comma_ui"
+import "film"
 import "host"
 import "hostapi"
 import "signals"
@@ -190,27 +191,61 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
   // keeps them from then on)
   let dir = data_dir(w, opts)
   let prefs = desk_prefs_of(fs_read(w, dir + "/desktop-prefs.json").unwrap_or(""))
-  let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~)
+  let shell = install_shell(bridge, opts.channel, feed, updates, mini, prefs~, wall_ms=Some(fn() { clock_now_ms(w) }))
   // The desktop's own parts (desk.pion, audio_host.pion, quick_chat.pion; comma_host's windows, clipboard and drops),
   // their files and programs on two threads of their own.
   let (desk_worker, desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
   let (audio_worker, audio_ctx) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
   let (audio_util_worker, audio_util_ctx) : (ui::Worker[AudioUtilCmd, AudioEv], ui::WorkerCtx[AudioUtilCmd, AudioEv]) = ui::Worker::pair()
+  let (audio_probe_worker, audio_probe_ctx) : (ui::Worker[AudioProbeCmd, AudioEv], ui::WorkerCtx[AudioProbeCmd, AudioEv]) = ui::Worker::pair()
+  let (qc_dict_worker, qc_dict_ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
+  let (qc_ws_worker, qc_ws_ctx) : (ui::Worker[QcWsCmd, QcDictEv], ui::WorkerCtx[QcWsCmd, QcDictEv]) = ui::Worker::pair()
   // (pictures made to fit an upload and Office files read: a thread of their own, never behind the desk's slow programs)
   let (files_worker, files_ctx) : (ui::Worker[comma_host::FilesCmd, comma_host::FilesEv], ui::WorkerCtx[comma_host::FilesCmd, comma_host::FilesEv]) = ui::Worker::pair()
   let files = comma_host::install_files(bridge, files_worker)
   let book = comma_host::native_window_book()
   let scripted = env_get(w, "COMMA_AUDIO_FAKE").unwrap_or("").to_int().unwrap_or(0)
-  let audio = AudioHost::new(bridge, audio_worker, dir, scripted~, util_worker=audio_util_worker)
-  let desk = DeskHost::new(bridge, desk_worker, dir, book, wipe=fn() { app.wipe_store() }, audio~, prefs~)
-  desk.on_reset_close(fn() { mini.close_all_windows() })
-  follow_site_permissions(desk.sites)
+  let audio = AudioHost::new(bridge, audio_worker, dir, scripted~, util_worker=audio_util_worker, probe_worker=audio_probe_worker)
+  let connector_dirs = electron_user_data_dirs(w, opts.channel, dir)
+  let desk = DeskHost::new(bridge, desk_worker, dir, book, wipe=fn() { app.wipe_store() }, audio~, prefs~, connector_dirs~)
+  // (the Mac apps: a thread of their own, a permission's prompt never holding the desk's work)
+  let (mac_worker, mac_ctx) : (ui::Worker[MacCmd, MacEv], ui::WorkerCtx[MacCmd, MacEv]) = ui::Worker::pair()
+  let mac_reset_gen = AtomicInt::new(0)
+  let mac_apps = MacAppsHost::new(bridge, mac_worker, dir, desktop_os() == DesktopOs::MacOS, reset_gen=mac_reset_gen)
+  desk.on_probed(fn(helpers : String) { mac_apps.probed(helpers) })
   let mac = desktop_os() == DesktopOs::MacOS
   let quick = install_quick_chat(bridge, book, parse_quick_chat_shortcut(env_get(w, "COMMA_QUICK_CHAT").unwrap_or(""), mac))
+  let qc_dict = QuickChatDictation::new(bridge, qc_dict_worker, ws_worker=Some(qc_ws_worker), api_base=opts.api(), scripted~)
+  quick.attach_dictation(qc_dict)
+  let _ = ui::on_before_frame(fn() { qc_dict.poll() })
+  desk.on_reset_close(fn() {
+    mini.close_all_windows()
+    mac_apps.begin_reset()
+    quick.close_now()
+  })
+  desk.on_reset_done(fn() { mac_apps.reset_done() })
+  follow_site_permissions(desk.sites)
   let clip = comma_host::install_clipboard(bridge)
   let res = resources_dir(w)
-  shell.attach(desk~, quick~, audio~, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
+  shell.attach(desk~, quick~, audio~, mac=mac_apps, downloads=downloads_dir(w), sounds=if res == "" { "" } else { res + "/sounds" })
+  shell.set_on_quit(fn() {
+    let _ = audio.shutdown_and_wait(w, timeout_ms=2000)
+    desk.awake.release()
+    app.quit()
+  })
   audio.repair_recordings(notify=false)
+  // The OS presence and grants (os_system.pion: the Dock, the privacy grants, before the shell's own effects), the
+  // onboarding's sheet over the desktop and its sound (onboarding_window.pion), the sound read on a thread of its own.
+  let os_sys = install_os_system(bridge)
+  bridge.on_shell(fn(e : comma_app_state::Effect) { if !os_sys.effect(e) { shell.effect(e) } })
+  let (sound_worker, sound_ctx) : (ui::Worker[SoundCmd, SoundEv], ui::WorkerCtx[SoundCmd, SoundEv]) = ui::Worker::pair()
+  let player = SoundPlayer::new(sound_worker, if res == "" { "" } else { res + "/sounds" })
+  comma_app::set_onboarding_sound(Some(player.port()))
+  let (browser_import_worker, browser_import_ctx) : (ui::Worker[BrowserImportCmd, BrowserImportEv], ui::WorkerCtx[BrowserImportCmd, BrowserImportEv]) = ui::Worker::pair()
+  let _browser_import = install_browser_import(bridge, browser_import_worker)
+  let sheet = if sheet_here(desktop_os()) { Some(install_onboarding_sheet(bridge)) } else { None }
+  // (the meeting lane from the start: a recording a crash interrupted is queued again at the sign-in)
+  shell.follow_meetings()
   // (a chat file the cache does not hold is written to Downloads by the net worker as it arrives, whatever its size)
   bridge.on_stream_downloads(downloads_dir(w) != "")
   desk.probe(resources_dir(w), "", env_get(w, "PATH").unwrap_or(""))
@@ -229,9 +264,18 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
     })
     spawn(s, fn() -> Unit { update_ctx.run_loop(fn(cmd : UpdateCmd, emit : (UpdateEv) -> Unit) { update_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { desk_ctx.run_loop(fn(cmd : DeskCmd, emit : (DeskEv) -> Unit) { desk_step(w, cmd, emit) }) })
-    spawn(s, fn() -> Unit { files_ctx.run_loop(comma_host::files_step) })
+    spawn(s, fn() -> Unit { files_ctx.run_loop(fn(cmd : comma_host::FilesCmd, emit : (comma_host::FilesEv) -> Unit) { comma_host::files_step_io(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { mac_ctx.run_loop(fn(cmd : MacCmd, emit : (MacEv) -> Unit) { mac_step(w, cmd, mac_reset_gen, emit) }) })
     spawn(s, fn() -> Unit { audio_ctx.run_loop(fn(cmd : AudioCmd, emit : (AudioEv) -> Unit) { audio_step(w, cmd, emit) }) })
     spawn(s, fn() -> Unit { audio_util_ctx.run_loop(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) { audio_util_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { audio_probe_ctx.run_loop(fn(cmd : AudioProbeCmd, emit : (AudioEv) -> Unit) { audio_probe_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { qc_dict_ctx.run_loop(fn(cmd : QcDictCmd, emit : (QcDictEv) -> Unit) { qc_dict_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { qc_ws_ctx.run_loop(fn(cmd : QcWsCmd, emit : (QcDictEv) -> Unit) { qc_ws_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit { sound_ctx.run_loop(fn(cmd : SoundCmd, emit : (SoundEv) -> Unit) { sound_step(w, cmd, emit) }) })
+    spawn(s, fn() -> Unit {
+      let env = real_browser_import_env(w, desktop_os())
+      browser_import_ctx.run_loop(fn(cmd : BrowserImportCmd, emit : (BrowserImportEv) -> Unit) { browser_import_step(env, cmd, emit) })
+    })
     ui::run(
       "Comma",
       fn(root : view::View) {
@@ -245,6 +289,12 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
         comma_bridge::render_app(root, bridge)
         comma_bridge::install_keys(root, bridge)
         shell.follow(root)
+        os_sys.follow(root)
+        player.follow()
+        match sheet {
+          Some(sh) => sh.follow(root)
+          None => ()
+        }
         // (files let go on the window; the keys as they go down: a picture or files pasted where a message is written,
         // and Quick Chat's chords: keys.pion)
         let _ = comma_host::install_drops(root, bridge)
@@ -253,12 +303,18 @@ fn window(w : World, opts : Opts, info : BuildInfo) -> Int {
       theme=comma_ui::ui_theme,
     )
     // The window closed: cancel any active dictation, finalize any active meeting recording cleanly to disk.
-    audio.shutdown()
+    quick.shutdown()
+    let _ = audio.shutdown_and_wait(w, timeout_ms=2000)
     desk.awake.release()
     desk_worker.close()
+    mac_worker.close()
     files.close()
     audio_worker.close()
     audio_util_worker.close()
+    audio_probe_worker.close()
+    player.stop()
+    sound_worker.close()
+    browser_import_worker.close()
     updates.close()
     if said_up {
       app.quit()
@@ -411,4 +467,73 @@ pub fn main(world : World) -> Int {
       window(world, opts, info)
     }
   }
+}
+
+test "P1-301: offscreen 2x light and dark composer large-attachment progress shots" {
+  let out_dir = ui::env("COMMA_P1_301_SHOT_DIR")
+  if out_dir == "" {
+    return
+  }
+  host::install()
+  let inter = ui::env("COMMA_FONT")
+  if inter != "" {
+    let _ = ui::face_add(hostapi::face_ui, inter, weight=0)
+  }
+  let mono = ui::env("COMMA_MONO")
+  if mono != "" {
+    let _ = ui::face_add(hostapi::face_code, mono, weight=0)
+  }
+  let now = comma_app_state::fixture_now_ms
+  let msgs : Array[comma_app_state::Message] = [
+    comma_app_state::Message::{
+      id: "m-1",
+      from: "",
+      at_ms: now - 180000L,
+      parts: [comma_app_state::Part::Said("Uploading the 128 MB installer, trace archive, and benchmark bundle for verification.")],
+    },
+    comma_app_state::Message::{
+      id: "m-2",
+      from: "Comma",
+      at_ms: now - 60000L,
+      parts: [comma_app_state::Part::Markdown("Ready — drop the `.dmg`, `.tar.gz`, `.zip`, `.parquet`, or `.mov` binaries directly onto the composer and I'll verify the checksums once all chunks land.")],
+    },
+  ]
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    let m = comma_app_state::AppModel::new(
+      route=comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")),
+      w=1280.0,
+      h=820.0,
+      threads=[("t-smoke", msgs)],
+      platform=comma_app_state::Platform::Linux,
+    )
+    let _ = m.dispatch(comma_app_state::AppAction::SetThemeChoice(if dark { comma_app_state::ThemeChoice::Dark } else { comma_app_state::ThemeChoice::Light }))
+    // Populate 12 mixed attachments: active chunked large uploads with real %/MB progress, queued uploads, failed retry, and completed binaries
+    let items : Array[comma_app_state::DraftAttachment] = [
+      comma_app_state::DraftAttachment::{ key: "p-1", name: "Comma-2.4.0-arm64.dmg", size: 134217728L, pasted: false, status: comma_app_state::AttachmentStatus::Uploading },
+      comma_app_state::DraftAttachment::{ key: "p-2", name: "benchmark-traces.tar.gz", size: 52428800L, pasted: false, status: comma_app_state::AttachmentStatus::Uploading },
+      comma_app_state::DraftAttachment::{ key: "p-3", name: "design-assets-v4.zip", size: 24117248L, pasted: false, status: comma_app_state::AttachmentStatus::Uploaded("/uploads/design-assets-v4.zip") },
+      comma_app_state::DraftAttachment::{ key: "p-4", name: "camera-dump.mov", size: 314572800L, pasted: false, status: comma_app_state::AttachmentStatus::AttachFailed("network_reset") },
+      comma_app_state::DraftAttachment::{ key: "p-5", name: "release-notes.pdf", size: 6422528L, pasted: false, status: comma_app_state::AttachmentStatus::Uploading },
+      comma_app_state::DraftAttachment::{ key: "p-6", name: "weights-q4.bin", size: 429916160L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
+      comma_app_state::DraftAttachment::{ key: "p-7", name: "metrics-2026-12.parquet", size: 18874368L, pasted: false, status: comma_app_state::AttachmentStatus::Uploaded("/uploads/metrics.parquet") },
+      comma_app_state::DraftAttachment::{ key: "p-8", name: "ios-symbols.dSYM.zip", size: 45088768L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
+      comma_app_state::DraftAttachment::{ key: "p-9", name: "crash-report-01.log", size: 12582912L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
+      comma_app_state::DraftAttachment::{ key: "p-10", name: "crash-report-02.log", size: 14680064L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
+      comma_app_state::DraftAttachment::{ key: "p-11", name: "archive-part-a.7z", size: 73400320L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
+      comma_app_state::DraftAttachment::{ key: "p-12", name: "archive-part-b.7z", size: 68157440L, pasted: false, status: comma_app_state::AttachmentStatus::Queued },
+    ]
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Attachments(comma_app_state::ThreadAttachments::{ by: [("t-smoke", comma_app_state::Attachments::{ items, refused: None })] }))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::AttachProgress([
+      ("p-1", 56623104L), // 42% · 54.0 MB
+      ("p-2", 35651584L), // 68% · 34.0 MB
+      ("p-5", 1048576L),  // 16% · 1.0 MB
+    ]))))
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(None)
+    let path = out_dir + "/p1-301-composer-large-attach-" + mode + ".png"
+    let ok = film::picture(fn(root : view::View) { comma_app::app_root(root, m) }, path=path, w=1280.0, h=820.0, scale=2.0, dark=dark, at=1200.0, theme=comma_ui::ui_theme)
+    debug_assert(ok, "rendered " + path)
+  }
+  comma_ui::set_dark(None)
 }

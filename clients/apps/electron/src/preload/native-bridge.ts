@@ -11,6 +11,7 @@ import type {
   NativeCommandResult,
   NativeBridgeError,
   CommaWindowMaterial,
+  MessageNotificationEvent,
   NativeRendererIdentity,
   NativeRendererWindowRole,
   NativeStateBridge,
@@ -21,6 +22,7 @@ import {
   createNativePeerAsyncCall,
   coreOpenContract,
   generatedNativeStateBindings,
+  messageNotificationsEvent,
   nativeCorePortChannel,
   nativeCorePortMessageSchema,
   nativePeerPortChannel,
@@ -125,6 +127,11 @@ export function createNativeBridgePreload(
     contract: NativeCommandContract<Input, Output>,
     input: Input
   ) => invokeNativeCommand(ipcRenderer.invoke, contract, input);
+  const messageNotificationEvents =
+    createBufferedNativeEventChannel<MessageNotificationEvent>(
+      ipcRenderer,
+      messageNotificationsEvent.channel
+    );
   const generatedBridge = createGeneratedNativePreloadBridge({
     prepareChatAttachments: async (contract, input) => {
       const { files, ...target } = chatPickAttachmentsRendererInputSchema.parse(input);
@@ -167,7 +174,11 @@ export function createNativeBridgePreload(
     },
     state: (binding) => createPreloadStateBridge(ipcRenderer, binding),
     subscribe: (event, listener) =>
-      subscribeNativeEvent(ipcRenderer, event.channel, listener),
+      event.channel === messageNotificationsEvent.channel
+        ? messageNotificationEvents.subscribe(
+            listener as (payload: MessageNotificationEvent) => void
+          )
+        : subscribeNativeEvent(ipcRenderer, event.channel, listener),
   });
   const peerConnector = createPeerConnector({
     invoke: invokeContract,
@@ -700,6 +711,39 @@ function parseWindowRole(
 
 function invokeLegacy<Output>(invoke: Invoke, channel: string, input?: unknown) {
   return invoke(channel, input) as Promise<Output>;
+}
+
+function createBufferedNativeEventChannel<Payload>(
+  ipcRenderer: IpcRendererLike,
+  channel: string
+) {
+  const listeners = new Set<(payload: Payload) => void>();
+  let pending: Payload | undefined;
+
+  ipcRenderer.on(channel, (_event: unknown, payload: unknown) => {
+    const typed = payload as Payload;
+    if (listeners.size === 0) {
+      pending = typed;
+      return;
+    }
+    for (const listener of listeners) {
+      listener(typed);
+    }
+  });
+
+  return {
+    subscribe(listener: (payload: Payload) => void) {
+      listeners.add(listener);
+      if (pending !== undefined) {
+        const buffered = pending;
+        pending = undefined;
+        listener(buffered);
+      }
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
 }
 
 function subscribeNativeEvent<Payload>(

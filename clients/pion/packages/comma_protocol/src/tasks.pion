@@ -210,8 +210,11 @@ pub fn task_matches_facets(t : TaskConversation, f : TaskFacets) -> Bool {
 #derive(Eq, Debug)
 pub enum TaskPlace {
   CloudPlace
-  CloudModelPlace(String)
-  StationPlace(String, String)
+  // A cloud catalog model (`id`, `effort`: "" = default; `id == ""`: `{kind: platform}`).
+  CloudModelPlace(String, String)
+  // A still.fail station (`runs_on {kind: station, device_id, station?}`) and optional runtime/model
+  // (`model {kind: runtime, provider, model?}`, "" = workspace default).
+  StationPlace(String, String, String, String)
   RepoPlace(String, String, String)
   SandboxPlace(String, String, String, String, String, String)
 }
@@ -219,15 +222,31 @@ pub enum TaskPlace {
 // `chat.startTask`'s body with its place (a repository Task goes through `coding_start_body`).
 pub fn start_task_body_at(key : String, text : String, place : TaskPlace) -> json::Json {
   match place {
-    TaskPlace::StationPlace(device, station) => {
+    TaskPlace::StationPlace(device, station, provider, model) => {
       let runs_on : Array[(String, json::Json)] = [("kind", jstr("station")), ("device_id", jstr(device))]
       if station != "" {
         runs_on.push(("station", jstr(station)))
       }
-      jobj([("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("runs_on", jobj(runs_on))])
+      let body : Array[(String, json::Json)] = [("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("runs_on", jobj(runs_on))]
+      if provider != "" {
+        let run : Array[(String, json::Json)] = [("kind", jstr("runtime")), ("provider", jstr(provider))]
+        if model != "" {
+          run.push(("model", jstr(model)))
+        }
+        body.push(("model", jobj(run)))
+      }
+      jobj(body)
     }
-    TaskPlace::CloudModelPlace(id) => {
-      let model = if id == "" { jobj([("kind", jstr("platform"))]) } else { jobj([("id", jstr(id))]) }
+    TaskPlace::CloudModelPlace(id, effort) => {
+      let model = if id == "" {
+        jobj([("kind", jstr("platform"))])
+      } else {
+        let fields : Array[(String, json::Json)] = [("id", jstr(id))]
+        if effort != "" {
+          fields.push(("effort", jstr(effort)))
+        }
+        jobj(fields)
+      }
       jobj([("client_request_id", jstr(key)), ("text", jstr(text.trim())), ("model", model)])
     }
     _ => start_task_body(key, text)
@@ -270,9 +289,9 @@ pub fn coding_start_body_run(key : String, text : String, owner : String, name :
 pub fn task_place_problem(place : TaskPlace) -> Option[String] {
   match place {
     TaskPlace::CloudPlace => None
-    TaskPlace::CloudModelPlace(id) => if id.length() > 256 { Some("invalid") } else { None }
-    TaskPlace::StationPlace(device, station) =>
-    if device == "" || device.length() > 256 || station.length() > 256 { Some("invalid") } else { None }
+    TaskPlace::CloudModelPlace(id, effort) => if id.length() > 256 || effort.length() > 32 || (id == "" && effort != "") { Some("invalid") } else { None }
+    TaskPlace::StationPlace(device, station, provider, model) =>
+    if device == "" || device.length() > 256 || station.length() > 256 || provider.length() > 64 || model.length() > 256 || (model != "" && provider == "") { Some("invalid") } else { None }
     TaskPlace::RepoPlace(owner, name, base) =>
     if owner == "" || owner.length() > 100 || name == "" || name.length() > 100 || base.length() > 256 { Some("invalid") } else { None }
     TaskPlace::SandboxPlace(owner, name, base, provider, model, account) =>
@@ -310,6 +329,32 @@ pub struct TaskDevice {
   pub own_station : String
   pub station_count : Option[Int]
   pub stations : Array[WorkspaceStation]
+  pub task_models : Array[(String, Array[String])]
+}
+
+fn decode_station_task_models(v : json::Json, path : String) -> Result[Array[(String, Array[String])], DecodeError] {
+  let models : Array[(String, Array[String])] = []
+  match opt_obj(v, "task_models", path)? {
+    Some(json::Json::Object(m)) => {
+      for k in m.keys() {
+        match m.get(k) {
+          Some(json::Json::Array(xs)) => {
+            let names : Array[String] = []
+            for x in xs {
+              match x {
+                json::Json::Str(s) => names.push(s)
+                _ => return Err(DecodeError::new(path + ".task_models." + k, "expected string"))
+              }
+            }
+            models.push((k, names))
+          }
+          _ => return Err(DecodeError::new(path + ".task_models." + k, "expected array"))
+        }
+      }
+    }
+    _ => ()
+  }
+  Ok(models)
 }
 
 pub fn decode_task_devices(v : json::Json, path : String) -> Result[Array[TaskDevice], DecodeError] {
@@ -356,6 +401,13 @@ pub fn decode_task_devices(v : json::Json, path : String) -> Result[Array[TaskDe
         (Some(req_str(w, "name", wp)?), nullish_str(w, "emoji", wp)?, nullish_str(w, "station", wp)?.unwrap_or(""), sc, list)
       }
     }
+    let mut task_models = decode_station_task_models(r, rp)?
+    if task_models.length() == 0 {
+      match r.get("workspace") {
+        Some(w) if w is json::Json::Object(_) => task_models = decode_station_task_models(w, rp + ".workspace")?
+        _ => ()
+      }
+    }
     out.push(TaskDevice::{
       id: req_str(r, "id", rp)?,
       name,
@@ -366,6 +418,7 @@ pub fn decode_task_devices(v : json::Json, path : String) -> Result[Array[TaskDe
       own_station,
       station_count,
       stations,
+      task_models,
     })
   }
   Ok(out)
@@ -634,6 +687,284 @@ pub fn run_blocked_error(m : SalixMessage) -> String {
       }
     None => ""
   }
+}
+
+///|
+/// The message_type a Task's station writes when a turn fails without a result (`turnFailure.ts` `TASK_TURN_FAILED`).
+pub let TASK_TURN_FAILED : String = "task_turn_failed"
+
+///|
+/// Structured station turn failure (`ChatTurnFailure` in `@comma/chat-contract` / `turnFailure.ts`):
+/// `reason` (`failed`, `exited`, `oom`, `auth`, `rate_limit`, `no_result`, `other`), human-readable `error`,
+/// and optional structured provider/runtime `code` ("" when absent, e.g. `claude_code_version_too_old`).
+#derive(Eq, Debug)
+pub struct TurnFailure {
+  pub reason : String
+  pub error : String
+  pub code : String
+}
+
+fn normalize_turn_failure_reason(value : String) -> String {
+  match value {
+    "failed" | "exited" | "oom" | "auth" | "rate_limit" | "no_result" | "other" => value
+    _ => "other"
+  }
+}
+
+fn strip_warning_emoji(text : String) -> Option[String] {
+  let trimmed = text.trim(" \t\r\n").to_string()
+  if trimmed.starts_with("⚠️") {
+    Some(trimmed.slice("⚠️".length(), trimmed.length()).trim(" \t\r\n").to_string())
+  } else if trimmed.starts_with("⚠") {
+    Some(trimmed.slice("⚠".length(), trimmed.length()).trim(" \t\r\n").to_string())
+  } else {
+    None
+  }
+}
+
+fn match_oom_notice(body : String) -> Option[String] {
+  let zh_head = "agent 进程可能被沙箱 Linux OOM killer 终止"
+  let zh_tail = "，请降低并发或内存占用后回复重试："
+  if body.starts_with(zh_head) {
+    let rest = body.slice(zh_head.length(), body.length())
+    if rest.starts_with(zh_tail) {
+      return Some(rest.slice(zh_tail.length(), rest.length()).trim(" \t\r\n").to_string())
+    }
+    if rest.starts_with("（") {
+      let close = rest.index_of("）")
+      if close > 0 {
+        let after = rest.slice(close + "）".length(), rest.length())
+        if after.starts_with(zh_tail) {
+          return Some(after.slice(zh_tail.length(), after.length()).trim(" \t\r\n").to_string())
+        }
+      }
+    }
+  }
+  let low = ascii_lower(body)
+  let en_head = "agent process was likely terminated by the sandbox linux oom killer"
+  let en_tail = "reduce concurrency or memory usage and reply to retry:"
+  if low.starts_with(en_head) {
+    let mut pos = en_head.length()
+    // skip optional whitespace + (...)
+    let mut probe = pos
+    while probe < body.length() && (body.code_unit_at(probe) == 32 || body.code_unit_at(probe) == 9) {
+      probe = probe + 1
+    }
+    if probe < body.length() && body.code_unit_at(probe) == 40 {
+      let close = body.slice(probe, body.length()).index_of(")")
+      if close > 0 {
+        pos = probe + close + 1
+      }
+    }
+    if pos < body.length() && body.code_unit_at(pos) == 59 {
+      pos = pos + 1
+      while pos < body.length() && (body.code_unit_at(pos) == 32 || body.code_unit_at(pos) == 9 || body.code_unit_at(pos) == 10 || body.code_unit_at(pos) == 13) {
+        pos = pos + 1
+      }
+      if low.slice(pos, low.length()).starts_with(en_tail) {
+        return Some(body.slice(pos + en_tail.length(), body.length()).trim(" \t\r\n").to_string())
+      }
+    }
+  }
+  None
+}
+
+fn match_station_notice_body(body : String, allow_generic : Bool) -> Option[(String, String)] {
+  let prefixes : Array[(String, String)] = [
+    ("failed", "这一轮出错："),
+    ("failed", "This turn failed:"),
+    ("auth", "认证失败，需要管理员检查账号："),
+    ("auth", "Auth failed; an admin needs to check the account:"),
+    ("rate_limit", "触发额度或限流，换个账号或模型会接着做，稍后回复也可继续："),
+    ("rate_limit", "Hit a usage or rate limit; continuing with another account or model, or reply later:"),
+    ("exited", "agent 进程意外退出，回复可恢复："),
+    ("exited", "Agent process exited unexpectedly; reply to resume:"),
+    ("no_result", "这一轮没有给出结果就停了，回复可继续"),
+    ("no_result", "This turn stopped without a result; reply to continue"),
+  ]
+  for pair in prefixes {
+    if body.starts_with(pair.1) {
+      return Some((pair.0, body.slice(pair.1.length(), body.length()).trim(" \t\r\n").to_string()))
+    }
+  }
+  match match_oom_notice(body) {
+    Some(detail) => return Some(("oom", detail))
+    None => ()
+  }
+  if allow_generic {
+    for p in ["无法启动 agent：", "Couldn't start the agent:"] {
+      if body.starts_with(p) {
+        return Some(("failed", body.slice(p.length(), body.length()).trim(" \t\r\n").to_string()))
+      }
+    }
+    return Some(("failed", body))
+  }
+  None
+}
+
+fn is_api_error_status_prefix(prefix : String) -> Bool {
+  let low = ascii_lower(prefix)
+  if !low.starts_with("api error:") {
+    return false
+  }
+  let rest = low.slice(10, low.length()).trim(" \t\r\n").to_string()
+  if rest.length() != 3 {
+    return false
+  }
+  for i in 0..<3 {
+    let c = rest.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  true
+}
+
+fn is_word_char(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn contains_claude_code_word(low : String) -> Bool {
+  let needle = "claude code"
+  let mut start = 0
+  while start <= low.length() - needle.length() {
+    let idx = low.slice(start, low.length()).index_of(needle)
+    if idx < 0 {
+      return false
+    }
+    let after = start + idx + needle.length()
+    if after >= low.length() || !is_word_char(low.code_unit_at(after)) {
+      return true
+    }
+    start = start + idx + 1
+  }
+  false
+}
+
+///|
+/// Unwraps raw provider API error envelopes (e.g. Claude Code's `API Error: 400 {"type":"error",...}`)
+/// into `(error, code)` (`turnFailure.ts` `unwrapProviderApiError`).
+pub fn unwrap_provider_api_error(raw : String) -> (String, String) {
+  let trimmed = raw.trim(" \t\r\n").to_string()
+  if trimmed == "" {
+    return ("", "")
+  }
+  let mut error = trimmed
+  let mut code = ""
+  let json_start = trimmed.index_of("{")
+  if json_start >= 0 {
+    let prefix = trimmed.slice(0, json_start).trim(" \t\r\n").to_string()
+    if prefix == "" || is_api_error_status_prefix(prefix) {
+      match json::parse(trimmed.slice(json_start, trimmed.length())) {
+        Ok(parsed) => {
+          let err_obj = parsed.get("error")
+          let msg = match err_obj {
+            Some(eo) => {
+              let em = str_in(eo, "message").trim(" \t\r\n").to_string()
+              if em != "" { em } else { str_in(parsed, "message").trim(" \t\r\n").to_string() }
+            }
+            None => str_in(parsed, "message").trim(" \t\r\n").to_string()
+          }
+          if msg != "" {
+            error = msg
+          }
+          let detail_code = match err_obj {
+            Some(eo) =>
+              match eo.get("details") {
+                Some(d) => str_in(d, "error_code").trim(" \t\r\n").to_string()
+                None => ""
+              }
+            None => ""
+          }
+          let err_code = match err_obj {
+            Some(eo) => str_in(eo, "code").trim(" \t\r\n").to_string()
+            None => ""
+          }
+          let top_code = str_in(parsed, "error_code").trim(" \t\r\n").to_string()
+          let parsed_code = if detail_code != "" { detail_code } else if err_code != "" { err_code } else { top_code }
+          if parsed_code != "" {
+            code = parsed_code
+          }
+        }
+        Err(_) => ()
+      }
+    }
+  }
+  if code == "" {
+    let low = ascii_lower(error)
+    if contains_claude_code_word(low) && low.contains("does not support this model") && low.contains("claude update") {
+      code = "claude_code_version_too_old"
+    }
+  }
+  (error, code)
+}
+
+///|
+/// Parses a Salix message into a structured `TurnFailure` when it represents a station turn failure:
+/// either tagged (`metadata.message_type == "task_turn_failed"`) or a legacy untagged `station_task`
+/// warning notice (`turnFailure.ts` `parseSalixTurnFailure`).
+pub fn parse_salix_turn_failure(m : SalixMessage) -> Option[TurnFailure] {
+  let mt = message_type(m)
+  let stripped = strip_comma_protocol_markers(m.visible_text())
+  if mt == Some(TASK_TURN_FAILED) {
+    let obj = match m.raw.get("metadata") {
+      Some(md) =>
+        match md.get(TASK_TURN_FAILED) {
+          Some(v) if v is json::Json::Object(_) => Some(v)
+          _ => None
+        }
+      None => None
+    }
+    let reason = match obj {
+      Some(o) => normalize_turn_failure_reason(str_in(o, "reason"))
+      None => "other"
+    }
+    let meta_error = match obj {
+      Some(o) => str_in(o, "error").trim(" \t\r\n").to_string()
+      None => ""
+    }
+    let meta_code = match obj {
+      Some(o) => str_in(o, "code").trim(" \t\r\n").to_string()
+      None => ""
+    }
+    let raw_source = if meta_error != "" { meta_error } else { stripped }
+    let detail = match strip_warning_emoji(raw_source) {
+      Some(wb) =>
+        match match_station_notice_body(wb, true) {
+          Some((_, d)) => d
+          None => raw_source.trim(" \t\r\n").to_string()
+        }
+      None => raw_source.trim(" \t\r\n").to_string()
+    }
+    let (error, unwrapped_code) = unwrap_provider_api_error(detail)
+    let code = if meta_code != "" { meta_code } else { unwrapped_code }
+    return Some(TurnFailure::{ reason, error, code })
+  }
+  if mt is Some(_) || m.actor_type != "agent" {
+    return None
+  }
+  match m.raw.get("metadata") {
+    Some(md) => {
+      if str_in(md, "kind") != "station_task" {
+        return None
+      }
+      match md.get("declared") {
+        None | Some(json::Json::Null) => ()
+        Some(_) => return None
+      }
+    }
+    None => return None
+  }
+  let warning_body = match strip_warning_emoji(stripped) {
+    Some(wb) => wb
+    None => return None
+  }
+  let matched = match match_station_notice_body(warning_body, false) {
+    Some(x) => x
+    None => return None
+  }
+  let (error, code) = unwrap_provider_api_error(matched.1)
+  Some(TurnFailure::{ reason: matched.0, error, code })
 }
 
 // A message's Task milestones (taskActivity.ts `milestonesOfBlocks`): the titles of its `milestone` blocks, and whether

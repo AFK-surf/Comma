@@ -1,0 +1,45 @@
+// Web host response-size limit regression test for 50 MiB Organization Drive reads (#6931).
+
+import "comma_app_state"
+import "comma_core"
+import "hostapi"
+
+test "web live bridge opens Drive upload picker without unsupported notice" {
+  let b = start_live("https://api.example.test", Some(false))
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  b.act(comma_app_state::AppAction::DriveLoaded([comma_app_state::DriveSpace::{ id: "comma-drive", name: "Organization Drive", remote: true, synced: true, writable: true }], []))
+  b.act(comma_app_state::AppAction::OpenDriveSpace("comma-drive"))
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickUpload)))
+  match b.model.ui.notice.get() {
+    Some(n) => debug_assert(n.tone != comma_app_state::NoticeTone::NoticeFailed, "live web picker must not fail: " + n.title)
+    None => ()
+  }
+}
+
+test "web host delivers 11 MiB Drive response and rejects responses above 50 MiB" {
+  let _ = cap_fetch()
+  let app = WebApp::new("https://api.example.test", 7L, fn(_ : comma_core::Settings) { () }, page_origin="https://api.example.test")
+  app.start()
+  app.send(317, comma_core::HttpRequest::{ method: "GET", path: "/v1/comma/groups/g_demo/drive/file?path=audit.bin", headers: [], body: None, lease: None, credential: None }, false)
+  debug_assert(app.reqs.get(317) is Some(_), "host accepted the request")
+  app.busy = true
+  app.on_http(hostapi::HttpEvent::Meta(317, 200, "{}"))
+  app.on_http(hostapi::HttpEvent::Chunk(317, Bytes::new(11 * 1024 * 1024)))
+  app.on_http(hostapi::HttpEvent::End(317))
+  match app.inputs[app.inputs.length() - 1] {
+    comma_core::Input::HttpDone(_, comma_core::HttpResult::Answered(200, _, b)) =>
+      debug_assert(b.length() == 11 * 1024 * 1024, "all 11 MiB bytes delivered")
+    _ => debug_assert(false, "expected 11 MiB Answered(200)")
+  }
+
+  // Response exceeding 50 MiB fails with response too large instead of truncating.
+  app.send(318, comma_core::HttpRequest::{ method: "GET", path: "/v1/comma/groups/g_demo/drive/file?path=huge.bin", headers: [], body: None, lease: None, credential: None }, false)
+  app.on_http(hostapi::HttpEvent::Meta(318, 200, "{}"))
+  app.on_http(hostapi::HttpEvent::Chunk(318, Bytes::new(50 * 1024 * 1024 + 1)))
+  app.on_http(hostapi::HttpEvent::End(318))
+  match app.inputs[app.inputs.length() - 1] {
+    comma_core::Input::HttpDone(_, comma_core::HttpResult::Failed(why)) =>
+      debug_assert(why == "response too large", "expected response too large, got " + why)
+    _ => debug_assert(false, "expected >50 MiB response to fail")
+  }
+}

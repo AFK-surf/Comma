@@ -26,6 +26,7 @@ pub fn side_tab_name(m : comma_app_state::AppModel, t : comma_app_state::SideTab
     comma_app_state::SideTab::Screen(_) => msg("remote_screen_tab")
     comma_app_state::SideTab::Changes(c) => if c.branch != "" { msg("coding_changes") + " · " + c.branch } else { msg("coding_changes") }
     comma_app_state::SideTab::Link(l) => first(l.title, if l.kind == "stillfail" { "still.fail" } else { comma_app_state::mail_provider(l.href).1 })
+    comma_app_state::SideTab::AgentBrowser(_) => msg("chat_browser_panel")
   }
 }
 
@@ -52,6 +53,7 @@ fn side_tab_icon(g : view::View, m : comma_app_state::AppModel, t : comma_app_st
       let _ = g.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
       link_logo(g, l.kind, l.href, comma_tokens::space_xl)
     }
+    comma_app_state::SideTab::AgentBrowser(_) => { let _ = comma_ui::icon_node(g, ic("GlobeIcon"), side, ink) }
   }
 }
 
@@ -77,6 +79,7 @@ pub fn side_tab_panel(p : view::View, f : Frame, t : comma_app_state::SideTab, n
       let title = fn() { match now() { comma_app_state::SideTab::Link(x) => x.title; _ => l.title } }
       if l.kind == "stillfail" { stillfail_panel(p, f.model, l.href, title) } else { mail_panel(p, f.model, l.href, title) }
     }
+    comma_app_state::SideTab::AgentBrowser(_) => agent_browser_panel_node(p, f, comma_app_state::AgentBrowserPlace::Docked)
   }
 }
 
@@ -89,10 +92,16 @@ fn side_task_panel(p : view::View, f : Frame, id : String) -> Unit {
   let thread = fn() { m.thread_messages(id) }
   let ts = thread_scroll()
   let held = signals::signal(false)
+  let sw = signals::signal(false)
   let _ = p.box(fn(page : view::View) -> Unit {
     chat_in_sidebar.provide(page, view::Live::Is(true))
+    task_turn_switch.provide(page, view::Live::Is(Some(fn() {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))
+      comma_ui::cause(fn() { sw.set(true) })
+    })))
+    task_run_dialog(page, f, fn() { id }, sw)
     let _ = page.fill().says(view::Live::By(fn() { Some(view::said(view::Role::Group, label="chat-sidebar-conversation-" + id)) }))
-    let _ = comma_ui::file_drop(page, held, fn(pick : ui::Pick) { take_drop(page, m, id, pick) })
+    let _ = drop_on_surface(page, m, id, held)
     let _ = page.at_moment(0.0, fn() { m.ask_work(comma_app_state::WorkCmd::ReadTask(id)) })
     let _ = page.box(fn(conv : view::View) -> Unit {
       let _ = conv.fill()

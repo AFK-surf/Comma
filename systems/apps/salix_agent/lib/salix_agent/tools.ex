@@ -1083,6 +1083,7 @@ defmodule SalixAgent.Tools do
 
             try do
               SalixAgent.MeetingSummaryScope.authorize_tool!(name, ctx)
+              SalixAgent.ProactiveHandoffGuard.commit_before_terminal_reply!(name, args, ctx)
 
               outcome = fun.(args, ctx)
               SalixAgent.Tools.Memory.authorize_events!(outcome_events(outcome), ctx)

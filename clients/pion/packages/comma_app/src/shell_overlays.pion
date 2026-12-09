@@ -270,20 +270,20 @@ fn lerp(a : Double, b : Double, k : Double) -> Double {
 // (what the recorder shows, by MeetingRecorder.tsx's phase)
 #derive(Eq, Debug)
 enum RecShows {
-  RecDetected(String)
+  RecDetected(String, String)
   RecLive(Bool, Bool)
   RecSaving
-  RecSaved(String)
+  RecSaved(String, String)
   RecFailed(String)
   RecNone
 }
 
-fn rec_shows(r : comma_app_state::MeetingRecorder, paused : Bool) -> RecShows {
+fn rec_shows(r : comma_app_state::MeetingRecorder, paused : Bool, detected_key : String, issue : String) -> RecShows {
   match r {
-    comma_app_state::MeetingRecorder::Detected(app) => RecShows::RecDetected(app)
+    comma_app_state::MeetingRecorder::Detected(app) => RecShows::RecDetected(detected_key, app)
     comma_app_state::MeetingRecorder::Recording(_, dropped) => RecShows::RecLive(paused, dropped)
     comma_app_state::MeetingRecorder::Uploading(_) => RecShows::RecSaving
-    comma_app_state::MeetingRecorder::Saved(path) => RecShows::RecSaved(path)
+    comma_app_state::MeetingRecorder::Saved(path) => RecShows::RecSaved(path, issue)
     comma_app_state::MeetingRecorder::UploadFailed(why, _) => RecShows::RecFailed(why)
     comma_app_state::MeetingRecorder::NotRecording => RecShows::RecNone
   }
@@ -343,8 +343,8 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
   let shown = fn() {
     match m.more.meeting.get() {
       comma_app_state::MeetingRecorder::NotRecording => false
-      comma_app_state::MeetingRecorder::Recording(_, _) => !m.pref_on("meetingHideRecorder", false)
-      _ => true
+      comma_app_state::MeetingRecorder::Detected(_) | comma_app_state::MeetingRecorder::UploadFailed(_, _) => true
+      _ => !m.pref_on("meetingHideRecorder", false)
     }
   }
   let open_settings = fn() {
@@ -544,7 +544,15 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
         })
       }, at_start=false)
       let notice = fn() -> String {
-        if silent() {
+        let is_live = match m.more.meeting.get() {
+          comma_app_state::MeetingRecorder::Recording(_, _) => true
+          _ => false
+        }
+        if m.more.meeting_ending.get() {
+          msg("ui_meeting_recorder_call_ended")
+        } else if is_live && m.more.meeting_tracks_ready.get() && !m.more.meeting_sys_active.get() && !m.more.meeting_mic_active.get() {
+          en_zh("No audio input — choose a mic or stop", "无音频输入 — 请选择麦克风或停止")
+        } else if silent() {
           msg("ui_meeting_recorder_permission_title")
         } else {
           match m.more.meeting.get() {
@@ -557,14 +565,14 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
       let k = comma_ui::eased_by(card, compact, recorder_resize_ms, comma_tokens::ease_surface_smooth_out)
       // (another phase, or something said under it: the card's height and width make their way over `--resize-dur` on
       // surface-smooth-out (RecorderMotion.tsx's FLIP of the card))
-      card.reacts(fn() { (rec_shows(m.more.meeting.get(), m.more.meeting_paused.get()), notice() != "") }, fn(_k : (RecShows, Bool)) {
+      card.reacts(fn() { (rec_shows(m.more.meeting.get(), m.more.meeting_paused.get(), m.more.meeting_detected_key.get(), m.more.meeting_capture_issue.get()), notice()) }, fn(_k : (RecShows, String)) {
         let spec = (recorder_resize_ms, comma_ui::curve(comma_tokens::ease_surface_smooth_out))
         let _ = card.resizes(spec~)
       }, at_start=false)
       let kc = fn() { k.shown(card) }
-      let phase = fn() { rec_shows(m.more.meeting.get(), m.more.meeting_paused.get()) }
+      let phase = fn() { rec_shows(m.more.meeting.get(), m.more.meeting_paused.get(), m.more.meeting_detected_key.get(), m.more.meeting_capture_issue.get()) }
       let live = fn() { match phase() { RecShows::RecLive(_, _) => true; _ => false } }
-      let detected = fn() { match phase() { RecShows::RecDetected(_) => true; _ => false } }
+      let detected = fn() { match phase() { RecShows::RecDetected(_, _) => true; _ => false } }
       // (`.comma-recorder-motion`: the shared `--meeting-recorder-width`, compact `--meeting-recorder-compact-width`; a
       // detected meeting's card as wide as its app's name takes, min 370 up to `--meeting-recorder-detected-max-width` 480)
       let _ = card
@@ -595,13 +603,13 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
         // `--meeting-recorder-compact-height`)
         let _ = row
         .row(view::Live::Is(true))
-        .lines_up(view::Live::By(fn() { match phase() { RecShows::RecSaved(_) | RecShows::RecFailed(_) => Some(view::Along::Start); _ => Some(view::Along::Middle) } }))
+        .lines_up(view::Live::By(fn() { match phase() { RecShows::RecSaved(_, _) | RecShows::RecFailed(_) => Some(view::Along::Start); _ => Some(view::Along::Middle) } }))
         .gap(view::Live::By(fn() { lerp(comma_tokens::space_lg, comma_tokens::space_xl, kc()) }))
         .height(view::Live::By(fn() { if live() { Some(lerp(comma_tokens::space_4xl, comma_tokens::meeting_recorder_compact_height - comma_tokens::space_md * 2.0, kc())) } else { None } }))
         row.switch_by(fn() { (phase(), locale()) }, fn(r : view::View, key : (RecShows, comma_i18n::Locale)) -> Unit {
           let shows = key.0
           // (saved and failed: `align-items: flex-start`)
-          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(match shows { RecShows::RecSaved(_) | RecShows::RecFailed(_) => view::Along::Start; _ => view::Along::Middle }))).gap(view::Live::By(fn() { lerp(comma_tokens::space_lg, comma_tokens::space_xl, kc()) })).grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(match shows { RecShows::RecSaved(_, _) | RecShows::RecFailed(_) => view::Along::Start; _ => view::Along::Middle }))).gap(view::Live::By(fn() { lerp(comma_tokens::space_lg, comma_tokens::space_xl, kc()) })).grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
           // (`.comma-recorder-logo`: `size-3xl`, compact `size-2xl`; the Comma mark in text-primary, paused
           // ai-input-panel-icon-disabled; saved CircleCheck fg-success-primary; failed CircleX fg-error-primary)
           let _ = r.box(fn(logo : view::View) -> Unit {
@@ -609,7 +617,13 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
             let _ = logo.on_drag(drag_by, captures=true)
             let _ = logo.width(view::Live::By(fn() { Some(side()) })).height(view::Live::By(fn() { Some(side()) })).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
             match shows {
-              RecShows::RecSaved(_) => { let _ = comma_ui::icon_node(logo, ic("CircleCheckIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().fg_success_primary }) }
+              RecShows::RecSaved(_, issue) => {
+                if issue != "" {
+                  let _ = comma_ui::icon_node(logo, ic("CircleXIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().fg_error_primary })
+                } else {
+                  let _ = comma_ui::icon_node(logo, ic("CircleCheckIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().fg_success_primary })
+                }
+              }
               RecShows::RecFailed(_) => { let _ = comma_ui::icon_node(logo, ic("CircleXIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().fg_error_primary }) }
               RecShows::RecLive(paused, _) => {
                 let g = comma_mark_node(logo, comma_tokens::space_3xl, fn() { if paused { comma_ui::colors().ai_input_panel_icon_disabled } else { comma_ui::colors().text_primary } })
@@ -623,11 +637,11 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
           let _ = r.box(fn(copy : view::View) -> Unit {
             let _ = copy.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).on_drag(drag_by, captures=true)
             let title = match shows {
-              RecShows::RecDetected(_) => msg("ui_meeting_recorder_detected_title")
+              RecShows::RecDetected(_, _) => msg("ui_meeting_recorder_detected_title")
               RecShows::RecLive(true, _) => msg("ui_meeting_recorder_paused")
               RecShows::RecLive(false, _) => msg("ui_meeting_recorder_recording")
               RecShows::RecSaving => msg("ui_meeting_recorder_saving")
-              RecShows::RecSaved(_) => msg("ui_meeting_recorder_saved")
+              RecShows::RecSaved(_, issue) => if issue != "" { en_zh("Recording interrupted", "录音中途中断") } else { msg("ui_meeting_recorder_saved") }
               RecShows::RecFailed(_) => msg("ui_meeting_recorder_failed")
               RecShows::RecNone => ""
             }
@@ -642,7 +656,7 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
             match shows {
               // (`.comma-recorder-subtitle`: `mt-xxs gap-xs text-mini text-secondary`, the app's mark `size-4`, the
               // app's name on one line)
-              RecShows::RecDetected(app) => {
+              RecShows::RecDetected(_, app) => {
                 let _ = copy.box(fn(sub : view::View) -> Unit {
                   let _ = sub.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
                   if app != "" {
@@ -651,15 +665,24 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
                   let _ = words_node(sub, fn() { if app == "" { msg("ui_meeting_recorder_detected_generic") } else { msg("ui_meeting_recorder_detected_app", args=[("app", app)]) } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, max_lines=1)
                 })
               }
-              RecShows::RecSaved(path) => {
+              RecShows::RecSaved(path, issue) => {
                 let local_path = signals::untracked(fn() { m.more.meeting_local_path.get() })
                 let reveal_target = if local_path != "" { local_path } else { path }
-                if reveal_target != "" {
+                if issue != "" {
+                  let _ = words_node(copy, fn() { en_zh("Partial audio saved: " + issue, "已保留已录音频：" + issue) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true, max_lines=2)
+                } else if reveal_target != "" {
                   let _ = words_node(copy, fn() { file_name_of(reveal_target) }, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+                }
+                if reveal_target != "" || issue != "" {
                   // (`mt-sm flex flex-wrap gap-md`: the saved file's actions)
                   let _ = copy.box(fn(acts : view::View) -> Unit {
                     let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md)).margin(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, 0.0)))
-                    let _ = comma_ui::button_node(acts, fn() { en_zh("Show in folder", "在文件夹中显示") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(reveal_target)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                    if issue != "" {
+                      let _ = comma_ui::button_node(acts, fn() { msg("ui_meeting_recorder_start") }, fn() { meet(comma_app_state::MeetingEvent::StartManual(signals::untracked(fn() { m.clock.get() }))) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Xs)
+                    }
+                    if reveal_target != "" {
+                      let _ = comma_ui::button_node(acts, fn() { en_zh("Show in folder", "在文件夹中显示") }, fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RevealPath(reveal_target)))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                    }
                   })
                 }
               }
@@ -825,16 +848,30 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
               })
             }
             // (`.comma-recorder-actions`: Start `secondary-gray xs` at `--meeting-recorder-start-button-height`, and the
-            // close glyph `w-3xl h-4xl text-fg-quaternary`, read out Not now)
-            RecShows::RecDetected(_) => {
+            // close glyph `w-3xl h-4xl text-fg-quaternary`, read out Not now; binds exact `(offer_key, offer_app)`
+            // so stale clicks after candidate replacement are rejected by the reducer)
+            RecShows::RecDetected(offer_key, offer_app) => {
               let _ = r.box(fn(acts : view::View) -> Unit {
                 let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
-                let start = comma_ui::button_node(acts, fn() { msg("ui_meeting_recorder_start") }, fn() { meet(comma_app_state::MeetingEvent::Record(signals::untracked(fn() { m.clock.get() }))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+                let start = comma_ui::button_node(acts, fn() { msg("ui_meeting_recorder_start") }, fn() {
+                  let now = signals::untracked(fn() { m.clock.get() })
+                  if offer_key != "" {
+                    meet(comma_app_state::MeetingEvent::RecordDetected(now, offer_key, offer_app))
+                  } else {
+                    meet(comma_app_state::MeetingEvent::Record(now))
+                  }
+                }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
                 let _ = start.height(view::Live::Is(Some(comma_tokens::meeting_recorder_start_button_height)))
-                let _ = recorder_control(acts, ic("XIcon"), fn() { msg("ui_meeting_recorder_not_now") }, fn() { meet(comma_app_state::MeetingEvent::MeetingGone) }, fn() { comma_tokens::space_3xl }, fn() { comma_tokens::space_4xl }, fn() { 0L }, fn() { comma_ui::colors().fg_quaternary })
+                let _ = recorder_control(acts, ic("XIcon"), fn() { msg("ui_meeting_recorder_not_now") }, fn() {
+                  if offer_key != "" {
+                    meet(comma_app_state::MeetingEvent::DismissOffer(offer_key))
+                  } else {
+                    meet(comma_app_state::MeetingEvent::DismissDetected)
+                  }
+                }, fn() { comma_tokens::space_3xl }, fn() { comma_tokens::space_4xl }, fn() { 0L }, fn() { comma_ui::colors().fg_quaternary })
               })
             }
-            RecShows::RecSaved(_) => {
+            RecShows::RecSaved(_, _) => {
               let _ = recorder_control(r, ic("XIcon"), fn() { msg("ui_meeting_recorder_dismiss") }, fn() { meet(comma_app_state::MeetingEvent::Acknowledge) }, fn() { comma_tokens::space_3xl }, fn() { comma_tokens::space_4xl }, fn() { 0L }, fn() { comma_ui::colors().fg_quaternary })
             }
             RecShows::RecFailed(_) => {
@@ -881,16 +918,20 @@ pub fn meeting_bar(parent : view::View, f : Frame) -> Unit {
         }
       })
       // (`.comma-recorder-notice` under the row: `text-mini text-secondary gap-xs`, the silence's link to the system's
-      // settings `link-gray xs`)
+      // settings `link-gray xs`; lay out at full expanded width inside a clipping box so notice text never re-wraps
+      // mid-expand and causes a height bounce while the card widens from compact 227 to 370)
       card.show(fn() { notice() != "" }, fn(n : view::View) -> Unit {
         words(n)
-        let _ = n.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=notice())) }))
-        let _ = words_node(n, notice, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
-        if can_open_settings {
-          n.show(silent, fn(l : view::View) -> Unit {
-            let _ = comma_ui::button_node(l, fn() { msg("ui_meeting_recorder_open_settings") }, open_settings, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Xs)
-          })
-        }
+        let _ = n.clips(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+        let _ = n.box(fn(ni : view::View) -> Unit {
+          let _ = ni.width(view::Live::Is(Some(comma_tokens::meeting_recorder_width - comma_tokens::space_xl * 2.0))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).says(view::Live::By(fn() { Some(view::said(view::Role::Status, label=notice())) }))
+          let _ = words_node(ni, notice, comma_tokens::type_mini, fn() { comma_ui::colors().text_secondary }, wrap=true)
+          if can_open_settings {
+            ni.show(silent, fn(l : view::View) -> Unit {
+              let _ = comma_ui::button_node(l, fn() { msg("ui_meeting_recorder_open_settings") }, open_settings, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Xs)
+            })
+          }
+        })
       })
     })
   })

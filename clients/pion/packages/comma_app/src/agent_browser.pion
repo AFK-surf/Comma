@@ -1,0 +1,919 @@
+// Remote Agent Browser UI (`AgentBrowserTrigger`, `FloatingAgentBrowser`, `DockedAgentBrowser`, `AgentBrowserPanel`),
+// 1:1 with `clients/packages/app/src/components/chat/conversation/browser/AgentBrowserPanel.tsx`,
+// `FloatingAgentBrowser.tsx`, `DockedAgentBrowser.tsx`, and `browserMessages.ts` (#6949, #6944).
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+pub fn browser_status_text(status : comma_app_state::AgentBrowserStatus, controlling : Bool) -> String {
+  match status {
+    comma_app_state::AgentBrowserStatus::Loading => msg("chat_browser_status_loading")
+    comma_app_state::AgentBrowserStatus::Connecting => msg("chat_connecting")
+    comma_app_state::AgentBrowserStatus::Human =>
+      if controlling { msg("chat_browser_status_human") } else { msg("chat_browser_status_other_human") }
+    comma_app_state::AgentBrowserStatus::Waiting => msg("chat_browser_status_waiting")
+    comma_app_state::AgentBrowserStatus::Disconnected => msg("chat_browser_status_disconnected")
+    comma_app_state::AgentBrowserStatus::Agent => msg("chat_browser_status_agent")
+  }
+}
+
+pub fn browser_error_text(err : comma_app_state::AgentBrowserError) -> String {
+  match err {
+    comma_app_state::AgentBrowserError::Tabs => msg("chat_browser_error_tabs")
+    comma_app_state::AgentBrowserError::Stream => msg("chat_browser_error_stream")
+    comma_app_state::AgentBrowserError::Control => msg("chat_browser_error_control")
+    comma_app_state::AgentBrowserError::Busy => msg("chat_browser_error_busy")
+    comma_app_state::AgentBrowserError::QueueFull => msg("chat_browser_error_queue_full")
+    comma_app_state::AgentBrowserError::Input => msg("chat_browser_error_input")
+  }
+}
+
+pub fn browser_storage_error_text(code : String) -> String {
+  match code {
+    "browser_storage_partially_saved" => msg("chat_browser_storage_partially_saved")
+    _ => msg("chat_browser_storage_not_saved")
+  }
+}
+
+fn ab_active_tab(st : comma_app_state::AgentBrowserState) -> Option[comma_app_state::AgentBrowserTab] {
+  for t in st.tabs {
+    if t.tab_id == st.tab {
+      return Some(t)
+    }
+  }
+  None
+}
+
+fn ab_tab_url(st : comma_app_state::AgentBrowserState) -> String {
+  match ab_active_tab(st) {
+    Some(t) => comma_app_state::agent_browser_shown_address(t.url)
+    None => ""
+  }
+}
+
+///|
+/// Header trigger button (`AgentBrowserTrigger` in `AgentBrowserPanel.tsx`): shown only when the active conversation
+/// has a ready agent browser binding; toggles `Closed <-> Floating`.
+pub fn agent_browser_trigger_node(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  parent.show(fn() { m.agent_browser.get().header_binding is Some(_) }, fn(slot : view::View) -> Unit {
+    let open = fn() {
+      let st = m.agent_browser.get()
+      st.place != comma_app_state::AgentBrowserPlace::Closed && st.binding == st.header_binding
+    }
+    let _ = plain_button(slot, fn() { msg("chat_browser_open") }, fn() {
+      m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
+    }, fn(b : view::View) {
+      let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      let _ = b
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_xs))
+      .height(view::Live::Is(Some(comma_ui::tw(7.0))))
+      .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+      .radius(view::Live::Is(comma_tokens::radius_md))
+      .shrink(view::Live::Is(0.0))
+      .ground(view::Live::By(fn() {
+        let c = comma_ui::colors()
+        if open() { c.bg_quaternary } else { comma_ui::alpha(c.bg_secondary_hover, hand.shown(b)) }
+      }))
+      let ink = fn() {
+        let c = comma_ui::colors()
+        if open() { c.text_primary } else { c.text_secondary }
+      }
+      let _ = comma_ui::icon_node(b, ic("GlobeIcon"), comma_ui::tw(3.5), ink)
+      let _ = words_node(b, fn() { msg("chat_browser_open") }, comma_tokens::type_scale_text_xs, ink, weight=comma_tokens::weight_medium)
+    })
+  })
+}
+
+fn status_dot_color(status : comma_app_state::AgentBrowserStatus, controlling : Bool) -> Int64 {
+  let c = comma_ui::colors()
+  match status {
+    comma_app_state::AgentBrowserStatus::Agent => c.bg_brand_solid
+    _ =>
+      if controlling {
+        c.bg_success_solid
+      } else if status == comma_app_state::AgentBrowserStatus::Waiting || status == comma_app_state::AgentBrowserStatus::Human {
+        c.bg_warning_solid
+      } else {
+        c.bg_quaternary
+      }
+  }
+}
+
+fn ab_b64_val(c : Int) -> Int {
+  if c >= 0x41 && c <= 0x5A { c - 0x41 }
+  else if c >= 0x61 && c <= 0x7A { c - 0x61 + 26 }
+  else if c >= 0x30 && c <= 0x39 { c - 0x30 + 52 }
+  else if c == 0x2B || c == 0x2D { 62 }
+  else if c == 0x2F || c == 0x5F { 63 }
+  else { -1 }
+}
+
+fn ab_b64_decode(s : String) -> Bytes {
+  let out : Array[Byte] = []
+  let mut buf = 0
+  let mut bits = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 0x3D {
+      break
+    }
+    let v = ab_b64_val(c)
+    if v < 0 {
+      continue
+    }
+    buf = (buf << 6) | v
+    bits = bits + 6
+    if bits >= 8 {
+      bits = bits - 8
+      out.push(((buf >> bits) & 0xFF).to_byte())
+    }
+  }
+  let res = Bytes::new(out.length())
+  for i, b in out {
+    res[i] = b
+  }
+  res
+}
+
+fn ab_clamp(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn ab_screen_coords(screen : view::View, st : comma_app_state::AgentBrowserState, wx : Double, wy : Double) -> (Double, Double) {
+  let (sx, sy, sw, sh) = screen.rect()
+  let fw = if st.frame_width > 0.0 { st.frame_width } else { 1280.0 }
+  let fh = if st.frame_height > 0.0 { st.frame_height } else { 720.0 }
+  let rx = if sw > 0.0 { ab_clamp((wx - sx) / sw, 0.0, 1.0) * fw } else { 0.0 }
+  let ry = if sh > 0.0 { ab_clamp((wy - sy) / sh, 0.0, 1.0) * fh } else { 0.0 }
+  (rx, ry)
+}
+
+let ab_frame_serial : signals::Ref[Int] = signals::ref_new(0)
+
+///|
+/// The Agent Browser panel (`AgentBrowserPanel.tsx`), rendered either floating over the chat (`Floating`) or docked
+/// inside a Chat Sidebar tab (`Docked`).
+pub fn agent_browser_panel_node(
+  parent : view::View,
+  f : Frame,
+  place : comma_app_state::AgentBrowserPlace,
+  drag_bar~ : (view::View) -> Unit = fn(_v : view::View) { () },
+) -> Unit {
+  let m = f.model
+  let floating = place == comma_app_state::AgentBrowserPlace::Floating
+  let address_field = ui::Field::new()
+  let address_dirty : signals::Signal[Bool] = signals::signal(false)
+  let address_invalid : signals::Signal[Bool] = signals::signal(false)
+  let text_field = ui::Field::new()
+  let more_open : signals::Signal[Bool] = signals::signal(false)
+  let tab_menu_open : signals::Signal[Bool] = signals::signal(false)
+  let confirm_close : signals::Signal[Bool] = signals::signal(false)
+  let confirm_clear : signals::Signal[Bool] = signals::signal(false)
+
+  let _ = parent.box(fn(sec : view::View) -> Unit {
+    let ab_pending = sec.memo_by(fn() { m.agent_browser.get().pending }, fn(a, b) { a == b })
+    let ab_controlling = sec.memo_by(fn() { m.agent_browser.get().controlling }, fn(a, b) { a == b })
+    let ab_status = sec.memo_by(fn() { m.agent_browser.get().status }, fn(a, b) { a == b })
+    let ab_can_control = sec.memo_by(fn() { let st = m.agent_browser.get(); st.tab != "" && !st.pending }, fn(a, b) { a == b })
+    let ab_ratio = sec.memo_by(fn() { let st = m.agent_browser.get(); if st.frame_width > 0.0 && st.frame_height > 0.0 { st.frame_width / st.frame_height } else { 16.0 / 9.0 } }, fn(a, b) { a == b })
+    let ab_shared = sec.memo_by(fn() { match m.agent_browser.get().binding { Some(b) => b.shared_storage; None => false } }, fn(a, b) { a == b })
+    let ab_multi_tabs = sec.memo_by(fn() { m.agent_browser.get().tabs.length() >= 2 }, fn(a, b) { a == b })
+    let ab_agent_live = sec.memo_by(fn() { let st = m.agent_browser.get(); st.status == comma_app_state::AgentBrowserStatus::Agent && st.has_frame }, fn(a, b) { a == b })
+
+    let _ = sec
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label=msg("chat_browser_panel")))))
+    if floating {
+      let _ = sec.radius(view::Live::Is(comma_tokens::radius_xl)).clips(view::Live::Is(true))
+      comma_ui::face(
+        sec,
+        fn() { comma_tokens::radius_xl },
+        fn() { comma_ui::colors().bg_primary },
+        edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xl, comma_tokens::shadow_dark_xl) },
+      )
+    } else {
+      let _ = sec.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+    }
+
+    // Keep address bar in sync with active tab URL when not actively edited by the user.
+    sec.reacts(
+      fn() {
+        let st = m.agent_browser.get()
+        (ab_tab_url(st), st.controlling)
+      },
+      fn(pair : (String, Bool)) -> Unit {
+        if !signals::untracked(fn() { address_dirty.get() }) {
+          let shown = comma_app_state::agent_browser_display_address(pair.0, pair.1)
+          if address_field.text() != shown {
+            address_field.set(shown)
+          }
+        }
+      },
+    )
+
+    // --- Compact top bar (`h-11`, `gap-xs`, `px-sm`, `border-b border-secondary`) ---
+    let _ = sec.box(fn(bar : view::View) -> Unit {
+      let _ = bar
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_xs))
+      .height(view::Live::Is(Some(comma_ui::tw(11.0))))
+      .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+      .shrink(view::Live::Is(0.0))
+      drag_bar(bar)
+
+      // Status dot with accessible status label.
+      let _ = bar.box(fn(dot_slot : view::View) -> Unit {
+        let _ = dot_slot
+        .width(view::Live::Is(Some(comma_ui::tw(6.0))))
+        .height(view::Live::Is(Some(comma_ui::tw(6.0))))
+        .shrink(view::Live::Is(0.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .says(view::Live::By(fn() {
+          Some(view::said(view::Role::Status, label=browser_status_text(ab_status(), ab_controlling())))
+        }))
+        let _ = dot_slot.box(fn(dot : view::View) -> Unit {
+          let _ = dot
+          .width(view::Live::Is(Some(comma_ui::tw(2.0))))
+          .height(view::Live::Is(Some(comma_ui::tw(2.0))))
+          .radius(view::Live::Is(comma_tokens::radius_full))
+          .ground(view::Live::By(fn() {
+            status_dot_color(ab_status(), ab_controlling())
+          }))
+        })
+      })
+
+      // Tab picker (shown only when >= 2 tabs).
+      bar.show(ab_multi_tabs, fn(tp : view::View) -> Unit {
+        let btn = comma_ui::button_node(
+          tp,
+          fn() {
+            let st = m.agent_browser.get()
+            match ab_active_tab(st) {
+              Some(t) => if t.title != "" { t.title } else if t.url != "" { t.url } else { msg("chat_browser_new_tab") }
+              None => msg("chat_browser_tab_picker")
+            }
+          },
+          fn() { comma_ui::cause(fn() { tab_menu_open.set(!signals::untracked(fn() { tab_menu_open.get() })) }) },
+          hierarchy=comma_ui::Hierarchy::SecondaryGray,
+          size=comma_ui::Size::Xs,
+        )
+        comma_ui::menu_node(f.layer, btn, tab_menu_open, fn() {
+          let st = m.agent_browser.get()
+          let rows : Array[comma_ui::MenuRow] = []
+          for item in st.tabs {
+            let tid = item.tab_id
+            let lbl = if item.title != "" { item.title } else if item.url != "" { item.url } else { msg("chat_browser_new_tab") }
+            rows.push(comma_ui::menu_item(lbl, fn() {
+              m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SelectTab(tid)))
+            }, checked=tid == st.tab))
+          }
+          rows
+        }, label=msg("chat_browser_tab_picker"), side=view::Side::Bottom, along=view::Along::Start)
+      })
+
+      // Address bar (read-only when not controlling, editable http(s) navigate when controlling).
+      let _ = bar.box(fn(addr : view::View) -> Unit {
+        let _ = addr.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = comma_ui::input_node(
+          addr,
+          address_field,
+          placeholder=msg("chat_browser_address_placeholder"),
+          label=msg("chat_browser_address"),
+          size=comma_ui::ControlSize::ControlSm,
+          disabled=fn() { !ab_controlling() },
+          invalid=fn() { address_invalid.get() },
+          edited=fn(_s : String) {
+            comma_ui::cause(fn() {
+              address_dirty.set(true)
+              address_invalid.set(false)
+            })
+          },
+          max_length=4096,
+          submitted=fn(raw : String) {
+            let st = signals::untracked(fn() { m.agent_browser.get() })
+            if !st.controlling {
+              return
+            }
+            match comma_app_state::agent_browser_address_url(raw) {
+              Some(url) => {
+                comma_ui::cause(fn() {
+                  address_invalid.set(false)
+                  address_dirty.set(false)
+                })
+                m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Navigate(url)))
+              }
+              None => comma_ui::cause(fn() { address_invalid.set(true) })
+            }
+          },
+        )
+      })
+
+      // Take control / Return to agent button.
+      bar.switch_by(
+        fn() { ab_status() == comma_app_state::AgentBrowserStatus::Waiting },
+        fn(slot : view::View, waiting : Bool) -> Unit {
+          let btn = comma_ui::button_node(
+            slot,
+            fn() {
+              if ab_controlling() {
+                msg("chat_browser_return_control")
+              } else {
+                msg("chat_browser_take_control")
+              }
+            },
+            fn() {
+              m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ToggleControl))
+            },
+            hierarchy=if waiting { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::SecondaryGray },
+            size=comma_ui::Size::Xs,
+            disabled=fn() { !ab_can_control() },
+          )
+          let _ = btn.min_width(view::Live::Is(Some(120.0)))
+        },
+      )
+
+      // Trailing icon actions: Refresh, Dock/Pop-out, More menu, Hide (when floating).
+      let _ = bar.box(fn(acts : view::View) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+        let refresh_btn = comma_ui::icon_button_node(
+          acts,
+          ic("ReloadIcon"),
+          fn() { msg("common_refresh") },
+          fn() { m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Reconnect)) },
+          size=comma_ui::Size::Xs,
+          disabled=ab_pending,
+        )
+        comma_ui::tooltip_node(f.layer, refresh_btn, fn() { msg("common_refresh") }, side=view::Side::Bottom)
+
+        let place_icon = if floating { ic("SidebarSimpleRightSquareFilledIcon") } else { ic("PictureInPictureIcon") }
+        let place_label = fn() { if floating { msg("chat_browser_dock") } else { msg("chat_browser_pop_out") } }
+        let place_btn = comma_ui::icon_button_node(
+          acts,
+          place_icon,
+          place_label,
+          fn() {
+            let next = if floating {
+              comma_app_state::AgentBrowserPlace::Docked
+            } else {
+              comma_app_state::AgentBrowserPlace::Floating
+            }
+            m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(next)))
+          },
+          size=comma_ui::Size::Xs,
+        )
+        comma_ui::tooltip_node(f.layer, place_btn, place_label, side=view::Side::Bottom)
+
+        let more_btn = comma_ui::icon_button_node(
+          acts,
+          ic("MoreHorizontalIcon"),
+          fn() { msg("chat_browser_more") },
+          fn() { comma_ui::cause(fn() { more_open.set(!signals::untracked(fn() { more_open.get() })) }) },
+          size=comma_ui::Size::Xs,
+        )
+        comma_ui::menu_node(f.layer, more_btn, more_open, fn() {
+          let st = m.agent_browser.get()
+          let rows : Array[comma_ui::MenuRow] = [
+            comma_ui::menu_item(
+              msg("chat_browser_close"),
+              fn() { m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::CloseBrowser)) },
+              disabled=st.binding is None || st.pending,
+            ),
+          ]
+          let shared = match st.binding { Some(b) => b.shared_storage; None => false }
+          if shared {
+            rows.push(comma_ui::menu_item(
+              msg("chat_browser_clear_shared"),
+              fn() { comma_ui::cause(fn() { confirm_clear.set(true) }) },
+              danger=true,
+              disabled=st.pending,
+            ))
+          }
+          rows
+        }, label=msg("chat_browser_more"), side=view::Side::Bottom, along=view::Along::End)
+
+        if floating {
+          let hide_btn = comma_ui::icon_button_node(
+            acts,
+            ic("CrossLargeIcon"),
+            fn() { msg("chat_browser_hide") },
+            fn() { m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Closed))) },
+            size=comma_ui::Size::Xs,
+          )
+          comma_ui::tooltip_node(f.layer, hide_btn, fn() { msg("chat_browser_hide") }, side=view::Side::Bottom)
+        }
+      })
+
+      let _ = bar.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+      })
+    })
+
+    // --- Screen viewport area (`bg-secondary`, aspect ratio follows remote frame) ---
+    // Uses Invar's native `ui::key_catcher_node` (`ui::KeyIn`) so Insert, F1-F12, Ctrl+C/A/X, CapsLock, IME,
+    // and full Unicode (Latin/Greek/Cyrillic/Polish/CJK) forward verbatim without hand-rolled key/case tables.
+    let _ = ui::key_catcher_node(
+      sec,
+      msg("chat_browser_screen"),
+      fn(k : ui::KeyIn) -> Unit {
+        let st = signals::untracked(fn() { m.agent_browser.get() })
+        if !st.controlling {
+          return
+        }
+        match k {
+          ui::KeyIn::Text(s) =>
+            if s != "" {
+              m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SendText(s)))
+            }
+          ui::KeyIn::Key(down, key, _code, mods) =>
+            if key != "" {
+              m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Key(if down { "down" } else { "up" }, key, mods)))
+            }
+        }
+      },
+      fn(screen : view::View) -> Unit {
+      let _ = screen
+      .fills_across(view::Live::Is(true))
+      .height(view::Live::By(fn() {
+        let ratio = ab_ratio()
+        let w = match sec.laid_size_told() {
+          Some((sw, _)) if sw > 0.0 => sw
+          _ => if floating { comma_app_state::agent_browser_default_width } else { 420.0 }
+        }
+        Some(w / ratio)
+      }))
+      .shrink(view::Live::Is(0.0))
+      .ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+      .cursor(view::Live::By(fn() { if ab_controlling() { Some(view::Cursor::Hand) } else { None } }))
+      .on_drag(fn(d : view::Drag) -> Unit {
+        let st = signals::untracked(fn() { m.agent_browser.get() })
+        if !st.controlling {
+          return
+        }
+        let (rx, ry) = ab_screen_coords(screen, st, d.wx, d.wy)
+        match d.kind {
+          view::DragIs::Down => {
+            ui::key_catcher_focus_set(screen, true)
+            m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Mouse("down", rx, ry, "left")))
+          }
+          view::DragIs::Moved => m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Mouse("move", rx, ry, "left")))
+          view::DragIs::Up => m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Mouse("up", rx, ry, "left")))
+          _ => ()
+        }
+      })
+      .on_wheel(fn(w : view::Wheel) -> Unit {
+        let st = signals::untracked(fn() { m.agent_browser.get() })
+        if !st.controlling {
+          return
+        }
+        let (rx, ry) = ab_screen_coords(screen, st, w.wx, w.wy)
+        m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Wheel(rx, ry, w.dx, w.dy)))
+      })
+
+      // Live decoded JPEG frame drawn inside the viewport (`useBrowserStream.ts`), releasing each key on swap/unmount.
+      screen.switch_by(
+        fn() {
+          let st = m.agent_browser.get()
+          if st.has_frame && st.frame_data != "" {
+            (st.frame_seq, st.frame_data)
+          } else {
+            (0, "")
+          }
+        },
+        fn(frame_slot : view::View, pair : (Int, String)) -> Unit {
+          let (_, data) = pair
+          if data == "" {
+            return
+          }
+          let bytes = ab_b64_decode(data)
+          if bytes.length() == 0 {
+            return
+          }
+          ab_frame_serial.v = ab_frame_serial.v + 1
+          let img_key = "mem:agent-browser/frame-" + ab_frame_serial.v.to_string()
+          ui::add_image(img_key, bytes)
+          frame_slot.owns(fn() { ui::forget_image(img_key) })
+          let _ = frame_slot
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .image(view::Live::Is(Some((img_key, "", 0))))
+          .image_contains(view::Live::Is(true))
+          .image_fades(view::Live::Is(false))
+        },
+      )
+
+      // Brand ring while the agent is actively driving a live screen.
+      screen.show(
+        ab_agent_live,
+        fn(ring : view::View) -> Unit {
+          let _ = ring
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .edge(view::Live::By(fn() { (2.0, comma_ui::colors().border_brand) }))
+        },
+      )
+
+      // Overlay state: screenError (Disconnected + error) | !has_frame (loading) | blank (settled + has_frame + no URL)
+      screen.switch_by(
+        fn() {
+          let st = m.agent_browser.get()
+          if st.status == comma_app_state::AgentBrowserStatus::Disconnected {
+            match st.error {
+              Some(err) => (1, Some(err), st.controlling)
+              None => (0, None, st.controlling)
+            }
+          } else if !st.has_frame {
+            (2, None, st.controlling)
+          } else {
+            let settled = st.status != comma_app_state::AgentBrowserStatus::Loading && st.status != comma_app_state::AgentBrowserStatus::Connecting
+            if settled && ab_tab_url(st) == "" {
+              (3, None, st.controlling)
+            } else {
+              (0, None, st.controlling)
+            }
+          }
+        },
+        fn(ov : view::View, kind : (Int, Option[comma_app_state::AgentBrowserError], Bool)) -> Unit {
+          let (mode, err_opt, controlling) = kind
+          if mode == 0 {
+            return
+          }
+          let _ = ov
+          .over(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+          if mode == 1 {
+            // Disconnected screen error card (`AgentBrowserPanel.tsx:354-382` + #6944 Close browser on busy).
+            match err_opt {
+              Some(err) => {
+                let _ = ov.box(fn(card : view::View) -> Unit {
+                  let _ = card
+                  .max_width(view::Live::Is(Some(comma_tokens::width_xs)))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .gap(view::Live::Is(comma_tokens::space_md))
+                  .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+                  comma_ui::face(
+                    card,
+                    fn() { comma_tokens::radius_xl },
+                    fn() { comma_ui::colors().bg_primary },
+                    edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_secondary) },
+                    shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
+                  )
+                  let _ = comma_ui::icon_node(card, ic("CloudOffIcon"), comma_ui::tw(6.0), fn() { comma_ui::colors().fg_quaternary })
+                  let _ = card.box(fn(err_box : view::View) -> Unit {
+                    let _ = err_box
+                    .fills_across(view::Live::Is(true))
+                    .words(view::Live::By(fn() { browser_error_text(err) }), look=comma_ui::words_in(comma_tokens::type_small, wrap=true))
+                    .words_centered(view::Live::Is(true))
+                    .ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+                  })
+                  let _ = card.box(fn(btns : view::View) -> Unit {
+                    let _ = btns.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_sm))
+                    let _ = comma_ui::button_node(
+                      btns,
+                      fn() { msg("chat_browser_reconnect") },
+                      fn() { m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::Reconnect)) },
+                      hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                      size=comma_ui::Size::Xs,
+                      leading=ic("ReloadIcon"),
+                    )
+                    // #6944: Busy may be a running action or one with an unknown outcome, which only closing ends.
+                    if err == comma_app_state::AgentBrowserError::Busy {
+                      let _ = comma_ui::button_node(
+                        btns,
+                        fn() { msg("chat_browser_close") },
+                        fn() { comma_ui::cause(fn() { confirm_close.set(true) }) },
+                        hierarchy=comma_ui::Hierarchy::SecondaryGray,
+                        size=comma_ui::Size::Xs,
+                        disabled=ab_pending,
+                      )
+                    }
+                  })
+                })
+              }
+              None => ()
+            }
+          } else if mode == 2 {
+            let _ = ov.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+            let _ = words_node(ov, fn() {
+              browser_status_text(ab_status(), ab_controlling())
+            }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+          } else {
+            // Blank page empty state (`AgentBrowserPanel.tsx:388-399`).
+            let _ = ov.gap(view::Live::Is(comma_tokens::space_xs)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+            let _ = comma_ui::icon_node(ov, ic("GlobeIcon"), comma_ui::tw(6.0), fn() { comma_ui::colors().fg_quaternary })
+            let _ = words_node(ov, fn() { msg("chat_browser_blank_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
+            let _ = ov.box(fn(sub : view::View) -> Unit {
+              let _ = sub
+              .max_width(view::Live::Is(Some(comma_tokens::width_xxs)))
+              .words(
+                view::Live::By(fn() { if controlling { msg("chat_browser_blank_controlling") } else { msg("chat_browser_blank_agent") } }),
+                look=comma_ui::words_in(comma_tokens::type_scale_text_xs, wrap=true),
+              )
+              .words_centered(view::Live::Is(true))
+              .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+            })
+          }
+        },
+      )
+      },
+      on=view::Live::By(ab_controlling),
+      paste=fn(text : String) -> Unit {
+        let st = signals::untracked(fn() { m.agent_browser.get() })
+        if st.controlling && text != "" {
+          m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SendText(text)))
+        }
+      },
+      catch_close=true,
+    )
+
+    // --- Inline alert notices (non-screen error, storage error, invalid address) ---
+    sec.switch_by(
+      fn() {
+        let st = m.agent_browser.get()
+        let out : Array[String] = []
+        let screen_err = st.status == comma_app_state::AgentBrowserStatus::Disconnected && st.error is Some(_)
+        match st.error {
+          Some(err) if !screen_err => out.push(browser_error_text(err))
+          _ => ()
+        }
+        match st.storage_error {
+          Some(se) if se != "" => out.push(browser_storage_error_text(se))
+          _ => ()
+        }
+        if address_invalid.get() {
+          out.push(msg("chat_browser_address_invalid"))
+        }
+        out
+      },
+      fn(list : view::View, notices : Array[String]) -> Unit {
+        for notice in notices {
+          let _ = list.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Start)))
+            .gap(view::Live::Is(comma_tokens::space_sm))
+            .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+            .says(view::Live::Is(Some(view::said(view::Role::Alert, label=notice))))
+            let _ = comma_ui::icon_node(row, ic("ExclamationTriangleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().text_warning_primary })
+            let _ = row.box(fn(txt : view::View) -> Unit {
+              let _ = txt.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::Is(notice), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_warning_primary }))
+            })
+            let _ = row.box(fn(rule : view::View) -> Unit {
+              let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+            })
+          })
+        }
+      },
+    )
+
+    // --- Bottom text-paste bar (shown only while controlling) ---
+    sec.show(ab_controlling, fn(foot : view::View) -> Unit {
+      let _ = foot
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(comma_tokens::space_xs))
+      .height(view::Live::Is(Some(comma_ui::tw(11.0))))
+      .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+      .shrink(view::Live::Is(0.0))
+      let _ = foot.box(fn(lead : view::View) -> Unit {
+        let _ = lead.width(view::Live::Is(Some(comma_ui::tw(6.0)))).height(view::Live::Is(Some(comma_ui::tw(6.0)))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = comma_ui::icon_node(lead, ic("WindowCursorIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+      })
+      let send_now = fn() {
+        let v = text_field.text()
+        if v != "" {
+          m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SendText(v)))
+          text_field.set("")
+        }
+      }
+      let _ = foot.box(fn(inp : view::View) -> Unit {
+        let _ = inp.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = comma_ui::input_node(
+          inp,
+          text_field,
+          placeholder=msg("chat_browser_text"),
+          label=msg("chat_browser_text"),
+          size=comma_ui::ControlSize::ControlSm,
+          max_length=4096,
+          submitted=fn(_s : String) { send_now() },
+        )
+      })
+      let send_btn = comma_ui::icon_button_node(
+        foot,
+        ic("ArrowUpIcon"),
+        fn() { msg("chat_browser_send_text") },
+        send_now,
+        size=comma_ui::Size::Xs,
+        disabled=fn() { text_field.text() == "" },
+      )
+      comma_ui::tooltip_node(f.layer, send_btn, fn() { msg("chat_browser_send_text") }, side=view::Side::Top)
+
+      let info_btn = comma_ui::icon_button_node(
+        foot,
+        ic("CircleInfoIcon"),
+        fn() { msg("chat_browser_storage_info") },
+        fn() { () },
+        size=comma_ui::Size::Xs,
+      )
+      comma_ui::tooltip_node(
+        f.layer,
+        info_btn,
+        fn() {
+          if ab_shared() { msg("chat_browser_storage_shared") } else { msg("chat_browser_storage_temporary") }
+        },
+        side=view::Side::Top,
+      )
+      let _ = foot.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+      })
+    })
+
+    // --- #6944 Confirmation dialog for closing a busy browser ---
+    comma_ui::dialog_node(
+      f.layer,
+      confirm_close,
+      fn() { msg("chat_browser_close_busy_label") },
+      description=fn() { msg("chat_browser_close_busy_confirm") },
+      dismiss_while=fn() { !ab_pending() },
+      actions=fn(a : view::View) -> Unit {
+        let _ = comma_ui::dialog_action_node(
+          a,
+          fn() { msg("chat_browser_clear_cancel") },
+          fn() { comma_ui::cause(fn() { confirm_close.set(false) }) },
+          hierarchy=comma_ui::Hierarchy::SecondaryGray,
+          disabled=ab_pending,
+        )
+        let _ = comma_ui::dialog_action_node(
+          a,
+          fn() { msg("chat_browser_close") },
+          fn() {
+            comma_ui::cause(fn() { confirm_close.set(false) })
+            m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::CloseBrowser))
+          },
+          hierarchy=comma_ui::Hierarchy::Destructive,
+          disabled=ab_pending,
+        )
+      },
+    )
+
+    // --- Confirmation dialog for clearing shared logins ---
+    comma_ui::dialog_node(
+      f.layer,
+      confirm_clear,
+      fn() { msg("chat_browser_clear_shared_label") },
+      description=fn() { msg("chat_browser_clear_shared_confirm") },
+      dismiss_while=fn() { !ab_pending() },
+      actions=fn(a : view::View) -> Unit {
+        let _ = comma_ui::dialog_action_node(
+          a,
+          fn() { msg("chat_browser_clear_cancel") },
+          fn() { comma_ui::cause(fn() { confirm_clear.set(false) }) },
+          hierarchy=comma_ui::Hierarchy::SecondaryGray,
+          disabled=ab_pending,
+        )
+        let _ = comma_ui::dialog_action_node(
+          a,
+          fn() { msg("chat_browser_clear_and_close") },
+          fn() {
+            comma_ui::cause(fn() { confirm_clear.set(false) })
+            m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ClearStorage))
+          },
+          hierarchy=comma_ui::Hierarchy::Destructive,
+          disabled=ab_pending,
+        )
+      },
+    )
+  })
+}
+
+///|
+/// Floating overlay over the chat outlet (`FloatingAgentBrowser.tsx`), mounted in `f.layer` inset to the route outlet
+/// rectangle (like `floating_router`): draggable by its top bar, resizable in width by its bottom-right corner, height
+/// following its content, clamped below the chat header.
+pub fn floating_agent_browser_overlay(f : Frame) -> Unit {
+  let m = f.model
+  let l = f.layer.node()
+  l.show(
+    fn() {
+      let st = m.agent_browser.get()
+      st.place == comma_app_state::AgentBrowserPlace::Floating && st.binding is Some(_)
+    },
+    fn(holder : view::View) -> Unit {
+      let outlet_inset = fn() -> (Double, Double, Double, Double) {
+        let left = if m.rail_shown() { comma_app_state::left_rail_width } else { comma_tokens::space_xs }
+        let right = if m.right_sidebar_open.get() { m.clamped_sidebar_width() + comma_tokens::space_xs } else { comma_tokens::space_xs }
+        (left, comma_app_state::window_bar_height, right, comma_tokens::space_xs)
+      }
+      let _ = holder
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .padding(view::Live::By(outlet_inset))
+      let area_now = fn() -> comma_app_state::FloatingArea {
+        let (w, h) = m.window.get()
+        let (left, top, right, bottom) = outlet_inset()
+        let ow = w - left - right
+        let oh = h - top - bottom
+        comma_app_state::FloatingArea::{ width: if ow > 0.0 { ow } else { w }, height: if oh > 0.0 { oh } else { h }, top: comma_ui::tw(11.0) }
+      }
+      let placed = holder.memo_by(fn() -> comma_app_state::PlacedWindow {
+        let st = m.agent_browser.get()
+        let area = area_now()
+        let spot = match st.spot {
+          Some(s) => s
+          None => comma_app_state::default_agent_browser_spot(area)
+        }
+        let chrome = comma_ui::tw(11.0) + (if st.controlling { comma_ui::tw(11.0) } else { 0.0 })
+        let ratio = if st.frame_width > 0.0 && st.frame_height > 0.0 { st.frame_width / st.frame_height } else { 16.0 / 9.0 }
+        comma_app_state::place_agent_browser_window(spot, area, comma_app_state::FloatingShape::{ chrome, ratio })
+      }, fn(a, b) { a == b })
+      let _ = holder.box(fn(stage : view::View) -> Unit {
+        let _ = stage
+        .fill()
+        .points(view::Live::Is(false))
+        .lines_up(view::Live::Is(Some(view::Along::Start)))
+        .padding(view::Live::By(fn() {
+          let p = placed()
+          (p.x, p.y, 0.0, 0.0)
+        }))
+        let _ = stage.box(fn(wrap : view::View) -> Unit {
+          let _ = wrap
+          .points(view::Live::Is(true))
+          .width(view::Live::By(fn() { Some(placed().width) }))
+          .shrink(view::Live::Is(0.0))
+          let move_origin : signals::Ref[Option[(Double, Double, Double, Double, Double)]] = signals::ref_new(None)
+          agent_browser_panel_node(
+            wrap,
+            f,
+            comma_app_state::AgentBrowserPlace::Floating,
+            drag_bar=fn(bar : view::View) -> Unit {
+              let _ = bar.on_drag(fn(d : view::Drag) -> Unit {
+                match d.kind {
+                  view::DragIs::Down => {
+                    let p = signals::untracked(placed)
+                    move_origin.v = Some((d.wx, d.wy, p.x, p.y, p.width))
+                  }
+                  view::DragIs::Moved | view::DragIs::Up => {
+                    match move_origin.v {
+                      Some((sx, sy, px, py, pw)) => {
+                        m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetSpot(
+                          comma_app_state::FloatingSpot::{ x: px + (d.wx - sx), y: py + (d.wy - sy), width: pw }
+                        )))
+                      }
+                      None => ()
+                    }
+                    if d.kind == view::DragIs::Up {
+                      move_origin.v = None
+                    }
+                  }
+                  _ => move_origin.v = None
+                }
+              })
+            },
+          )
+          // Bottom-right corner resize handle (`FloatingAgentBrowser.tsx:225-233`).
+          let resize_origin : signals::Ref[Option[(Double, Double, Double, Double)]] = signals::ref_new(None)
+          let _ = wrap.box(fn(handle : view::View) -> Unit {
+            let _ = handle
+            .over(view::Live::Is(true), edges=(None, None, Some(0.0), Some(0.0)))
+            .width(view::Live::Is(Some(comma_ui::tw(4.0))))
+            .height(view::Live::Is(Some(comma_ui::tw(4.0))))
+            .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+            .on_drag(fn(d : view::Drag) -> Unit {
+              match d.kind {
+                view::DragIs::Down => {
+                  let p = signals::untracked(placed)
+                  resize_origin.v = Some((d.wx, p.x, p.y, p.width))
+                }
+                view::DragIs::Moved | view::DragIs::Up => {
+                  match resize_origin.v {
+                    Some((sx, px, py, pw)) => {
+                      m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetSpot(
+                        comma_app_state::FloatingSpot::{ x: px, y: py, width: pw + (d.wx - sx) }
+                      )))
+                    }
+                    None => ()
+                  }
+                  if d.kind == view::DragIs::Up {
+                    resize_origin.v = None
+                  }
+                }
+                _ => resize_origin.v = None
+              }
+            })
+          })
+        })
+      })
+    },
+  )
+}

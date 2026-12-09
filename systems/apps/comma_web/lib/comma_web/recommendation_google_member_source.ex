@@ -249,16 +249,30 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
         |> Enum.uniq_by(& &1["id"])
         |> Enum.take(40)
         |> Enum.map(fn item ->
-          others = calendar_other_attendees(item)
+          {attendee_count, others} = calendar_other_attendees(item)
           summary = others |> Enum.join(", ") |> String.slice(0, 240)
           clean_desc = SalixMeet.CalendarPreparation.strip_legacy_block(item["description"])
+          {meeting_platform, meeting_url} = google_calendar_meeting_link(item, clean_desc)
+          organizer_self = get_in(item, ["organizer", "self"]) == true
 
           item
           |> Map.put("description", clean_desc)
-          |> Map.put("attendeeCount", length(others))
+          |> Map.put("attendeeCount", attendee_count)
+          |> Map.put("organizerSelf", organizer_self)
           |> then(&if(summary != "", do: Map.put(&1, "attendeesSummary", summary), else: &1))
+          |> then(
+            &if(is_binary(meeting_url),
+              do:
+                &1
+                |> Map.put("meetingUrl", meeting_url)
+                |> Map.put("meetingPlatform", meeting_platform),
+              else: &1
+            )
+          )
           |> CommaWeb.RecommendationSourceContext.attach(~w(status description location))
-          |> Map.take(~w(id summary htmlLink start end attendeeCount attendeesSummary context))
+          |> Map.take(
+            ~w(id summary htmlLink start end attendeeCount attendeesSummary meetingUrl meetingPlatform organizerSelf context)
+          )
           |> RecommendationSourceQuote.put(
             title: item["summary"],
             body: {:html, clean_desc}
@@ -697,32 +711,67 @@ defmodule CommaWeb.RecommendationGoogleMemberSource do
   defp non_direct_recipient(_to, _email), do: nil
 
   defp calendar_other_attendees(event) do
-    event
-    |> Map.get("attendees", [])
-    |> List.wrap()
-    |> Enum.filter(fn attendee ->
-      is_map(attendee) and attendee["self"] != true and attendee["resource"] != true and
-        attendee["responseStatus"] != "declined"
-    end)
-    |> Enum.take(12)
-    |> Enum.flat_map(fn attendee ->
-      name = attendee["displayName"]
-      email = attendee["email"]
+    eligible =
+      event
+      |> Map.get("attendees", [])
+      |> List.wrap()
+      |> Enum.filter(fn attendee ->
+        is_map(attendee) and attendee["self"] != true and attendee["resource"] != true and
+          attendee["responseStatus"] != "declined"
+      end)
 
-      cond do
-        is_binary(name) and String.trim(name) != "" and is_binary(email) and email != "" ->
-          ["#{String.trim(name)} <#{email}>"]
+    summary_entries =
+      eligible
+      |> Enum.take(12)
+      |> Enum.flat_map(fn attendee ->
+        name = attendee["displayName"]
+        email = attendee["email"]
 
-        is_binary(email) and email != "" ->
-          [email]
+        cond do
+          is_binary(name) and String.trim(name) != "" and is_binary(email) and email != "" ->
+            ["#{String.trim(name)} <#{email}>"]
 
-        is_binary(name) and String.trim(name) != "" ->
-          [String.trim(name)]
+          is_binary(email) and email != "" ->
+            [email]
 
-        true ->
-          []
-      end
-    end)
+          is_binary(name) and String.trim(name) != "" ->
+            [String.trim(name)]
+
+          true ->
+            []
+        end
+      end)
+
+    {length(eligible), summary_entries}
+  end
+
+  defp google_calendar_meeting_link(event, clean_desc) do
+    conference_entries =
+      event
+      |> get_in(["conferenceData", "entryPoints"])
+      |> List.wrap()
+      |> Enum.filter(&(is_map(&1) and &1["entryPointType"] == "video"))
+      |> Enum.map(& &1["uri"])
+
+    candidates = [event["hangoutLink"] | conference_entries]
+
+    case Enum.find_value(
+           candidates,
+           &SalixCalendar.OccurrenceQualification.canonical_meeting_url/1
+         ) do
+      {platform, url} ->
+        {Atom.to_string(platform), url}
+
+      nil ->
+        fallback =
+          SalixCalendar.OccurrenceQualification.text_meeting_url(event["location"]) ||
+            SalixCalendar.OccurrenceQualification.text_meeting_url(clean_desc)
+
+        case SalixCalendar.OccurrenceQualification.canonical_meeting_url(fallback) do
+          {platform, url} -> {Atom.to_string(platform), url}
+          nil -> {nil, nil}
+        end
+    end
   end
 
   defp valid_id?(id), do: is_binary(id) and Regex.match?(~r/^[A-Za-z0-9_-]+$/, id)

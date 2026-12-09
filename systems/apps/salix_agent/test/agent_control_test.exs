@@ -66,13 +66,19 @@ defmodule SalixAgent.AgentControlTest do
     assert current["runtime_config"]["kind"] == "internal"
   end
 
-  test "a reply style is default or concise and reaches the runtime prompts" do
+  test "a reply style is default or chat (normalizing legacy concise) and reaches the runtime prompts" do
     id = create_agent!()["agent_id"]
 
-    assert {:ok, %{"reply_style" => "concise"}} =
+    assert {:ok, %{"reply_style" => "chat"}} =
+             SalixAgent.AgentControl.configure(id, %{"reply_style" => "chat"})
+
+    assert {:ok, %{prompts: %{"reply_style" => "chat"}}} =
+             SalixAgent.AgentRuntimeConfig.resolve(id)
+
+    assert {:ok, %{"reply_style" => "chat"}} =
              SalixAgent.AgentControl.configure(id, %{"reply_style" => "concise"})
 
-    assert {:ok, %{prompts: %{"reply_style" => "concise"}}} =
+    assert {:ok, %{prompts: %{"reply_style" => "chat"}}} =
              SalixAgent.AgentRuntimeConfig.resolve(id)
 
     assert {:error, {:bad_request, _}} =
@@ -82,7 +88,7 @@ defmodule SalixAgent.AgentControlTest do
              SalixAgent.AgentControl.configure(id, %{"reply_style" => "default"})
   end
 
-  test "a Worker writes in its Group Router's reply style" do
+  test "a Router reply style changes the Router prompt while leaving Group Workers unchanged" do
     tenant_id = SalixAgent.TestSupport.new_tenant_id()
     group_id = SalixStore.Ids.new_group_id(tenant_id)
     router_id = SalixStore.Ids.new_agent_id(group_id)
@@ -102,6 +108,13 @@ defmodule SalixAgent.AgentControlTest do
       "router_agent_id" => router_id
     })
 
+    router_prompt = fn ->
+      assert {:ok, config} =
+               SalixAgent.RoundConfig.build_runtime_session_config(router_id, "router", %{})
+
+      config.system_prompt
+    end
+
     worker_prompt = fn ->
       assert {:ok, config} =
                SalixAgent.RoundConfig.build_runtime_session_config(worker_id, "worker", %{})
@@ -109,20 +122,22 @@ defmodule SalixAgent.AgentControlTest do
       config.system_prompt
     end
 
+    assert router_prompt.() =~ "## Reply style: chat"
     assert worker_prompt.() =~ "## Reply style: default"
-    refute worker_prompt.() =~ "## Reply style: concise"
-
-    assert {:ok, _} =
-             SalixAgent.AgentControl.configure(router_id, %{"reply_style" => "concise"})
-
-    assert worker_prompt.() =~ "## Reply style: concise"
-    refute worker_prompt.() =~ "## Reply style: default"
 
     assert {:ok, _} =
              SalixAgent.AgentControl.configure(router_id, %{"reply_style" => "default"})
 
+    assert router_prompt.() =~ "## Reply style: default"
+    refute router_prompt.() =~ "## Reply style: chat"
     assert worker_prompt.() =~ "## Reply style: default"
-    refute worker_prompt.() =~ "## Reply style: concise"
+    refute worker_prompt.() =~ "## Reply style: chat"
+
+    assert {:ok, _} =
+             SalixAgent.AgentControl.configure(router_id, %{"reply_style" => "chat"})
+
+    assert router_prompt.() =~ "## Reply style: chat"
+    assert worker_prompt.() =~ "## Reply style: default"
   end
 
   test "a conditional write checks the record it replaces, also after a write lands in between" do

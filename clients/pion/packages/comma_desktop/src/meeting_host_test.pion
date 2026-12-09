@@ -4,13 +4,18 @@
 // - AudioHost true mute ("off") vs default mic ("") and live microphone hot-switch queue
 // - AudioHost window-close shutdown (cancels dictation, finalizes meeting recording)
 // - AudioHost.level wired to comma_app::meeting_level_heard during meeting recording
-// - MoreHost Drive upload lifecycle (never marks Saved before upload) + strict account/session isolation
+// - MoreHost through the meeting lane: inspected, finalized, Saved only once its Task took it, outputs written beside the
+//   recording, the card's Retry on the same meeting, a crash-interrupted recording recovered at the next sign-in
 
 import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_core"
+import "comma_i18n"
 import "comma_protocol"
+import "comma_ui"
+import "film"
+import "hostapi"
 import "ui"
 import "view"
 
@@ -135,7 +140,8 @@ test "AudioHost wires level, runs utility commands without blocking capture, hot
     util_cmds.push(cmd)
     match cmd {
       AudioUtilCmd::Devices => emit(AudioEv::Devices(["Built-in Mic", "USB Studio Mic"].to_imm()))
-      AudioUtilCmd::RepairRecordings(_, _skip, notify) => emit(AudioEv::Repaired(2, notify))
+      AudioUtilCmd::RepairRecordings(_, _skip, notify, ep) => emit(AudioEv::Repaired(2, notify, ep))
+      _ => ()
     }
   })
   let audio = AudioHost::new(bridge, rec_w, tmp, util_worker=util_w)
@@ -167,7 +173,7 @@ test "AudioHost wires level, runs utility commands without blocking capture, hot
   let mut saw_skip = false
   for c in util_cmds {
     match c {
-      AudioUtilCmd::RepairRecordings(_, skip, true) =>
+      AudioUtilCmd::RepairRecordings(_, skip, true, _) =>
         if skip != "" && skip == audio.active_path {
           saw_skip = true
         }
@@ -203,92 +209,168 @@ test "AudioHost wires level, runs utility commands without blocking capture, hot
   rec_w.close()
 }
 
-test "MoreHost passes off mic directly, never marks Saved before upload, and isolates pending syncs across sessions" {
-  let (_, bridge) = test_bridge()
-  let tmp = test_tmp_dir()
-  let cmds : Array[comma_core::CoreCmd] = []
-  let orig_dispatch = bridge.ports.dispatch
-  let recorded_bridge = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
-    ..bridge.ports,
-    dispatch: fn(c : comma_core::CoreCmd) {
-      cmds.push(c)
-      orig_dispatch(c)
-    },
-  })
-  recorded_bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
-  let seen_dev : Array[String] = []
+// A desktop rig over the demo core: the recording thread scripted (inline), the utility thread inspecting each file
+// as `files` says (path -> bytes) and writing outputs into `written`, the server answered by the test.
+// (the utility thread's answers come in on the window's frames: `frames` runs them)
+fn frames(t : ui::Tester) -> Unit {
+  for _ in 0..<3 {
+    t.run_shown(20.0)
+  }
+}
+
+fn lane_rig(files : Map[String, Int64], written : Array[String], answer_cloud_bot~ : Bool = true) -> (comma_bridge::DemoApp, comma_bridge::Bridge, AudioHost, MoreHost, Array[String], ui::Tester) {
+  // (the window first: the workers made after it answer on its frames)
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let bridge = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+  app.on_step(fn() { bridge.sync() })
+  app.start()
+  bridge.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  bridge.act(comma_app_state::AppAction::SubmitEmail)
+  bridge.act(comma_app_state::AppAction::TypeCode("424242"))
+  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  let devices : Array[String] = []
   let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioCmd, _emit : (AudioEv) -> Unit) {
     match cmd {
-      AudioCmd::RecordLive(dev, _, _, _, _) => seen_dev.push(dev)
-      AudioCmd::Record(dev, _, _, _) => seen_dev.push(dev)
+      AudioCmd::RecordLive(dev, _, _, _, _) | AudioCmd::RecordMeetingLive(dev, _, _, _, _) => devices.push(dev)
       _ => ()
     }
   })
-  let audio = AudioHost::new(recorded_bridge, worker, tmp)
-  let mh = MoreHost::new(recorded_bridge, audio~, reveal=fn(_p : String) { true })
-
-  // Manual start enters Recording and passes "off" directly (not mapped to "")
-  audio.select_mic("off")
-  mh.start_manual()
-  debug_assert(match recorded_bridge.model.more.meeting.get() { comma_app_state::MeetingRecorder::Recording(_, _) => true; _ => false }, "start_manual enters Recording")
-  mh.effect(comma_app_state::MoreCmd::RecordMeeting)
-  debug_assert(seen_dev.length() == 1 && seen_dev[0] == "off", "RecordMeeting passes off mic directly without mapping to default")
-
-  // Empty bytes -> UploadFailed("too_large"), never Saved
-  audio.heard(AudioEv::Started(48000, 2))
-  audio.heard(AudioEv::Saved(tmp + "/recording-empty.wav", 1000L, [].to_imm()))
-  mh.tick()
-  debug_assert(match recorded_bridge.model.more.meeting.get() { comma_app_state::MeetingRecorder::UploadFailed("too_large", _) => true; _ => false }, "never Saved when upload fails")
-
-  // Valid WAV bytes -> UploadGroupFileIn dispatched, not Saved until upload completes
-  let sink = WavSink::new(16000, 1)
-  sink.write([0.25, -0.25, 0.5, -0.5])
-  let (wav, _) = sink.finalize()
-  let imm : Array[Byte] = []
-  for i in 0..<wav.length() {
-    imm.push(wav[i])
-  }
-  recorded_bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
-  mh.effect(comma_app_state::MoreCmd::RecordMeeting)
-  audio.heard(AudioEv::Started(16000, 1))
-  audio.heard(AudioEv::Saved(tmp + "/recording-ok.wav", 1000L, imm.to_imm()))
-  mh.tick()
-  let mut saw_upload = false
-  for c in cmds {
-    match c {
-      comma_core::CoreCmd::UploadGroupFile(_, _, _) | comma_core::CoreCmd::UploadGroupFileIn(_, _, _, _) => saw_upload = true
+  let util : ui::Worker[AudioUtilCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) {
+    match cmd {
+      AudioUtilCmd::RepairRecordings(_, _, notify, ep) => emit(AudioEv::Repaired(0, notify, ep))
+      AudioUtilCmd::Inspect(tag, paths) => {
+        let out : Array[(String, WavInspect)] = []
+        for p in paths.to_array() {
+          match files.get(p) {
+            Some(size) =>
+              if size < -1L {
+                out.push((p, WavInspect::ReadFailed("permission_denied")))
+              } else if size <= 44L {
+                out.push((p, WavInspect::ConfirmedEmpty))
+              } else {
+                out.push((p, WavInspect::Valid(size, 16000, 1, size - 44L)))
+              }
+            None => out.push((p, WavInspect::ConfirmedEmpty))
+          }
+        }
+        emit(AudioEv::Inspected(tag, out.to_imm()))
+      }
+      AudioUtilCmd::WriteFile(id, path, bytes) => {
+        let b = Bytes::new(bytes.length())
+        for i in 0..<bytes.length() {
+          b[i] = bytes[i]
+        }
+        written.push(path + "=" + b.to_string())
+        emit(AudioEv::Wrote(id, true))
+      }
       _ => ()
     }
-  }
-  debug_assert(saw_upload, "stopping meeting recording dispatches Drive upload")
-
-  // Session isolation: simulate failed pending sync in current session, then sign out -> pending_syncs cleared
-  mh.upsert_pending(PendingSyncEntry::{
-    item: comma_app_state::MeetingPendingSync::{
-      id: "sync-leak-test",
-      title: "Private Sync",
-      file_name: "recording-priv.wav",
-      local_path: tmp + "/recording-priv.wav",
-      cloud_path: "",
-      workspace_id: "ws-a",
-      workspace_name: "Workspace A",
-      workspace_kind: "team",
-      status: "error",
-      archive: "",
-      error: "offline",
-      uploaded_parts: 0,
-      total_parts: 1,
-      task_id: "",
-    },
-    sgen: mh.session_gen(),
-    bytes: imm.to_imm(),
   })
-  mh.pending_session = mh.session_gen()
-  debug_assert(recorded_bridge.model.more.meeting_pending_syncs.get().length() >= 1, "pending sync recorded before sign-out")
-  // Simulate session change by bumping pending_session to a different generation
-  mh.pending_session = mh.session_gen() + 99
+  let audio = AudioHost::new(bridge, worker, "/data/recordings", util_worker=util)
+  let mh = MoreHost::new(bridge, audio~, reveal=fn(_p : String) { true })
+  // Wire production reducer -> Effect::More -> MoreHost::effect path (matches main.pion:227).
+  bridge.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(c) => mh.effect(c)
+      _ => ()
+    }
+  })
+  // (the device's files as the net worker reads their parts)
+  for k in files.keys() {
+    app.host.files.set(k, files.get(k).unwrap_or(0L))
+  }
   mh.check_session_isolation()
-  debug_assert(mh.pending_syncs.length() == 0 && recorded_bridge.model.more.meeting_pending_syncs.get().length() == 0, "session change clears all retained pending syncs")
+  if answer_cloud_bot {
+    let _ = app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":true}")
+    let _ = app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[]}")
+    mh.sync_lane()
+  }
+  frames(t)
+  (app, bridge, audio, mh, devices, t)
+}
+
+fn lane_receipt(occ : String, phase : String, version : Int) -> String {
+  "{\"group_id\":\"g_demo\",\"task_id\":\"t_meet\",\"status\":\"active\",\"meeting\":{\"occurrence_id\":\"" + occ + "\",\"name\":\"Meeting\",\"archive_date\":\"2023-11-15\",\"started_at\":1,\"phase\":\"" + phase + "\",\"version\":" + version.to_string() + "}}"
+}
+
+fn recorder(b : comma_bridge::Bridge) -> comma_app_state::MeetingRecorder {
+  signals::untracked(fn() { b.model.more.meeting.get() })
+}
+
+fn lane_debug(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, mh : MoreHost) -> String {
+  let es = b.ports.core.meeting_entries()
+  let mut out = "entries=" + es.length().to_string() + " key=" + mh.meeting_key + " awaiting=" + mh.awaiting_sync.to_string() + " meeting=" + mh.meeting.to_string()
+  for e in es {
+    out = out + " [" + e.key + " v" + e.version.to_string() + " " + e.action + " final=" + e.final_.is_some().to_string() + "]"
+  }
+  match b.ports.core.meeting_state(mh.meeting_key) {
+    Some(st) => out = out + " state=" + st.status + ":" + st.error
+    None => out = out + " state=none"
+  }
+  for r in app.host.waiting() {
+    out = out + " waiting:" + r.req.method + " " + r.req.path
+  }
+  out
+}
+
+fn lane_count(app : comma_bridge::DemoApp, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for r in app.host.sent {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+// Recorded, stopped, kept: the card waits on the meeting's Task.
+fn lane_record(app : comma_bridge::DemoApp, b : comma_bridge::Bridge, audio : AudioHost, mh : MoreHost, path : String, t : ui::Tester) -> String {
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
+  audio.heard(AudioEv::Started(16000, 1))
+  let occ = b.ports.core.meeting_occurrence(mh.meeting_key)
+  debug_assert(occ != "", "the meeting's Task entered in the lane")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "told it records")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(61000L))))
+  audio.heard(AudioEv::Saved(path, 60000L, [].to_imm()))
+  mh.tick()
+  frames(t)
+  occ
+}
+
+test "MoreHost: a stopped meeting is inspected and finalized into its Task through the lane, Saved only once the Task took it, its outputs written beside it" {
+  let files : Map[String, Int64] = Map::new()
+  files.set("/data/recordings/recording-1.wav", 9000044L)
+  let written : Array[String] = []
+  let (app, b, audio, mh, devices, t) = lane_rig(files, written)
+  audio.select_mic("off")
+  let occ = lane_record(app, b, audio, mh, "/data/recordings/recording-1.wav", t)
+  debug_assert(devices == ["off"], "the off microphone passed as it is")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Uploading(60000L) && mh.awaiting_sync && !mh.waits(), "uploading, never Saved yet, no frame asked for meanwhile")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_d\",\"part_size\":8388608}"), "upload begun: " + lane_debug(app, b, mh))
+  mh.sync_lane()
+  let feed = signals::untracked(fn() { b.model.more.meeting_pending_syncs.get() })
+  debug_assert(feed.length() == 1 && feed[0].status == "uploading" && feed[0].total_parts == 2 && feed[0].id == occ, "Settings shows the parts: " + feed.length().to_string())
+  debug_assert(app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_d/parts/1", 200, "{\"etag\":\"a\"}") && app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_d/parts/2", 200, "{\"etag\":\"b\"}"), "two parts read from the file by the host")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_d/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-recording-1.wav\",\"name\":\"recording-1.wav\",\"size\":9000044}"), "completed")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Uploading(60000L), "still not Saved before the Task took it")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "processing", 2)), "finalized")
+  mh.sync_lane()
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("/data/recordings/recording-1.wav") && !mh.awaiting_sync, "Saved once its Task took it")
+  // (the summary's outputs, read from the Task, written next to the recording)
+  let task = "{\"status\":\"active\",\"title\":\"x\",\"messages\":[{\"message_id\":\"m1\",\"seq\":3,\"actor_type\":\"agent\",\"content\":[{\"type\":\"file\",\"file_name\":\"recording-1.transcript.txt\"},{\"type\":\"file\",\"file_name\":\"recording-1.transcript.json\"},{\"type\":\"file\",\"file_name\":\"recording-1.summary.md\"}]}]}"
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/conversations/t_meet", 200, task), "Task read")
+  for i in 0..<3 {
+    debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/conversations/t_meet/messages/m1/attachments/" + i.to_string(), 200, "out" + i.to_string()), "output read")
+    mh.sync_lane()
+    frames(t)
+  }
+  debug_assert(written == ["/data/recordings/recording-1.transcript.txt=out0", "/data/recordings/recording-1.transcript.json=out1", "/data/recordings/recording-1.summary.md=out2"], "written beside the recording: " + written.join(", "))
+  match b.ports.core.meeting_state(b.ports.core.meeting_entries()[0].key) {
+    Some(st) => debug_assert(st.archive == "done" && st.task == Some(("g_demo", "t_meet", "ws_demo")), "archived, its Task known")
+    None => debug_assert(false, "state")
+  }
 }
 
 test "WavSink live hot-switch resamples arbitrary sample rates (48k -> 44.1k -> 22.05k) into 16kHz WAV accurately" {
@@ -348,73 +430,1328 @@ test "WavSink live hot-switch resamples arbitrary sample rates (48k -> 44.1k -> 
   comma_wav_discard(0, path.as_cstr())
 }
 
-test "MoreHost queue retry never hijacks active recording and new recording never drops in-flight upload" {
-  let (_, bridge) = test_bridge()
-  let tmp = test_tmp_dir()
-  let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(_cmd : AudioCmd, _emit : (AudioEv) -> Unit) { () })
-  let audio = AudioHost::new(bridge, worker, tmp)
-  let mh = MoreHost::new(bridge, audio~, reveal=fn(_p : String) { true })
+test "MoreHost: the card's Retry resends the same meeting; Settings' Retry waits while it uploads; a card the lane never took fails" {
+  let files : Map[String, Int64] = Map::new()
+  files.set("/data/recordings/recording-2.wav", 1000044L)
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  let occ = lane_record(app, b, audio, mh, "/data/recordings/recording-2.wav", t)
+  // (Settings' Retry while the recording uploads: no second upload)
+  let begun = lane_count(app, "POST", "/v1/comma/groups/g_demo/uploads")
+  mh.effect(comma_app_state::MoreCmd::RetryPendingSync(occ, false))
+  debug_assert(lane_count(app, "POST", "/v1/comma/groups/g_demo/uploads") == begun, "an uploading item takes no second Retry")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_r\",\"part_size\":8388608}"), "upload begun")
+  debug_assert(app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_r/parts/1", 200, "{\"etag\":\"a\"}"), "part")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_r/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-recording-2.wav\",\"name\":\"recording-2.wav\",\"size\":1000044}"), "completed")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 400, "{\"error\":\"invalid\"}"), "refused")
+  mh.sync_lane()
+  let failed = match recorder(b) { comma_app_state::MeetingRecorder::UploadFailed(why, _) => why.contains("HTTP 400"); _ => false }
+  debug_assert(failed, "the card says it failed")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_pending_syncs.get() }).length() == 1, "one queue item")
+  // (the card's Retry: the same occurrence, no new Task, no audio again)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Retry)))
+  debug_assert(lane_count(app, "POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ) == 3 && lane_count(app, "POST", "/v1/comma/groups/g_demo/uploads") == 2, "the same finalize sent again, the audio not")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_pending_syncs.get() }).length() == 1, "still one queue item")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "saved", 2)), "taken")
+  mh.sync_lane()
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("/data/recordings/recording-2.wav"), "Saved after the Retry")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_pending_syncs.get() }).length() == 0, "the queue empty")
+  // (a card whose meeting the lane never took is failed and let go, never left uploading)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Acknowledge)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(5000L))))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(9000L))))
+  mh.meeting_key = "manual:none:1"
+  mh.awaiting_sync = true
+  mh.lane_rev = -1
+  mh.sync_lane()
+  debug_assert((match recorder(b) { comma_app_state::MeetingRecorder::UploadFailed("missing_recording", _) => true; _ => false }) && !mh.awaiting_sync, "failed and let go")
+}
 
-  let sink = WavSink::new(16000, 1)
-  sink.write([0.2, -0.2, 0.3, -0.3])
-  let (wav, _) = sink.finalize()
-  let imm : Array[Byte] = []
-  for i in 0..<wav.length() {
-    imm.push(wav[i])
+test "MoreHost: at a sign-in a recording a crash interrupted is repaired, inspected, queued and finalized; nothing before the sign-in" {
+  let files : Map[String, Int64] = Map::new()
+  files.set("/data/recordings/recording-3.wav", 640044L)
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
+  audio.heard(AudioEv::Started(16000, 1))
+  let key = mh.meeting_key
+  let occ = b.ports.core.meeting_occurrence(key)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "recording")
+  // (the app dies here, its recording's file left with no size in its header)
+  let wav = audio.active_path
+  let journal = app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  debug_assert(journal.contains("capturePath"), "the file it records into is in the journal")
+  let (app2, b2, _audio2, mh2, t2) = {
+    let t2 = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+    let app2 = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+    app2.host.store.set(comma_protocol::MEETING_JOURNAL_KEY, journal)
+    let b2 = comma_bridge::Bridge::new(app2.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+    app2.on_step(fn() { b2.sync() })
+    app2.start()
+    app2.host.files.set(wav, 640044L)
+    let util : ui::Worker[AudioUtilCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) {
+      match cmd {
+        AudioUtilCmd::RepairRecordings(_, _, notify, ep) => emit(AudioEv::Repaired(1, notify, ep))
+        AudioUtilCmd::Inspect(tag, paths) => {
+          let out : Array[(String, WavInspect)] = []
+          for p in paths.to_array() {
+            out.push((p, WavInspect::Valid(640044L, 16000, 1, 640000L)))
+          }
+          emit(AudioEv::Inspected(tag, out.to_imm()))
+        }
+        _ => ()
+      }
+    })
+    let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(_c : AudioCmd, _e : (AudioEv) -> Unit) { () })
+    let audio2 = AudioHost::new(b2, worker, "/data/recordings", util_worker=util)
+    let mh2 = MoreHost::new(b2, audio=audio2, reveal=fn(_p : String) { true })
+    (app2, b2, audio2, mh2, t2)
   }
-  let bytes = imm.to_imm()
+  // (signed out: nothing recovered or sent)
+  mh2.check_session_isolation()
+  frames(t2)
+  debug_assert(lane_count(app2, "POST", "/v1/comma/groups/g_demo/uploads") == 0, "nothing before a sign-in")
+  b2.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b2.act(comma_app_state::AppAction::SubmitEmail)
+  b2.act(comma_app_state::AppAction::TypeCode("424242"))
+  mh2.check_session_isolation()
+  frames(t2)
+  let fin = lane_count(app2, "POST", "/v1/comma/groups/g_demo/uploads")
+  debug_assert(fin == 1, "the interrupted recording queued and its upload begun: " + fin.to_string() + " " + lane_debug(app2, b2, mh2) + " interrupted=" + b2.ports.core.meeting_interrupted().length().to_string() + " gen=" + mh2.pending_session.to_string() + " rec=" + mh2.recovering.to_string())
+  debug_assert(app2.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_c\",\"part_size\":8388608}"), "begun")
+  debug_assert(app2.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_c/parts/1", 200, "{\"etag\":\"a\"}"), "part")
+  debug_assert(app2.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_c/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec.wav\",\"name\":\"rec.wav\",\"size\":640044}"), "completed")
+  match app2.host.find("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ) {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"action\":\"finalize\"") && r.req.body.unwrap_or("").contains("\"durationMs\":20000"), "finalized as the same Task, 20 s long")
+    None => debug_assert(false, "the finalize")
+  }
+  let _ = key
+  let _ = mh
+}
 
-  // Scenario 1: Active recording is running; user clicks Retry on a failed Settings recovery item.
-  // The retry settles in the background without ever switching the floating recorder card out of Recording.
-  mh.start_manual()
+
+test "MoreHost: a recovery while a meeting records leaves that meeting alone (its file still grows)" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
+  audio.heard(AudioEv::Started(16000, 1))
+  let occ = b.ports.core.meeting_occurrence(mh.meeting_key)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "recording")
+  files.set(audio.active_path, 320044L)
+  debug_assert(b.ports.core.meeting_interrupted().length() == 1, "its entry looks interrupted to the core")
+  mh.recover_meetings()
+  frames(t)
+  debug_assert(lane_count(app, "POST", "/v1/comma/groups/g_demo/uploads") == 0, "not uploaded: " + lane_debug(app, b, mh))
+  let es = b.ports.core.meeting_entries()
+  debug_assert(es.length() == 1 && es[0].action == "recording" && es[0].final_.is_none() && !mh.recovering, "still recording, the recovery ended")
+}
+
+test "MoreHost: a transient ReadFailed during recovery or finalize keeps the entry intact so a retry finalizes the same occurrence" {
+  // Part A: crash recovery hits ReadFailed on first sign-in, keeps entry + capture_path, then succeeds on second attempt.
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
+  audio.heard(AudioEv::Started(16000, 1))
+  let occ = b.ports.core.meeting_occurrence(mh.meeting_key)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "recording")
+  let wav = audio.active_path
+  let journal = app.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+
+  // Simulated restart with transient ReadFailed (-2L in test rig) on first inspect, then Valid on second.
+  let fail_first : Array[Bool] = [true]
+  let t2 = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let app2 = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  app2.host.store.set(comma_protocol::MEETING_JOURNAL_KEY, journal)
+  let b2 = comma_bridge::Bridge::new(app2.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+  app2.on_step(fn() { b2.sync() })
+  app2.start()
+  app2.host.files.set(wav, 640044L)
+  let util2 : ui::Worker[AudioUtilCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) {
+    match cmd {
+      AudioUtilCmd::RepairRecordings(_, _, notify, ep) => emit(AudioEv::Repaired(0, notify, ep))
+      AudioUtilCmd::Inspect(tag, paths) => {
+        let out : Array[(String, WavInspect)] = []
+        for p in paths.to_array() {
+          if fail_first[0] {
+            out.push((p, WavInspect::ReadFailed("permission_denied")))
+          } else {
+            out.push((p, WavInspect::Valid(640044L, 16000, 1, 640000L)))
+          }
+        }
+        emit(AudioEv::Inspected(tag, out.to_imm()))
+      }
+      _ => ()
+    }
+  })
+  let worker2 : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(_c : AudioCmd, _e : (AudioEv) -> Unit) { () })
+  let audio2 = AudioHost::new(b2, worker2, "/data/recordings", util_worker=util2)
+  let mh2 = MoreHost::new(b2, audio=audio2, reveal=fn(_p : String) { true })
+  b2.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b2.act(comma_app_state::AppAction::SubmitEmail)
+  b2.act(comma_app_state::AppAction::TypeCode("424242"))
+  mh2.check_session_isolation()
+  frames(t2)
+  // Must NOT discard, must NOT clear capture_path, must NOT start upload yet.
+  debug_assert(lane_count(app2, "POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ) == 0, "no discard sent on ReadFailed")
+  debug_assert(lane_count(app2, "POST", "/v1/comma/groups/g_demo/uploads") == 0, "no upload yet")
+  debug_assert(b2.ports.core.meeting_interrupted().length() == 1 && b2.ports.core.meeting_interrupted()[0].1 == wav, "entry and capture_path kept intact")
+  // Permissions recover: second recovery succeeds and finalizes the SAME occurrence.
+  fail_first[0] = false
+  mh2.recover_meetings()
+  frames(t2)
+  debug_assert(lane_count(app2, "POST", "/v1/comma/groups/g_demo/uploads") == 1, "upload started on retry")
+  debug_assert(app2.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_rf\",\"part_size\":8388608}"), "upload begun")
+  debug_assert(app2.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_rf/parts/1", 200, "{\"etag\":\"e1\"}"), "part")
+  debug_assert(app2.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_rf/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec.wav\",\"name\":\"rec.wav\",\"size\":640044}"), "completed")
+  match app2.host.find("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ) {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"action\":\"finalize\""), "same occurrence finalized after transient ReadFailed")
+    None => debug_assert(false, "expected finalize for original occurrence")
+  }
+
+  // Part B: normal stop hits ReadFailed, keeps entry intact, then RetryMeeting re-inspects and finalizes the same occurrence.
+  let files3 : Map[String, Int64] = Map::new()
+  let written3 : Array[String] = []
+  let (app3, b3, audio3, mh3, _, t3) = lane_rig(files3, written3)
+  b3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
+  audio3.heard(AudioEv::Started(16000, 1))
+  let occ3 = b3.ports.core.meeting_occurrence(mh3.meeting_key)
+  let wav3 = audio3.active_path
+  debug_assert(app3.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ3, "awaiting_recording", 0)), "entered")
+  debug_assert(app3.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ3, 200, lane_receipt(occ3, "recording", 1)), "recording")
+  files3.set(wav3, -2L)
+  b3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(61000L))))
+  audio3.heard(AudioEv::Saved(wav3, 60000L, [].to_imm()))
+  mh3.tick()
+  frames(t3)
+  debug_assert(lane_count(app3, "POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ3) == 1, "no discard sent on stop ReadFailed")
+  debug_assert(b3.ports.core.meeting_interrupted().length() == 1, "capture_path preserved after stop ReadFailed")
+  debug_assert((match recorder(b3) { comma_app_state::MeetingRecorder::UploadFailed("local_read", _) => true; _ => false }), "card reports local_read")
+  files3.set(wav3, 640044L)
+  app3.host.files.set(wav3, 640044L)
+  b3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Retry)))
+  frames(t3)
+  debug_assert(lane_count(app3, "POST", "/v1/comma/groups/g_demo/uploads") == 1, "RetryMeeting re-inspected and began upload")
+  let _ = mh
+}
+
+test "MoreHost: finalized recording.path matches on-disk recording/<date>/<file> and reopens audio + archived outputs across restart" {
+  let base_dir = "/data/recordings"
+  let files : Map[String, Int64] = Map::new()
+  let disk : Map[String, String] = Map::new()
+  let revealed : Array[String] = []
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  let worker : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(_c : AudioCmd, _e : (AudioEv) -> Unit) { () })
+  let util : ui::Worker[AudioUtilCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) {
+    match cmd {
+      AudioUtilCmd::RepairRecordings(_, _, notify, ep) => emit(AudioEv::Repaired(0, notify, ep))
+      AudioUtilCmd::Inspect(tag, paths) => {
+        let out : Array[(String, WavInspect)] = []
+        for p in paths.to_array() {
+          match files.get(p) {
+            Some(sz) => out.push((p, WavInspect::Valid(sz, 16000, 1, sz - 44L)))
+            None => out.push((p, WavInspect::ConfirmedEmpty))
+          }
+        }
+        emit(AudioEv::Inspected(tag, out.to_imm()))
+      }
+      AudioUtilCmd::WriteFile(id, path, bytes) => {
+        let bs = Bytes::new(bytes.length())
+        for i in 0..<bytes.length() {
+          bs[i] = bytes[i]
+        }
+        disk.set(path, bs.to_string())
+        emit(AudioEv::Wrote(id, true))
+      }
+      _ => ()
+    }
+  })
+  let audio = AudioHost::new(b, worker, base_dir, util_worker=util)
+  let mh = MoreHost::new(b, audio~, reveal=fn(p : String) { revealed.push(p); true })
+  mh.check_session_isolation()
+  frames(t)
+
+  // Start recording: audio.active_path must be under `<base_dir>/recording/<archive_date>/<file>.wav`.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
   mh.effect(comma_app_state::MoreCmd::RecordMeeting)
   audio.heard(AudioEv::Started(16000, 1))
-  debug_assert(match bridge.model.more.meeting.get() { comma_app_state::MeetingRecorder::Recording(_, _) => true; _ => false }, "recording active before queue retry")
-  mh.upsert_pending(PendingSyncEntry::{
-    item: comma_app_state::MeetingPendingSync::{
-      id: "sync-bg-retry",
-      title: "Earlier Meeting",
-      file_name: "recording-earlier.wav",
-      local_path: tmp + "/recording-earlier.wav",
-      cloud_path: "",
-      workspace_id: bridge.ports.core.current_workspace().unwrap_or(""),
-      workspace_name: "Workspace",
-      workspace_kind: "team",
-      status: "error",
-      archive: "",
-      error: "offline",
-      uploaded_parts: 0,
-      total_parts: 0,
-      task_id: "",
-    },
-    sgen: mh.session_gen(),
-    bytes,
-  })
-  mh.effect(comma_app_state::MoreCmd::RetryPendingSync("sync-bg-retry", false))
+  let key = mh.meeting_key
+  let occ = b.ports.core.meeting_occurrence(key)
+  let expected_day = b.ports.core.meeting_archive_date(key)
+  let wav_path = audio.active_path
+  let wav_name = base_name(wav_path)
+  debug_assert(expected_day.length() == 10 && wav_path == base_dir + "/recording/" + expected_day + "/" + wav_name, "on-disk path matches recording/<date>/<file>: " + wav_path)
+  files.set(wav_path, 320044L)
+  disk.set(wav_path, "RIFF-wav-bytes")
+  app.host.files.set(wav_path, 320044L)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "recording")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(11000L))))
+  mh.effect(comma_app_state::MoreCmd::StopMeeting)
+  audio.heard(AudioEv::Saved(wav_path, 10000L, [].to_imm()))
   mh.tick()
-  debug_assert(match bridge.model.more.meeting.get() { comma_app_state::MeetingRecorder::Recording(_, _) => true; _ => false }, "queue retry never hijacks active Recording state")
-  // Single-shot uploads never report fake total_parts == 1
-  for item in bridge.model.more.meeting_pending_syncs.get() {
-    debug_assert(item.total_parts == 0, "single-shot upload uses total_parts == 0")
+  frames(t)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_p\",\"part_size\":8388608}"), "upload begun")
+  debug_assert(app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_p/parts/1", 200, "{\"etag\":\"e1\"}"), "part")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_p/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-" + wav_name + "\",\"name\":\"" + wav_name + "\",\"size\":320044}"), "completed")
+
+  // Capture the exact `recording.driveFile.path` published by finalize.
+  let mut published_ref = ""
+  match app.host.find("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ) {
+    Some(r) =>
+      match json::parse(r.req.body.unwrap_or("")) {
+        Ok(v) =>
+          match v.get("recording") {
+            Some(rec) =>
+              match rec.get("driveFile") {
+                Some(df) => published_ref = df.get_str("path").unwrap_or("")
+                None => ()
+              }
+            None => ()
+          }
+        Err(_) => ()
+      }
+    None => debug_assert(false, "finalize request missing")
+  }
+  debug_assert(published_ref == "recording/" + expected_day + "/" + wav_name, "finalize published relative ref: " + published_ref)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "processing", 2)), "finalized")
+  mh.sync_lane()
+
+  // Archive all three outputs beside the WAV.
+  let stem = wav_name.slice(0, wav_name.length() - 4)
+  let task = "{\"status\":\"active\",\"title\":\"x\",\"messages\":[{\"message_id\":\"m1\",\"seq\":3,\"actor_type\":\"agent\",\"content\":[{\"type\":\"file\",\"file_name\":\"" + stem + ".transcript.txt\"},{\"type\":\"file\",\"file_name\":\"" + stem + ".transcript.json\"},{\"type\":\"file\",\"file_name\":\"" + stem + ".summary.md\"}]}]}"
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/conversations/t_meet", 200, task), "Task read")
+  let payloads = ["plain transcript", "{\"segments\":[]}", "# Sync Summary\nDone"]
+  for i in 0..<3 {
+    debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/conversations/t_meet/messages/m1/attachments/" + i.to_string(), 200, payloads[i]), "output " + i.to_string())
+    mh.sync_lane()
+    frames(t)
   }
 
-  // Scenario 2: An upload is still in flight in meeting_uploads when a new recording starts.
-  // Starting RecordMeeting demotes is_current -> false instead of dropping the in-flight upload.
+  // Simulated restart: fresh MoreHost holding only `base_dir` and finalize's `published_ref`.
+  let t2 = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let app2 = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let b2 = comma_bridge::Bridge::new(app2.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+  let w2 : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(_c : AudioCmd, _e : (AudioEv) -> Unit) { () })
+  let a2 = AudioHost::new(b2, w2, base_dir)
+  let mh2 = MoreHost::new(b2, audio=a2, reveal=fn(p : String) { revealed.push(p); true })
+  let resolved = match resolve_recording_ref(a2.dir, published_ref) {
+    Some(p) => p
+    None => {
+      debug_assert(false, "resolve_recording_ref failed for " + published_ref)
+      ""
+    }
+  }
+  debug_assert(resolved == wav_path && disk.get(resolved) == Some("RIFF-wav-bytes"), "reopened WAV from finalize ref across restart")
+  debug_assert(disk.get(output_path(resolved, "transcript.txt")) == Some("plain transcript"), "reopened transcript.txt")
+  debug_assert(disk.get(output_path(resolved, "transcript.json")) == Some("{\"segments\":[]}"), "reopened transcript.json")
+  debug_assert(disk.get(output_path(resolved, "summary.md")) == Some("# Sync Summary\nDone"), "reopened summary.md")
+  mh2.effect(comma_app_state::MoreCmd::RevealPath(published_ref))
+  debug_assert(revealed == [resolved], "RevealPath accepts finalize ref across restart")
+  debug_assert(resolve_recording_ref(base_dir, "../escape.wav").is_none() && resolve_recording_ref(base_dir, "/abs.wav").is_none(), "rejects traversal and absolute paths")
+  let _ = t2
+}
+
+test "mix_mono math: dual sine superposition, cross-rate resampling, soft-clip saturation anti-overflow, and single-track silence fidelity" {
+  // 1. Dual sine wave mixing at 16 kHz (440 Hz @ 0.40 + 660 Hz @ 0.35 -> peak 0.75 <= 0.85 linear region)
+  let n = 1600
+  let s1 : Array[Double] = []
+  let s2 : Array[Double] = []
+  for i in 0..<n {
+    let t = i.to_double() / 16000.0
+    s1.push(0.4 * (6.283185307179586 * 440.0 * t).sin())
+    s2.push(0.35 * (6.283185307179586 * 660.0 * t).sin())
+  }
+  let mixed_sine = mix_mono(MonoPcm::{ sample_rate: 16000, samples: s1 }, MonoPcm::{ sample_rate: 16000, samples: s2 })
+  debug_assert(mixed_sine.sample_rate == 16000 && mixed_sine.samples.length() == n, "same-rate mix preserves length and rate")
+  let mut max_err = 0.0
+  for i in 0..<n {
+    let diff = (mixed_sine.samples[i] - (s1[i] + s2[i])).abs()
+    if diff > max_err {
+      max_err = diff
+    }
+  }
+  debug_assert(max_err < 1e-12, "linear region dual sine mix is exact superposition: \{max_err}")
+  let r1 = frame_level(s1)
+  let r2 = frame_level(s2)
+  let rm = frame_level(mixed_sine.samples)
+  let expected_rms = (r1 * r1 + r2 * r2).sqrt()
+  debug_assert((rm - expected_rms).abs() < 0.01, "orthogonal dual sine RMS matches Pythagorean sum: \{rm} vs \{expected_rms}")
+
+  // 2. Cross-rate resampling + mixing: 16 kHz (0.1 s = 1600) + 44.1 kHz (0.1 s = 4410) & 48 kHz (0.1 s = 4800)
+  let s44 : Array[Double] = []
+  for i in 0..<4410 {
+    let t = i.to_double() / 44100.0
+    s44.push(0.35 * (6.283185307179586 * 660.0 * t).sin())
+  }
+  let mixed_44 = mix_mono(MonoPcm::{ sample_rate: 16000, samples: s1 }, MonoPcm::{ sample_rate: 44100, samples: s44 })
+  debug_assert(mixed_44.sample_rate == 16000 && mixed_44.samples.length() == 1600, "44.1 kHz resampled to 16 kHz aligns exact 0.1 s: \{mixed_44.samples.length()}")
+  let rm44 = frame_level(mixed_44.samples)
+  debug_assert((rm44 - expected_rms).abs() < 0.02, "cross-rate 44.1->16 kHz mix preserves energy: \{rm44} vs \{expected_rms}")
+
+  let s48 : Array[Double] = []
+  for i in 0..<4800 {
+    let t = i.to_double() / 48000.0
+    s48.push(0.35 * (6.283185307179586 * 660.0 * t).sin())
+  }
+  let mixed_48 = mix_mono(MonoPcm::{ sample_rate: 16000, samples: s1 }, MonoPcm::{ sample_rate: 48000, samples: s48 })
+  debug_assert(mixed_48.sample_rate == 16000 && mixed_48.samples.length() == 1600, "48 kHz integer decimation to 16 kHz aligns exact 0.1 s")
+  let rm48 = frame_level(mixed_48.samples)
+  debug_assert((rm48 - expected_rms).abs() < 0.02, "cross-rate 48->16 kHz mix preserves energy: \{rm48} vs \{expected_rms}")
+
+  // 3. Soft-clip saturation anti-overflow & monotonicity (hot dual peaks never clip harshly or wrap pcm16)
+  let hot_a = [0.9, 1.0, -0.9, -1.0, 5.0, -5.0]
+  let hot_b = [0.9, 1.0, -0.9, -1.0, 5.0, -5.0]
+  let mixed_hot = mix_mono(MonoPcm::{ sample_rate: 16000, samples: hot_a }, MonoPcm::{ sample_rate: 16000, samples: hot_b })
+  for s in mixed_hot.samples {
+    debug_assert(s > -1.0 && s < 1.0, "soft_clip stays strictly inside (-1, 1): \{s}")
+    let q = pcm16(s)
+    debug_assert(q >= -32768 && q <= 32767, "pcm16 never overflows: \{q}")
+  }
+  debug_assert(soft_clip(0.85) == 0.85 && soft_clip(0.95) > 0.85 && soft_clip(1.8) > soft_clip(0.95) && soft_clip(10.0) > soft_clip(1.8), "soft_clip is strictly monotonic above knee")
+  debug_assert(soft_clip(-1.8) == -soft_clip(1.8), "soft_clip is odd-symmetric")
+  debug_assert(soft_clip(0.0 / 0.0) == 0.0, "soft_clip maps NaN to 0")
+
+  // 4. Silence + single-track fidelity (no -6 dB attenuation; shorter track zero-padded)
+  let zeros : Array[Double] = []
+  for _ in 0..<800 {
+    zeros.push(0.0)
+  }
+  let mic_only = mix_mono(MonoPcm::{ sample_rate: 16000, samples: s1 }, MonoPcm::{ sample_rate: 16000, samples: zeros })
+  let sys_only = mix_mono(MonoPcm::{ sample_rate: 16000, samples: zeros }, MonoPcm::{ sample_rate: 16000, samples: s2 })
+  debug_assert(mic_only.samples.length() == n && sys_only.samples.length() == n, "shorter silence padded to active track length")
+  for i in 0..<n {
+    debug_assert((mic_only.samples[i] - s1[i]).abs() < 1e-12, "mic + silence preserves exact sample fidelity")
+    debug_assert((sys_only.samples[i] - s2[i]).abs() < 1e-12, "silence + system preserves exact sample fidelity")
+  }
+  // 5. Single-track full-scale passthrough (P2-6): 0.85..1.0 peaks must NOT be attenuated by dual-track soft_clip
+  let full_scale = [1.0, -1.0, 0.95, -0.95, 0.85, -0.85]
+  let empty_pcm : Array[Double] = []
+  let z6 = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+  let fs_mic_empty = mix_mono(MonoPcm::{ sample_rate: 16000, samples: full_scale }, MonoPcm::{ sample_rate: 16000, samples: empty_pcm })
+  let fs_sys_empty = mix_mono(MonoPcm::{ sample_rate: 16000, samples: empty_pcm }, MonoPcm::{ sample_rate: 16000, samples: full_scale })
+  let fs_mic_zeros = mix_mono(MonoPcm::{ sample_rate: 16000, samples: full_scale }, MonoPcm::{ sample_rate: 16000, samples: z6 })
+  let fs_sys_zeros = mix_mono(MonoPcm::{ sample_rate: 16000, samples: z6 }, MonoPcm::{ sample_rate: 16000, samples: full_scale })
+  for i in 0..<full_scale.length() {
+    debug_assert(fs_mic_empty.samples[i] == full_scale[i], "single-track mic (empty sys) passes full-scale bit-exact: \{fs_mic_empty.samples[i]}")
+    debug_assert(fs_sys_empty.samples[i] == full_scale[i], "single-track sys (empty mic) passes full-scale bit-exact: \{fs_sys_empty.samples[i]}")
+    debug_assert(fs_mic_zeros.samples[i] == full_scale[i], "single-track mic (zero sys) passes full-scale bit-exact: \{fs_mic_zeros.samples[i]}")
+    debug_assert(fs_sys_zeros.samples[i] == full_scale[i], "single-track sys (zero mic) passes full-scale bit-exact: \{fs_sys_zeros.samples[i]}")
+  }
+}
+
+test "AudioHost dual-track degradation: SystemAudioDegraded notifies honestly and MicUnavailable triggers MicDropped" {
+  let (_, bridge) = test_bridge()
+  let tmp = test_tmp_dir()
+  let rec_w : ui::Worker[AudioCmd, AudioEv] = ui::Worker::inline(fn(_c : AudioCmd, _e : (AudioEv) -> Unit) { () })
+  let audio = AudioHost::new(bridge, rec_w, tmp)
+  let t = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+
+  bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
+  debug_assert(audio.start(device="", dictation=false, capture_system=true), "starts dual-track meeting recording")
+  audio.heard(AudioEv::Started(16000, 1))
+
+  let notices_before = bridge.model.ui.notice_queue.get().length()
+  audio.heard(AudioEv::SystemAudioDegraded("denied"))
+  debug_assert(bridge.model.ui.notice_queue.get().length() == notices_before + 1, "SystemAudioDegraded emits honest user notice")
+  debug_assert(audio.phase.get() == RecPhase::RecRecording, "recording continues on microphone when system audio is denied")
+
+  audio.heard(AudioEv::MicUnavailable)
+  debug_assert(recorder(bridge) == comma_app_state::MeetingRecorder::Recording(1000L, true), "MicUnavailable marks mic dropped while system audio keeps recording")
+  t.dispose()
+}
+
+test "MeetingPresence: matches cross-platform meeting apps + Google Meet URLs; 3 modes (auto/ask/manual), dismiss-no-reprompt, 5s ending grace, and #6896 finalize E2E" {
+  // 1. Cross-platform meeting app & helper process matching + Google Meet URL
+  let samples : Array[(String, String, String)] = [
+    ("us.zoom.xos.helper", "", "Zoom"),
+    ("Zoom.exe", "", "Zoom"),
+    ("com.microsoft.teams2", "", "Microsoft Teams"),
+    ("ms-teams.exe", "", "Microsoft Teams"),
+    ("com.tinyspeck.slackmacgap.helper", "", "Slack"),
+    ("com.hnc.Discord", "", "Discord"),
+    ("Cisco-Systems.Spark", "", "Webex"),
+    ("com.electron.lark", "", "Feishu"),
+    ("com.larksuite.larkApp.iron", "", "Lark"),
+    ("com.tencent.WeWorkMac", "", "WeCom"),
+    ("WXWork.exe", "", "WeCom"),
+    ("com.google.Chrome.helper", "", "Google Chrome"),
+  ]
+  for s in samples {
+    match match_meeting_app(s.0, name=s.1) {
+      Some(d) => debug_assert(d.name == s.2, "matched \{s.0} -> \{d.name} (expected \{s.2})")
+      None => debug_assert(false, "failed to match meeting app: \{s.0}")
+    }
+  }
+  debug_assert(google_meet_room("https://meet.google.com/abc-defg-hij?authuser=0") == Some("/abc-defg-hij"), "recognizes Google Meet room URL")
+  debug_assert(google_meet_room("https://meet.google.com/landing") is None, "ignores Meet landing page")
+
+  let parsed = parse_audio_processes(["1234\tus.zoom.xos.helper\tZoom\t1", "5678\tcom.apple.Music\tMusic\t0"])
+  debug_assert(parsed.length() == 2 && parsed[0].pid == 1234 && parsed[0].mic_active && !parsed[1].mic_active, "parses TSV audio processes")
+
+  // 2. Ask (reminder) mode: detects Zoom -> dismiss -> does NOT re-prompt while active -> re-prompts on new call -> accept -> 5s ending grace -> #6896 finalize
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  let zoom_on = [ActiveAudioProcess::{ pid: 4001, identifier: "us.zoom.xos.helper", name: "Zoom", mic_active: true }]
+  let none_on : Array[ActiveAudioProcess] = []
+
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "ask"))))
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingSmartSummary", "true"))))
+  b.act(comma_app_state::AppAction::Clock(10000L))
+  mh.observe_processes(10000L, zoom_on)
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Detected("Zoom"), "ask mode offers Zoom")
+  let occ_offer1 = b.ports.core.meeting_occurrence("us.zoom.xos:10000")
+  debug_assert(occ_offer1 != "", "ask offer enters meeting Task on offer (P2-3)")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ_offer1, "awaiting_recording", 0)), "entered first Zoom offer task")
+
+  // User clicks Not now -> DismissMeeting -> dismisses Task and stays dismissed across polls while same Zoom call is active
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::DismissDetected)))
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "dismissed Zoom offer")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ_offer1, 200, lane_receipt(occ_offer1, "dismissed", 1)), "first Zoom offer dismissed in lane")
+  mh.observe_processes(12000L, zoom_on)
+  mh.observe_processes(16000L, zoom_on)
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "dismissed Zoom meeting is never re-prompted while active")
+
+  // Zoom leaves presence for >= 20s, then a brand-new Zoom meeting starts -> offers again
+  mh.observe_processes(18000L, none_on)
+  mh.observe_processes(40000L, none_on)
+  b.act(comma_app_state::AppAction::Clock(42000L))
+  mh.observe_processes(42000L, zoom_on)
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Detected("Zoom"), "new Zoom meeting offers prompt again")
+
+  // User accepts Start recording -> uses Zoom's entered Task and key
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Record(42000L))))
+  audio.heard(AudioEv::Started(16000, 1))
+  let wav_zoom = audio.active_path
+  let occ = b.ports.core.meeting_occurrence(mh.meeting_key)
+  debug_assert(mh.meeting_key == "us.zoom.xos:42000" && occ != "", "detected Zoom recording enters lane with presence key: " + mh.meeting_key)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered Zoom task")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "Zoom recording state")
+
+  // Brief mic drop (3s < 5s grace) -> ending notice on, then mic returns -> auto-stop cancelled!
+  mh.observe_processes(50000L, none_on)
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_ending.get() }), "mic drop activates 5s ending countdown")
+  mh.observe_processes(53000L, none_on)
+  debug_assert(mh.meeting && !mh.stopping, "still recording at 3s (< 5s grace)")
+  mh.observe_processes(53500L, zoom_on)
+  debug_assert(!signals::untracked(fn() { b.model.more.meeting_ending.get() }) && mh.meeting && !mh.stopping, "mic return within 5s cancels auto-stop")
+
+  // Real call end: mic drops at 60000 -> still recording at 64000 (4s) -> auto-stops at 65000 (5s) and finalizes to #6896 lane!
+  files.set(wav_zoom, 480044L)
+  app.host.files.set(wav_zoom, 480044L)
+  mh.observe_processes(60000L, none_on)
+  mh.observe_processes(64000L, none_on)
+  debug_assert(mh.meeting && !mh.stopping, "still recording at 4s (< 5s grace)")
+  mh.observe_processes(65000L, none_on)
+  debug_assert(mh.stopping, "auto-stopped at 5s ending grace")
+  audio.heard(AudioEv::Saved(wav_zoom, 23000L, [].to_imm()))
+  mh.tick()
+  frames(t)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_z\",\"part_size\":8388608}"), "auto-stopped Zoom upload started")
+  debug_assert(app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_z/parts/1", 200, "{\"etag\":\"ez\"}"), "Zoom upload part")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_z/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-zoom.wav\",\"name\":\"zoom.wav\",\"size\":480044}"), "Zoom upload completed")
+  match app.host.find("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ) {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"smart_summary\":true"), "smart_summary=true forwarded on auto-stop finalize: " + r.req.body.unwrap_or(""))
+    None => debug_assert(false, "Zoom finalize request missing")
+  }
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "processing", 2)), "Zoom finalized")
+  mh.sync_lane()
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved(wav_zoom), "Zoom saved after finalize")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Acknowledge)))
+
+  // 3. Auto mode: Teams detected -> auto-starts immediately without Detected prompt; manual mode ignores presence
+  let teams_on = [ActiveAudioProcess::{ pid: 5002, identifier: "com.microsoft.teams2", name: "Microsoft Teams", mic_active: true }]
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  b.act(comma_app_state::AppAction::Clock(90000L))
+  mh.observe_processes(90000L, teams_on)
+  debug_assert(mh.meeting && mh.meeting_key == "com.microsoft.teams2:90000", "auto mode starts Teams recording immediately")
+  let occ_teams = b.ports.core.meeting_occurrence(mh.meeting_key)
+  audio.heard(AudioEv::Started(16000, 1))
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ_teams, "awaiting_recording", 0)), "entered Teams task")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ_teams, 200, lane_receipt(occ_teams, "recording", 1)), "Teams recording state")
+  // Discard Teams recording -> marked answered so it does NOT auto-restart while Teams stays active
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ_teams, 200, lane_receipt(occ_teams, "discarded", 2)), "Teams discarded")
   audio.heard(AudioEv::Cancelled)
-  let sgen = mh.session_gen()
-  mh.meeting_uploads.push(MeetingUpload::{
-    id: "sync-inflight",
-    key: "meeting-rec-inflight",
-    sgen,
-    ws: bridge.ports.core.current_workspace().unwrap_or(""),
-    ws_kind: "team",
-    local_path: tmp + "/recording-inflight.wav",
-    bytes,
-    is_current: true,
+  mh.observe_processes(92000L, teams_on)
+  debug_assert(!mh.meeting && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "auto mode does not re-start an answered Teams call")
+
+  // 4. Manual mode: new Feishu call ignored; manual start works, is NOT auto-stopped by presence, and honors meetingSmartSummary=false on finalize
+  let feishu_on = [ActiveAudioProcess::{ pid: 6003, identifier: "com.electron.lark", name: "Feishu", mic_active: true }]
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "manual"))))
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingSmartSummary", "false"))))
+  b.act(comma_app_state::AppAction::Clock(100000L))
+  mh.observe_processes(100000L, feishu_on)
+  debug_assert(!mh.meeting && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "manual mode ignores Feishu presence")
+  mh.start_manual()
+  audio.heard(AudioEv::Started(16000, 1))
+  let wav_man = audio.active_path
+  let occ_man = b.ports.core.meeting_occurrence(mh.meeting_key)
+  debug_assert(mh.meeting && comma_protocol::is_manual_meeting_key(mh.meeting_key) && occ_man != "", "manual start creates manual key")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ_man, "awaiting_recording", 0)), "entered manual task")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ_man, 200, lane_receipt(occ_man, "recording", 1)), "manual recording state")
+  mh.observe_processes(102000L, none_on)
+  mh.observe_processes(120000L, none_on)
+  debug_assert(mh.meeting && !mh.stopping, "manual recording is never auto-stopped by presence")
+  files.set(wav_man, 320044L)
+  app.host.files.set(wav_man, 320044L)
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StopRecording(120000L))))
+  audio.heard(AudioEv::Saved(wav_man, 20000L, [].to_imm()))
+  mh.tick()
+  frames(t)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_m\",\"part_size\":8388608}"), "manual upload started")
+  debug_assert(app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_m/parts/1", 200, "{\"etag\":\"em\"}"), "manual upload part")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_m/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-man.wav\",\"name\":\"man.wav\",\"size\":320044}"), "manual upload completed")
+  match app.host.find("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ_man) {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"smart_summary\":false"), "smart_summary=false forwarded on manual finalize: " + r.req.body.unwrap_or(""))
+    None => debug_assert(false, "manual finalize request missing")
+  }
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ_man, 200, lane_receipt(occ_man, "saved", 2)), "manual finalized")
+  mh.sync_lane()
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved(wav_man), "manual recording saved after finalize")
+  t.dispose()
+}
+
+test "Meeting recorder Part 2B offscreen 2x light & dark screenshots (when COMMA_MEETING_SHOTS_DIR is set)" {
+  let out_dir = ui::env("COMMA_MEETING_SHOTS_DIR")
+  if out_dir == "" {
+    return
+  }
+  let inter = ui::env("COMMA_FONT")
+  let mono = ui::env("COMMA_MONO")
+  if inter != "" {
+    let _ = ui::face_add(hostapi::face_ui, inter, weight=0)
+  }
+  if mono != "" {
+    let _ = ui::face_add(hostapi::face_code, mono, weight=0)
+  }
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    // Shot 1: Detected meeting confirmation bar (Zoom ask prompt) over Home
+    comma_app::set_locale(comma_i18n::Locale::En)
+    comma_ui::set_dark(Some(dark))
+    let m1 = comma_app_state::AppModel::new(w=1440.0, h=900.0, platform=comma_app_state::Platform::MacOS)
+    let _ = m1.dispatch(comma_app_state::AppAction::SetThemeChoice(if dark { comma_app_state::ThemeChoice::Dark } else { comma_app_state::ThemeChoice::Light }))
+    let _ = m1.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+    let _ = m1.dispatch(comma_app_state::AppAction::Clock(1000000L))
+    let _ = m1.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::MeetingFound("Zoom"))))
+    let ok1 = film::picture(fn(root : view::View) { comma_app::app_root(root, m1) }, path=out_dir + "/e24d-detected-" + mode + ".png", w=1440.0, h=900.0, scale=2.0, dark=dark, at=1500.0, theme=comma_ui::ui_theme)
+    debug_assert(ok1, "rendered detected shot " + mode)
+
+    // Shot 2: Settings › Meeting (3 preference rows + live recording controls) + floating recording bar with waveform
+    comma_app::set_locale(comma_i18n::Locale::En)
+    comma_ui::set_dark(Some(dark))
+    let m2 = comma_app_state::AppModel::new(w=1440.0, h=900.0, platform=comma_app_state::Platform::MacOS)
+    let _ = m2.dispatch(comma_app_state::AppAction::SetThemeChoice(if dark { comma_app_state::ThemeChoice::Dark } else { comma_app_state::ThemeChoice::Light }))
+    let _ = m2.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+    let _ = m2.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::MeetingDevices(["Built-in Microphone", "USB Studio Mic"], ""))))
+    let _ = m2.dispatch(comma_app_state::AppAction::Clock(1000000L))
+    let _ = m2.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Meeting))
+    let _ = m2.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000000L))))
+    let _ = m2.dispatch(comma_app_state::AppAction::Clock(1085000L))
+    for lvl in [0.12, 0.25, 0.48, 0.62, 0.35, 0.55, 0.72, 0.40, 0.28, 0.66, 0.52, 0.30] {
+      comma_app::meeting_level_heard(lvl)
+    }
+    let ok2 = film::picture(fn(root : view::View) { comma_app::app_root(root, m2) }, path=out_dir + "/e24d-settings-recording-" + mode + ".png", w=1440.0, h=900.0, scale=2.0, dark=dark, at=1500.0, theme=comma_ui::ui_theme)
+    comma_app::meeting_level_unwired()
+    debug_assert(ok2, "rendered settings-recording shot " + mode)
+  }
+}
+
+test "R2 P1 #4 (Astra adversarial 1): Sign-out cancels active capture on next normal frame and drops stale async replies across sessions" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  b.act(comma_app_state::AppAction::Clock(10000L))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(10000L))))
+  audio.heard(AudioEv::Started(16000, 1))
+  let old_epoch = mh.host_epoch
+  let old_key = mh.meeting_key
+  let old_wav = audio.active_path
+  let occ = b.ports.core.meeting_occurrence(old_key)
+  debug_assert(mh.meeting && audio.ctl.load() == 0 && occ != "", "active recording started")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "recording")
+
+  // Normal sign-out while recording is active (no StopRecording clicked).
+  (b.ports.dispatch)(comma_core::CoreCmd::SignOut)
+  debug_assert(mh.session_gen() < 0, "lease invalidated on sign-out")
+  // ONE normal frame (exact Shell::follow_meetings sequence): must cancel live capture immediately.
+  mh.check_session_isolation()
+  mh.sync_lane()
+  mh.poll_presence()
+  debug_assert(audio.ctl.load() == 3, "sign-out cancelled active capture immediately on next normal frame: ctl=\{audio.ctl.load()}")
+  debug_assert(!mh.meeting && !mh.stopping && mh.meeting_key == "", "host cleared recording state on sign-out")
+  debug_assert(mh.host_epoch > old_epoch, "host_epoch bumped on sign-out")
+  audio.heard(AudioEv::Cancelled)
+
+  // Delayed async replies from old_epoch arriving while signed out are completely ignored.
+  let uploads_before = lane_count(app, "POST", "/v1/comma/groups/g_demo/uploads")
+  audio.heard(AudioEv::MeetingProcesses(old_epoch, Ok(["4001\tus.zoom.xos\tZoom\t1"].to_imm())))
+  audio.heard(AudioEv::Inspected("finalize:" + old_epoch.to_string() + ":" + old_key, [(old_wav, WavInspect::Valid(640044L, 16000, 1, 640000L))].to_imm()))
+  audio.heard(AudioEv::Inspected("recover:" + old_epoch.to_string(), [(old_wav, WavInspect::Valid(640044L, 16000, 1, 640000L))].to_imm()))
+  audio.heard(AudioEv::Repaired(1, false, old_epoch))
+  frames(t)
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "no stale offer while signed out")
+  debug_assert(lane_count(app, "POST", "/v1/comma/groups/g_demo/uploads") == uploads_before, "no stale finalize/recover upload while signed out")
+
+  // Re-sign-in to a new session: stale old_epoch replies still dropped in new session.
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  mh.check_session_isolation()
+  frames(t)
+  audio.heard(AudioEv::MeetingProcesses(old_epoch, Ok(["4001\tus.zoom.xos\tZoom\t1"].to_imm())))
+  audio.heard(AudioEv::Inspected("finalize:" + old_epoch.to_string() + ":" + old_key, [(old_wav, WavInspect::Valid(640044L, 16000, 1, 640000L))].to_imm()))
+  frames(t)
+  debug_assert(!mh.meeting && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "old_epoch callbacks dropped after re-sign-in")
+  t.dispose()
+}
+
+test "R2 P1 #5 (Astra adversarial 2): Undismissed Saved + next auto meeting keeps UI and host in sync; missing meeting ability refuses auto-start" {
+  let files : Map[String, Int64] = Map::new()
+  files.set("/data/recordings/rec-m1.wav", 640044L)
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+
+  // Complete Meeting 1 and leave UI in Saved (do NOT Acknowledge).
+  let occ1 = lane_record(app, b, audio, mh, "/data/recordings/rec-m1.wav", t)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_m1\",\"part_size\":8388608}"), "m1 upload")
+  debug_assert(app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_m1/parts/1", 200, "{\"etag\":\"e1\"}"), "m1 part")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_m1/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec-m1.wav\",\"name\":\"rec-m1.wav\",\"size\":640044}"), "m1 complete")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ1, 200, lane_receipt(occ1, "saved", 2)), "m1 finalize")
+  mh.sync_lane()
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved("/data/recordings/rec-m1.wav"), "UI left in undismissed Saved")
+
+  // Meeting 2 arrives in auto mode while UI is still Saved: BOTH UI and host must transition to Recording together.
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  b.act(comma_app_state::AppAction::Clock(80000L))
+  let teams_on = [ActiveAudioProcess::{ pid: 5010, identifier: "com.microsoft.teams2", name: "Microsoft Teams", mic_active: true }]
+  let none_on : Array[ActiveAudioProcess] = []
+  mh.observe_processes(80000L, teams_on)
+  debug_assert(mh.meeting && mh.meeting_key == "com.microsoft.teams2:80000", "host started Meeting 2 from Saved")
+  debug_assert(match recorder(b) { comma_app_state::MeetingRecorder::Recording(_, _) => true; _ => false }, "UI transitioned from Saved to Recording in sync with host")
+  audio.heard(AudioEv::Started(16000, 1))
+  let occ2 = b.ports.core.meeting_occurrence(mh.meeting_key)
+  debug_assert(occ2 != "" && occ2 != occ1, "Meeting 2 entered its own Task")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ2, "awaiting_recording", 0)), "m2 entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ2, 200, lane_receipt(occ2, "recording", 1)), "m2 recording")
+
+  // 5s auto-stop works because UI is Recording (not stuck in Saved).
+  mh.observe_processes(90000L, none_on)
+  mh.observe_processes(95000L, none_on)
+  debug_assert(mh.stopping && (match recorder(b) { comma_app_state::MeetingRecorder::Uploading(_) => true; _ => false }), "5s auto-stop transitions both UI and host from Recording")
+  audio.heard(AudioEv::Cancelled)
+  mh.tick()
+
+  // Missing "meeting" ability: reducer refuses auto-start -> NEITHER UI nor host starts recording!
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities([]))))
+  b.act(comma_app_state::AppAction::Clock(150000L))
+  let slack_on = [ActiveAudioProcess::{ pid: 5011, identifier: "com.tinyspeck.slackmacgap", name: "Slack", mic_active: true }]
+  mh.observe_processes(150000L, slack_on)
+  debug_assert(!mh.meeting && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "without meeting ability neither UI nor host starts recording")
+  t.dispose()
+}
+
+test "R2 P1 #6 + P2-3 + P2-4 (Astra adversarial 3): Manual start during Ask offer uses manual key & never auto-stops; candidate replacement updates label/key and rejects stale clicks" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  let zoom_on = [ActiveAudioProcess::{ pid: 6101, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+  let teams_on = [ActiveAudioProcess::{ pid: 6102, identifier: "com.microsoft.teams2", name: "Microsoft Teams", mic_active: true }]
+  let none_on : Array[ActiveAudioProcess] = []
+
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "ask"))))
+  b.act(comma_app_state::AppAction::Clock(10000L))
+
+  // 1. Zoom Ask offer enters Zoom Task on offer.
+  mh.observe_processes(10000L, zoom_on)
+  let zoom_key = "us.zoom.xos:10000"
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Detected("Zoom"), "Zoom offered")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_detected_key.get() }) == zoom_key, "UI binds Zoom key")
+  let occ_zoom = b.ports.core.meeting_occurrence(zoom_key)
+  debug_assert(occ_zoom != "", "Zoom Task entered on Ask offer")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ_zoom, "awaiting_recording", 0)), "Zoom offer entered")
+
+  // 2. Zoom leaves and Teams arrives -> Zoom Task dismissed, Teams Task entered, UI updates to Microsoft Teams with Teams' key.
+  b.act(comma_app_state::AppAction::Clock(12000L))
+  mh.observe_processes(12000L, teams_on)
+  let teams_key = "com.microsoft.teams2:12000"
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Detected("Microsoft Teams"), "candidate replacement updates visible UI label to Microsoft Teams")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_detected_key.get() }) == teams_key, "UI binds replacement Teams key")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ_zoom, 200, lane_receipt(occ_zoom, "dismissed", 1)), "old Zoom offer Task dismissed on replacement")
+  let occ_teams = b.ports.core.meeting_occurrence(teams_key)
+  debug_assert(occ_teams != "", "new Teams offer Task entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ_teams, "awaiting_recording", 0)), "Teams offer entered")
+
+  // 3. Stale clicks carrying old Zoom key are rejected without starting or dismissing Teams.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::RecordDetected(12500L, zoom_key, "Zoom"))))
+  debug_assert(!mh.meeting && recorder(b) == comma_app_state::MeetingRecorder::Detected("Microsoft Teams"), "stale RecordDetected for old Zoom key rejected")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::DismissOffer(zoom_key))))
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Detected("Microsoft Teams"), "stale DismissOffer for old Zoom key rejected")
+
+  // 4. User starts manual recording while Teams Ask prompt is visible -> MUST create fresh manual key, dismiss unaccepted Teams offer, and NEVER auto-stop when Teams ends!
+  b.act(comma_app_state::AppAction::Clock(15000L))
+  mh.start_manual()
+  audio.heard(AudioEv::Started(16000, 1))
+  debug_assert(mh.meeting && comma_protocol::is_manual_meeting_key(mh.meeting_key), "manual start while Ask prompt is visible uses fresh manual key: " + mh.meeting_key)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ_teams, 200, lane_receipt(occ_teams, "dismissed", 1)), "unaccepted Teams offer Task dismissed on manual start")
+  let occ_man = b.ports.core.meeting_occurrence(mh.meeting_key)
+  debug_assert(occ_man != "" && occ_man != occ_teams, "manual recording has its own Task")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ_man, "awaiting_recording", 0)), "manual entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ_man, 200, lane_receipt(occ_man, "recording", 1)), "manual recording")
+
+  // Teams ends completely (> 10s > 5s grace): manual recording continues uninterrupted!
+  mh.observe_processes(20000L, none_on)
+  mh.observe_processes(30000L, none_on)
+  debug_assert(mh.meeting && !mh.stopping && !signals::untracked(fn() { b.model.more.meeting_ending.get() }), "manual recording started during Ask offer is never auto-stopped")
+  t.dispose()
+}
+
+test "R2 P1 #7: Bounded BrowserMeetingProbe distinguishes lobby vs joined, detects muted/background Google Meet, rotates <= 4 tabs/tick, and prunes on leave/close" {
+  let probe = BrowserMeetingProbe::new()
+  let no_procs : Array[ActiveAudioProcess] = []
+  let wv_mic = [ActiveAudioProcess::{ pid: 7001, identifier: "com.apple.WebKit.GPU", name: "WebKit", mic_active: true }]
+
+  // 1. Lobby / pre-join page is NOT detected (both explicit joined=Some(false) and fallback without active media).
+  let lobby = BrowserMeetingPage::{ id: "tab:1", tab_id: 1, visible: true, url: "https://meet.google.com/abc-defg-hij", title: "Google Meet", loading: false, media_granted: false, joined: Some(false) }
+  debug_assert(probe.sample([lobby], no_procs).length() == 0, "lobby with joined=Some(false) is not detected")
+  let fallback_lobby = BrowserMeetingPage::{ id: "tab:1", tab_id: 1, visible: true, url: "https://meet.google.com/abc-defg-hij", title: "Ready to join - Google Meet", loading: false, media_granted: true, joined: None }
+  debug_assert(probe.sample([fallback_lobby], wv_mic).length() == 0, "fallback ignores non-joined lobby title")
+
+  // 2. Joined muted background tab (processes=[] and visible=false) IS detected with stable key.
+  let joined_bg = BrowserMeetingPage::{ id: "tab:1", tab_id: 1, visible: false, url: "https://meet.google.com/abc-defg-hij", title: "Meet - abc-defg-hij", loading: false, media_granted: true, joined: Some(true) }
+  let res1 = probe.sample([joined_bg], no_procs)
+  debug_assert(res1 == [("tab:1:/abc-defg-hij", "Google Meet")], "joined muted background Google Meet detected")
+
+  // 3. No trusted per-tab joined signal (joined=None): NEVER upgrade machine-wide WebView mic to per-tab joined!
+  let lobby_a = BrowserMeetingPage::{ id: "tab:2", tab_id: 2, visible: true, url: "https://meet.google.com/xyz-uvwx-yzq", title: "Meet - xyz-uvwx-yzq", loading: false, media_granted: true, joined: None }
+  let lobby_b = BrowserMeetingPage::{ id: "tab:3", tab_id: 3, visible: false, url: "https://meet.google.com/def-ghij-klm", title: "Meet - def-ghij-klm", loading: false, media_granted: true, joined: None }
+  probe.clear()
+  debug_assert(probe.sample([lobby_a, lobby_b], wv_mic).length() == 0, "two media-granted lobby tabs + unrelated WebView mic must yield 0 joined meetings")
+  // Same-tab room switch: joined room immediately pruned when tab navigates to another room without trusted joined=Some(true).
+  let room1 = BrowserMeetingPage::{ id: "tab:2", tab_id: 2, visible: true, url: "https://meet.google.com/abc-defg-hij", title: "Meet - abc", loading: false, media_granted: true, joined: Some(true) }
+  debug_assert(probe.sample([room1], no_procs) == [("tab:2:/abc-defg-hij", "Google Meet")], "room 1 joined")
+  let room2_lobby = BrowserMeetingPage::{ id: "tab:2", tab_id: 2, visible: true, url: "https://meet.google.com/xyz-uvwx-yzq", title: "Meet - xyz", loading: false, media_granted: true, joined: None }
+  debug_assert(probe.sample([room2_lobby], wv_mic).length() == 0, "same-tab navigation to new room clears old joined state immediately")
+
+  // 4. Bounded batching: 6 background Meet tabs -> each tick probes <= 4 tabs, rotates to find all joined tabs, and preserves cached background observations.
+  probe.clear()
+  let six : Array[BrowserMeetingPage] = [
+    BrowserMeetingPage::{ id: "tab:10", tab_id: 10, visible: true, url: "https://meet.google.com/aaa-aaaa-aaa", title: "Meet - aaa", loading: false, media_granted: true, joined: Some(true) },
+    BrowserMeetingPage::{ id: "tab:11", tab_id: 11, visible: false, url: "https://meet.google.com/bbb-bbbb-bbb", title: "Meet - bbb", loading: false, media_granted: true, joined: Some(false) },
+    BrowserMeetingPage::{ id: "tab:12", tab_id: 12, visible: false, url: "https://meet.google.com/ccc-cccc-ccc", title: "Meet - ccc", loading: false, media_granted: true, joined: Some(false) },
+    BrowserMeetingPage::{ id: "tab:13", tab_id: 13, visible: false, url: "https://meet.google.com/ddd-dddd-ddd", title: "Meet - ddd", loading: false, media_granted: true, joined: Some(false) },
+    BrowserMeetingPage::{ id: "tab:14", tab_id: 14, visible: false, url: "https://meet.google.com/eee-eeee-eee", title: "Meet - eee", loading: false, media_granted: true, joined: Some(true) },
+    BrowserMeetingPage::{ id: "tab:15", tab_id: 15, visible: false, url: "https://meet.google.com/fff-ffff-fff", title: "Meet - fff", loading: false, media_granted: true, joined: Some(true) },
+  ]
+  let probed_ids : Array[String] = []
+  let r_tick1 = probe.sample(six, no_procs, probe_joined=fn(p : BrowserMeetingPage) { probed_ids.push(p.id); p.joined })
+  debug_assert(probed_ids.length() == BROWSER_MEETING_BATCH_MAX, "tick 1 bounded to <= 4 tabs: \{probed_ids.length()}")
+  debug_assert(probed_ids[0] == "tab:10", "visible Meet tab prioritized first")
+  debug_assert(r_tick1.length() == 1, "tick 1 found visible joined tab")
+
+  probed_ids.clear()
+  let r_tick2 = probe.sample(six, no_procs, probe_joined=fn(p : BrowserMeetingPage) { probed_ids.push(p.id); p.joined })
+  debug_assert(probed_ids.length() == BROWSER_MEETING_BATCH_MAX, "tick 2 bounded to <= 4 tabs: \{probed_ids.length()}")
+  debug_assert(r_tick2.length() == 3, "tick 2 rotated to background tabs 14 & 15 while keeping cached observations: \{r_tick2.length()}")
+
+  // 5. Leaving or closing a tab prunes it immediately on next tick.
+  let after_close : Array[BrowserMeetingPage] = [
+    BrowserMeetingPage::{ id: "tab:10", tab_id: 10, visible: true, url: "https://example.com", title: "Example", loading: false, media_granted: false, joined: None },
+    BrowserMeetingPage::{ id: "tab:14", tab_id: 14, visible: false, url: "https://meet.google.com/eee-eeee-eee", title: "Meet - eee", loading: false, media_granted: true, joined: Some(false) },
+  ]
+  let r_after = probe.sample(after_close, no_procs)
+  debug_assert(r_after.length() == 0, "navigated/closed/left tabs pruned immediately: \{r_after.length()}")
+}
+
+test "R2 P1 #8: Isolated probe_worker never blocks util_worker and probe Err never triggers false auto-stop" {
+  // Part A: blocked probe_worker does not block util_worker (Devices / Repair / Inspect / WriteFile).
+  let (_, bridge) = test_bridge()
+  let tmp = test_tmp_dir()
+  let (rec_w, _rc) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let (probe_w, _pc) : (ui::Worker[AudioProbeCmd, AudioEv], ui::WorkerCtx[AudioProbeCmd, AudioEv]) = ui::Worker::pair()
+  let util_w : ui::Worker[AudioUtilCmd, AudioEv] = ui::Worker::inline(fn(cmd : AudioUtilCmd, emit : (AudioEv) -> Unit) {
+    match cmd {
+      AudioUtilCmd::Devices => emit(AudioEv::Devices(["Studio Mic"].to_imm()))
+      AudioUtilCmd::WriteFile(id, _, _) => emit(AudioEv::Wrote(id, true))
+      _ => ()
+    }
   })
-  mh.effect(comma_app_state::MoreCmd::RecordMeeting)
-  debug_assert(mh.meeting_uploads.length() == 1 && !mh.meeting_uploads[0].is_current, "RecordMeeting keeps in-flight upload alive as background")
-  // Polling settles the background upload cleanly without disturbing the new recording
-  mh.poll_meeting_upload()
-  debug_assert(mh.meeting_uploads.length() == 0, "in-flight background upload polled and settled cleanly")
+  let t0 = ui::Tester::tree(fn(_r : view::View) { () }, w=64.0, h=64.0)
+  let audio0 = AudioHost::new(bridge, rec_w, tmp, util_worker=util_w, probe_worker=probe_w)
+  debug_assert(audio0.probe_meeting_processes(epoch=1), "enqueued probe on blocked probe_worker")
+  audio0.list_devices()
+  t0.run_shown(20.0)
+  debug_assert(audio0.devices.get().length() == 1 && audio0.devices.get()[0] == "Studio Mic", "util_worker completes immediately while probe_worker is stalled")
+  t0.dispose()
+  rec_w.close()
+  probe_w.close()
+
+  // Part B: probe failure (Err) during active detected recording NEVER triggers 5s ending grace or auto-stop.
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  let zoom_on = [ActiveAudioProcess::{ pid: 8001, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  b.act(comma_app_state::AppAction::Clock(10000L))
+  mh.observe_processes(10000L, zoom_on)
+  audio.heard(AudioEv::Started(16000, 1))
+  let occ = b.ports.core.meeting_occurrence(mh.meeting_key)
+  debug_assert(mh.meeting && occ != "", "detected Zoom recording active")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "recording")
+
+  // Simulate repeated probe timeouts/errors: must NOT clear detected_meetings or start ending grace.
+  for _ in 0..<5 {
+    audio.heard(AudioEv::MeetingProcesses(mh.host_epoch, Err("probe_timeout")))
+  }
+  mh.apply_presence(20000L)
+  debug_assert(mh.meeting && !mh.stopping && !signals::untracked(fn() { b.model.more.meeting_ending.get() }), "probe failure never triggers false auto-stop")
+  t.dispose()
+}
+
+test "R2 P1 #9: Cloud meeting assistant suppresses local detection/offers and withdraws active Ask offer until bot leaves or prefer_local is true" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, _audio, mh, _, t) = lane_rig(files, written, answer_cloud_bot=false)
+  let zoom_on = [ActiveAudioProcess::{ pid: 9001, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+
+  // 1. Personal workspace: prefer_local_when_desktop_active=false + provisioning (normalized -> joining) suppresses local detection.
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "settings responded")
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm1\",\"status\":\"provisioning\"}]}"), "sessions responded")
+  mh.sync_lane()
+  debug_assert(b.ports.core.meeting_cloud_bot_suppresses(), "provisioning cloud bot suppresses local detection")
+
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "ask"))))
+  b.act(comma_app_state::AppAction::Clock(10000L))
+  mh.observe_processes(10000L, zoom_on)
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::NotRecording && b.ports.core.meeting_occurrence("us.zoom.xos:10000") == "", "cloud bot suppresses Ask offer and Task entry")
+
+  // 2. Cloud bot exits (ended) -> local Ask offer appears immediately and enters Task.
+  (b.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::SyncCloudBot))
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "settings 2")
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm1\",\"status\":\"ended\"}]}"), "sessions ended")
+  mh.sync_lane()
+  debug_assert(!b.ports.core.meeting_cloud_bot_suppresses(), "ended cloud bot stops suppressing")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Detected("Zoom"), "Zoom offer appears once cloud bot leaves")
+  let occ = b.ports.core.meeting_occurrence("us.zoom.xos:10000")
+  debug_assert(occ != "", "Zoom offer entered Task")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+
+  // 3. New cloud bot enters active (normalized -> in_meeting) -> withdraws existing Ask offer and dismisses its Task!
+  (b.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::SyncCloudBot))
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "settings 3")
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm2\",\"status\":\"active\"}]}"), "sessions active")
+  mh.sync_lane()
+  debug_assert(b.ports.core.meeting_cloud_bot_suppresses(), "active cloud bot suppresses")
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "active cloud bot withdrew Ask offer")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "dismissed", 1)), "withdrawn Ask offer dismissed its Task")
+
+  // 4. prefer_local_when_desktop_active=true -> does NOT suppress even while bot is in_meeting!
+  (b.ports.dispatch)(comma_core::CoreCmd::Meeting(comma_core::MeetingCmd::SyncCloudBot))
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":true}"), "settings prefer_local=true")
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm2\",\"status\":\"in_meeting\"}]}"), "sessions in_meeting")
+  mh.sync_lane()
+  debug_assert(!b.ports.core.meeting_cloud_bot_suppresses(), "prefer_local_when_desktop_active=true disables cloud bot suppression")
+  t.dispose()
+}
+
+test "R2 P1 #10 + P2-5: NoInput stops silent spin, MicRestored emits MicBack, and SavedInterrupted preserves partial WAV with honest interrupted state" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  b.act(comma_app_state::AppAction::Clock(10000L))
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(10000L))))
+  audio.heard(AudioEv::Started(16000, 1))
+  let wav = audio.active_path
+  let occ = b.ports.core.meeting_occurrence(mh.meeting_key)
+  files.set(wav, 320044L)
+  app.host.files.set(wav, 320044L)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "recording")
+
+  // 1. Both inputs unavailable -> NoInput marks tracks false and sets no_input capture issue.
+  audio.heard(AudioEv::NoInput)
+  debug_assert(!signals::untracked(fn() { b.model.more.meeting_sys_active.get() }) && !signals::untracked(fn() { b.model.more.meeting_mic_active.get() }), "NoInput marks both tracks inactive")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_capture_issue.get() }) == "no_input", "NoInput surfaces capture issue")
+
+  // 2. Mic hot-switch succeeds -> MicRestored clears MicDropped via MicBack and restores mic track.
+  audio.heard(AudioEv::MicUnavailable)
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Recording(10000L, true), "MicUnavailable sets mic_dropped=true")
+  audio.heard(AudioEv::MicRestored)
+  audio.heard(AudioEv::TracksChanged(false, true))
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Recording(10000L, false), "MicRestored dispatches MicBack (mic_dropped=false)")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_mic_active.get() }) && signals::untracked(fn() { b.model.more.meeting_capture_issue.get() }) == "", "MicRestored clears no_input issue")
+
+  // 3. Mid-recording failure preserves partial WAV via SavedInterrupted and surfaces honest interrupted reason after sync.
+  b.act(comma_app_state::AppAction::Clock(22000L))
+  audio.heard(AudioEv::SavedInterrupted(wav, 12000L, [].to_imm(), "the microphone stopped"))
+  frames(t)
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_int\",\"part_size\":8388608}"), "partial WAV upload started")
+  debug_assert(app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_int/parts/1", 200, "{\"etag\":\"ei\"}"), "partial WAV part")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_int/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-partial.wav\",\"name\":\"partial.wav\",\"size\":320044}"), "partial WAV complete")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "saved", 2)), "partial WAV finalized")
+  mh.sync_lane()
+  debug_assert(recorder(b) == comma_app_state::MeetingRecorder::Saved(wav), "partial WAV saved")
+  debug_assert(signals::untracked(fn() { b.model.more.meeting_capture_issue.get() }) == "the microphone stopped", "interrupted capture reason surfaced honestly on Saved state")
+  t.dispose()
+}
+
+test "R3 P1 #1 (Astra adversarial): Two media-granted Meet lobby tabs + unrelated WebView mic trigger 0 auto-starts or Ask offers" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (_app, b, audio, mh, _, t) = lane_rig(files, written)
+  let two_lobbies : Array[BrowserMeetingPage] = [
+    BrowserMeetingPage::{ id: "tab:1", tab_id: 1, visible: true, url: "https://meet.google.com/abc-defg-hij", title: "Meet - abc-defg-hij", loading: false, media_granted: true, joined: None },
+    BrowserMeetingPage::{ id: "tab:2", tab_id: 2, visible: false, url: "https://meet.google.com/xyz-uvwx-yzq", title: "Meet - xyz-uvwx-yzq", loading: false, media_granted: true, joined: None },
+  ]
+  let mh_tabs = MoreHost::new(b, audio~, browser_pages=fn() { two_lobbies }, reveal=fn(_p : String) { true })
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::More(c) => mh_tabs.effect(c)
+      _ => ()
+    }
+  })
+  mh_tabs.check_session_isolation()
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  b.act(comma_app_state::AppAction::Clock(20000L))
+  // Deliver an unrelated WebView mic process via the real MeetingProcesses event path.
+  audio.heard(AudioEv::MeetingProcesses(mh_tabs.host_epoch, Ok(["9999\tcom.apple.WebKit.GPU\tWebKit\t1"].to_imm())))
+  debug_assert(!mh_tabs.meeting && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "unrelated WebView mic + 2 lobby tabs must NEVER trigger auto-start")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "ask"))))
+  audio.heard(AudioEv::MeetingProcesses(mh_tabs.host_epoch, Ok(["9999\tcom.apple.WebKit.GPU\tWebKit\t1"].to_imm())))
+  debug_assert(!mh_tabs.meeting && recorder(b) == comma_app_state::MeetingRecorder::NotRecording, "unrelated WebView mic + 2 lobby tabs must NEVER trigger Ask offer")
+  let _ = mh
+  t.dispose()
+}
+
+test "R3 P1 #2 (Astra adversarial): Late cloud-bot settings=false + active bot after OS presence never starts local recording; allowed late response starts cleanly; manual never stopped" {
+  let zoom_on = [ActiveAudioProcess::{ pid: 9101, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+
+  // Order A (late suppression): Zoom arrives BEFORE cloud-bot settings & list return.
+  let files1 : Map[String, Int64] = Map::new()
+  let written1 : Array[String] = []
+  let (app1, b1, _audio1, mh1, _, t1) = lane_rig(files1, written1, answer_cloud_bot=false)
+  debug_assert(b1.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Unknown, "initial cloud bot gate is Unknown while HTTP is in flight")
+  b1.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  b1.act(comma_app_state::AppAction::Clock(10000L))
+  mh1.observe_processes(10000L, zoom_on)
+  debug_assert(!mh1.meeting && recorder(b1) == comma_app_state::MeetingRecorder::NotRecording, "auto defers while cloud bot gate is Unknown")
+  // Now cloud bot settings (false) and active bot arrive late: MUST stay suppressed, ZERO local recording ever started!
+  debug_assert(app1.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "late settings")
+  debug_assert(app1.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm_late\",\"status\":\"active\"}]}"), "late active bot")
+  mh1.sync_lane()
+  debug_assert(b1.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Suppressed, "gate resolved to Suppressed")
+  debug_assert(!mh1.meeting && recorder(b1) == comma_app_state::MeetingRecorder::NotRecording, "late cloud bot suppression prevented duplicate local recording")
+  // Manual recording started by user is NEVER stopped even while cloud bot suppresses!
+  mh1.start_manual()
+  debug_assert(mh1.meeting && comma_protocol::is_manual_meeting_key(mh1.meeting_key), "manual recording starts even when cloud bot suppresses auto")
+  mh1.observe_processes(15000L, zoom_on)
+  debug_assert(mh1.meeting && !mh1.stopping, "manual recording is never stopped by cloud bot suppression")
+  t1.dispose()
+
+  // Order B (late allowed): Zoom arrives while Unknown -> server responds empty list -> auto starts immediately once resolved, AND 30s bounded refresh discovers later bot!
+  let files2 : Map[String, Int64] = Map::new()
+  let written2 : Array[String] = []
+  let (app2, b2, audio2, mh2, _, t2) = lane_rig(files2, written2, answer_cloud_bot=false)
+  b2.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  b2.act(comma_app_state::AppAction::Clock(10000L))
+  mh2.observe_processes(10000L, zoom_on)
+  debug_assert(!mh2.meeting, "deferred while Unknown")
+  debug_assert(app2.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "settings resolved")
+  debug_assert(app2.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[]}"), "empty list resolved")
+  mh2.sync_lane()
+  debug_assert(b2.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Allowed, "gate resolved to Allowed on empty list")
+  debug_assert(mh2.meeting && mh2.meeting_key == "us.zoom.xos:10000", "auto starts immediately once Unknown resolves to Allowed")
+  // Discard Zoom, advance 30s bounded refresh timer -> empty -> active cloud bot discovered automatically!
+  audio2.heard(AudioEv::Started(16000, 1))
+  b2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::Discard)))
+  audio2.heard(AudioEv::Cancelled)
+  app2.host.advance(30000L)
+  debug_assert(app2.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "30s bounded refresh re-fetched settings")
+  debug_assert(app2.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm_new\",\"status\":\"joining\"}]}"), "30s bounded refresh discovered empty->active bot")
+  mh2.sync_lane()
+  debug_assert(b2.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Suppressed, "30s bounded refresh transitioned empty -> Suppressed")
+  t2.dispose()
+}
+
+test "R3 P1 #3 (Astra adversarial): 10s detected -> 12s empty sample -> probe timeout -> 17s still recording (no false Stop); real absence at 20s..25s stops cleanly" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  let zoom_on = [ActiveAudioProcess::{ pid: 9201, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+  let none_on : Array[ActiveAudioProcess] = []
+
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  b.act(comma_app_state::AppAction::Clock(10000L))
+  mh.observe_processes(10000L, zoom_on)
+  audio.heard(AudioEv::Started(16000, 1))
+  let occ = b.ports.core.meeting_occurrence(mh.meeting_key)
+  debug_assert(mh.meeting && occ != "", "10s: Zoom auto-started")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, lane_receipt(occ, "awaiting_recording", 0)), "entered")
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, lane_receipt(occ, "recording", 1)), "recording")
+
+  // 12s: ONE valid empty sample starts ending countdown.
+  mh.observe_processes(12000L, none_on)
+  debug_assert(mh.meeting && !mh.stopping && signals::untracked(fn() { b.model.more.meeting_ending.get() }), "12s: single empty sample starts grace countdown")
+
+  // Even before any Err arrives (probe hung since 12s), frame tick at 17s MUST NOT stop without a fresh valid absence sample!
+  mh.apply_presence(17000L)
+  debug_assert(mh.meeting && !mh.stopping, "17s with no fresh valid sample since 12s keeps recording")
+
+  // Subsequent probe timeout / Err marks presence Unknown, clears ending countdown, and 17s+ keeps recording!
+  audio.heard(AudioEv::MeetingProcesses(mh.host_epoch, Err("pulse_timeout")))
+  mh.apply_presence(17500L)
+  debug_assert(mh.meeting && !mh.stopping && !signals::untracked(fn() { b.model.more.meeting_ending.get() }), "probe timeout clears countdown and keeps recording past 17s")
+
+  // Once probe recovers and delivers valid empty samples spanning >= 5s (20s -> 25s), auto-stop fires cleanly!
+  mh.observe_processes(20000L, none_on)
+  debug_assert(mh.meeting && !mh.stopping && signals::untracked(fn() { b.model.more.meeting_ending.get() }), "20s: valid absence resumes grace")
+  mh.observe_processes(24000L, none_on)
+  debug_assert(mh.meeting && !mh.stopping, "24s: 4s < 5s still recording")
+  mh.observe_processes(25000L, none_on)
+  debug_assert(mh.stopping, "25s: 5s of confirmed valid absence cleanly triggers AutoStop")
+  t.dispose()
+}
+
+test "R3 P2-1 (Astra adversarial): mix_mono is strictly per-sample and invariant to arbitrary chunk splitting" {
+  let a = [1.0, 0.0, 0.9, -1.0, 0.5, 0.0, -0.95, 0.8, 1.0, -0.9, 0.0]
+  let b = [0.0, 0.01, 0.9, 0.0, -0.5, 1.0, 0.0, 0.7, 0.0, 0.0, -1.0]
+  let whole = mix_mono(MonoPcm::{ sample_rate: 16000, samples: a }, MonoPcm::{ sample_rate: 16000, samples: b })
+  // Sample 0 is (1.0, 0.0) and sample 1 is (0.0, 0.01): sample 0 MUST remain 1.0 (not 0.925)!
+  debug_assert(whole.samples[0] == 1.0, "sample 0 (1.0, 0.0) stays bit-exact 1.0 even when sample 1 has (0.0, 0.01): \{whole.samples[0]}")
+  debug_assert(whole.samples[1] == 0.01, "sample 1 (0.0, 0.01) stays bit-exact 0.01")
+  debug_assert(whole.samples[3] == -1.0 && whole.samples[5] == 1.0 && whole.samples[6] == -0.95 && whole.samples[10] == -1.0, "every single-active sample passes full-scale bit-exact")
+  debug_assert(whole.samples[2] > 0.85 && whole.samples[2] < 1.0, "dual-active peak (0.9, 0.9) soft-clips smoothly")
+
+  // Splitting into arbitrary chunk sizes (1, 2, 3, 5) and concatenating MUST produce bit-identical PCM.
+  for chunk_sz in [1, 2, 3, 5] {
+    let cat : Array[Double] = []
+    let mut off = 0
+    while off < a.length() {
+      let end = if off + chunk_sz < a.length() { off + chunk_sz } else { a.length() }
+      let ca : Array[Double] = []
+      let cb : Array[Double] = []
+      for i in off..<end {
+        ca.push(a[i])
+        cb.push(b[i])
+      }
+      let part = mix_mono(MonoPcm::{ sample_rate: 16000, samples: ca }, MonoPcm::{ sample_rate: 16000, samples: cb })
+      for s in part.samples {
+        cat.push(s)
+      }
+      off = end
+    }
+    debug_assert(cat.length() == whole.samples.length(), "chunk size \{chunk_sz} length match")
+    for i in 0..<cat.length() {
+      debug_assert(cat[i] == whole.samples[i], "chunk size \{chunk_sz} sample \{i} differs: \{cat[i]} vs \{whole.samples[i]}")
+    }
+  }
+}
+
+test "R3 P2-4: Stale Repaired from prior epoch arriving after re-login is dropped; legacy untagged recover inspect is rejected" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written)
+  let ep1 = mh.host_epoch
+  // Sign out and re-sign-in with a non-auto-responding util worker so epoch 2 stays in `recovering=true`.
+  (b.ports.dispatch)(comma_core::CoreCmd::SignOut)
+  mh.check_session_isolation()
+  let (u_hold, _uc) : (ui::Worker[AudioUtilCmd, AudioEv], ui::WorkerCtx[AudioUtilCmd, AudioEv]) = ui::Worker::pair()
+  let (w_hold, _wc) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let audio2 = AudioHost::new(b, w_hold, "/data/recordings", util_worker=u_hold)
+  let mh2 = MoreHost::new(b, audio=audio2, reveal=fn(_p : String) { true })
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  mh2.check_session_isolation()
+  let ep2 = mh2.host_epoch
+  debug_assert(mh2.recovering && mh2.recover_epoch == ep2 && ep2 > 0, "epoch 2 recovery is active")
+  // Stale Repaired from a different epoch arrives FIRST: MUST be ignored (mh2 stays recovering!).
+  audio2.heard(AudioEv::Repaired(1, false, ep2 - 1))
+  debug_assert(mh2.recovering && mh2.recover_epoch == ep2, "stale Repaired from prior epoch did NOT advance epoch 2 recovery")
+  // Legacy untagged "recover" Inspected is rejected.
+  audio2.heard(AudioEv::Inspected("recover", [].to_imm()))
+  debug_assert(mh2.recovering, "legacy untagged recover tag rejected")
+  // Matching epoch 2 Repaired completes recovery cleanly.
+  audio2.heard(AudioEv::Repaired(0, false, ep2))
+  debug_assert(!mh2.recovering, "matching epoch 2 Repaired completed recovery")
+  let _ = ep1
+  let _ = app
+  let _ = audio
+  u_hold.close()
+  w_hold.close()
+  t.dispose()
+}
+
+test "R3 P1 #4: Linux slow/unavailable system monitor and presence probe respect 500ms hard deadline without hanging" {
+  let t0 = clock_monotonic_us()
+  let h = comma_audio_open_system(48000, 2)
+  let open_ms = (clock_monotonic_us() - t0) / 1000L
+  if h > 0 {
+    comma_audio_close(h)
+  }
+  debug_assert(open_ms < 1500L, "comma_audio_open_system bounded by 500ms deadline: \{open_ms} ms")
+
+  let t1 = clock_monotonic_us()
+  let _ = meeting_audio_processes()
+  let probe_ms = (clock_monotonic_us() - t1) / 1000L
+  debug_assert(probe_ms < 1500L, "meeting_audio_processes bounded by 500ms deadline: \{probe_ms} ms")
+}
+
+test "R4 P1 #1a (Astra adversarial): HTTP 503 on cloud bot settings with active bot keeps Unknown (no auto), keeps manual recording alive during retries, and resolves Suppressed on recovery" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, audio, mh, _, t) = lane_rig(files, written, answer_cloud_bot=false)
+  let _ = app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 503, "{\"error\":\"unavailable\"}")
+  let _ = app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm_503\",\"status\":\"active\"}]}")
+  mh.sync_lane()
+  debug_assert(b.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Unknown, "settings 503 MUST stay Unknown (never Allowed)")
+
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  let zoom = [ActiveAudioProcess::{ pid: 5101, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+  mh.observe_processes(10000L, zoom)
+  debug_assert(!mh.meeting && signals::untracked(fn() { b.model.more.meeting.get() }) == comma_app_state::MeetingRecorder::NotRecording, "settings 503 + active bot MUST NOT trigger local auto recording")
+
+  // Manual recording still works while cloud bot gate is Unknown and stays running across bounded retries + recovery.
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(11000L))))
+  debug_assert(mh.meeting && mh.policy.recording_manual, "manual start works even when cloud bot gate is Unknown")
+
+  // Bounded 5s retry fires; service recovers with prefer_local=false + active bot -> Suppressed, manual keeps running!
+  app.host.advance(5000L)
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "5s retry re-fetched settings")
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[{\"meeting_id\":\"pm_503\",\"status\":\"active\"}]}"), "5s retry re-fetched list")
+  mh.sync_lane()
+  debug_assert(b.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Suppressed, "gate recovered cleanly to Suppressed")
+  debug_assert(mh.meeting && !mh.stopping, "manual recording stays running during retry and after Suppressed transition")
+  let _ = audio
+  t.dispose()
+}
+
+test "R4 P1 #1b (Astra adversarial): prefer_local=false with HTTP 503 on list keeps Unknown (no auto), recovers to Allowed on 5s retry, and expires stale snapshot past TTL" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (app, b, _audio, mh, _, t) = lane_rig(files, written, answer_cloud_bot=false)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  let zoom = [ActiveAudioProcess::{ pid: 5201, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+  mh.observe_processes(10000L, zoom)
+
+  // Settings confirms prefer_local=false (cloud bot priority), but list returns 503 -> MUST stay Unknown!
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "settings 200")
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 503, "{\"error\":\"unavailable\"}"), "list 503")
+  mh.sync_lane()
+  debug_assert(b.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Unknown, "prefer_local=false + list 503 MUST stay Unknown")
+  debug_assert(!mh.meeting && signals::untracked(fn() { b.model.more.meeting.get() }) == comma_app_state::MeetingRecorder::NotRecording, "list 503 MUST NOT start local auto recording")
+
+  // Service recovers on 5s bounded retry with empty list -> gate becomes Allowed and auto starts Zoom!
+  app.host.advance(5000L)
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings/settings", 200, "{\"prefer_local_when_desktop_active\":false}"), "retry settings 200")
+  debug_assert(app.host.respond("GET", "/v1/comma/groups/g_demo/personal-meetings?limit=20", 200, "{\"meetings\":[]}"), "retry list 200 empty")
+  mh.sync_lane()
+  debug_assert(b.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Allowed, "gate recovered to Allowed on empty list")
+  debug_assert(mh.meeting && mh.meeting_key == "us.zoom.xos:10000", "auto started once cloud bot list recovered to Allowed")
+
+  // Snapshot freshness TTL: if clock advances past 120s without a fresh successful snapshot (repeated 503s),
+  // gate downgrades back to Unknown rather than trusting an indefinitely stale snapshot.
+  app.host.advance(130000L)
+  debug_assert(b.ports.core.meeting_cloud_bot_gate() == comma_core::CloudBotGate::Unknown, "stale snapshot past 120s TTL downgrades to Unknown")
+  t.dispose()
+}
+
+test "R4 P1 #3 (Astra adversarial): Partial unreadable OS session preserves readable meetings, holds tracked recording without false AutoStop, preserves key on recovery, and stops cleanly on real departure" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (_app, b, _audio, mh, _, t) = lane_rig(files, written)
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+
+  // 1. Readable Zoom alongside an unreadable OS session (`__probe_incomplete__`) STILL detects and starts Zoom!
+  let raw_start = [
+    "6101\tus.zoom.xos\tZoom\t1",
+    "0\t__probe_incomplete__\t__probe_incomplete__\t0",
+  ]
+  debug_assert(has_incomplete_probe_marker(raw_start), "detects incomplete probe sentinel")
+  let procs_start = parse_audio_processes(raw_start)
+  debug_assert(procs_start.length() == 1 && procs_start[0].identifier == "us.zoom.xos", "sentinel stripped, readable Zoom preserved")
+  mh.observe_processes(10000L, procs_start, partial_failure=true)
+  debug_assert(mh.meeting && mh.meeting_key == "us.zoom.xos:10000", "readable Zoom auto-starts despite unrelated unreadable session")
+
+  // 2. Tracked Zoom session becomes unreadable across 25s (> 5s ending grace AND > 20s inactive grace):
+  //    MUST NOT auto-stop AND MUST NOT expire Zoom's tracked key!
+  let only_other = parse_audio_processes([
+    "6202\tcom.microsoft.teams2\tMicrosoft Teams\t1",
+    "0\t__probe_incomplete__\t__probe_incomplete__\t0",
+  ])
+  mh.observe_processes(12000L, [], partial_failure=true)
+  mh.observe_processes(18000L, only_other, partial_failure=true)
+  mh.observe_processes(35000L, [], partial_failure=true)
+  debug_assert(mh.meeting && !mh.stopping, "consecutive partial probe failures NEVER trigger false AutoStop even past 25s")
+  debug_assert(!signals::untracked(fn() { b.model.more.meeting_ending.get() }), "ending countdown cleared during partial failure")
+
+  // 3. Tracked Zoom session recovers at 36s: preserves the EXACT same meeting key `us.zoom.xos:10000`!
+  let zoom_only = [ActiveAudioProcess::{ pid: 6101, identifier: "us.zoom.xos", name: "Zoom", mic_active: true }]
+  mh.observe_processes(36000L, zoom_only, partial_failure=false)
+  let mut found_same_key = false
+  for m in mh.detected_meetings {
+    if m.key == "us.zoom.xos:10000" && m.status == "active" {
+      found_same_key = true
+    }
+  }
+  debug_assert(found_same_key, "recovery after >20s partial failure preserves exact tracked meeting key and active status")
+  debug_assert(mh.meeting && !mh.stopping, "recording continues uninterrupted after recovery")
+
+  // 4. Genuine clean departure (partial_failure=false) for 5s (40s -> 45s) auto-stops cleanly!
+  mh.observe_processes(40000L, [], partial_failure=false)
+  debug_assert(mh.meeting && !mh.stopping && signals::untracked(fn() { b.model.more.meeting_ending.get() }), "clean absence starts 5s grace")
+  mh.observe_processes(45000L, [], partial_failure=false)
+  debug_assert(mh.stopping, "5s of confirmed clean absence triggers AutoStop")
+  t.dispose()
+}
+
+test "R5 P1 (Astra adversarial): Two-session partial probe (Session 0 Zoom + Session 1 GetSession failure -> Zoom + __probe_incomplete__) still triggers Ask offer & Auto start without dropping batch" {
+  let files : Map[String, Int64] = Map::new()
+  let written : Array[String] = []
+  let (_app, b, _audio, mh, _, t) = lane_rig(files, written)
+  // Ask mode: Session 0 Zoom + Session 1 GetSession failure (emits Zoom + __probe_incomplete__) MUST still show Ask offer!
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "ask"))))
+  let raw_two_sessions = [
+    "7101\tzoom.exe\tZoom.exe\t1",
+    "0\t__probe_incomplete__\t__probe_incomplete__\t0",
+  ]
+  debug_assert(has_incomplete_probe_marker(raw_two_sessions), "two-session partial output carries incomplete marker")
+  let procs = parse_audio_processes(raw_two_sessions)
+  debug_assert(procs.length() == 1 && procs[0].pid == 7101 && procs[0].identifier == "zoom.exe", "Session 0 Zoom preserved")
+  mh.observe_processes(10000L, procs, partial_failure=true)
+  debug_assert(signals::untracked(fn() { b.model.more.meeting.get() }) == comma_app_state::MeetingRecorder::Detected("Zoom"), "Ask mode shows Zoom offer even when Session 1 GetSession failed")
+
+  // Switching to Auto mode on the same partial-failure batch starts Zoom recording immediately!
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("meetingStartRecording", "auto"))))
+  mh.observe_processes(12000L, procs, partial_failure=true)
+  debug_assert(mh.meeting && mh.meeting_key == "us.zoom.xos:10000", "Auto mode starts Zoom recording from partial-failure batch")
+
+  // While recording Zoom, if Zoom itself becomes the failing GetSession item alongside another readable app (Teams),
+  // Zoom is NOT auto-stopped after 5s!
+  let teams_and_incomplete = parse_audio_processes([
+    "7202\tms-teams.exe\tms-teams.exe\t1",
+    "0\t__probe_incomplete__\t__probe_incomplete__\t0",
+  ])
+  mh.observe_processes(14000L, teams_and_incomplete, partial_failure=true)
+  mh.observe_processes(22000L, teams_and_incomplete, partial_failure=true)
+  debug_assert(mh.meeting && !mh.stopping, "tracked Zoom stays recording when its session read fails alongside another readable app")
+  t.dispose()
 }

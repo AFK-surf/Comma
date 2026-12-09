@@ -384,4 +384,38 @@ describe("message thread layout", () => {
       presentation: "line",
     });
   });
+
+  it("always uses a quoted preview targeting the exact replyToMessageId for collaborative Worker replies", () => {
+    const aliceMsg: ChatMessage = {
+      ...message("U_alice", "user"),
+      role: "user",
+      createdBy: "usr_alice",
+      authorName: "Alice",
+    };
+    const bobMsg: ChatMessage = {
+      ...message("U_bob", "user", "W1", "U_alice"),
+      role: "user",
+      createdBy: "usr_bob",
+      authorName: "Bob",
+    };
+    const { replies } = messageRelationships(
+      [
+        aliceMsg,
+        message("W1", "worker", "U_alice", "U_alice"),
+        bobMsg,
+        message("W2", "worker", "U_bob", "U_alice"),
+      ],
+      new Set(),
+      "worker",
+      { alwaysPreviewAssistantReplies: true }
+    );
+    expect(replies.get("W1")).toMatchObject({
+      targetId: "U_alice",
+      presentation: "preview",
+    });
+    expect(replies.get("W2")).toMatchObject({
+      targetId: "U_bob",
+      presentation: "preview",
+    });
+  });
 });

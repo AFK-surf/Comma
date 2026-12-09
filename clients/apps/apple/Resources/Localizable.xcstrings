@@ -6053,6 +6053,23 @@
         }
       }
     },
+    "Chat" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chat"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "聊天感"
+          }
+        }
+      }
+    },
     "Chat Completions" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6951,23 +6968,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "电脑屏幕"
-          }
-        }
-      }
-    },
-    "Concise" : {
-      "extractionState" : "manual",
-      "localizations" : {
-        "en" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "Concise"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "简洁"
           }
         }
       }
@@ -15889,6 +15889,23 @@
         }
       }
     },
+    "Standard" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Standard"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "标准"
+          }
+        }
+      }
+    },
     "Start a simulator" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -19165,6 +19182,23 @@
         }
       }
     },
+    "Cloud computer" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cloud computer"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "云电脑"
+          }
+        }
+      }
+    },
     "Comma cloud" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -19178,6 +19212,57 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Comma 云端"
+          }
+        }
+      }
+    },
+    "Default model" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Default model"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "默认模型"
+          }
+        }
+      }
+    },
+    "Monoid default" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Monoid default"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Monoid 默认"
+          }
+        }
+      }
+    },
+    "Your devices" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Your devices"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "我的设备"
           }
         }
       }

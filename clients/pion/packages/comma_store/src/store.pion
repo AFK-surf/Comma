@@ -7,6 +7,7 @@ pub trait KvStore {
   put(self : Self, key : String, value : String) -> Result[Unit, String]
   delete(self : Self, key : String) -> Result[Unit, String]
   delete_prefix(self : Self, prefix : String) -> Result[Unit, String]
+  batch(self : Self, writes : Array[StoreWrite]) -> Result[Unit, String]
   entries(self : Self) -> Array[(String, String)]
 }
 
@@ -42,6 +43,24 @@ impl KvStore for MemoryStore {
     Ok(())
   }
 
+  fn batch(self : MemoryStore, writes : Array[StoreWrite]) -> Result[Unit, String] {
+    for w in writes {
+      match w {
+        StoreWrite::Put(k, v) => self.map.set(k, v)
+        StoreWrite::PutIfExists(k, v) => if self.map.get(k).is_some() { self.map.set(k, v) }
+        StoreWrite::Delete(k) => self.map.remove(k)
+        StoreWrite::DeletePrefix(p) => {
+          for k in self.map.keys() {
+            if k.starts_with(p) {
+              self.map.remove(k)
+            }
+          }
+        }
+      }
+    }
+    Ok(())
+  }
+
   fn entries(self : MemoryStore) -> Array[(String, String)] {
     let out : Array[(String, String)] = []
     for k in self.map.keys() {
@@ -57,6 +76,7 @@ impl KvStore for MemoryStore {
 // One write as the core gives it.
 pub enum StoreWrite {
   Put(String, String)
+  PutIfExists(String, String)
   Delete(String)
   DeletePrefix(String)
 }
@@ -67,6 +87,7 @@ pub fn apply_writes(store : dyn KvStore, writes : Array[StoreWrite]) -> Int {
   for w in writes {
     let r = match w {
       StoreWrite::Put(k, v) => store.put(k, v)
+      StoreWrite::PutIfExists(k, v) => if store.get(k).is_some() { store.put(k, v) } else { Ok(()) }
       StoreWrite::Delete(k) => store.delete(k)
       StoreWrite::DeletePrefix(p) => store.delete_prefix(p)
     }

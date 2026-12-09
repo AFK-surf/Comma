@@ -27,6 +27,12 @@ const TASK_RUN_BLOCKED = "task_run_blocked";
 /** The message to its Worker when a Task was switched to another model (`SalixIM.TaskRun`). */
 const TASK_RUN_SWITCHED = "task_run_switched";
 import {
+  TASK_TURN_FAILED,
+  parseSalixTurnFailure,
+  sameTurnFailed,
+  taskTurnFailedOf,
+} from "./turnFailure";
+import {
   ChatError,
   CommaApiError,
   type CommaApiClient,
@@ -357,6 +363,8 @@ export type ConversationChannelState = {
   unsupported?: readonly ChatTaskAction[] | undefined;
   /** A Task whose model cannot start, as its projection says (`ConversationProjection.taskRunBlocked`). */
   taskRunBlocked?: ConversationProjection["taskRunBlocked"] | undefined;
+  /** A Task whose latest station turn failed, as its projection says (`ConversationProjection.taskTurnFailed`). */
+  taskTurnFailed?: ConversationProjection["taskTurnFailed"] | undefined;
   /** Where the next reply stands (`replyState`), as the core sends it to every client. */
   reply?: ChatReplyState | undefined;
   serverMessages: ChatMessage[];
@@ -3665,6 +3673,7 @@ export function toConversationProjection(
     ...(state.boundWorker ? { boundWorker: state.boundWorker } : {}),
     ...(state.taskRun ? { taskRun: state.taskRun } : {}),
     ...taskRunBlockedOf(conversation?.kind, state.serverMessages),
+    ...taskTurnFailedOf(conversation?.kind, state.serverMessages),
     ...(state.participantStatuses
       ? { participantStatuses: state.participantStatuses }
       : {}),
@@ -3798,9 +3807,13 @@ export function normalizeServerMessages(
       : display
         ? userParts(display)
         : [{ kind: "markdown" as const, text: strippedText }];
-    const messageType =
+    const rawMessageType =
       stringValue(message.metadata?.message_type) ??
       noticeKindMessageType(message.metadata?.kind);
+    const turnFailed = platformMessage
+      ? undefined
+      : parseSalixTurnFailure(message, rawMessageType, strippedText);
+    const messageType = turnFailed ? TASK_TURN_FAILED : rawMessageType;
     const milestones =
       !platformMessage && message.actor_type === "agent"
         ? milestonesOfBlocks(content)
@@ -3828,6 +3841,7 @@ export function normalizeServerMessages(
       messageId: message.message_id,
       messageType,
       ...runBlockedOf(messageType, message.metadata),
+      ...(turnFailed ? { turnFailed } : {}),
       ...memberChangeOf(message),
       ...noticeOf(
         role,
@@ -3902,7 +3916,7 @@ const DEVICE_SETUP_OFFER_UPDATED = "device_setup_offer.updated";
  */
 /**
  * Internal runtime notes written for a Task's Router or Worker (watch nudges/alerts,
- * manual status changes, and cancellation notices); a person never reads them.
+ * manual status changes, cancellation notices, and child Task reports); a person never reads them.
  */
 const HIDDEN_TASK_WATCH_TYPES = new Set([
   "task_status_pending",
@@ -3910,6 +3924,7 @@ const HIDDEN_TASK_WATCH_TYPES = new Set([
   "task_worker_stopped",
   "task_cancelled",
   "task_manual_status",
+  "child_task_report",
 ]);
 
 function isHiddenTaskWatchMessage(messageType: unknown): boolean {
@@ -4080,6 +4095,7 @@ function sameMessage(a: ChatMessage, b: ChatMessage) {
     a.actorType === b.actorType &&
     a.participantId === b.participantId &&
     a.messageType === b.messageType &&
+    sameTurnFailed(a.turnFailed, b.turnFailed) &&
     a.brief === b.brief &&
     a.routerRequest === b.routerRequest &&
     a.endsTurn === b.endsTurn &&
@@ -4158,6 +4174,7 @@ function normalizedReplyFields(
           actorType: rawPreview.actor_type,
           ...(rawPreview.actor_role ? { actorRole: rawPreview.actor_role } : {}),
           ...(rawPreview.user_id ? { createdBy: rawPreview.user_id } : {}),
+          ...(rawPreview.author_name ? { authorName: rawPreview.author_name } : {}),
           text: rawPreview.text,
           ...(rawPreview.attachment_name
             ? { attachmentName: rawPreview.attachment_name }
@@ -4183,6 +4200,7 @@ function sameReplyPreview(
     a.actorType === b.actorType &&
     a.actorRole === b.actorRole &&
     a.createdBy === b.createdBy &&
+    a.authorName === b.authorName &&
     a.text === b.text &&
     a.attachmentName === b.attachmentName
   );
@@ -4223,13 +4241,15 @@ function endsTurn(message: SalixMessage) {
 
 /**
  * A station's Worker's mid-turn message (progress update or `waiting`), while its Session's turn continues.
- * Blocked runs (`task_run_blocked`) and turn-ending posts (`all_done`, `need_help`) do not continue the turn.
+ * Blocked runs (`task_run_blocked`), failed turns (`task_turn_failed`), and turn-ending posts
+ * (`all_done`, `need_help`) do not continue the turn.
  */
 function continuesTurn(message: SalixMessage, messageType: string | undefined) {
   return (
     message.metadata?.kind === "station_task" &&
     !endsTurn(message) &&
-    messageType !== TASK_RUN_BLOCKED
+    messageType !== TASK_RUN_BLOCKED &&
+    messageType !== TASK_TURN_FAILED
   );
 }
 
@@ -4728,6 +4748,7 @@ function taskRunBlockedOf(
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index]!;
     if (message.messageType === TASK_RUN_SWITCHED) return {};
+    if (message.messageType === TASK_TURN_FAILED) return {};
     if (message.messageType === TASK_RUN_BLOCKED)
       return {
         taskRunBlocked: {

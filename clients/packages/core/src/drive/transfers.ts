@@ -16,6 +16,8 @@ import { driveFileIdFor, driveWritePath, fullPath } from "./node-files.ts";
 
 const AT_ONCE = 2;
 const MAX_ROWS = 500;
+/** Upper bound on in-memory bytes kept for retrying failed hosted uploads. */
+const MAX_RETAINED_UPLOAD_BYTES = 64 * 1024 * 1024;
 
 /** What transfers use of Drive: its files, their bytes, the node and the desktop's Downloads folder. */
 export interface TransferDeps {
@@ -40,13 +42,26 @@ export interface TransferDeps {
   desktop: DesktopPorts | undefined;
   /** The list changed. */
   changed(): void;
-  /** An upload landed: Drive reads the node again. */
+  /** Uploads bytes to a writable hosted Drive space (pinned to the workspace's `groupId`). */
+  uploadHosted(
+    groupId: string,
+    space: string,
+    path: string,
+    bytes: Uint8Array
+  ): Effect.Effect<void, CoreError>;
+  /** A local-node upload landed: Drive reads the node again. */
   imported(): void;
+  /** A hosted upload landed: Drive reads the server's listing again. */
+  importedHosted(): void;
   /** Runs `work` on its own (the core's runner). */
   fork(work: Effect.Effect<void>): void;
+  /** Optional override for failed hosted-upload byte retention (defaults to 64 MiB). */
+  maxRetainedUploadBytes?: number | undefined;
 }
 
-type Upload = { ref: string; space: string; path: string };
+type Upload =
+  | { kind: "staged"; ref: string; space: string; path: string }
+  | { kind: "hosted"; groupId: string; bytes: Uint8Array; space: string; path: string };
 
 const failed = (message: string) => new CoreError("failed", message);
 const staleTransfer = () =>
@@ -86,9 +101,13 @@ export class DriveTransfers {
   upload(
     space: string,
     folderPath: string | undefined,
-    files: readonly { ref: string; name: string; relativeDir?: string | undefined }[]
+    files: readonly (
+      | { ref: string; name: string; relativeDir?: string | undefined }
+      | { bytes: Uint8Array; name: string; relativeDir?: string | undefined }
+    )[]
   ): Effect.Effect<{ uploaded: number; failed: number }, CoreError> {
     const epoch = this.#epoch;
+    const groupId = this.#deps.hostedGroup();
     const planned = files.map((file) => {
       const folder = [folderPath, file.relativeDir].filter(Boolean).join("/");
       const path = driveWritePath(folder || undefined, file.name);
@@ -101,7 +120,12 @@ export class DriveTransfers {
         fileName: file.name,
         spaceId: space,
       });
-      this.#uploads.set(id, { ref: file.ref, space, path });
+      this.#uploads.set(
+        id,
+        "bytes" in file
+          ? { kind: "hosted", groupId, bytes: file.bytes, space, path }
+          : { kind: "staged", ref: file.ref, space, path }
+      );
       return id;
     });
     return Effect.forEach(ids, (id) => Effect.result(this.#upload(id, epoch)), {
@@ -205,12 +229,18 @@ export class DriveTransfers {
         ),
         Effect.tapError(() =>
           Effect.sync(() => {
-            if (epoch === this.#epoch) this.#update(id, { status: "error" });
+            if (epoch === this.#epoch) {
+              this.#update(id, { status: "error" });
+              this.#trimRetainedUploads();
+            }
           })
         ),
         Effect.onInterrupt(() =>
           Effect.sync(() => {
-            if (epoch === this.#epoch) this.#update(id, { status: "error" });
+            if (epoch === this.#epoch) {
+              this.#update(id, { status: "error" });
+              this.#trimRetainedUploads();
+            }
           })
         )
       );
@@ -267,13 +297,31 @@ export class DriveTransfers {
         return yield* Effect.fail(
           new CoreError("cancelled", "Transfer cancelled on workspace switch.")
         );
+      if (upload.kind === "hosted") {
+        if (!upload.groupId)
+          return yield* Effect.fail(
+            new CoreError("unavailable", "This Drive is read-only here.")
+          );
+        yield* deps.writable(upload.space);
+        yield* deps.uploadHosted(
+          upload.groupId,
+          upload.space,
+          upload.path,
+          upload.bytes
+        );
+        return;
+      }
       const node = deps.node;
       if (!node)
         return yield* Effect.fail(
           new CoreError("unavailable", "This Drive is read-only here.")
         );
       yield* deps.writable(upload.space);
-      yield* deps.run(node, "importStaged", upload);
+      yield* deps.run(node, "importStaged", {
+        ref: upload.ref,
+        space: upload.space,
+        path: upload.path,
+      });
     });
     return this.#settle(id, epoch, work, () => ({
       fileId: driveFileIdFor(upload.space, upload.path),
@@ -281,12 +329,33 @@ export class DriveTransfers {
       Effect.tap(() =>
         Effect.sync(() => {
           if (epoch !== this.#epoch) return;
-          deps.imported();
-          // A landed upload is not retried: Main may forget its file.
+          if (upload.kind === "hosted") deps.importedHosted();
+          else deps.imported();
+          // A landed upload is not retried: drop kept bytes or let Main forget its staged file.
           this.#release([id]);
         })
       )
     );
+  }
+
+  /** Evicts oldest failed hosted-upload buffers when retained retry bytes exceed the budget. */
+  #trimRetainedUploads(): void {
+    const limit = this.#deps.maxRetainedUploadBytes ?? MAX_RETAINED_UPLOAD_BYTES;
+    let retained = 0;
+    for (const row of this.#rows) {
+      if (row.status === "in_progress") continue;
+      const upload = this.#uploads.get(row.id);
+      if (upload?.kind === "hosted") retained += upload.bytes.byteLength;
+    }
+    if (retained <= limit) return;
+    for (let i = this.#rows.length - 1; i >= 0 && retained > limit; i -= 1) {
+      const row = this.#rows[i]!;
+      if (row.status === "in_progress") continue;
+      const upload = this.#uploads.get(row.id);
+      if (upload?.kind !== "hosted") continue;
+      this.#uploads.delete(row.id);
+      retained -= upload.bytes.byteLength;
+    }
   }
 
   #drop(drop: (row: DriveTransfer) => boolean): Effect.Effect<void> {
@@ -304,7 +373,7 @@ export class DriveTransfers {
     const refs = ids.flatMap((id) => {
       const upload = this.#uploads.get(id);
       this.#uploads.delete(id);
-      return upload ? [upload.ref] : [];
+      return upload?.kind === "staged" ? [upload.ref] : [];
     });
     const node = this.#deps.node;
     if (node && refs.length > 0)

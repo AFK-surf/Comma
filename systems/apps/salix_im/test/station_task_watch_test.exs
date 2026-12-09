@@ -1595,6 +1595,370 @@ defmodule SalixIM.StationTaskWatchTest do
     body = text(notify_msg["content"])
     assert body =~ "keep the Task active so its Background Loop stays scheduled"
   end
+
+  test "completed Task Router report without filter does not stall on reopen while real new delegations still alert and recover",
+       ctx do
+    sandbox_device = SalixStore.CodingSandboxes.device_id("reopen-sbx")
+
+    {conversation_id, watch, worker_pid} =
+      start_task(%{ctx | device_id: sandbox_device}, "reopen-stall")
+
+    Stations.answer({:ok, %{place: :sandbox, connected?: true, sent: 1, vm_status: "ready"}})
+
+    assert {:ok, _reply} =
+             station_post(ctx, conversation_id, worker_pid, "first run done", "all_done")
+
+    settle_until(fn -> :sys.get_state(watch, :infinity).pending == nil end)
+    assert_received {:telemetry, @answered, _, _}
+
+    # Router posts an unfiltered report (`task_command=true`, `delivery_filter=nil`)
+    # right before closing the Task.
+    assert {:ok, %{"seq" => report_seq, "message_id" => report_id}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conversation_id,
+               ctx.router_id,
+               %{
+                 "content" => "Summary for user",
+                 "client_request_id" => "router-report-1",
+                 "metadata" => %{"message_type" => "task_command"}
+               }
+             )
+
+    assert {:ok, persisted_report} =
+             Conversations.get_group_conversation_message(
+               ctx.group_id,
+               conversation_id,
+               report_id
+             )
+
+    assert get_in(persisted_report, ["metadata", "task_command"]) == true
+    assert is_nil(persisted_report["delivery_filter"])
+
+    assert {:ok, _} =
+             ConversationServer.update_group_conversation(ctx.group_id, conversation_id, %{
+               "status" => "completed"
+             })
+
+    settle_until(fn -> :sys.get_state(watch, :infinity).pending == nil end)
+
+    # Hours pass; user sends a follow-up on the ended Task (default-filtered
+    # away from Worker), then Router reopens the Task while the sandbox is `ended`.
+    SystemsClock.advance(20_000)
+
+    {:ok, _} =
+      ConversationServer.ensure_group_conversation_user_participant(
+        ctx.group_id,
+        conversation_id,
+        %{
+          "user_id" => "user-1",
+          "role_label" => "requester"
+        }
+      )
+
+    assert {:ok, %{"seq" => user_seq, "message_id" => followup_id}} =
+             ConversationServer.append_group_conversation_message(
+               ctx.group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "actor_type" => "user",
+                 "user_id" => "user-1",
+                 "content" => "follow up",
+                 "client_request_id" => "ended-user-followup"
+               }
+             )
+
+    assert {:ok, persisted_followup} =
+             Conversations.get_group_conversation_message(
+               ctx.group_id,
+               conversation_id,
+               followup_id
+             )
+
+    filter_pids = get_in(persisted_followup, ["delivery_filter", "participant_ids"])
+    assert is_list(filter_pids)
+    refute worker_pid in filter_pids
+
+    Stations.answer(
+      {:ok, %{place: :sandbox, connected?: true, sent: user_seq, vm_status: "ended"}}
+    )
+
+    log =
+      capture_log(fn ->
+        assert {:ok, _} =
+                 ConversationServer.update_group_conversation(ctx.group_id, conversation_id, %{
+                   "status" => "active"
+                 })
+
+        settle_after(2_000)
+      end)
+
+    refute log =~ "epoch=#{report_seq}"
+    refute_received {:telemetry, @stalled, _, _}
+    assert :sys.get_state(watch, :infinity).pending == nil
+    assert watch_messages(ctx, conversation_id) == []
+
+    # A real new delegation in the reopened round still alerts when sandbox stays `starting`,
+    # and recovers when Worker replies with `answered_through_seq`.
+    Stations.answer(
+      {:ok, %{place: :sandbox, connected?: true, sent: user_seq, vm_status: "starting"}}
+    )
+
+    assert {:ok, %{"seq" => new_seq}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conversation_id,
+               ctx.router_id,
+               %{
+                 "content" => "please do round 2",
+                 "client_request_id" => "round-2-delegation",
+                 "delivery_filter" => %{"participant_ids" => [worker_pid]},
+                 "metadata" => %{"message_type" => "task_command"}
+               }
+             )
+
+    settle_until(fn ->
+      match?(%{pending: %{epoch: ^new_seq}}, :sys.get_state(watch, :infinity))
+    end)
+
+    stall_log = capture_log(fn -> settle_after(1_000) end)
+    assert stall_log =~ "stage=vm_not_ready place=sandbox vm_status=starting epoch=#{new_seq}"
+    assert_received {:telemetry, @stalled, _, %{phase: :vm_not_ready, kind: :sandbox}}
+
+    recover_log =
+      capture_log(fn ->
+        assert {:ok, _} =
+                 ConversationServer.append_group_conversation_agent_message(
+                   ctx.group_id,
+                   conversation_id,
+                   ctx.worker_id,
+                   %{
+                     "content" => "round 2 done",
+                     "participant_id" => worker_pid,
+                     "client_request_id" => "round-2-reply",
+                     "metadata" => %{"answered_through_seq" => new_seq}
+                   }
+                 )
+
+        settle_until(fn -> :sys.get_state(watch, :infinity).pending == nil end)
+      end)
+
+    assert recover_log =~ "station Task delegation answered after a stall"
+    assert recover_log =~ "epoch=#{new_seq}"
+    assert_received {:telemetry, @answered, _, %{kind: :sandbox}}
+  end
+
+  test "decide/2 ignores pre-close obligations (map and legacy integer), clamps pre-reopen wait start, and ignores empty wake_targets",
+       _ctx do
+    state = %SalixIM.StationTaskWatch{
+      worker_agent_id: "agt_w",
+      worker_participant_id: "ptp_w1",
+      worker_participant_ids: ["ptp_w1", "ptp_w2"],
+      run_ended_seq: 5,
+      run_started_at: 1_700_000_100_000,
+      worker_obligations: %{
+        "ptp_w1" => %{"seq" => 4, "at" => 1_700_000_050_000, "message_id" => "msg_4"},
+        "ptp_w2" => 3
+      }
+    }
+
+    old_report = %{
+      "seq" => 5,
+      "agent_id" => "agt_r",
+      "created_at" => 1_700_000_060_000,
+      "message_id" => "msg_5",
+      "metadata" => %{"task_command" => true}
+    }
+
+    empty_wake = %{
+      "seq" => 6,
+      "agent_id" => "agt_r",
+      "created_at" => 1_700_000_070_000,
+      "message_id" => "msg_6",
+      "metadata" => %{"wake_targets" => []}
+    }
+
+    assert SalixIM.StationTaskWatch.decide([old_report, empty_wake], state) == :none
+
+    pre_reopen_delegation = %{
+      "seq" => 7,
+      "agent_id" => "agt_r",
+      "created_at" => 1_700_000_080_000,
+      "message_id" => "msg_7",
+      "metadata" => %{"wake_targets" => ["ptp_w1"]}
+    }
+
+    assert {:unanswered, 7, 1_700_000_100_000, "msg_7"} =
+             SalixIM.StationTaskWatch.decide(
+               [old_report, empty_wake, pre_reopen_delegation],
+               state
+             )
+  end
+
+  test "legacy completed Task without run_ended_seq does not stall on old Router report when reopened",
+       ctx do
+    sandbox_device = SalixStore.CodingSandboxes.device_id("legacy-reopen-sbx")
+
+    {conversation_id, watch, worker_pid} =
+      start_task(%{ctx | device_id: sandbox_device}, "legacy-reopen")
+
+    Stations.answer({:ok, %{place: :sandbox, connected?: true, sent: 1, vm_status: "ready"}})
+
+    assert {:ok, _reply} =
+             station_post(ctx, conversation_id, worker_pid, "first run done", "all_done")
+
+    settle_until(fn -> :sys.get_state(watch, :infinity).pending == nil end)
+
+    assert {:ok, %{"seq" => report_seq}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conversation_id,
+               ctx.router_id,
+               %{
+                 "content" => "Summary for user",
+                 "client_request_id" => "legacy-router-report",
+                 "metadata" => %{"message_type" => "task_command"}
+               }
+             )
+
+    assert {:ok, _} =
+             ConversationServer.update_group_conversation(ctx.group_id, conversation_id, %{
+               "status" => "completed"
+             })
+
+    settle_until(fn -> :sys.get_state(watch, :infinity).pending == nil end)
+
+    # Simulate a pre-upgrade completed Task record without `run_ended_seq`.
+    SalixIM.TestSupport.Fleet.stop_all!()
+
+    %{rows: [[raw_meta]]} =
+      Repo.query!(
+        "SELECT metadata FROM salix_conversations WHERE group_id = $1 AND conversation_id = $2",
+        [ctx.group_id, conversation_id]
+      )
+
+    legacy_meta =
+      raw_meta
+      |> :erlang.binary_to_term([:safe])
+      |> Map.delete("run_ended_seq")
+      |> :erlang.term_to_binary()
+
+    Repo.query!(
+      "UPDATE salix_conversations SET metadata = $3 WHERE group_id = $1 AND conversation_id = $2",
+      [ctx.group_id, conversation_id, legacy_meta]
+    )
+
+    assert {:ok, legacy_conv} =
+             Conversations.get_group_conversation(ctx.group_id, conversation_id)
+
+    assert is_nil(legacy_conv["run_ended_seq"])
+
+    {:ok, _} =
+      ConversationServer.ensure_group_conversation_user_participant(
+        ctx.group_id,
+        conversation_id,
+        %{
+          "user_id" => "user-1",
+          "role_label" => "requester"
+        }
+      )
+
+    SystemsClock.advance(20_000)
+
+    assert {:ok, %{"seq" => user_seq}} =
+             ConversationServer.append_group_conversation_message(
+               ctx.group_id,
+               conversation_id,
+               %{
+                 "kind" => "message",
+                 "actor_type" => "user",
+                 "user_id" => "user-1",
+                 "content" => "follow up",
+                 "client_request_id" => "legacy-ended-followup"
+               }
+             )
+
+    Stations.answer(
+      {:ok, %{place: :sandbox, connected?: true, sent: user_seq, vm_status: "ended"}}
+    )
+
+    log =
+      capture_log(fn ->
+        assert {:ok, _} =
+                 ConversationServer.update_group_conversation(ctx.group_id, conversation_id, %{
+                   "status" => "active"
+                 })
+
+        settle_after(2_000)
+      end)
+
+    refute log =~ "epoch=#{report_seq}"
+    refute_received {:telemetry, @stalled, _, _}
+
+    assert {:ok, owner} = ConversationPlacement.ensure_started(ctx.group_id, conversation_id)
+    assert {:ok, reopened_watch} = ConversationActor.station_task_watch(owner)
+    assert :sys.get_state(reopened_watch, :infinity).pending == nil
+
+    # An explicit pre-reopen delegation on a legacy completed Task is preserved
+    # when reopened, and alerts for its own new seq (not the old Router report).
+    Stations.answer(
+      {:ok, %{place: :sandbox, connected?: true, sent: user_seq, vm_status: "starting"}}
+    )
+
+    assert {:ok, _} =
+             ConversationServer.update_group_conversation(ctx.group_id, conversation_id, %{
+               "status" => "completed"
+             })
+
+    SalixIM.TestSupport.Fleet.stop_all!()
+
+    %{rows: [[raw_meta_2]]} =
+      Repo.query!(
+        "SELECT metadata FROM salix_conversations WHERE group_id = $1 AND conversation_id = $2",
+        [ctx.group_id, conversation_id]
+      )
+
+    legacy_meta_2 =
+      raw_meta_2
+      |> :erlang.binary_to_term([:safe])
+      |> Map.delete("run_ended_seq")
+      |> :erlang.term_to_binary()
+
+    Repo.query!(
+      "UPDATE salix_conversations SET metadata = $3 WHERE group_id = $1 AND conversation_id = $2",
+      [ctx.group_id, conversation_id, legacy_meta_2]
+    )
+
+    assert {:ok, %{"seq" => new_seq}} =
+             ConversationServer.append_group_conversation_agent_message(
+               ctx.group_id,
+               conversation_id,
+               ctx.router_id,
+               %{
+                 "content" => "please do round 2",
+                 "client_request_id" => "legacy-round-2-delegation",
+                 "delivery_filter" => %{"participant_ids" => [worker_pid]},
+                 "metadata" => %{"message_type" => "task_command"}
+               }
+             )
+
+    assert {:ok, _} =
+             ConversationServer.update_group_conversation(ctx.group_id, conversation_id, %{
+               "status" => "active"
+             })
+
+    assert {:ok, owner2} = ConversationPlacement.ensure_started(ctx.group_id, conversation_id)
+    assert {:ok, reopened_watch_2} = ConversationActor.station_task_watch(owner2)
+
+    settle_until(fn ->
+      match?(%{pending: %{epoch: ^new_seq}}, :sys.get_state(reopened_watch_2, :infinity))
+    end)
+
+    stall_log = capture_log(fn -> settle_after(1_000) end)
+    assert stall_log =~ "stage=vm_not_ready place=sandbox vm_status=starting epoch=#{new_seq}"
+    assert_received {:telemetry, @stalled, _, %{phase: :vm_not_ready, kind: :sandbox}}
+  end
 end
 
 # Placement that puts every conversation's owner on another node; starts go

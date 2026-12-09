@@ -9,14 +9,22 @@ defmodule CommaWeb.ProactiveWeakSignals do
   alias Comma.Data.MemberSourceItem
   alias Comma.{ProactiveText, ProviderDisplay}
   alias CommaWeb.MemberPortrait
+  alias SalixAgent.Decide
   alias SalixStore.ProactiveKernel
 
   @item_floor_bp 7_500
   @cluster_mean_floor_bp 8_000
+  @same_issue_floor_bp 1_000
   @window_ms 5 * 24 * 60 * 60 * 1000
   @max_patterns 3
   @max_items_per_pattern 3
+  @max_jev_checks 6
+  @jev_deadline_ms 1_500
+  @umbrella_abs_floor 10
+  @umbrella_rel_floor 5
+  @umbrella_min_pool 20
   @eligible_outcomes ~w(quiet waiting)
+  @portrait_anchor_kinds ~w(ongoing interest)
 
   @generic_anchors MapSet.new(~w(
     app web api test work team bug fix docs doc email mail slack github gmail
@@ -33,78 +41,141 @@ defmodule CommaWeb.ProactiveWeakSignals do
 
   @title_phrase_re ~r/\b([A-Z][A-Za-z0-9]{2,}(?:\s+[A-Z][A-Za-z0-9]{1,}){1,2})\b/u
   @camel_or_ticket_re ~r/\b([A-Z]{2,8}-\d{1,6}|[A-Z][a-z]+[A-Z][A-Za-z0-9]{1,})\b/u
-  @email_re ~r/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/u
+  @resolved_title_re ~r/^\s*(?:\[\s*(?:resolved|recovered|已恢复|已解决)\b|(?:resolved|recovered|已恢复|已解决)\s*[:\-–—])/iu
 
   @doc "Thresholds calibrated on Eval v5 Track 2D (`dev` -> blind `holdout`)."
   def item_floor_bp, do: @item_floor_bp
   def cluster_mean_floor_bp, do: @cluster_mean_floor_bp
+  def same_issue_floor_bp, do: @same_issue_floor_bp
+
+  @doc """
+  Builds the Jev `same_issue` verification payload calibrated in Eval v5 Track 2D-1c
+  (blind holdout AUC 1.000, 0 false positives) for two cross-source candidate items.
+  """
+  def same_issue_request(%MemberSourceItem{} = item_a, %MemberSourceItem{} = item_b) do
+    %{
+      "state" => %{
+        "itemA" => item_snapshot(item_a),
+        "itemB" => item_snapshot(item_b)
+      },
+      "questions" => %{
+        "same_issue" => %{
+          "type" => "noul",
+          "instructions" =>
+            "Do itemA and itemB refer to the SAME underlying concrete issue, customer risk, technical failure, deadline, or real-world personal decision (even across different languages or tools without shared URLs)? Return FALSE if they merely share generic company, product, or domain words about unrelated topics.",
+          "criteria" => %{
+            "true" =>
+              "Both items clearly point to the same concrete underlying issue, risk, customer, incident, or decision",
+            "false" =>
+              "Unrelated topics or only superficial overlap on a company, product, or generic domain word"
+          }
+        }
+      }
+    }
+  end
 
   @doc """
   Detects up to #{@max_patterns} cross-source emerging weak-signal patterns from
   recent quiet/waiting pool items. Never interrupts Home.
-  """
-  def detect(items, portrait_statements, now_ms \\ SystemsClock.system_time(:millisecond))
 
-  def detect(items, portrait_statements, now_ms)
-      when is_list(items) and is_integer(now_ms) do
+  Options:
+  - `:decide_ctx` — when provided as a map, confirms surviving cross-source
+    candidate pairs via Jev (`same_issue >= #{@same_issue_floor_bp} bp`), failing
+    closed on provider error or unavailability.
+  """
+  def detect(
+        items,
+        portrait_statements,
+        now_ms \\ SystemsClock.system_time(:millisecond),
+        opts \\ []
+      )
+
+  def detect(items, portrait_statements, now_ms, opts)
+      when is_list(items) and is_integer(now_ms) and is_list(opts) do
     portrait_terms = extract_portrait_terms(portrait_statements)
 
-    eligible =
+    recent_pool =
       items
-      |> Enum.filter(&eligible_item?(&1, now_ms))
+      |> Enum.filter(&recent_pool_item?(&1, now_ms))
       |> Enum.uniq_by(&(&1.url || &1.id))
+
+    eligible = Enum.filter(recent_pool, &eligible_item?(&1, now_ms))
 
     if length(eligible) < 2 do
       []
     else
-      indexed =
-        Enum.map(eligible, fn item ->
-          anchors = item_anchors(item, portrait_terms)
+      umbrella = umbrella_anchor_keys(recent_pool, portrait_terms)
+
+      candidates =
+        eligible
+        |> Enum.map(fn item ->
+          anchors =
+            item
+            |> item_anchors(portrait_terms)
+            |> Enum.reject(fn {key, _display, _portrait?} -> MapSet.member?(umbrella, key) end)
+
           {item, anchors}
         end)
-
-      indexed
-      |> Enum.reduce(%{}, fn {item, anchors}, acc ->
-        Enum.reduce(anchors, acc, fn {key, display, portrait?}, groups ->
-          Map.update(groups, key, {display, portrait?, [item]}, fn {d0, p0, list} ->
-            {if(portrait? and not p0, do: display, else: d0), p0 or portrait?, [item | list]}
+        |> Enum.reduce(%{}, fn {item, anchors}, acc ->
+          Enum.reduce(anchors, acc, fn {key, display, portrait?}, groups ->
+            Map.update(groups, key, {display, portrait?, [item]}, fn {d0, p0, list} ->
+              {if(portrait? and not p0, do: display, else: d0), p0 or portrait?, [item | list]}
+            end)
           end)
         end)
-      end)
-      |> Enum.flat_map(fn {key, {display, portrait?, group_items}} ->
-        build_pattern(key, display, portrait?, group_items)
-      end)
-      |> Enum.sort_by(
-        fn p ->
-          {p["portrait_match"], length(p["sources"]), p["score_bp"], p["newest_at_ms"]}
-        end,
-        :desc
-      )
-      |> dedup_overlapping_patterns()
-      |> Enum.take(@max_patterns)
-      |> Enum.map(&Map.drop(&1, ["portrait_match", "newest_at_ms", "item_urls"]))
+        |> Enum.flat_map(fn {key, {display, portrait?, group_items}} ->
+          build_pattern(key, display, portrait?, group_items)
+        end)
+        |> Enum.sort_by(
+          fn p ->
+            {p["portrait_match"], length(p["sources"]), p["score_bp"], p["newest_at_ms"]}
+          end,
+          :desc
+        )
+        |> dedup_overlapping_patterns()
+
+      kept =
+        case Keyword.get(opts, :decide_ctx) do
+          ctx when is_map(ctx) -> confirm_patterns_with_jev(candidates, ctx)
+          _ -> Enum.take(candidates, @max_patterns)
+        end
+
+      Enum.map(kept, &Map.drop(&1, ["portrait_match", "newest_at_ms", "item_urls", "jev_pair"]))
     end
   end
 
-  def detect(_items, _portrait_statements, _now_ms), do: []
+  def detect(_items, _portrait_statements, _now_ms, _opts), do: []
+
+  defp recent_pool_item?(%MemberSourceItem{} = item, now_ms) do
+    at_ms = item_at_ms(item)
+
+    item.baseline != true and
+      item.relationship != "in_your_junk_folder" and
+      is_integer(at_ms) and now_ms - at_ms <= @window_ms and now_ms - at_ms >= -60_000
+  end
+
+  defp recent_pool_item?(_other, _now_ms), do: false
 
   defp eligible_item?(%MemberSourceItem{} = item, now_ms) do
     attention = item.attention || %{}
     bp = attention["weak_signal_bp"]
     outcome = attention["outcome"]
     decision = attention["decision"]
-    at_ms = item_at_ms(item)
 
-    item.baseline != true and
-      item.relationship != "in_your_junk_folder" and
+    recent_pool_item?(item, now_ms) and
       outcome in @eligible_outcomes and
       decision != "resolved" and
       get_in(attention, ["assessment", "code"]) != true and
-      is_integer(bp) and bp >= @item_floor_bp and bp <= 10_000 and
-      is_integer(at_ms) and now_ms - at_ms <= @window_ms and now_ms - at_ms >= -60_000
+      not resolved_alert_title?(item.title) and
+      is_integer(bp) and bp >= @item_floor_bp and bp <= 10_000
   end
 
   defp eligible_item?(_other, _now_ms), do: false
+
+  defp resolved_alert_title?(title) when is_binary(title),
+    do: Regex.match?(@resolved_title_re, title)
+
+  defp resolved_alert_title?(_other), do: false
 
   defp item_at_ms(%MemberSourceItem{changed_at: %DateTime{} = dt}),
     do: DateTime.to_unix(dt, :millisecond)
@@ -127,10 +198,10 @@ defmodule CommaWeb.ProactiveWeakSignals do
           do: String.downcase(t)
 
     for %{"kind" => kind} = e <- parsed,
-        kind not in ~w(exclusion preference alias),
-        raw <- e["watch"] || [],
-        term = extract_watch_term(raw),
-        is_binary(term) and term != "",
+        kind in @portrait_anchor_kinds,
+        "term:" <> raw <- e["watch"] || [],
+        term = String.trim(raw),
+        term != "",
         not MapSet.member?(excluded, String.downcase(term)),
         uniq: true do
       term
@@ -139,9 +210,32 @@ defmodule CommaWeb.ProactiveWeakSignals do
 
   defp extract_portrait_terms(_other), do: []
 
-  defp extract_watch_term("term:" <> t), do: String.trim(t)
-  defp extract_watch_term("repo:" <> r), do: String.trim(r)
-  defp extract_watch_term(_other), do: nil
+  defp umbrella_anchor_keys(recent_pool, portrait_terms) do
+    total = length(recent_pool)
+
+    freq =
+      Enum.reduce(recent_pool, %{}, fn item, acc ->
+        item
+        |> item_anchors(portrait_terms)
+        |> Enum.reduce(acc, fn {key, _display, _portrait?}, counts ->
+          if df_filterable_key?(key),
+            do: Map.update(counts, key, 1, &(&1 + 1)),
+            else: counts
+        end)
+      end)
+
+    for {key, count} <- freq,
+        count >= @umbrella_abs_floor or
+          (total >= @umbrella_min_pool and count >= @umbrella_rel_floor and count * 4 >= total),
+        into: MapSet.new() do
+      key
+    end
+  end
+
+  defp df_filterable_key?("term:" <> _), do: true
+  defp df_filterable_key?("phrase:" <> _), do: true
+  defp df_filterable_key?("id:" <> _), do: true
+  defp df_filterable_key?(_strong_key), do: false
 
   defp item_anchors(%MemberSourceItem{} = item, portrait_terms) do
     title = ProviderDisplay.humanize_text(item.title || "", item.facts || %{})
@@ -170,7 +264,7 @@ defmodule CommaWeb.ProactiveWeakSignals do
 
     phrases =
       Regex.scan(@title_phrase_re, title <> "\n" <> excerpt)
-      |> Enum.map(fn [_, phrase] -> String.trim(phrase) end)
+      |> Enum.flat_map(fn [_, phrase] -> expand_phrase_anchors(String.trim(phrase)) end)
       |> Enum.filter(&valid_phrase_anchor?/1)
       |> Enum.map(fn phrase -> {"phrase:" <> String.downcase(phrase), phrase, false} end)
 
@@ -187,6 +281,13 @@ defmodule CommaWeb.ProactiveWeakSignals do
   defp format_strong_key("github:" <> rest), do: rest
   defp format_strong_key("linear:" <> rest), do: rest
   defp format_strong_key(other), do: other
+
+  defp expand_phrase_anchors(phrase) when is_binary(phrase) do
+    case String.split(phrase, ~r/\s+/u, trim: true) do
+      [w1, w2, _w3] -> [phrase, w1 <> " " <> w2]
+      _ -> [phrase]
+    end
+  end
 
   defp valid_phrase_anchor?(phrase) when is_binary(phrase) do
     words = String.split(phrase, ~r/\s+/u, trim: true)
@@ -215,10 +316,7 @@ defmodule CommaWeb.ProactiveWeakSignals do
       |> Enum.map(&normalize_toolkit(&1.toolkit, &1.app))
       |> Enum.uniq()
 
-    cross_source? =
-      length(toolkits) >= 2 or
-        (portrait? and distinct_mail_senders?(unique_items))
-
+    pair = pick_cross_source_pair(unique_items)
     top2 = Enum.take(unique_items, 2)
 
     top2_mean =
@@ -231,7 +329,8 @@ defmodule CommaWeb.ProactiveWeakSignals do
         0
       end
 
-    if length(unique_items) >= 2 and cross_source? and top2_mean >= @cluster_mean_floor_bp do
+    if length(unique_items) >= 2 and length(toolkits) >= 2 and is_tuple(pair) and
+         top2_mean >= @cluster_mean_floor_bp do
       kept = Enum.take(unique_items, @max_items_per_pattern)
       newest_ms = kept |> Enum.map(&(item_at_ms(&1) || 0)) |> Enum.max(fn -> 0 end)
 
@@ -243,6 +342,7 @@ defmodule CommaWeb.ProactiveWeakSignals do
           "portrait_match" => portrait?,
           "newest_at_ms" => newest_ms,
           "item_urls" => MapSet.new(kept, &(&1.url || &1.id)),
+          "jev_pair" => pair,
           "items" =>
             Enum.map(kept, fn it ->
               %{
@@ -259,45 +359,67 @@ defmodule CommaWeb.ProactiveWeakSignals do
     end
   end
 
-  defp distinct_mail_senders?(items) do
-    mail_only? = Enum.all?(items, &(&1.toolkit in ~w(gmail outlook)))
+  defp pick_cross_source_pair([first | rest]) do
+    tk_a = normalize_toolkit(first.toolkit, first.app)
 
-    if mail_only? do
-      senders =
-        items
-        |> Enum.map(&extract_sender/1)
-        |> Enum.filter(&is_binary/1)
-        |> Enum.uniq()
-
-      threads =
-        items
-        |> Enum.map(&(get_in(&1.provider_ids || %{}, ["threadId"]) || &1.url))
-        |> Enum.uniq()
-
-      length(senders) >= 2 and length(threads) >= 2
-    else
-      false
+    case Enum.find(rest, &(normalize_toolkit(&1.toolkit, &1.app) != tk_a)) do
+      nil -> nil
+      second -> {first, second}
     end
   end
 
-  defp extract_sender(%MemberSourceItem{facts: facts, quote: quote}) do
-    raw =
-      [
-        is_map(facts) && (facts["from"] || facts["sender"]),
-        is_map(quote) && quote["author"]
-      ]
-      |> Enum.find(&(is_binary(&1) and String.trim(&1) != ""))
+  defp pick_cross_source_pair(_items), do: nil
 
-    case raw do
-      text when is_binary(text) ->
-        case Regex.run(@email_re, text) do
-          [email] -> String.downcase(email)
-          _ -> text |> String.trim() |> String.downcase() |> String.slice(0, 80)
+  defp confirm_patterns_with_jev([], _ctx), do: []
+
+  defp confirm_patterns_with_jev(candidates, ctx) do
+    candidates
+    |> Enum.take(@max_jev_checks)
+    |> Enum.reduce_while([], fn candidate, acc ->
+      if length(acc) >= @max_patterns do
+        {:halt, acc}
+      else
+        case candidate["jev_pair"] do
+          {%MemberSourceItem{} = item_a, %MemberSourceItem{} = item_b} ->
+            if jev_confirms_same_issue?(item_a, item_b, ctx),
+              do: {:cont, [candidate | acc]},
+              else: {:cont, acc}
+
+          _ ->
+            {:cont, acc}
         end
+      end
+    end)
+    |> Enum.reverse()
+  end
 
-      _ ->
-        nil
+  defp jev_confirms_same_issue?(item_a, item_b, ctx) do
+    deadline = SystemsClock.monotonic_time(:millisecond) + @jev_deadline_ms
+
+    case Decide.system_call(same_issue_request(item_a, item_b), ctx,
+           entrypoint: "weak_signal_link",
+           admission_deadline: deadline
+         ) do
+      {:ok, answer} ->
+        bp = get_in(answer, ["answers", "same_issue", "probability_bp"]) || 0
+        is_integer(bp) and bp >= @same_issue_floor_bp
+
+      {:error, _reason} ->
+        false
     end
+  end
+
+  defp item_snapshot(%MemberSourceItem{} = item) do
+    title = ProviderDisplay.humanize_text(item.title || "", item.facts || %{})
+    excerpt = ProviderDisplay.humanize_text(item.excerpt || "", item.facts || %{})
+
+    text =
+      [title, excerpt] |> Enum.reject(&(&1 == "")) |> Enum.join(" — ") |> String.slice(0, 400)
+
+    %{
+      "source" => normalize_toolkit(item.toolkit, item.app),
+      "text" => text
+    }
   end
 
   defp normalize_toolkit(toolkit, app) do

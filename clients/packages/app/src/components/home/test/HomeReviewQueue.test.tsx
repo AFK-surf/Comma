@@ -1,5 +1,6 @@
 import { initializeCommaI18n } from "@comma/i18n";
 import { CommaI18nProvider } from "@comma/i18n/react";
+import { installNativeBridgeMock } from "@comma/test-utils/native-bridge";
 import { act, fireEvent, render, screen, within } from "@comma/test-utils/render";
 import { stubProperty } from "@comma/test-utils/stub-property";
 import { installUiClock } from "@comma/ui/clock";
@@ -788,6 +789,84 @@ describe("Home decision deck: actions, Undo and refresh", () => {
     expect(onDismiss).toHaveBeenCalledWith(routineItem);
   });
 
+  it("flushes and awaits a waiting dismiss before triggering a manual briefing refresh", async () => {
+    const user = userEvent.setup();
+    let resolveDismiss!: (ok: boolean) => void;
+    const onDismiss = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveDismiss = resolve;
+        })
+    );
+    const onRefreshBriefing = vi.fn();
+    renderDeck({ onDismiss, onRefreshBriefing });
+
+    await user.click(screen.getByTestId("fp-dismiss-routine:card:row"));
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(screen.getByTestId("fp-settled-banner")).toBeVisible();
+
+    await user.click(screen.getByTestId("fp-refresh-briefing"));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onDismiss).toHaveBeenCalledWith(routineItem);
+    expect(onRefreshBriefing).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("fp-settled-banner")).toBeNull();
+
+    await act(async () => {
+      resolveDismiss(true);
+    });
+    expect(onRefreshBriefing).toHaveBeenCalledTimes(1);
+  });
+
+  it("flushes a waiting dismiss on pagehide without duplicating on unmount", async () => {
+    const user = userEvent.setup();
+    const { onDismiss, unmount } = renderDeck();
+    await user.click(screen.getByTestId("fp-dismiss-routine:card:row"));
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    act(() => {
+      window.dispatchEvent(new Event("pagehide"));
+      window.dispatchEvent(new Event("pagehide"));
+    });
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onDismiss).toHaveBeenCalledWith(routineItem);
+
+    unmount();
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it("keys local dismissal by source identity so a refreshed item reusing the same row id stays visible", async () => {
+    const user = userEvent.setup();
+    const { onDismiss, rerender } = renderDeck();
+    await user.click(screen.getByTestId("fp-dismiss-routine:card:row"));
+    await act(async () => clock.advance(DISMISS_UNDO_WINDOW_MS));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+
+    const replacement: HomeReviewItem = {
+      ...routineItem,
+      title: "Review the new security follow-up",
+      snoozeKey: "https://mail.example.com/3",
+      sourceUrl: "https://mail.example.com/3",
+      dismissSource: {
+        sourceId: "conn-mail",
+        sourceUrl: "https://mail.example.com/3",
+      },
+    };
+    rerender(
+      <CommaI18nProvider>
+        <HomeFirstPrinciples
+          items={[replacement]}
+          onDismiss={onDismiss}
+          onExecute={vi.fn()}
+          renderRouterChat={() => <div />}
+          workspaceId="ws-undo"
+        />
+      </CommaI18nProvider>
+    );
+    expect(screen.getByTestId("fp-card-routine:card:row")).toHaveTextContent(
+      "Review the new security follow-up"
+    );
+  });
+
   it("undoes a snooze by bringing the card back from later", async () => {
     const user = userEvent.setup();
     renderDeck();
@@ -1082,6 +1161,56 @@ describe("A suggestion's source", () => {
     const plain = screen.getByTestId("fp-card-routine:plain");
     expect(within(plain).queryByRole("button", { name: /Open in/ })).toBeNull();
     expect(within(plain).getByText("Linear").closest("header")).not.toBeNull();
+  });
+});
+
+describe("When a card last changed", () => {
+  it("shows in a Task card's header, and a Routine row without a time shows none", () => {
+    const [task] = buildHomeReviewItems({
+      cards: [],
+      copy: {
+        applyChanges: "Apply changes",
+        approveTask: "Mark as done",
+        createAutomation: "Create routine",
+        openLink: "Open link",
+        postReply: "Post reply",
+        sendReply: "Send reply",
+        startTask: "Start task",
+        taskNeedsReviewReason: "Waiting for review",
+        taskSourceLabel: "Task",
+      },
+      sources: [],
+      tasks: [
+        {
+          activityStatus: "ready_for_review",
+          conversationId: "cnv_poster",
+          groupId: "grp",
+          id: "poster",
+          messages: [],
+          origin: undefined,
+          statusBucket: "needs_review",
+          title: "Refine the launch poster",
+          updatedAt: FIXED_NOW - 3 * 60 * 60_000,
+          workspaceId: "ws-time",
+        },
+      ],
+    });
+    render(
+      <CommaI18nProvider>
+        <HomeFirstPrinciples
+          items={[task!, routineCard("routine:plain", "Triage the launch issues")]}
+          onExecute={vi.fn()}
+          renderRouterChat={() => <div />}
+          workspaceId="ws-time"
+        />
+      </CommaI18nProvider>
+    );
+    const time = within(screen.getByTestId("fp-card-task:poster")).getByText("3h ago");
+    expect(time.closest("header")).not.toBeNull();
+    expect(time).toHaveAttribute("datetime", "2026-12-01T11:00:00.000Z");
+    expect(
+      screen.getByTestId("fp-card-routine:plain").querySelector("time")
+    ).toBeNull();
   });
 });
 
@@ -2046,6 +2175,158 @@ describe("An empty deck before the first briefing", () => {
 
     fireEvent.click(screen.getByTestId("fp-source-routine:gmail:draft-personal"));
     expect(onOpenSource).toHaveBeenCalledWith(draftItem);
+    expect(onOpenUrl).not.toHaveBeenCalled();
+  });
+});
+
+describe("Home link context menu", () => {
+  afterEach(() => {
+    Reflect.deleteProperty(globalThis, "commaNative");
+  });
+
+  it("opens a link context menu on right-click of the card source button or card surface, without hijacking draft inputs or footer controls", async () => {
+    const user = userEvent.setup();
+    const openExternal = vi.fn(async () => ({ ok: true as const }));
+    const writeText = vi.fn(async () => ({ ok: true as const }));
+    installNativeBridgeMock({
+      clipboard: { writeText },
+      platform: "electron",
+      shell: { openExternal },
+    });
+    const onOpenSource = vi.fn();
+    const onOpenUrl = vi.fn();
+    const slackUrl = "https://acme.slack.com/archives/C123/p1712345678";
+    const briefCard: HomeReviewItem = {
+      id: "routine:slack:brief-1",
+      kind: "routine",
+      snoozeKey: slackUrl,
+      title: "Decide whether to merge PR #6860",
+      sourceId: "ca-slack",
+      sourceLabel: "Slack",
+      sourceUrl: slackUrl,
+      origin: {
+        author: "Claude",
+        channel: "#hippo",
+        relationship: "mentioned_you",
+      },
+      brief: {
+        deliveryMode: "send",
+        understanding: "CI is green and awaits your merge decision.",
+        options: [
+          {
+            label: "Merge as proposed",
+            draft: "Looks good, merge PR #6860.",
+            effect: "reply",
+          },
+        ],
+      },
+      body: {
+        kind: "task_action",
+        summary: "Original Slack thread message.",
+      },
+      primaryAction: { kind: "send_reply", label: "Reply in #hippo" },
+      discussPrompt: "Discuss PR #6860",
+    };
+
+    render(
+      <CommaI18nProvider>
+        <HomeFirstPrinciples
+          items={[briefCard]}
+          onExecute={vi.fn()}
+          onOpenSource={onOpenSource}
+          onOpenUrl={onOpenUrl}
+          renderRouterChat={() => <div />}
+          workspaceId="ws-link-menu"
+        />
+        <Toaster />
+      </CommaI18nProvider>
+    );
+
+    // 1. Right-click on the header source button (#hippo ↗) -> Open in External Browser
+    const sourceBtn = screen.getByTestId("fp-source-routine:slack:brief-1");
+    fireEvent.contextMenu(sourceBtn, { clientX: 320, clientY: 120 });
+    const menu = await screen.findByRole("menu", { name: "Link menu" });
+    await user.click(
+      within(menu).getByRole("menuitem", { name: "Open in External Browser" })
+    );
+    expect(openExternal).toHaveBeenCalledTimes(1);
+    expect(openExternal).toHaveBeenCalledWith({ url: slackUrl });
+    expect(onOpenSource).not.toHaveBeenCalled();
+    expect(onOpenUrl).not.toHaveBeenCalled();
+
+    // 2. Right-click on the card surface -> Open in Comma
+    const understanding = screen.getByTestId(
+      "fp-brief-understanding-routine:slack:brief-1"
+    );
+    fireEvent.contextMenu(understanding, { clientX: 200, clientY: 180 });
+    const surfaceMenu = await screen.findByRole("menu", { name: "Link menu" });
+    await user.click(
+      within(surfaceMenu).getByRole("menuitem", { name: "Open in Comma" })
+    );
+    expect(onOpenSource).toHaveBeenCalledTimes(1);
+    expect(onOpenSource).toHaveBeenCalledWith(briefCard);
+
+    // 3. Right-click on the card surface -> Copy Link
+    fireEvent.contextMenu(understanding, { clientX: 200, clientY: 180 });
+    const copyMenu = await screen.findByRole("menu", { name: "Link menu" });
+    await user.click(within(copyMenu).getByRole("menuitem", { name: "Copy Link" }));
+    expect(writeText).toHaveBeenCalledWith({ text: slackUrl });
+
+    // 4. Right-clicking inside the editable draft textarea or footer does NOT open the link menu
+    const editor = screen.getByTestId("fp-editor-routine:slack:brief-1");
+    fireEvent.contextMenu(editor, { clientX: 200, clientY: 260 });
+    expect(screen.queryByRole("menu", { name: "Link menu" })).toBeNull();
+
+    const primaryBtn = screen.getByTestId("fp-primary-routine:slack:brief-1");
+    fireEvent.contextMenu(primaryBtn, { clientX: 140, clientY: 320 });
+    expect(screen.queryByRole("menu", { name: "Link menu" })).toBeNull();
+  });
+
+  it("opens the link context menu on right-click of a daily meeting row with a URL", async () => {
+    const user = userEvent.setup();
+    const openExternal = vi.fn(async () => ({ ok: true as const }));
+    installNativeBridgeMock({
+      platform: "electron",
+      shell: { openExternal },
+    });
+    const meetingUrl = "https://meet.google.com/abc-defg-hij";
+    const onOpenUrl = vi.fn();
+    render(
+      <CommaI18nProvider>
+        <HomeFirstPrinciples
+          calendarConnected
+          items={[]}
+          onExecute={vi.fn()}
+          onOpenUrl={onOpenUrl}
+          upcomingMeetings={[
+            {
+              attendeeCount: 2,
+              botEligible: true,
+              endAt: new Date(FIXED_NOW + 60 * 60 * 1000).toISOString(),
+              htmlLink: "https://calendar.google.com/event?eid=m-1",
+              id: "m-1",
+              meetCode: "abc-defg-hij",
+              meetingPlatform: "google_meet",
+              meetingUrl,
+              occurrenceKey: `m-1:${new Date(FIXED_NOW + 30 * 60 * 1000).toISOString()}`,
+              organizerSelf: false,
+              sourceToolkit: "googlecalendar",
+              startAt: new Date(FIXED_NOW + 30 * 60 * 1000).toISOString(),
+              title: "Design Sync",
+            },
+          ]}
+          workspaceId="ws-meeting-menu"
+        />
+      </CommaI18nProvider>
+    );
+
+    const meetingRow = screen.getByTestId("fp-daily-meeting-row");
+    fireEvent.contextMenu(meetingRow, { clientX: 120, clientY: 240 });
+    const menu = await screen.findByRole("menu", { name: "Link menu" });
+    await user.click(
+      within(menu).getByRole("menuitem", { name: "Open in External Browser" })
+    );
+    expect(openExternal).toHaveBeenCalledWith({ url: meetingUrl });
     expect(onOpenUrl).not.toHaveBeenCalled();
   });
 });

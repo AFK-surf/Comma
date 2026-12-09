@@ -532,3 +532,37 @@ test "Chat table: one continuous header fill and full-width row rules without pe
   mt.dispose()
   comma_ui::set_dark(Some(false))
 }
+
+test "route_page: retained route switching preserves active-only visibility, 0-FPS idle, and clean logout teardown" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  let t = page(m)
+  t.run_shown(400.0)
+  // Visit multiple routes + Tasks views, then return to Home so all visited subtrees are retained.
+  let seq = [
+    comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None),
+    comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None),
+    comma_app_state::Route::Place(comma_app_state::Nav::Inbox),
+    comma_app_state::Route::Place(comma_app_state::Nav::Drive),
+    comma_app_state::Route::Place(comma_app_state::Nav::Plugins),
+    comma_app_state::Route::Place(comma_app_state::Nav::Apps),
+    comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke")),
+    comma_app_state::Route::Home,
+  ]
+  for r in seq {
+    m.act(comma_app_state::AppAction::Navigate(r))
+    t.run_shown(300.0)
+  }
+  debug_assert(m.route.get() == comma_app_state::Route::Home, "returned to Home")
+  debug_assert(!shows(t, msg("mini_apps_search")), "hidden retained Apps page does not draw over Home")
+  // Switch back to Apps: retained page immediately shows again without losing its search input.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Apps)))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Release Checklist"), "re-entering retained Apps page renders its content")
+  // Verify static retained shell settles cleanly to 0 FPS (hidden pages silenced via quiet_cycles).
+  debug_assert(!t.wanted_after().is_finite(), "settled retained shell wants no frames: why=\{t.wanted_why()}")
+  // Navigating to Login tears down the signed-in frame and all retained pages cleanly.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Login))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, "Release Checklist"), "sign-out to Login unmounts retained pages")
+  t.dispose()
+}

@@ -176,7 +176,14 @@ defmodule CommaWeb.TaskRequestTools do
              },
              send_own_opts(resolved, ctx)
            ) do
-      {:ok, %{"status" => "sent", "request_status" => sent["status"], "to" => "own_workspace"}}
+      {:ok,
+       %{
+         "status" => "sent",
+         "request_id" => sent["id"],
+         "request_status" => sent["status"],
+         "sender_status" => sent["sender_status"],
+         "to" => "own_workspace"
+       }}
     else
       {:link_unavailable, guidance} -> {:ok, guidance}
       other -> other
@@ -200,7 +207,9 @@ defmodule CommaWeb.TaskRequestTools do
       {:ok,
        %{
          "status" => "sent",
+         "request_id" => sent["id"],
          "request_status" => sent["status"],
+         "sender_status" => sent["sender_status"],
          "to" => get_in(sent, ["workspace", "owner", "name"])
        }}
     else
@@ -210,6 +219,78 @@ defmodule CommaWeb.TaskRequestTools do
       other -> other
     end
   end
+
+  @doc "Lists the requester's sent Task requests in their current domain."
+  def list_sent(args, ctx) when is_map(args) do
+    archive =
+      cond do
+        args["include_archived"] == true -> "include"
+        args["status"] == "archived" -> "only"
+        true -> "exclude"
+      end
+
+    with {:ok, resolved} <- resolve_requester(ctx),
+         {:ok, requests} <-
+           TaskRequests.list_sent(
+             resolved_user(resolved),
+             %{},
+             domain_opts(resolved) ++
+               [archive: archive, status: args["status"], limit: args["limit"]]
+           ) do
+      {:ok,
+       %{
+         "status" => "ok",
+         "requests" =>
+           Enum.map(requests, fn req ->
+             owner = get_in(req, ["workspace", "owner"]) || %{}
+
+             %{
+               "request_id" => req["id"],
+               "title" => req["title"],
+               "to" => owner["name"] || owner["email"] || get_in(req, ["workspace", "name"]),
+               "status" => req["sender_status"],
+               "has_reply" => is_binary(req["reply"]) and req["reply"] != "",
+               "created_at" => req["created_at"],
+               "updated_at" => req["task_updated_at"] || req["decided_at"] || req["created_at"]
+             }
+           end)
+       }}
+    else
+      {:link_required, _} = link -> link
+      {:link_unavailable, guidance} -> {:ok, guidance}
+      other -> other
+    end
+  end
+
+  def list_sent(_args, _ctx), do: {:error, :invalid_task_request}
+
+  @doc "Updates the requester's own status on a sent Task request (complete, cancel, archive, unarchive)."
+  def update_sent(%{"request_id" => id, "action" => action}, ctx)
+      when is_binary(id) and id != "" and is_binary(action) do
+    with {:ok, resolved} <- resolve_requester(ctx),
+         {:ok, updated} <-
+           TaskRequests.update_sent_status(
+             resolved_user(resolved),
+             %{},
+             id,
+             action,
+             domain_opts(resolved)
+           ) do
+      {:ok,
+       %{
+         "status" => "ok",
+         "request_id" => updated["id"],
+         "request_status" => updated["sender_status"],
+         "archived" => not is_nil(updated["sender_archived_at"])
+       }}
+    else
+      {:link_required, _} = link -> link
+      {:link_unavailable, guidance} -> {:ok, guidance}
+      other -> other
+    end
+  end
+
+  def update_sent(_args, _ctx), do: {:error, :invalid_task_request}
 
   @doc "The Router of the Workspace a request was sent to reports what its sender gets."
   def report(%{"request_id" => "srq_" <> _} = args, ctx),
@@ -328,7 +409,9 @@ defmodule CommaWeb.TaskRequestTools do
       {:ok,
        %{
          "status" => "sent",
+         "request_id" => sent["id"],
          "request_status" => sent["status"],
+         "sender_status" => sent["sender_status"],
          "to" => target.name || "A colleague",
          "review" => "It waits for that colleague's review in their personal Comma."
        }}
@@ -359,7 +442,9 @@ defmodule CommaWeb.TaskRequestTools do
       {:ok,
        %{
          "status" => "sent",
+         "request_id" => sent["id"],
          "request_status" => sent["status"],
+         "sender_status" => sent["sender_status"],
          "to" => "own_personal_comma",
          "review" => "It waits for the person's review in their personal Comma."
        }}
@@ -399,6 +484,14 @@ defmodule CommaWeb.TaskRequestTools do
   defp resolved_user({:cft, binding, _ref, _thread}), do: %{"id" => binding.comma_user_id}
   defp resolved_user({:comma, user, _ws}), do: user
   defp resolved_user({:personal, user}), do: user
+
+  defp domain_opts({:cft, binding, _ref, _thread}), do: [org_id: binding.org_id]
+
+  defp domain_opts({:comma, _user, %{"kind" => "team", "org_id" => org_id}})
+       when is_binary(org_id),
+       do: [org_id: org_id]
+
+  defp domain_opts(_resolved), do: []
 
   defp list_targets_for({:cft, binding, _ref, _thread}),
     do: TaskRequests.list_targets(%{"id" => binding.comma_user_id}, %{}, org_id: binding.org_id)
@@ -697,7 +790,12 @@ defmodule CommaWeb.TaskRequestTools do
              %{"content" => content, "client_request_id" => key},
              sender_group_id: group_id
            ) do
-      {:ok, %{"status" => sent["status"], "to" => get_in(sent, ["workspace", "owner", "name"])}}
+      {:ok,
+       %{
+         "id" => sent["id"],
+         "status" => sent["status"],
+         "to" => get_in(sent, ["workspace", "owner", "name"])
+       }}
     else
       {:ok, _workspace} -> {:error, :requester_unknown}
       {:error, _reason} = error -> error

@@ -294,6 +294,10 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
     "router" => "default_router_model",
     "task" => "default_task_model"
   }
+  @default_tiers %{
+    "router" => "router",
+    "task" => "worker"
+  }
 
   @doc """
   The AI models page: the catalog choices, the org's allowed list, the
@@ -330,12 +334,22 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
         {:error, _reason} -> {"unavailable", []}
       end
 
+    {platform_status, platform_models} =
+      case Models.platform_catalog() do
+        {:ok, models} -> {"ok", models}
+        {:error, _reason} -> {"unavailable", []}
+      end
+
+    platform_ids = MapSet.new(platform_models, & &1["id"])
+    platform_router_options = Models.platform_options(platform_models, "router")
+    platform_task_options = Models.platform_options(platform_models, "worker")
+
     allowed = Enum.map(org.allowed_models || [], &Models.option(&1, catalog))
     router = default_option(org.default_router_model, catalog)
     task = default_option(org.default_task_model, catalog)
     offered = if allowed == [], do: catalog, else: allowed
     platform = Models.platform_defaults()
-    source = &sourced(&1, served)
+    source = &sourced(&1, served, platform_status, platform_ids)
 
     %{
       "catalog_status" => status,
@@ -351,6 +365,10 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
       "default_options" => %{
         "router" => offered |> with_current(router) |> Enum.map(source),
         "task" => offered |> with_current(task) |> Enum.map(source)
+      },
+      "platform_options" => %{
+        "router" => Enum.map(platform_router_options, source),
+        "task" => Enum.map(platform_task_options, source)
       },
       "platform_defaults" => %{
         "router" => platform["router"],
@@ -389,7 +407,7 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
     %{option | "choice" => choice, "key" => Models.key(choice)}
   end
 
-  defp sourced(option, served) do
+  defp sourced(option, served, platform_status, platform_ids) do
     {served_by, plans, key_sources} =
       case option["choice"] do
         # A pay-per-use choice runs on a subscription first, then on a key.
@@ -408,6 +426,11 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
             _none ->
               {nil, [], []}
           end
+
+        %{"kind" => "platform", "model" => id} ->
+          if platform_status == "ok" and not MapSet.member?(platform_ids, id),
+            do: {nil, [], []},
+            else: {"platform", [], []}
 
         %{"kind" => "platform"} ->
           {"platform", [], []}
@@ -556,24 +579,31 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
       {:ok, choice} when is_map(choice) ->
         if Models.normalize(choice) == current,
           do: {:ok, current},
-          else: choose_default(org, field, choice, catalog_result)
+          else: choose_default(org, role, field, choice, catalog_result)
 
       {:ok, _other} ->
         invalid_model_settings()
     end
   end
 
-  defp choose_default(org, field, choice, catalog_result) do
-    case Models.choose(org, choice, catalog_result) do
-      {:ok, value} ->
-        {:ok, value}
+  defp choose_default(org, role, field, choice, catalog_result) do
+    expected_tier = @default_tiers[role]
 
-      {:error, reason} when reason in [:unavailable, :timeout] ->
-        write_failed(gettext("Couldn't save the model settings."))
+    if match?(%{"kind" => "platform", "tier" => tier} when tier != expected_tier, choice) do
+      {:error, 422, "invalid_model_settings", gettext("Couldn't save the model settings."),
+       %{"fields" => %{field => [gettext("Choose a model from the list.")]}}}
+    else
+      case Models.choose(org, choice, catalog_result) do
+        {:ok, value} ->
+          {:ok, value}
 
-      {:error, _refused} ->
-        {:error, 422, "invalid_model_settings", gettext("Couldn't save the model settings."),
-         %{"fields" => %{field => [gettext("Choose a model from the list.")]}}}
+        {:error, reason} when reason in [:unavailable, :timeout] ->
+          write_failed(gettext("Couldn't save the model settings."))
+
+        {:error, _refused} ->
+          {:error, 422, "invalid_model_settings", gettext("Couldn't save the model settings."),
+           %{"fields" => %{field => [gettext("Choose a model from the list.")]}}}
+      end
     end
   end
 
@@ -586,7 +616,7 @@ defmodule BridgeForTeamsWeb.DashboardSettings do
             {"default_router_model", router},
             {"default_task_model", task}
           ],
-          default && allowed != [] && default not in allowed,
+          default && default["kind"] != "platform" && allowed != [] && default not in allowed,
           do: field
 
     if disallowed == [] do

@@ -59,6 +59,7 @@ test "detailB reload preserves sent request detail" {
         title: "Fixture",
         content: "",
         status: "pending",
+        sender_status: "",
         task_status: "",
         reply: "",
         decline_reason: "",

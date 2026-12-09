@@ -434,6 +434,93 @@ it("shows the Workspace's Drive read-only on the web, and downloads through the 
   expect(screen.queryByTestId("drive-selection-bar")).toBeNull();
 });
 
+it("uploads raw bytes directly without staging when the selected space is a writable remote Drive", async () => {
+  const bridge = installNativeBridgeMock({ platform: "electron" });
+  const stageImport = vi.fn();
+  bridge.synchronicity.stageImport = stageImport;
+  const drive: DriveValue = {
+    ...deviceDrive(),
+    node: { status: "off" },
+    spaces: [
+      {
+        id: "comma-drive",
+        name: "Acme",
+        remote: true,
+        writable: true,
+        synced: true,
+        workspaceId: "ws_acme",
+      },
+    ],
+    files: [],
+  };
+  const { core, user } = renderDrive(drive, () => null);
+  await screen.findByTestId("drive-space-comma-drive");
+  expect(screen.getByTestId("drive-add-files")).not.toBeDisabled();
+  expect(screen.getByTestId("drive-empty-upload")).not.toBeDisabled();
+
+  const input = document.querySelector<HTMLInputElement>(
+    'input[type="file"]:not([data-testid])'
+  )!;
+  await user.upload(input, [new File(["hello"], "team.txt")]);
+  await waitFor(() => expect(core.sentTo("drive.upload")).toHaveLength(1));
+  expect(stageImport).not.toHaveBeenCalled();
+  const [sent] = core.sentTo("drive.upload") as [
+    {
+      space: string;
+      workspaceId?: string;
+      files: { bytes: Uint8Array; name: string }[];
+    },
+  ];
+  expect(sent.space).toBe("comma-drive");
+  expect(sent.workspaceId).toBe("ws_acme");
+  expect(sent.files).toHaveLength(1);
+  expect(sent.files[0]!.name).toBe("team.txt");
+  expect(new TextDecoder().decode(sent.files[0]!.bytes)).toBe("hello");
+});
+
+it("batches large remote folder uploads and stops cleanly on workspace-switch cancellation", async () => {
+  installNativeBridgeMock({ platform: "web" });
+  const { uploadDriveFiles } = await import("../driveTransfers");
+  const batches: number[] = [];
+  const files = Array.from(
+    { length: 1001 },
+    (_, i) => new File(["x"], `file-${i}.txt`)
+  );
+  await uploadDriveFiles(
+    files,
+    { spaceId: "comma-drive", remote: true, workspaceId: "ws_acme" },
+    {
+      call: (async (
+        _name: string,
+        params: { files: unknown[]; workspaceId?: string }
+      ) => {
+        expect(params.workspaceId).toBe("ws_acme");
+        expect(params.files.length).toBeLessThanOrEqual(16);
+        batches.push(params.files.length);
+        return { uploaded: params.files.length, failed: 0 };
+      }) as never,
+      locale: "en",
+    }
+  );
+  expect(batches.reduce((a, b) => a + b, 0)).toBe(1001);
+  expect(batches.length).toBe(Math.ceil(1001 / 16));
+
+  // Workspace-switch cancellation stops remaining batches immediately.
+  let callsAfterCancel = 0;
+  await uploadDriveFiles(
+    files.slice(0, 40),
+    { spaceId: "comma-drive", remote: true, workspaceId: "ws_acme" },
+    {
+      call: (async () => {
+        callsAfterCancel += 1;
+        throw Object.assign(new Error("cancelled"), { code: "cancelled" });
+      }) as never,
+      locale: "en",
+    }
+  );
+  expect(callsAfterCancel).toBe(1);
+});
+
 it("stages picked files with Main and has the core upload them; the panel shows the core's transfers", async () => {
   const bridge = installNativeBridgeMock({ platform: "electron" });
   bridge.synchronicity.stageImport = vi.fn(async ({ source }: { source: unknown }) => {
@@ -616,20 +703,162 @@ it("edits a memory file in the preview, and saves over what the Router wrote onc
   ]);
 });
 
-it("hides local sync controls when the local node is off on Electron and disables uploads when no space exists", async () => {
+it("hides local sync controls, empty upload prompt, and rail mutations when the local node is off on Electron", async () => {
   const drive: DriveValue = {
     ...deviceDrive(),
     node: { status: "off" },
-    spaces: [],
+    spaces: [
+      { id: "comma-system-files", name: "", remote: true, writable: false },
+      { id: "comma-task-files", name: "", remote: true, writable: false },
+    ],
     files: [],
     devices: [],
     localSyncEnabled: false,
     localSyncRoot: "",
   };
-  renderDrive(drive);
+  const { user } = renderDrive(drive);
+  await user.click(await screen.findByTestId("drive-space-comma-task-files"));
   expect(await screen.findByText("Folder is empty")).toBeInTheDocument();
   expect(screen.queryByTestId("drive-sync-trigger")).toBeNull();
   expect(screen.queryByTestId("drive-filter-trigger")).toBeNull();
   expect(screen.getByTestId("drive-add-files")).toBeDisabled();
-  expect(screen.getByTestId("drive-empty-upload")).toBeDisabled();
+  expect(screen.queryByTestId("drive-empty-upload")).toBeNull();
+  expect(
+    screen.queryByText(
+      "After creating a new folder or uploading files, the content will be displayed here."
+    )
+  ).toBeNull();
+  await openMenu(user, screen.getByTestId("drive-space-rail"));
+  expect(screen.queryByRole("menu")).toBeNull();
+});
+
+const droppedDirEntry = (name: string, entries: unknown[]) => ({
+  name,
+  isDirectory: true,
+  createReader() {
+    let first = true;
+    return {
+      readEntries(resolve: (entries: unknown[]) => void) {
+        resolve(first ? entries : []);
+        first = false;
+      },
+    };
+  },
+});
+
+it("bounds byte reads across all subdirectories in one dropped folder and preserves relative paths", async () => {
+  installNativeBridgeMock({ platform: "web" });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reading = 0;
+  const uploadedPaths: string[] = [];
+  const drive: DriveValue = {
+    ...deviceDrive(),
+    node: { status: "off" },
+    spaces: [
+      {
+        id: "comma-drive",
+        name: "Team",
+        remote: true,
+        writable: true,
+        workspaceId: "ws_team",
+      },
+    ],
+    files: [],
+  };
+  renderDrive(drive, async (name, params) => {
+    if (name !== "drive.upload") return null;
+    await gate;
+    const files = params.files as { name: string; relativeDir?: string }[];
+    for (const entry of files) {
+      uploadedPaths.push(
+        entry.relativeDir ? `${entry.relativeDir}/${entry.name}` : entry.name
+      );
+    }
+    return { uploaded: files.length, failed: 0 };
+  });
+
+  const dirs = Array.from({ length: 24 }, (_, i) =>
+    droppedDirEntry(`sub-${i}`, [
+      {
+        isFile: true,
+        file(resolve: (file: File) => void) {
+          const entry = new File(["x"], "one.txt");
+          Object.defineProperty(entry, "arrayBuffer", {
+            value: async () => {
+              reading += 1;
+              return Uint8Array.of(1).buffer;
+            },
+          });
+          resolve(entry);
+        },
+      },
+    ])
+  );
+
+  const pane = await screen.findByTestId("drive-file-pane");
+  await waitFor(() => expect(screen.getByTestId("drive-add-files")).not.toBeDisabled());
+  fireEvent.drop(pane, {
+    dataTransfer: {
+      types: ["Files"],
+      items: [{ webkitGetAsEntry: () => droppedDirEntry("root", dirs) }],
+      files: [],
+    },
+  });
+
+  await waitFor(() => expect(reading).toBeGreaterThan(0));
+  expect(reading).toBeLessThanOrEqual(16);
+
+  release();
+  await waitFor(() => expect(uploadedPaths).toHaveLength(24));
+  expect(uploadedPaths[0]).toBe("root/sub-0/one.txt");
+  expect(uploadedPaths[23]).toBe("root/sub-23/one.txt");
+});
+
+it("shows a generic truncation notice for partial listings below the 50,000-file cap", async () => {
+  const drive = webDrive();
+  const { core } = renderDrive(drive);
+  await screen.findByTestId("drive-space-comma-drive");
+  expect(screen.queryByTestId("drive-listing-truncated")).toBeNull();
+
+  drive.spaces = drive.spaces.map((space) =>
+    space.id === "comma-drive" ? { ...space, truncated: true } : space
+  );
+  core.changed("drive");
+
+  const notice = await screen.findByTestId("drive-listing-truncated");
+  expect(notice).toHaveTextContent("Some files in this space are not listed.");
+  expect(notice).not.toHaveTextContent("50,000");
+});
+
+it("tells the user to select the file again when retrying an evicted upload", async () => {
+  const drive: DriveValue = {
+    ...deviceDrive(),
+    transfers: [
+      {
+        id: "transfer-old",
+        direction: "upload",
+        fileName: "old.txt",
+        spaceId: "comma-drive",
+        status: "error",
+      },
+    ],
+  };
+  const { core, user } = renderDrive(drive, async (name) => {
+    if (name === "drive.retryTransfer") {
+      throw Object.assign(new Error("The upload's file is no longer kept."), {
+        code: "not_found",
+      });
+    }
+    return null;
+  });
+
+  await user.click(await screen.findByTestId("drive-transfer-toggle"));
+  const row = await screen.findByTestId("drive-transfer-transfer-old");
+  await user.click(within(row).getByRole("button", { name: "Retry" }));
+
+  await waitFor(() => expect(core.sentTo("drive.retryTransfer")).toHaveLength(1));
+  expect(await screen.findByText(/select the file again/i)).toBeInTheDocument();
 });

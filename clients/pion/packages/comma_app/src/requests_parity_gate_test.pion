@@ -264,7 +264,7 @@ fn rp_feed(more : Bool, reply : String) -> comma_app_state::SettingsFeed {
   comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
     incoming_requests: Some([
-      comma_app_state::IncomingRequestRow::{ id: "rq-1", sender_id: "", task: "", sender: "Kai", email: "kai@example.com", title: "Audit release notes", content: "Please check the changelog against the release.", status: "pending", created_ms: comma_app_state::fixture_now_ms - day, decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{ id: "rq-1", sender_id: "", task: "", sender: "Kai", email: "kai@example.com", title: "Audit release notes", content: "Please check the changelog against the release.", status: "pending", task_status: "", created_ms: comma_app_state::fixture_now_ms - day, decline_reason: "", cft: None },
       comma_app_state::IncomingRequestRow::{
         id: "rq-cft",
         sender_id: "",
@@ -274,17 +274,18 @@ fn rp_feed(more : Bool, reply : String) -> comma_app_state::SettingsFeed {
         title: "Refund question",
         content: "A customer asks about a refund.",
         status: "accepted",
+        task_status: "",
         created_ms: comma_app_state::fixture_now_ms - 3600000L,
         decline_reason: "",
         cft: Some(comma_app_state::CftView::{ org: "Acme", swarm: "Support", destination: Some(("slack", "C1", "T1")), reply: Some(comma_app_state::CftReplyView::{ status: reply, draft: "We refunded the order.", published: None, published_ms: 0L }) }),
       },
-      comma_app_state::IncomingRequestRow::{ id: "rq-old", sender_id: "", task: "", sender: "Mia", email: "mia@example.com", title: "Old request", content: "Done", status: "declined", created_ms: comma_app_state::fixture_now_ms - day, decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{ id: "rq-old", sender_id: "", task: "", sender: "Mia", email: "mia@example.com", title: "Old request", content: "Done", status: "declined", task_status: "", created_ms: comma_app_state::fixture_now_ms - day, decline_reason: "", cft: None },
     ]),
     incoming_requests_more: more,
     sent_requests: Some([
-      comma_app_state::SentRequestRow::{ id: "sr-1", to_id: "", to: "Mia", email: "mia@example.com", title: "Book a room", content: "Please book a room for Friday.", status: "accepted", decline_reason: "", task_status: "done", reply: "**Booked** room 4.", updated_ms: comma_app_state::fixture_now_ms - 7200000L },
-      comma_app_state::SentRequestRow::{ id: "sr-2", to_id: "", to: "Noor", email: "noor@example.com", title: "Review my draft", content: "Could you review it?", status: "pending", decline_reason: "", task_status: "", reply: "", updated_ms: comma_app_state::fixture_now_ms - 600000L },
-      comma_app_state::SentRequestRow::{ id: "sr-3", to_id: "", to: "Ravi", email: "ravi@example.com", title: "Withdrawn one", content: "Never mind", status: "withdrawn", decline_reason: "", task_status: "", reply: "", updated_ms: comma_app_state::fixture_now_ms },
+      comma_app_state::SentRequestRow::{ id: "sr-1", to_id: "", to: "Mia", email: "mia@example.com", title: "Book a room", content: "Please book a room for Friday.", status: "accepted", sender_status: "replied", decline_reason: "", task_status: "completed", reply: "**Booked** room 4.", updated_ms: comma_app_state::fixture_now_ms - 7200000L },
+      comma_app_state::SentRequestRow::{ id: "sr-2", to_id: "", to: "Noor", email: "noor@example.com", title: "Review my draft", content: "Could you review it?", status: "pending", sender_status: "pending", decline_reason: "", task_status: "", reply: "", updated_ms: comma_app_state::fixture_now_ms - 600000L },
+      comma_app_state::SentRequestRow::{ id: "sr-3", to_id: "", to: "Ravi", email: "ravi@example.com", title: "Withdrawn one", content: "Never mind", status: "withdrawn", sender_status: "cancelled", decline_reason: "", task_status: "", reply: "", updated_ms: comma_app_state::fixture_now_ms },
     ]),
   }
 }
@@ -414,7 +415,14 @@ test "Inbox: a request the person sent opens as what came of it: its words, whom
   t.run_shown(400.0)
   debug_assert(m.route.get() == comma_app_state::Route::InboxOpen("task-request-sent:sr-1"), "open in the detail pane")
   debug_assert(shows(t, "Please book a room for Friday.") && shows(t, msg("task_panel_to")) && shows(t, "Mia"), "its words and whom it went to")
+  debug_assert(shows(t, msg("task_requests_status_replied")), "shows Replied sender status")
   debug_assert(!shows(t, msg("task_requests_no_result")), "its Task has a reply: no `no result yet`")
+  let sr_row = t.get(view::Role::Button, label="Book a room").rect
+  t.right_click(sr_row.0 + sr_row.2 / 2.0, sr_row.1 + sr_row.3 / 2.0)
+  t.run_shown(300.0)
+  t.tap_text(msg("task_requests_cancel"))
+  t.run_shown(300.0)
+  debug_assert(rp_settings(fx).contains(comma_app_state::SettingsCmd::UpdateSentRequest("sr-1", "cancel")), "sent request cancelled from Inbox row menu")
   t.dispose()
   let (_m2, fx2, t2) = rp_inbox(rp_feed(false, "pending_review"))
   t2.click(view::Role::Button, label="Review my draft")

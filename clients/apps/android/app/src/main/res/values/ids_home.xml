@@ -28,4 +28,11 @@
     <item name="remote_image_job" type="id" />
     <item name="home_meeting_bar" type="id" />
     <item name="home_meeting_leave" type="id" />
+    <item name="home_upcoming_meeting_card" type="id" />
+    <item name="home_upcoming_meeting_join" type="id" />
+    <item name="home_upcoming_meeting_dismiss" type="id" />
+    <item name="home_upcoming_meeting_send_bot" type="id" />
+    <item name="home_upcoming_meeting_view_task" type="id" />
+    <item name="home_upcoming_meeting_leave_bot" type="id" />
+    <item name="home_upcoming_meeting_stack_peek" type="id" />
 </resources>

@@ -343,6 +343,12 @@ defmodule SalixAgent.AgentManagement do
   end
 
   defp create_owned(scope, input, id, audit, product) do
+    opts =
+      if is_nil(input["model"]) and
+           SalixAgent.PlatformModels.platform_model_choice?(product["model"]),
+         do: [platform_models: true],
+         else: []
+
     %{
       "group_id" => scope.group_id,
       "role" => "worker",
@@ -352,7 +358,7 @@ defmodule SalixAgent.AgentManagement do
       "runtime_config" => %{"kind" => "internal"}
     }
     |> Map.merge(product)
-    |> Control.create_owned_preallocated(scope.tenant_id, id)
+    |> Control.create_owned_preallocated(scope.tenant_id, id, opts)
   end
 
   defp writable(record) do

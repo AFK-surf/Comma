@@ -275,6 +275,353 @@ describe("Drive uploads", () => {
     expect(t.value().transfers).toEqual([]);
   });
 
+  it("uploads raw bytes to a writable Team Workspace Organization Drive, supports retry, write, and delete", async () => {
+    const t = setup();
+    t.host.api.on("GET", "/v1/comma/workspaces", {
+      data: [
+        {
+          id: "ws_team",
+          group_id: "grp_team",
+          name: "Acme Workspace",
+          kind: "team",
+          org_id: "org_acme",
+          org_name: "Acme",
+        },
+      ],
+    });
+    t.host.api.on("GET", "/v1/comma/workspaces/ws_team/skills", { data: [] });
+    t.host.api.on("GET", "/v1/comma/groups/grp_team/system-files", {
+      files: [],
+      next_cursor: null,
+    });
+    t.host.api.on("GET", "/v1/comma/groups/grp_team/system-files/instructions", {
+      content: "",
+    });
+    const stored = new Map<string, Uint8Array>();
+    let failNextPut = false;
+    t.host.api.on("GET", "/v1/comma/groups/grp_team/drive/tree", () =>
+      json(200, {
+        writable: true,
+        truncated: false,
+        entries: [...stored.entries()].map(([path, bytes], idx) => ({
+          path,
+          name: path.split("/").at(-1)!,
+          kind: "file",
+          size: bytes.length,
+          modified_at: 100 + idx,
+          etag: `etag-${path}-${bytes.length}`,
+        })),
+      })
+    );
+    t.host.api.on("PUT", "/v1/comma/groups/grp_team/drive/file", (req) => {
+      if (failNextPut) {
+        failNextPut = false;
+        return json(503, { error: "unavailable" });
+      }
+      const query = new URLSearchParams(req.path.split("?")[1] ?? "");
+      const path = query.get("path")!;
+      const body = req.body instanceof Uint8Array ? req.body : new Uint8Array();
+      stored.set(path, body);
+      return json(200, {
+        path,
+        size: body.length,
+        etag: `etag-${path}-${body.length}`,
+        modified_at: 200,
+      });
+    });
+    t.host.api.on("DELETE", "/v1/comma/groups/grp_team/drive/file", (req) => {
+      const query = new URLSearchParams(req.path.split("?")[1] ?? "");
+      const path = query.get("path")!;
+      stored.delete(path);
+      return json(200, { deleted: true, path });
+    });
+
+    await t.settle();
+    const orgSpace = t.value().spaces.find((s) => s.id === HOSTED_SPACE);
+    expect(orgSpace).toMatchObject({
+      id: HOSTED_SPACE,
+      name: "Acme",
+      remote: true,
+      writable: true,
+    });
+
+    // Upload two files (one fails first, then succeeds on retry).
+    failNextPut = true;
+    expect(
+      await t.client.call("drive.upload", {
+        space: HOSTED_SPACE,
+        folderPath: "docs",
+        files: [
+          { bytes: new Uint8Array([1, 2]), name: "a.bin" },
+          { bytes: new Uint8Array([3, 4, 5]), name: "b.bin", relativeDir: "sub" },
+        ],
+      })
+    ).toEqual({ uploaded: 1, failed: 1 });
+    await t.settle();
+    expect(stored.get("docs/sub/b.bin")).toEqual(new Uint8Array([3, 4, 5]));
+    expect(stored.has("docs/a.bin")).toBe(false);
+
+    const failedRow = t.value().transfers.find((r) => r.fileName === "a.bin")!;
+    expect(failedRow.status).toBe("error");
+    expect(
+      await t.client.call("drive.retryTransfer", { transfer: failedRow.id })
+    ).toBeNull();
+    await t.settle();
+    expect(stored.get("docs/a.bin")).toEqual(new Uint8Array([1, 2]));
+    expect(t.value().files.some((f) => f.name === "a.bin" && f.writable)).toBe(true);
+
+    // Local node was never touched for Team Workspace.
+    expect(t.drive.ran).toEqual([]);
+
+    // drive.write and drive.delete work on writable hosted space.
+    await t.client.call("drive.write", {
+      space: HOSTED_SPACE,
+      name: "note.md",
+      bytes: new TextEncoder().encode("hi"),
+    });
+    await t.settle();
+    expect(new TextDecoder().decode(stored.get("note.md"))).toBe("hi");
+
+    const deleteReqsBefore = t.host.api.requests.filter(
+      (r) => r.method === "DELETE"
+    ).length;
+    await t.client.call("drive.delete", {
+      files: [t.id("note.md")],
+      expectedHashes: { [t.id("note.md")]: "etag-note.md-2" },
+    });
+    await t.settle();
+    expect(stored.has("note.md")).toBe(false);
+    const deleteReq = t.host.api.requests
+      .filter((r) => r.method === "DELETE")
+      .slice(deleteReqsBefore)[0]!;
+    expect(deleteReq.path).toContain("expected_etag=etag-note.md-2");
+  });
+
+  it("rejects drive.upload when workspaceId no longer matches the active workspace", async () => {
+    const t = setup();
+    t.host.api.on("GET", "/v1/comma/workspaces", {
+      data: [
+        {
+          id: "ws_a",
+          group_id: "grp_a",
+          name: "Acme",
+          kind: "team",
+          org_id: "org_a",
+          org_name: "Acme",
+        },
+        {
+          id: "ws_b",
+          group_id: "grp_b",
+          name: "Beta",
+          kind: "team",
+          org_id: "org_b",
+          org_name: "Beta",
+        },
+      ],
+    });
+    for (const id of ["ws_a", "ws_b"]) {
+      t.host.api.on("GET", `/v1/comma/workspaces/${id}/skills`, { data: [] });
+    }
+    for (const grp of ["grp_a", "grp_b"]) {
+      t.host.api.on("GET", `/v1/comma/groups/${grp}/system-files`, {
+        files: [],
+        next_cursor: null,
+      });
+      t.host.api.on("GET", `/v1/comma/groups/${grp}/system-files/instructions`, {
+        content: "",
+      });
+      t.host.api.on("GET", `/v1/comma/groups/${grp}/drive/tree`, {
+        writable: true,
+        entries: [],
+      });
+      t.host.api.on("PUT", `/v1/comma/groups/${grp}/drive/file`, {
+        path: "secret.txt",
+        size: 1,
+        etag: "e1",
+        modified_at: 1,
+      });
+    }
+    await t.settle();
+    await t.client.call("workspace.select", { workspace: "ws_b" });
+    await t.settle();
+
+    await expect(
+      t.client.call("drive.upload", {
+        space: HOSTED_SPACE,
+        workspaceId: "ws_a",
+        files: [{ bytes: new Uint8Array([9]), name: "secret.txt" }],
+      })
+    ).rejects.toMatchObject({ code: "cancelled" });
+    await t.settle();
+    expect(t.value().transfers).toEqual([]);
+    expect(
+      t.host.api.requests.some(
+        (r) => r.method === "PUT" && r.path.includes("/drive/file")
+      )
+    ).toBe(false);
+  });
+
+  it("paginates hosted Drive tree listings across next_cursor pages", async () => {
+    const t = setup();
+    t.host.api.on("GET", "/v1/comma/workspaces", {
+      data: [
+        {
+          id: "ws_team",
+          group_id: "grp_team",
+          name: "Acme",
+          kind: "team",
+          org_id: "org_acme",
+          org_name: "Acme",
+        },
+      ],
+    });
+    t.host.api.on("GET", "/v1/comma/workspaces/ws_team/skills", { data: [] });
+    t.host.api.on("GET", "/v1/comma/groups/grp_team/system-files", {
+      files: [],
+      next_cursor: null,
+    });
+    t.host.api.on("GET", "/v1/comma/groups/grp_team/system-files/instructions", {
+      content: "",
+    });
+    t.host.api.on("GET", "/v1/comma/groups/grp_team/drive/tree", (req) => {
+      const query = new URLSearchParams(req.path.split("?")[1] ?? "");
+      const cursor = query.get("cursor");
+      if (!cursor) {
+        return json(200, {
+          writable: true,
+          truncated: true,
+          next_cursor: "a.txt",
+          entries: [
+            {
+              path: "a.txt",
+              name: "a.txt",
+              kind: "file",
+              size: 1,
+              modified_at: 1,
+              etag: "e1",
+            },
+          ],
+        });
+      }
+      return json(200, {
+        writable: true,
+        truncated: false,
+        next_cursor: null,
+        entries: [
+          {
+            path: "z.txt",
+            name: "z.txt",
+            kind: "file",
+            size: 2,
+            modified_at: 2,
+            etag: "e2",
+          },
+        ],
+      });
+    });
+
+    await t.settle();
+    const orgFiles = t.value().files.filter((f) => f.spaceId === HOSTED_SPACE);
+    expect(orgFiles.map((f) => f.name)).toEqual(["a.txt", "z.txt"]);
+    const orgSpace = t.value().spaces.find((s) => s.id === HOSTED_SPACE);
+    expect(orgSpace?.workspaceId).toBe("ws_team");
+    expect(orgSpace?.truncated).toBeUndefined();
+  });
+
+  it("refuses hosted byte uploads on read-only hosted Drive spaces", async () => {
+    const t = setup({ web: true });
+    t.host.api.on("GET", "/v1/comma/groups/grp_w1/drive/tree", {
+      entries: [],
+    });
+    await t.settle();
+    expect(
+      await t.client.call("drive.upload", {
+        space: HOSTED_SPACE,
+        files: [{ bytes: new Uint8Array([1]), name: "blocked.txt" }],
+      })
+    ).toEqual({ uploaded: 0, failed: 1 });
+    await t.settle();
+    expect(t.rows()).toEqual([["upload", "blocked.txt", "error"]]);
+    expect(
+      t.host.api.requests.some(
+        (r) => r.method === "PUT" && r.path.includes("/drive/file")
+      )
+    ).toBe(false);
+  });
+
+  it("cancels queued hosted uploads on Team A -> Team B switch so bytes never upload to Team B", async () => {
+    const t = setup();
+    t.host.api.on("GET", "/v1/comma/workspaces", {
+      data: [
+        {
+          id: "ws_a",
+          group_id: "grp_a",
+          name: "Acme",
+          kind: "team",
+          org_id: "org_a",
+          org_name: "Acme",
+        },
+        {
+          id: "ws_b",
+          group_id: "grp_b",
+          name: "Beta",
+          kind: "team",
+          org_id: "org_b",
+          org_name: "Beta",
+        },
+      ],
+    });
+    for (const id of ["ws_a", "ws_b"]) {
+      t.host.api.on("GET", `/v1/comma/workspaces/${id}/skills`, { data: [] });
+    }
+    for (const grp of ["grp_a", "grp_b"]) {
+      t.host.api.on("GET", `/v1/comma/groups/${grp}/system-files`, {
+        files: [],
+        next_cursor: null,
+      });
+      t.host.api.on("GET", `/v1/comma/groups/${grp}/system-files/instructions`, {
+        content: "",
+      });
+      t.host.api.on("GET", `/v1/comma/groups/${grp}/drive/tree`, {
+        writable: true,
+        entries: [],
+      });
+      t.host.api.on("PUT", `/v1/comma/groups/${grp}/drive/file`, {
+        path: "x",
+        size: 1,
+        etag: "e",
+        modified_at: 1,
+      });
+    }
+    const releaseA1 = t.host.api.hold("PUT", "/v1/comma/groups/grp_a/drive/file");
+    const releaseA2 = t.host.api.hold("PUT", "/v1/comma/groups/grp_a/drive/file");
+
+    await t.settle();
+    const uploadPromise = t.client.call("drive.upload", {
+      space: HOSTED_SPACE,
+      files: [
+        { bytes: new Uint8Array([1]), name: "u1.bin" },
+        { bytes: new Uint8Array([2]), name: "u2.bin" },
+        { bytes: new Uint8Array([3]), name: "u3.bin" },
+      ],
+    });
+    await t.settle();
+
+    // Switch to Team B while u3.bin is still queued behind the 2 permits.
+    await t.client.call("workspace.select", { workspace: "ws_b" });
+    await t.settle();
+    releaseA1();
+    releaseA2();
+    const result = (await uploadPromise) as { uploaded: number; failed: number };
+    expect(result.failed).toBeGreaterThanOrEqual(1);
+    expect(
+      t.host.api.requests.some(
+        (r) =>
+          r.method === "PUT" && r.path.startsWith("/v1/comma/groups/grp_b/drive/file")
+      )
+    ).toBe(false);
+  });
+
   it("drops another account's transfers", async () => {
     const t = setup();
     t.drive.put("drive", [file("a.txt", 1)]);
@@ -291,5 +638,59 @@ describe("Drive uploads", () => {
     await t.settle();
     expect(t.value().transfers).toEqual([]);
     expect(t.drive.staged.size).toBe(0);
+  });
+});
+
+describe("DriveTransfers retained retry byte budget", () => {
+  it("evicts oldest failed hosted upload buffers when retained bytes exceed the cap", async () => {
+    const { Effect } = await import("effect");
+    const { CoreError } = await import("@comma/core-kernel");
+    const { DriveTransfers } = await import("../src/drive/transfers");
+    let fail = true;
+    const uploaded: string[] = [];
+    const transfers = new DriveTransfers({
+      nodeFile: () => undefined,
+      file: () => undefined,
+      hostedGroup: () => "group_team",
+      read: () => Effect.fail(new CoreError("not_found", "unused")),
+      writable: () => Effect.void,
+      run: () => Effect.fail(new CoreError("unavailable", "unused")),
+      node: undefined,
+      desktop: undefined,
+      changed: () => {},
+      uploadHosted: (_groupId, _space, path) => {
+        if (fail) return Effect.fail(new CoreError("failed", "offline"));
+        uploaded.push(path);
+        return Effect.void;
+      },
+      imported: () => {},
+      importedHosted: () => {},
+      fork: () => {},
+      maxRetainedUploadBytes: 100,
+    });
+
+    // Three 40-byte failures exceed the 100-byte budget; oldest (a.bin) must be evicted.
+    for (const name of ["a.bin", "b.bin", "c.bin"]) {
+      await Effect.runPromise(
+        transfers.upload("comma-drive", undefined, [
+          { bytes: new Uint8Array(40), name },
+        ])
+      );
+    }
+
+    const rowFor = (name: string) =>
+      transfers.rows.find((row) => row.fileName === name)!;
+    expect(rowFor("a.bin").status).toBe("error");
+    expect(rowFor("b.bin").status).toBe("error");
+    expect(rowFor("c.bin").status).toBe("error");
+
+    fail = false;
+    await expect(
+      Effect.runPromise(transfers.retry(rowFor("a.bin").id))
+    ).rejects.toThrow("no longer kept");
+
+    await Effect.runPromise(transfers.retry(rowFor("b.bin").id));
+    await Effect.runPromise(transfers.retry(rowFor("c.bin").id));
+    expect(uploaded).toEqual(["b.bin", "c.bin"]);
   });
 });

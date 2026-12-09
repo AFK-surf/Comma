@@ -18,6 +18,7 @@ import {
   GoogleMeetAppTileLogo,
   meetingAppTile,
   MicrosoftTeamsAppTileLogo,
+  ZoomAppTileLogo,
 } from "./MeetingPlatformLogos";
 import { XBrandIcon } from "../icons";
 import {
@@ -115,6 +116,7 @@ const meetingPlatformLogos: Record<string, ProviderBrandLogoComponent> = {
   googlemeet: GoogleMeetAppTileLogo,
   microsoftteams: MicrosoftTeamsAppTileLogo,
   teams: MicrosoftTeamsAppTileLogo,
+  zoom: ZoomAppTileLogo,
 };
 
 // Meeting apps that are also providers (Slack, Feishu, Lark): their bare

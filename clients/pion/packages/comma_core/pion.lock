@@ -32,8 +32,8 @@ subdir = "packages/ordered_collections"
 [[package]]
 name = "signals"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:154b1b2faa48b4377bdf7dfcb8e207ec39a3d854"
-rev = "154b1b2faa48b4377bdf7dfcb8e207ec39a3d854"
+ref = "rev:a278277217edef3715d5de51e2c0c6a357f15fa0"
+rev = "a278277217edef3715d5de51e2c0c6a357f15fa0"
 subdir = "packages/signals"
 
 [[package]]

@@ -5,7 +5,8 @@
 // person or by the app, it is let go of and its kind told.
 //
 // Invar takes one maker of the trees of the windows beside the first (`ui::set_window_tree`): `window_kind` registers a
-// kind's, the first registration installs the one maker that hands each window to its kind by what it shows.
+// kind's, the first registration installs the one maker that hands each window to its kind by what it shows (a window
+// opened from a JSON spec by the spec's `"what"`).
 //
 // What reaches the system goes through `WindowPorts`, so the tests drive the same book with scripted windows.
 
@@ -39,6 +40,23 @@ pub fn native_window_ports() -> WindowPorts {
     close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
     title: fn(wid : Int, t : String) { hostapi::window_set_title(wid, t) },
   }
+}
+
+///|
+/// What a window opened from a host spec (`ui::window_open_here` with the JSON `window_open_id` takes: a borderless
+/// sheet, a panel) shows: its `"what"`; anything else is what it shows itself.
+pub fn spec_what(shows : String) -> String {
+  if !shows.starts_with("{") {
+    return shows
+  }
+  let key = "\"what\":\""
+  let at = shows.index_of(key)
+  if at < 0 {
+    return shows
+  }
+  let rest = shows.slice(at + key.length(), shows.length())
+  let end = rest.index_of("\"")
+  if end < 0 { shows } else { rest.slice(0, end) }
 }
 
 ///|
@@ -175,8 +193,9 @@ pub fn window_kind(kind : String, make : (view::View, Int, String) -> Unit) -> U
   // (given each time: a run's start (a Tester's) forgets the maker Invar was given before)
   ui::set_window_tree(fn(wid : Int, what : String) -> (view::View) -> Unit {
     fn(root : view::View) {
-      match window_makers.get(kind_of(what)) {
-        Some(f) => f(root, wid, what)
+      let shows = spec_what(what)
+      match window_makers.get(kind_of(shows)) {
+        Some(f) => f(root, wid, shows)
         None => ()
       }
     }

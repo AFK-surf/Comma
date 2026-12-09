@@ -71,7 +71,7 @@ pub fn Core::home_chat(self : Core) -> HomeChatView {
     chat,
     kept: h.kept,
     error,
-    queued: h.queued.length(),
+    queued: self.home_queued_count(),
     unread_count: count,
     latest_message_id: latest,
     read_error: h.read_error,
@@ -127,13 +127,21 @@ fn Core::open_home_chat(self : Core) -> Unit {
   let h = self.live.home
   h.open = true
   match h.status {
-    HomeStatus::Ready(c) => self.open_chat(h.group, c)
+    HomeStatus::Ready(c) => {
+      let chat = self.chat(h.group, c)
+      self.migrate_home_to_chat(w.id, chat)
+      self.open_chat(h.group, c)
+      self.release_held()
+    }
     _ =>
     match self.kept.get(self.acct_key("home_chat:" + w.id)) {
       Some(c) => {
         h.status = HomeStatus::Ready(c)
         h.kept = true
+        let chat = self.chat(h.group, c)
+        self.migrate_home_to_chat(w.id, chat)
         self.open_chat(h.group, c)
+        self.release_held()
       }
       None => ()
     }
@@ -194,19 +202,13 @@ fn Core::on_home_chat(self : Core, ws : String, v : json::Json) -> Unit {
         }
         None => ()
       }
+      // Atomically migrate both pre-restart disk records and live Home sends into `sends:<conv_id>` BEFORE deleting
+      // `home_sends:<ws>`, then open chat and release in strict FIFO order.
+      self.migrate_home_to_chat(ws, c)
       if h.open {
         self.open_chat(conv.group_id, conv.id)
       }
-      // What was sent while the chat was not known goes now, in order.
-      let waiting : Array[String] = []
-      for t in h.queued {
-        waiting.push(t)
-      }
-      h.queued.clear()
-      for t in waiting {
-        self.set_composer(conv.id, t)
-        self.send(conv.id)
-      }
+      self.release_held()
     }
     Err(e) =>
     self.on_home_chat_error(ws, comma_protocol::ApiError::{ code: "bad_response", message: e.to_string(), status: Some(200) })
@@ -226,7 +228,7 @@ fn Core::on_home_chat_error(self : Core, ws : String, e : comma_protocol::ApiErr
     HomeStatus::Ready(_) => ()
     _ => {
       h.status = HomeStatus::Failed(e.code)
-      h.queued.clear()
+      self.pause_home_held_on_error()
     }
   }
   self.bump_home()
@@ -243,10 +245,14 @@ fn Core::send_home(self : Core, text : String) -> Unit {
       self.send(c)
     }
     None => {
-      if self.live.home.queued.length() < HOME_QUEUE_MAX {
-        self.live.home.queued.push(words)
-      }
       self.open_home_chat()
+      match self.home_conversation() {
+        Some(c) => {
+          self.set_composer(c, words)
+          self.send(c)
+        }
+        None => self.enqueue_home_plain(words)
+      }
     }
   }
   self.bump_home()

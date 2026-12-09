@@ -18,7 +18,12 @@ import {
   requestPersonKey,
   type RequestPersonTally,
 } from "../../tasks/requestPeople";
-import { recipientName, senderName, type InboxRequestEntry } from "../TaskRequestInbox";
+import {
+  recipientName,
+  senderName,
+  sentStatusBucket,
+  type InboxRequestEntry,
+} from "../TaskRequestInbox";
 
 /** The task lifecycles the rail filters on — the Tasks board's columns. */
 export const INBOX_STATUS_BUCKETS: readonly TaskStatusBucket[] =
@@ -154,12 +159,7 @@ function requestRowFacts(row: InboxRequestEntry): {
       id: sent.workspace?.owner?.id,
       name: recipientName(sent),
     }),
-    bucket:
-      sent.status === "accepted" && sent.task_status
-        ? taskStatusBucket(sent.task_status)
-        : sent.status === "pending" || sent.status === "accepted"
-          ? "in_progress"
-          : "cancelled",
+    bucket: sentStatusBucket(sent) ?? "in_progress",
   };
 }
 

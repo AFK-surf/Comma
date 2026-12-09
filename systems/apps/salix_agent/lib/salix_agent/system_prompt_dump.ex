@@ -34,7 +34,9 @@ defmodule SalixAgent.SystemPromptDump do
           | {:cloud_vm_retired, boolean() | nil}
           | {:guest, boolean()}
           | {:triage, boolean()}
+          | {:chat, boolean()}
           | {:concise, boolean()}
+          | {:standard, boolean()}
           | {:with_screens, boolean()}
 
   @spec render([option()]) :: String.t()
@@ -59,7 +61,10 @@ defmodule SalixAgent.SystemPromptDump do
 
     guest = normalize_bool!(Keyword.get(opts, :guest, false), "guest")
     triage = normalize_bool!(Keyword.get(opts, :triage, false), "triage")
+    chat = normalize_bool!(Keyword.get(opts, :chat, false), "chat")
     concise = normalize_bool!(Keyword.get(opts, :concise, false), "concise")
+    standard = normalize_bool!(Keyword.get(opts, :standard, false), "standard")
+    reply_style = if standard and not (chat or concise), do: "default", else: "chat"
     with_screens = normalize_bool!(Keyword.get(opts, :with_screens, true), "with_screens")
 
     ctx =
@@ -78,7 +83,7 @@ defmodule SalixAgent.SystemPromptDump do
       |> maybe_put_string_key("guest_policy", if(guest, do: "restricted"))
 
     skill_prompt_section = skill_section(role, include_skill, builtin_skills)
-    prompts = configured_prompts(role, agent_prompt, concise)
+    prompts = configured_prompts(role, agent_prompt, reply_style)
 
     prompt =
       ToolPolicy.compose_session_prompt(
@@ -103,7 +108,7 @@ defmodule SalixAgent.SystemPromptDump do
         "cloud_vm_retired" => cloud_vm_retired,
         "guest" => guest,
         "triage" => triage and role == "worker",
-        "concise" => concise,
+        "reply_style" => reply_style,
         "with_screens" => with_screens,
         "builtin_skills" => builtin_skills,
         "include_skill" => include_skill
@@ -134,8 +139,8 @@ defmodule SalixAgent.SystemPromptDump do
     variants = [
       {"router_sandbox", [role: "router", cloud_vm_retired: true, with_screens: true]},
       {"router_cloud_vm", [role: "router", cloud_vm_retired: false, with_screens: true]},
-      {"router_sandbox_concise",
-       [role: "router", cloud_vm_retired: true, with_screens: true, concise: true]},
+      {"router_sandbox_standard",
+       [role: "router", cloud_vm_retired: true, with_screens: true, standard: true]},
       {"router_guest",
        [role: "router", cloud_vm_retired: true, guest: true, with_screens: false]},
       {"worker_sandbox", [role: "worker", cloud_vm_retired: true]},
@@ -233,7 +238,7 @@ defmodule SalixAgent.SystemPromptDump do
   defp normalize_agent_prompt(_prompt),
     do: raise(ArgumentError, "agent_prompt must be a string or nil")
 
-  defp configured_prompts(role, prompt, concise) do
+  defp configured_prompts(role, prompt, reply_style) do
     base =
       case {role, prompt} do
         {_role, nil} -> %{}
@@ -241,6 +246,6 @@ defmodule SalixAgent.SystemPromptDump do
         {_role, text} -> %{"system_prompt" => text}
       end
 
-    if concise, do: Map.put(base, "reply_style", "concise"), else: base
+    if reply_style == "default", do: Map.put(base, "reply_style", "default"), else: base
   end
 end

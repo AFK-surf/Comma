@@ -1,0 +1,248 @@
+// Settings › Devices as the model holds it (useDeviceSettingsCategory.tsx): the person's computers in the workspace,
+// its Cloud VM and this computer as the core read them (`DevicesFeed`, given whole by `SettingsAction::DevicesLoaded`),
+// and the rules the page follows:
+// - a row's access is its own value (`off`, `read`, `full`); a change to it is one request, refused said on the page
+//   until the next;
+// - rename and removal go through a dialog each (`SettingsDialog::RenameDevice`, `RemoveDevice`): it opens with no
+//   refusal shown, cannot be put away while its request is under way, and closes once the core says it was done;
+// - this computer (while Comma lists it) and the workspace's Cloud VM are renamed, never removed here: no removal is
+//   offered for them, and one asked for anyway sends nothing;
+// - a switch to another workspace puts away what the page held (its dialog).
+
+///|
+/// An Agent runtime of a computer: its id, provider, status and issue ("" none), what it said of itself, its version,
+/// and whether its readiness still holds (`fresh`).
+#derive(Eq, Debug)
+pub struct DeviceRuntimeRow {
+  pub id : String
+  pub provider : String
+  pub status : String
+  pub issue : String
+  pub message : String
+  pub version : String
+  pub fresh : Bool
+}
+
+///|
+/// A computer as Settings › Devices shows it: its id, name, kind (`computer`, `comma` a Comma device, `stillfail` a
+/// still.fail station), whether it is connected, its access, its station ("" none), whether its station serves its
+/// screen, whether it takes Tasks (`tasks_readiness`), the models its station runs Tasks with, its system (`darwin`,
+/// `linux`, `windows`, …), source, host name, chip, memory (GB, 0 not said) and system version, when it went offline (ms,
+/// 0 not said), and its runtimes.
+#derive(Eq, Debug)
+pub struct DeviceRow {
+  pub id : String
+  pub name : String
+  pub kind : String
+  pub connected : Bool
+  pub access : String
+  pub station_id : String
+  pub screen_view : Bool
+  pub tasks_readiness : String
+  pub task_models : Array[(String, Array[String])]
+  pub os : String
+  pub source : String
+  pub hostname : String
+  pub cpu_model : String
+  pub memory_gb : Int
+  pub os_version : String
+  pub disconnected_at : Int64
+  pub runtimes : Array[DeviceRuntimeRow]
+}
+
+///|
+/// Settings › Devices as the core read it: the workspace, this computer's id ("" none), the computers, the Cloud VM,
+/// whether more pages follow, the reads' state (`loaded`: read once), each runtime check by device (`pending`,
+/// `failed`), the access changes under way, whether the last was refused, the rename or removal under way (its device,
+/// "" none), how many were done and the last refusal's code ("" none).
+#derive(Eq, Debug)
+pub struct DevicesFeed {
+  pub workspace : String
+  pub local : String
+  pub local_resolving : Bool
+  pub rows : Array[DeviceRow]
+  pub cloud : Option[DeviceRow]
+  pub has_more : Bool
+  pub loaded : Bool
+  pub loading : Bool
+  pub more_loading : Bool
+  pub failed : Bool
+  pub checks : Array[(String, String)]
+  pub access_busy : Array[String]
+  pub access_failed : Bool
+  pub access_error : String
+  pub manage_busy : String
+  pub manage_done : Int
+  pub manage_error : String
+}
+
+///|
+/// Nothing read yet.
+pub let devices_feed_empty : DevicesFeed = DevicesFeed::{
+  workspace: "",
+  local: "",
+  local_resolving: false,
+  rows: [],
+  cloud: None,
+  has_more: false,
+  loaded: false,
+  loading: true,
+  more_loading: false,
+  failed: false,
+  checks: [],
+  access_busy: [],
+  access_failed: false,
+  access_error: "",
+  manage_busy: "",
+  manage_done: 0,
+  manage_error: "",
+}
+
+///|
+/// The row of `id` (this computer, another or the Cloud VM).
+pub fn DevicesFeed::row(self : DevicesFeed, id : String) -> Option[DeviceRow] {
+  for r in self.rows {
+    if r.id == id {
+      return Some(r)
+    }
+  }
+  match self.cloud {
+    Some(c) if c.id == id => Some(c)
+    _ => None
+  }
+}
+
+///|
+/// Whether `id` is the workspace's Cloud VM.
+pub fn DevicesFeed::is_cloud(self : DevicesFeed, id : String) -> Bool {
+  match self.cloud {
+    Some(c) => c.id == id
+    None => false
+  }
+}
+
+///|
+/// Whether the page offers to remove `id`: a listed computer, neither this computer (it stays while it runs Comma) nor
+/// the Cloud VM (it belongs to the workspace); fail-closed while desktop local identity is still resolving.
+pub fn DevicesFeed::removable(self : DevicesFeed, id : String) -> Bool {
+  if id == "" || id == self.local || self.is_cloud(id) {
+    return false
+  }
+  match self.row(id) {
+    Some(r) => !(self.local_resolving && r.kind == "computer")
+    None => false
+  }
+}
+
+///|
+/// The runtime check of `id`: `pending`, `failed`, or "".
+pub fn DevicesFeed::check_of(self : DevicesFeed, id : String) -> String {
+  for c in self.checks {
+    if c.0 == id {
+      return c.1
+    }
+  }
+  ""
+}
+
+fn is_device_dialog(d : SettingsDialog) -> Bool {
+  match d {
+    SettingsDialog::RenameDevice(_) | SettingsDialog::RemoveDevice(_) => true
+    _ => false
+  }
+}
+
+// The core's read: what the page holds follows it; a rename or removal done closes its dialog; another workspace puts
+// the dialog away.
+fn AppModel::devices_loaded(self : AppModel, fed : DevicesFeed) -> Unit {
+  let was = signals::untracked(fn() { self.devices.get() })
+  if was != fed {
+    self.devices.set(fed)
+  }
+  let dialog = signals::untracked(fn() { self.settings_dialog.get() })
+  if is_device_dialog(dialog) {
+    let moved = was.workspace != "" && fed.workspace != was.workspace
+    if moved || fed.manage_done > was.manage_done {
+      self.settings_dialog.set(SettingsDialog::NoDialog)
+    }
+  }
+}
+
+// A device dialog asked to open or close: it opens with no refusal shown (the core's last put away), and while its
+// request is under way it stays (React's `isDismissable={!managementPending}`).
+fn AppModel::devices_dialog(self : AppModel, prev : SettingsDialog, d : SettingsDialog) -> Option[Array[Effect]] {
+  let feed = signals::untracked(fn() { self.devices.get() })
+  if is_device_dialog(prev) && !is_device_dialog(d) && feed.manage_busy != "" {
+    return Some([])
+  }
+  match d {
+    SettingsDialog::RemoveDevice(id) if !feed.removable(id) => Some([])
+    SettingsDialog::RenameDevice(_) | SettingsDialog::RemoveDevice(_) => {
+      self.settings_dialog.set(d)
+      Some([Effect::Settings(SettingsCmd::ClearDeviceError)])
+    }
+    _ => None
+  }
+}
+
+// Local Connector setScope settled for an offline local computer (useDeviceSettingsCategory.tsx:181-185).
+fn AppModel::devices_local_access_result(self : AppModel, id : String, access : String, err : String) -> Unit {
+  let was = signals::untracked(fn() { self.devices.get() })
+  if err != "" {
+    self.devices.set(DevicesFeed::{ ..was, access_failed: true, access_error: err })
+    return
+  }
+  let rows : Array[DeviceRow] = []
+  for r in was.rows {
+    if r.id == id && (access == "read" || access == "full") {
+      rows.push(DeviceRow::{ ..r, access })
+    } else {
+      rows.push(r)
+    }
+  }
+  self.devices.set(DevicesFeed::{ ..was, rows, access_failed: false, access_error: "" })
+}
+
+// What a device command shows at once, and whether it is intercepted (`Some(fx)` replaces the default `Effect::Settings(c)`).
+fn AppModel::devices_do(self : AppModel, c : SettingsCmd) -> Option[Array[Effect]] {
+  let feed = signals::untracked(fn() { self.devices.get() })
+  match c {
+    SettingsCmd::RemoveDevice(id) => if feed.removable(id) && feed.manage_busy == "" { None } else { Some([]) }
+    SettingsCmd::RenameDevice(_, name) => if name.trim(" \t\r\n").to_string() != "" && feed.manage_busy == "" { None } else { Some([]) }
+    SettingsCmd::SetDeviceAccess(id, level) => {
+      if feed.access_busy.contains(id) || !["off", "read", "full"].contains(level) {
+        return Some([])
+      }
+      match feed.row(id) {
+        Some(r) => {
+          // Offline local computer (useDeviceSettingsCategory.tsx:181): reject "off" locally; route "read"/"full" to
+          // local Connector setScope (0 remote PUTs).
+          let is_local = feed.local != "" && id == feed.local
+          if is_local && !r.connected {
+            if level == "off" {
+              self.devices.set(DevicesFeed::{ ..feed, access_failed: true, access_error: "" })
+              return Some([])
+            }
+            if r.access == level {
+              return Some([])
+            }
+            self.devices.set(DevicesFeed::{ ..feed, access_failed: false, access_error: "" })
+            let sc = if level == "full" { "" } else { "local_file_read" }
+            return Some([Effect::Settings(SettingsCmd::SetLocalConnectorScope(sc))])
+          }
+          if r.access == level {
+            Some([])
+          } else {
+            // (its control is disabled while the request goes; the level shown stays the core's until it answers)
+            let busy = feed.access_busy.copy()
+            busy.push(id)
+            self.devices.set(DevicesFeed::{ ..feed, access_busy: busy, access_failed: false, access_error: "" })
+            None
+          }
+        }
+        None => Some([])
+      }
+    }
+    _ => None
+  }
+}

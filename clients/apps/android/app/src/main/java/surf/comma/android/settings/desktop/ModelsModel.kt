@@ -106,7 +106,7 @@ internal class ModelsModel(val scope: WorkspaceScope) {
 internal class RouterSettingsModel(val scope: WorkspaceScope) {
     var name = ""
         private set
-    var style = "default"
+    var style = "chat"
         private set
     var loaded = false
         private set
@@ -144,7 +144,7 @@ internal class RouterSettingsModel(val scope: WorkspaceScope) {
         val previous = name
         name = next
         if (!loaded || draftName == previous) draftName = next
-        style = json.string("reply_style") ?: "default"
+        style = json.string("reply_style") ?: "chat"
         loaded = true
         scope.changed()
     }

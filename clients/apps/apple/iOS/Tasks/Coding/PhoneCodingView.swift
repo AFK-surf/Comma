@@ -21,6 +21,7 @@ struct PhoneNewTaskView: View {
         // The modal header covers the presenting page’s Duo rail.
         .ignoresSafeArea(.container, edges: verticalToolbar ? .trailing : [])
         .task { await model.models.follow() }
+        .task { _ = try? await model.models.scope.call("models.refresh", [:], workspaceParameter: false) }
         .task { await model.followEnvironments() }
         .task(id: model.environmentID) {
             await model.loadEnvironment()
@@ -104,20 +105,29 @@ struct PhoneNewTaskView: View {
         }
     }
 
-    private var environmentName: String {
-        model.environments.first { $0.id == model.environmentID }?.name ?? String(localized: "Run in")
-    }
+    private var environmentName: String { model.selectedEnvironmentLabel }
 
     private var environmentMenu: some View {
         Menu {
-            Picker("Run in", selection: $model.environmentID) {
-                ForEach(model.environments) { environment in
-                    Text(environment.online ? environment.name : environment.name + " · " + String(localized: "Offline"))
-                        .tag(environment.id).disabled(!environment.online)
+            Section {
+                environmentButton(id: PhoneNewTaskModel.salixID, title: String(localized: "Cloud computer"), subtitle: nil, enabled: true)
+                environmentButton(id: PhoneNewTaskModel.sandboxID, title: String(localized: "Write code"), subtitle: nil, enabled: true)
+            }
+            if model.localMachines, !model.mergedStations.isEmpty || !model.stillfailStations.isEmpty {
+                Section("Your devices") {
+                    ForEach(model.mergedStations) { station in
+                        environmentButton(id: station.id, title: station.name, subtitle: station.subtitle, enabled: station.online)
+                    }
+                    ForEach(model.stillfailStations) { workspace in
+                        stillfailEnvironmentItem(workspace)
+                    }
                 }
             }
         } label: {
             HStack(spacing: 6) {
+                if model.inStillfail {
+                    Image("provider-stillfail").resizable().scaledToFit().frame(width: 16, height: 16)
+                }
                 Text(verbatim: environmentName).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle)
                 CentralIcon("central-chevron-down-small", size: 12)
             }
@@ -128,6 +138,74 @@ struct PhoneNewTaskView: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Run in").accessibilityValue(environmentName)
         .accessibilityIdentifier("newTaskEnvironmentMenu")
+    }
+
+    @ViewBuilder
+    private func stillfailEnvironmentItem(_ workspace: PhoneNewTaskStillfailWorkspace) -> some View {
+        if let choices = workspace.stationChoices {
+            Menu {
+                ForEach(choices) { station in
+                    stillfailStationButton(workspace: workspace, station: station)
+                }
+            } label: {
+                stillfailWorkspaceMenuLabel(workspace: workspace, stationCount: choices.count)
+            }
+        } else {
+            environmentButton(
+                id: PhoneNewTaskModel.stillfailMachineKey(deviceId: workspace.id),
+                title: workspace.displayName,
+                subtitle: stillfailSubtitle(workspace),
+                enabled: workspace.isOnline
+            )
+        }
+    }
+
+    private func stillfailSubtitle(_ workspace: PhoneNewTaskStillfailWorkspace) -> String {
+        if workspace.isWaiting { return String(localized: "Not connected yet") }
+        if !workspace.connected { return String(localized: "Offline") }
+        if let station = workspace.station { return String(localized: "via \(station)") }
+        return "Monoid"
+    }
+
+    @ViewBuilder
+    private func stillfailStationButton(workspace: PhoneNewTaskStillfailWorkspace, station: PhoneStillfailStationChoice) -> some View {
+        let key = PhoneNewTaskModel.stillfailMachineKey(deviceId: workspace.id, stationId: station.id)
+        let chosen = model.chosenStillfail?.id == workspace.id && model.chosenStillfailStation?.id == station.id
+        let label = station.name == workspace.station
+            ? "\(station.name) · \(String(localized: "Default"))"
+            : station.name
+        Button { model.selectEnvironment(key) } label: {
+            menuRowLabel(label, checked: chosen)
+        }
+    }
+
+    @ViewBuilder
+    private func stillfailWorkspaceMenuLabel(workspace: PhoneNewTaskStillfailWorkspace, stationCount: Int) -> some View {
+        let chosenHere = model.chosenStillfail?.id == workspace.id
+        let detail = chosenHere
+            ? model.chosenStillfailStation?.name
+            : String(localized: "\(stationCount) stations")
+        let label = detail.map { "\(workspace.displayName) · \($0)" } ?? workspace.displayName
+        menuRowLabel(label, checked: chosenHere)
+    }
+
+    @ViewBuilder
+    private func menuRowLabel(_ title: String, checked: Bool) -> some View {
+        if checked {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(verbatim: title)
+        }
+    }
+
+    @ViewBuilder
+    private func environmentButton(id: String, title: String, subtitle: String?, enabled: Bool) -> some View {
+        let label = subtitle.map { "\(title) · \($0)" } ?? title
+        let selected = model.environmentID == id
+        Button { model.selectEnvironment(id) } label: {
+            menuRowLabel(label, checked: selected)
+        }
+        .disabled(!enabled)
     }
 
     private var properties: some View {
@@ -184,7 +262,7 @@ struct PhoneNewTaskView: View {
 
     private var branch: some View {
         Menu {
-            Picker("Base branch", selection: $model.branch) {
+            Picker("Base branch", selection: Binding(get: { model.branch }, set: { model.selectBranch($0) })) {
                 Text("Default branch").tag("")
                 ForEach(model.branches, id: \.self) { Text(verbatim: $0).tag($0) }
             }
@@ -201,21 +279,67 @@ struct PhoneNewTaskView: View {
     private var modelMenu: some View {
         Menu {
             if model.inCloud {
-                Picker("Model", selection: Binding(get: { model.cloudModel?.id ?? "" }, set: { model.cloudModelID = $0 })) {
+                Picker("Model", selection: Binding(get: { model.cloudModel?.id ?? "" }, set: { model.selectCloudModel($0) })) {
                     ForEach(model.cloudModels) { option in Text(verbatim: option.name).tag(option.id) }
                 }
+            } else if model.inStillfail {
+                stillfailModelMenuContent
             } else {
-                Picker("Run with", selection: Binding(get: { model.run?.id ?? "" }, set: { model.runID = $0 })) {
+                Picker("Run with", selection: Binding(get: { model.run?.id ?? "" }, set: { model.selectRun($0) })) {
                     ForEach(model.runs) { run in Text(verbatim: run.label).tag(run.id) }
                 }
             }
         } label: {
-            chip(model.inCloud ? model.cloudModel?.name ?? String(localized: "Model") : model.run?.label ?? String(localized: "Model"),
-                 icon: "central-brain", loading: !model.models.loaded || (!model.inCloud && !model.inSandbox && !model.profilesLoaded))
+            let label = model.inCloud
+                ? (model.cloudModel?.name ?? String(localized: "Model"))
+                : model.inStillfail
+                    ? (model.chosenStillfailRun?.label ?? String(localized: "Monoid default"))
+                    : (model.run?.label ?? String(localized: "Model"))
+            let loading = !model.inStillfail && (!model.models.loaded || (!model.inCloud && !model.inSandbox && !model.profilesLoaded))
+            chip(label, icon: "central-brain", loading: loading)
         }
-        .disabled(model.inCloud ? model.cloudModels.isEmpty : model.runs.isEmpty)
+        .disabled(model.inCloud ? model.cloudModels.isEmpty : model.inStillfail ? model.stillfailRuns.isEmpty : model.runs.isEmpty)
         .accessibilityLabel("Model and account")
         .accessibilityIdentifier("newTaskModel")
+    }
+
+    @ViewBuilder
+    private var stillfailModelMenuContent: some View {
+        if model.stillfailRuntimeGroups.isEmpty {
+            let chosen = model.chosenStillfailRun?.id == PhoneStillfailRun.defaultID
+            Button { model.selectStillfailRun(PhoneStillfailRun.defaultID) } label: {
+                menuRowLabel(String(localized: "Monoid default"), checked: chosen)
+            }
+        } else {
+            ForEach(model.stillfailRuntimeGroups) { group in
+                stillfailRuntimeGroupItem(group)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func stillfailRuntimeGroupItem(_ group: PhoneStillfailRuntimeGroup) -> some View {
+        if group.models.isEmpty {
+            let run = PhoneStillfailRun(provider: group.provider, model: nil, label: group.label)
+            let chosen = model.chosenStillfailRun?.id == run.id
+            Button { model.selectStillfailRun(run.id) } label: {
+                menuRowLabel("\(group.label) · \(String(localized: "Default model"))", checked: chosen)
+            }
+        } else {
+            Menu {
+                ForEach(group.models, id: \.self) { modelId in
+                    let run = PhoneStillfailRun(provider: group.provider, model: modelId, label: model.stillfailModelLabel(modelId))
+                    let chosen = model.chosenStillfailRun?.id == run.id
+                    Button { model.selectStillfailRun(run.id) } label: {
+                        menuRowLabel(run.label, checked: chosen)
+                    }
+                }
+            } label: {
+                let chosenHere = model.chosenStillfailRun?.provider == group.provider
+                let title = (chosenHere ? model.chosenStillfailRun?.label : nil).map { "\(group.label) · \($0)" } ?? group.label
+                menuRowLabel(title, checked: chosenHere)
+            }
+        }
     }
 
     private func chip(_ title: String, icon: String, loading: Bool = false) -> some View {

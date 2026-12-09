@@ -123,6 +123,7 @@ fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Wo
       if listed(l.id) {
         self.lost_ws = None
         self.current_workspace = Some(l.id)
+        self.clear_task_previews()
         self.keep_lost()
       }
     None =>
@@ -133,6 +134,8 @@ fn Core::note_lost(self : Core, v : json::Json, after : Array[comma_protocol::Wo
               if !listed(id) && !recovers(match self.ws_meta.get(id) { Some((k, _, _)) => k; None => "" }) {
                 self.lost_ws = Some(LostWorkspaceInfo::{ id, name: w.name, org_name: self.workspace_org_name(id) })
                 self.current_workspace = None
+                self.forget_recommendations()
+                self.clear_task_previews()
                 self.keep_lost()
               }
             None => ()

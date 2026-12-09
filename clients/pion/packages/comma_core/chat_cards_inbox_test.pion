@@ -109,6 +109,7 @@ test "cards: multi-select deduplicates choices, enforces allow_other, and dismis
   h.cmd(CoreCmd::AnswerCard("t_run", "m_multi", ["a", "a", "b"].to_imm(), None, false))
   let body1 = lv_body(h, "POST", "/v1/comma/groups/g_1/conversations/t_run/messages")
   debug_assert(body1.contains("\"choice_ids\":[\"a\",\"b\"]") && body1.contains("\"text\":\"Alpha, Beta\""), "deduped multi picks: " + body1)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/t_run/messages", 200, "{\"id\":\"t_run\",\"group_id\":\"g_1\",\"title\":\"Run\",\"status\":\"active\",\"kind\":\"agent_task\",\"accepted_message_id\":\"m_a1\"}"), "multi answered")
 
   // Single-select rejects 2 distinct picks, accepts dismiss skip with empty choice_ids.
   h.cmd(CoreCmd::AnswerCard("t_run", "m_single", ["x", "y"].to_imm(), None, false))
@@ -217,6 +218,8 @@ test "tasks & inbox: Loops bucket, deduped list invalidation version, LoadMore e
   h.cmd(CoreCmd::SendHomeMessage("second"))
   debug_assert(h.core.home_chat().queued == 2, "two queued")
   debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, LV_ROUTER), "resolved")
+  // Per-conversation FIFO barrier: first POST goes immediately; second waits until first HTTP POST settles.
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/r_1/messages", 200, "{\"conversation\":{\"id\":\"r_1\",\"title\":\"Home\"},\"accepted_message_id\":\"m_home_1\"}"), "first home POST accepted")
   let sent_msgs : Array[String] = []
   for r in h.sent {
     if r.req.method == "POST" && r.req.path.starts_with("/v1/comma/groups/g_1/conversations/r_1/messages") {

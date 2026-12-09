@@ -25,6 +25,129 @@ defmodule Comma.Recommendations do
   @added_limit 4
   @added_source "comma-added"
   @source_kinds ~w(native_mcp_oauth managed_oauth composio im_connect)
+  @excluded_composio_key "excluded_composio_accounts"
+  @excluded_composio_limit 100
+
+  @doc """
+  Connected account IDs this member explicitly removed from Personal Sources
+  while keeping the group's remote Composio connection alive (for example in a
+  shared Workspace or while an active Loop uses the account). Solo adoption and
+  source discovery skip these accounts until the member confirms or reconnects
+  them again.
+  """
+  def excluded_composio_accounts(workspace_id, user_id)
+      when is_binary(workspace_id) and is_binary(user_id) do
+    case Repo.one(
+           from(profile in RecommendationProfile,
+             where: profile.workspace_id == ^workspace_id and profile.user_id == ^user_id,
+             select: profile.native_source_preferences
+           )
+         ) do
+      %{@excluded_composio_key => ids} when is_list(ids) ->
+        ids
+        |> Enum.filter(&(is_binary(&1) and &1 != ""))
+        |> MapSet.new()
+
+      _ ->
+        MapSet.new()
+    end
+  end
+
+  def excluded_composio_accounts(_workspace_id, _user_id), do: MapSet.new()
+
+  @doc "Records `account_id` as explicitly excluded from this member's personal sources."
+  def exclude_composio_account(workspace_id, user_id, account_id)
+      when is_binary(workspace_id) and is_binary(user_id) and is_binary(account_id) and
+             account_id != "" do
+    Repo.transaction(fn ->
+      profile = locked_profile(workspace_id, user_id)
+      prefs = profile.native_source_preferences || %{}
+      existing = prefs[@excluded_composio_key] |> List.wrap() |> Enum.filter(&is_binary/1)
+
+      updated =
+        [account_id | Enum.reject(existing, &(&1 == account_id))]
+        |> Enum.take(@excluded_composio_limit)
+
+      profile
+      |> Ecto.Changeset.change(
+        native_source_preferences: Map.put(prefs, @excluded_composio_key, updated)
+      )
+      |> Repo.update!()
+    end)
+
+    :ok
+  end
+
+  def exclude_composio_account(_workspace_id, _user_id, _account_id), do: :ok
+
+  @doc "Removes `account_id` from this member's personal-source exclusion list."
+  def include_composio_account(workspace_id, user_id, account_id)
+      when is_binary(workspace_id) and is_binary(user_id) and is_binary(account_id) and
+             account_id != "" do
+    Repo.transaction(fn ->
+      case Repo.one(
+             from(profile in RecommendationProfile,
+               where: profile.workspace_id == ^workspace_id and profile.user_id == ^user_id,
+               lock: "FOR UPDATE"
+             )
+           ) do
+        %RecommendationProfile{native_source_preferences: prefs} = profile when is_map(prefs) ->
+          existing = prefs[@excluded_composio_key] |> List.wrap() |> Enum.filter(&is_binary/1)
+
+          if account_id in existing do
+            remaining = Enum.reject(existing, &(&1 == account_id))
+
+            next_prefs =
+              if remaining == [],
+                do: Map.delete(prefs, @excluded_composio_key),
+                else: Map.put(prefs, @excluded_composio_key, remaining)
+
+            profile
+            |> Ecto.Changeset.change(native_source_preferences: next_prefs)
+            |> Repo.update!()
+          end
+
+        _ ->
+          :ok
+      end
+    end)
+
+    :ok
+  end
+
+  def include_composio_account(_workspace_id, _user_id, _account_id), do: :ok
+
+  @doc "Clears `account_id` from every member's exclusion list in `workspace_id`."
+  def clear_excluded_composio_account(workspace_id, account_id)
+      when is_binary(workspace_id) and is_binary(account_id) and account_id != "" do
+    Repo.transaction(fn ->
+      from(profile in RecommendationProfile,
+        where: profile.workspace_id == ^workspace_id,
+        lock: "FOR UPDATE"
+      )
+      |> Repo.all()
+      |> Enum.each(fn %RecommendationProfile{native_source_preferences: prefs} = profile ->
+        existing = (prefs || %{})[@excluded_composio_key] |> List.wrap()
+
+        if account_id in existing do
+          remaining = Enum.reject(existing, &(&1 == account_id))
+
+          next_prefs =
+            if remaining == [],
+              do: Map.delete(prefs || %{}, @excluded_composio_key),
+              else: Map.put(prefs || %{}, @excluded_composio_key, remaining)
+
+          profile
+          |> Ecto.Changeset.change(native_source_preferences: next_prefs)
+          |> Repo.update!()
+        end
+      end)
+    end)
+
+    :ok
+  end
+
+  def clear_excluded_composio_account(_workspace_id, _account_id), do: :ok
 
   def sync_sources(user, session, workspace_id, discovered) when is_list(discovered) do
     with {:ok, _workspace} <- Workspaces.authorize(user, session, workspace_id),
@@ -237,6 +360,11 @@ defmodule Comma.Recommendations do
       nil -> {:error, :not_found}
       profile -> {:ok, profile}
     end
+  end
+
+  def ensure_runtime_profile(workspace_id, user_id)
+      when is_binary(workspace_id) and is_binary(user_id) do
+    ensure_profile(workspace_id, user_id, nil)
   end
 
   def get_runtime_profile_by_agent(agent_id, session_id)

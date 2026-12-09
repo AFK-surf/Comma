@@ -1,0 +1,711 @@
+// Render-thread / worker-thread orchestration for desktop browser cookie import:
+//
+// - All filesystem discovery, SQLite Online Backup snapshots, keychain/DPAPI/Secret-Service reads, and decryption run
+//   on a dedicated `ui::Worker[BrowserImportCmd, BrowserImportEv]` thread (never blocking the render thread).
+// - Only `Send` payloads (JSON strings & ints) cross the worker channel, matching DeskEv / MacEv.
+// - Confirmed `(workspace_id, workspace_kind, target_partition)` resolution is fail-closed: imports are refused if
+//   workspace identity or kind is unresolved or contradictory. Sidebar imports bind to the originating browser tab's
+//   actual partition (verified under the confirmed workspace base partition).
+// - Clearing browser partitions bumps per-partition and workspace-base clear generations and cancels any matching
+//   in-flight import (including first-time task partitions not yet listed in `browserPartitions`), delivering a terminal
+//   `"cancelled"` result so the dialog never gets stuck in pending.
+// - Concurrent profile discovery requests are coalesced and broadcast to all active subscribers.
+// - Cookie injection runs in bounded batches (`IMPORT_BATCH_SIZE = 64`) on the render thread through an async-ready
+//   `commit_batch` hook (re-checking session, confirmed workspace, partition, and clear generation before every batch).
+
+import "base64"
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+
+pub let IMPORT_BATCH_SIZE : Int = 64
+
+///|
+/// Commands sent from the render thread to the browser-import worker thread (all `Send` values).
+pub enum BrowserImportCmd {
+  ListProfiles(Int)
+  RunImport(Int, String, String)
+}
+
+///|
+/// Events emitted by the browser-import worker back to the render thread (all `Send` values).
+pub enum BrowserImportEv {
+  ProfilesListed(Int, String)
+  ImportReady(Int, String, String)
+}
+
+// --- JSON wire codecs for Send-only worker messages -------------------------------------------------------------------
+
+fn encode_profiles(list : Array[comma_app::BrowserImportProfile]) -> String {
+  let items : Array[json::Json] = []
+  for p in list {
+    items.push(comma_protocol::jobj([
+      ("source", comma_protocol::jstr(p.source)),
+      ("appName", comma_protocol::jstr(p.app_name)),
+      ("profileDirectory", comma_protocol::jstr(p.profile_directory)),
+      ("profileName", comma_protocol::jstr(p.profile_name)),
+      ("userName", comma_protocol::jstr(p.user_name)),
+      ("iconB64", comma_protocol::jstr(if p.icon_png.length() > 0 { base64::encode(p.icon_png) } else { "" })),
+      ("status", comma_protocol::jstr(p.status)),
+    ]))
+  }
+  comma_protocol::encode(json::Json::Array(items))
+}
+
+fn decode_profiles(text : String) -> Array[comma_app::BrowserImportProfile] {
+  let out : Array[comma_app::BrowserImportProfile] = []
+  match json::parse(text) {
+    Ok(json::Json::Array(xs)) => {
+      for x in xs {
+        let icon_b64 = x.get_str("iconB64").unwrap_or("")
+        let icon_png = if icon_b64 != "" {
+          base64::decode(icon_b64).unwrap_or(Bytes::new(0))
+        } else {
+          Bytes::new(0)
+        }
+        out.push(comma_app::BrowserImportProfile::{
+          source: x.get_str("source").unwrap_or(""),
+          app_name: x.get_str("appName").unwrap_or(""),
+          profile_directory: x.get_str("profileDirectory").unwrap_or(""),
+          profile_name: x.get_str("profileName").unwrap_or(""),
+          user_name: x.get_str("userName").unwrap_or(""),
+          icon_png,
+          status: x.get_str("status").unwrap_or("ready"),
+        })
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn encode_profile_refs(refs : Array[comma_app::BrowserImportProfileRef]) -> String {
+  let items : Array[json::Json] = []
+  for r in refs {
+    items.push(comma_protocol::jobj([
+      ("source", comma_protocol::jstr(r.source)),
+      ("profileDirectory", comma_protocol::jstr(r.profile_directory)),
+    ]))
+  }
+  comma_protocol::encode(json::Json::Array(items))
+}
+
+fn decode_profile_refs(text : String) -> Array[comma_app::BrowserImportProfileRef] {
+  let out : Array[comma_app::BrowserImportProfileRef] = []
+  match json::parse(text) {
+    Ok(json::Json::Array(xs)) => {
+      for x in xs {
+        out.push(comma_app::BrowserImportProfileRef::{
+          source: x.get_str("source").unwrap_or(""),
+          profile_directory: x.get_str("profileDirectory").unwrap_or(""),
+        })
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn encode_prepared_import(prep : PreparedImport) -> String {
+  let c_arr : Array[json::Json] = []
+  for item in prep.cookies {
+    let c = item.cookie
+    c_arr.push(comma_protocol::jobj([
+      ("name", comma_protocol::jstr(c.name)),
+      ("value", comma_protocol::jstr(c.value)),
+      ("domain", comma_protocol::jstr(c.domain)),
+      ("path", comma_protocol::jstr(c.path)),
+      ("secure", json::Json::Bool(c.secure)),
+      ("httpOnly", json::Json::Bool(c.http_only)),
+      ("expires", json::Json::Float(c.expires_unix_sec)),
+      ("sameSite", comma_protocol::jstr(c.same_site)),
+      ("site", comma_protocol::jstr(item.site)),
+      ("profileIndex", json::Json::Int(item.profile_index.to_int64())),
+    ]))
+  }
+  let p_arr : Array[json::Json] = []
+  for p in prep.profiles {
+    p_arr.push(comma_protocol::jobj([
+      ("source", comma_protocol::jstr(p.source)),
+      ("profileDirectory", comma_protocol::jstr(p.profile_directory)),
+    ]))
+  }
+  let u_arr : Array[json::Json] = []
+  for u in prep.unread {
+    u_arr.push(comma_protocol::jobj([
+      ("source", comma_protocol::jstr(u.source)),
+      ("profileDirectory", comma_protocol::jstr(u.profile_directory)),
+      ("status", comma_protocol::jstr(u.status)),
+    ]))
+  }
+  comma_protocol::encode(comma_protocol::jobj([
+    ("status", comma_protocol::jstr(prep.status)),
+    ("cookies", json::Json::Array(c_arr)),
+    ("profiles", json::Json::Array(p_arr)),
+    ("unread", json::Json::Array(u_arr)),
+    ("skippedExpired", json::Json::Int(prep.skipped_expired.to_int64())),
+    ("skippedUnsupported", json::Json::Int(prep.skipped_unsupported.to_int64())),
+    ("truncated", json::Json::Bool(prep.truncated)),
+  ]))
+}
+
+fn decode_prepared_import(text : String) -> PreparedImport {
+  let root = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return empty_prepared_import("failed")
+  }
+  let cookies : Array[PreparedCookie] = []
+  match root.get_array("cookies") {
+    Some(xs) => {
+      for x in xs {
+        let exp = match x.get("expires") {
+          Some(json::Json::Float(f)) => f
+          Some(json::Json::Int(i)) => i.to_double()
+          _ => 0.0
+        }
+        cookies.push(PreparedCookie::{
+          cookie: ui::BrowserCookie::new(
+            x.get_str("name").unwrap_or(""),
+            x.get_str("value").unwrap_or(""),
+            x.get_str("domain").unwrap_or(""),
+            path=x.get_str("path").unwrap_or("/"),
+            secure=x.get_bool("secure") == Some(true),
+            http_only=x.get_bool("httpOnly") == Some(true),
+            expires_unix_sec=exp,
+            same_site=x.get_str("sameSite").unwrap_or("lax"),
+          ),
+          site: x.get_str("site").unwrap_or(""),
+          profile_index: x.get_i64("profileIndex").unwrap_or(0L).to_int(),
+        })
+      }
+    }
+    None => ()
+  }
+  let profiles : Array[comma_app::BrowserImportProfileRef] = []
+  match root.get_array("profiles") {
+    Some(xs) => {
+      for x in xs {
+        profiles.push(comma_app::BrowserImportProfileRef::{
+          source: x.get_str("source").unwrap_or(""),
+          profile_directory: x.get_str("profileDirectory").unwrap_or(""),
+        })
+      }
+    }
+    None => ()
+  }
+  let unread : Array[comma_app::BrowserImportProfileOutcome] = []
+  match root.get_array("unread") {
+    Some(xs) => {
+      for x in xs {
+        unread.push(comma_app::BrowserImportProfileOutcome::{
+          read: false,
+          source: x.get_str("source").unwrap_or(""),
+          profile_directory: x.get_str("profileDirectory").unwrap_or(""),
+          imported_sites: 0,
+          kept_sites: 0,
+          unchanged_sites: 0,
+          status: x.get_str("status").unwrap_or("failed"),
+        })
+      }
+    }
+    None => ()
+  }
+  PreparedImport::{
+    status: root.get_str("status").unwrap_or("failed"),
+    cookies,
+    profiles,
+    unread,
+    skipped_expired: root.get_i64("skippedExpired").unwrap_or(0L).to_int(),
+    skipped_unsupported: root.get_i64("skippedUnsupported").unwrap_or(0L).to_int(),
+    truncated: root.get_bool("truncated") == Some(true),
+  }
+}
+
+///|
+/// Worker step executed on the background thread (never touches UI signals).
+pub fn browser_import_step(env : BrowserImportEnv, cmd : BrowserImportCmd, emit : (BrowserImportEv) -> Unit) -> Unit {
+  match cmd {
+    BrowserImportCmd::ListProfiles(gen) => {
+      let profiles = list_browser_import_profiles(env)
+      emit(BrowserImportEv::ProfilesListed(gen, encode_profiles(profiles)))
+    }
+    BrowserImportCmd::RunImport(gen, partition, refs_json) => {
+      let refs = decode_profile_refs(refs_json)
+      let prep = prepare_browser_cookie_import(env, refs)
+      emit(BrowserImportEv::ImportReady(gen, partition, encode_prepared_import(prep)))
+    }
+  }
+}
+
+fn partition_base(partition : String) -> String {
+  let idx = partition.index_of(comma_app_state::browser_partition_task)
+  if idx >= 0 { partition.slice(0, idx) } else { partition }
+}
+
+fn partition_matches_base(partition : String, base : String) -> Bool {
+  partition == base || partition.starts_with(base + comma_app_state::browser_partition_task)
+}
+
+///|
+/// Convert an Invar `BrowserCookieSetResult` into per-cookie `CookieBatchCommitResult` receipts.
+/// Fail-closed: every slot starts as `ItemFailed` until matched by an explicit in-range `item.index`.
+/// Missing receipts or `!res.ok` are never treated as written, while genuine `Written`/`Skipped` receipts are preserved.
+pub fn map_cookie_set_result(batch_len : Int, res : hostapi::BrowserCookieSetResult) -> CookieBatchCommitResult {
+  let outcomes = FixedArray::make(batch_len, CookieItemOutcome::ItemFailed)
+  let seen = FixedArray::make(batch_len, false)
+  let mut valid_items = 0
+  for item in res.items {
+    let idx = item.index
+    if idx >= 0 && idx < batch_len && !seen[idx] {
+      seen[idx] = true
+      valid_items = valid_items + 1
+      outcomes[idx] = match item.status {
+        hostapi::BrowserCookieItemStatus::Written => CookieItemOutcome::ItemWritten
+        hostapi::BrowserCookieItemStatus::Skipped => CookieItemOutcome::ItemSkippedExisting
+        hostapi::BrowserCookieItemStatus::Failed => CookieItemOutcome::ItemFailed
+      }
+    }
+  }
+  let items : Array[CookieItemOutcome] = []
+  for i in 0..<batch_len {
+    items.push(outcomes[i])
+  }
+  let complete_ok = res.ok && valid_items == batch_len
+  let err = if res.error != "" {
+    res.error
+  } else if !complete_ok {
+    "incomplete cookie commit receipt"
+  } else {
+    ""
+  }
+  CookieBatchCommitResult::{ ok: complete_ok, error: err, items }
+}
+
+// Default batch committer backed by Invar's native async persistent cookie store (`persistent=true, skip_existing=true`).
+fn default_commit_batch(
+  partition : String,
+  batch : Array[ui::BrowserCookie],
+  on_done : (CookieBatchCommitResult) -> Unit,
+) -> Unit {
+  let batch_len = batch.length()
+  let req_id = ui::browser_set_cookies_async(
+    partition,
+    batch,
+    fn(res : hostapi::BrowserCookieSetResult) {
+      on_done(map_cookie_set_result(batch_len, res))
+    },
+    persistent=true,
+    skip_existing=true,
+  )
+  if req_id <= 0 {
+    let items : Array[CookieItemOutcome] = []
+    for _ in 0..<batch_len {
+      items.push(CookieItemOutcome::ItemFailed)
+    }
+    on_done(CookieBatchCommitResult::{
+      ok: false,
+      error: "browser_set_cookies_async unavailable",
+      items,
+    })
+  }
+}
+
+///|
+/// Desktop browser cookie import host bound to a `Bridge`, a `ui::Worker`, and an async-ready batch committer.
+pub struct BrowserImportHost {
+  bridge : comma_bridge::Bridge
+  worker : ui::Worker[BrowserImportCmd, BrowserImportEv]
+  commit_batch : (String, Array[ui::BrowserCookie], (CookieBatchCommitResult) -> Unit) -> Unit
+  mut list_gen : Int
+  mut listing : Bool
+  list_waiters : Array[(Result[Array[comma_app::BrowserImportProfile], String]) -> Unit]
+  mut import_gen : Int
+  mut busy : Bool
+  mut import_partition : String
+  mut import_workspace : String
+  mut import_ws_kind : String
+  mut import_tab : Option[Int]
+  mut import_part_gen : Int
+  mut import_base_gen : Int
+  mut import_cb : Option[(comma_app::BrowserImportResult) -> Unit]
+  // Monotonic per-partition clear generations: bumped whenever a partition or workspace base is dropped/cleared.
+  clear_gens : Map[String, Int]
+  // Partitions that have had at least one commit batch dispatched before a confirmed write promotes them into
+  // `browserPartitions`. Kept discoverable for `clear_browser_logins` without prematurely evicting existing
+  // partitions when batch 1 fails completely.
+  touched_partitions : Array[String]
+}
+
+let active_import_hosts : Array[BrowserImportHost] = []
+
+fn BrowserImportHost::clear_gen_of(self : BrowserImportHost, key : String) -> Int {
+  self.clear_gens.get(key).unwrap_or(0)
+}
+
+fn BrowserImportHost::bump_clear_gen(self : BrowserImportHost, key : String) -> Unit {
+  self.clear_gens.set(key, self.clear_gen_of(key) + 1)
+}
+
+fn BrowserImportHost::touch_partition(self : BrowserImportHost, partition : String) -> Unit {
+  if !self.touched_partitions.contains(partition) {
+    self.touched_partitions.push(partition)
+  }
+}
+
+fn BrowserImportHost::forget_touched(self : BrowserImportHost, partition : String) -> Unit {
+  let keep : Array[String] = []
+  for p in self.touched_partitions {
+    if p != partition {
+      keep.push(p)
+    }
+  }
+  self.touched_partitions.clear()
+  for p in keep {
+    self.touched_partitions.push(p)
+  }
+}
+
+///|
+/// Invalidate any in-flight import for dropped `partitions` and increment their clear generations (called from
+/// `drop_browser_partitions`).
+pub fn browser_import_forget_partitions(partitions : Array[String]) -> Unit {
+  for h in active_import_hosts {
+    let mut should_cancel = false
+    for p in partitions {
+      h.bump_clear_gen(p)
+      h.forget_touched(p)
+      if h.busy && h.import_partition == p {
+        should_cancel = true
+      }
+    }
+    if should_cancel {
+      h.cancel_import()
+    }
+  }
+}
+
+///|
+/// Invalidate `base`, any active in-flight task partition, and any pre-promoted touched task partition under `base`
+/// (called from `clear_browser_logins`). Returns matched partitions so `drop_browser_partitions` drops them even if
+/// they were touched for the first time and not yet promoted into `browserPartitions`.
+pub fn browser_import_invalidate_prefix(base : String) -> Array[String] {
+  let matched : Array[String] = []
+  for h in active_import_hosts {
+    h.bump_clear_gen(base)
+    if h.busy && partition_matches_base(h.import_partition, base) {
+      let active_p = h.import_partition
+      h.bump_clear_gen(active_p)
+      if !matched.contains(active_p) {
+        matched.push(active_p)
+      }
+      h.cancel_import()
+    }
+    for tp in h.touched_partitions {
+      if partition_matches_base(tp, base) {
+        h.bump_clear_gen(tp)
+        if !matched.contains(tp) {
+          matched.push(tp)
+        }
+      }
+    }
+  }
+  matched
+}
+
+///|
+/// Cancel any in-flight import if the account signed out or switched workspace/partition (called from `browser_tidy`).
+pub fn browser_import_tidy() -> Unit {
+  for h in active_import_hosts {
+    if h.busy && !h.still_matches_active_target() {
+      h.cancel_import()
+    }
+  }
+}
+
+fn BrowserImportHost::signed_in(self : BrowserImportHost) -> Bool {
+  signals::untracked(fn() {
+    self.bridge.model.session_gate.get() == comma_app_state::SessionGate::GateOpen &&
+      self.bridge.model.route.get() != comma_app_state::Route::Login
+  })
+}
+
+// Fail-closed resolution of `(workspace_id, workspace_kind, target_partition)`:
+// - Refuses whenever workspace identity or kind is unresolved or contradictory.
+// - `tab == None` (Settings entry): binds to the confirmed model partition.
+// - `tab == Some(tab_id)`:
+//   - If a native BrowserView is mounted for `tab_id`: binds to its real partition iff it matches `base`;
+//     if it belongs to another workspace base, fails closed (`None`, never falling back to `model_part`).
+//   - If no native BrowserView is mounted yet: allows ONLY a live blank new tab (`url == ""` in `ui.browser_tabs`);
+//     any closed/disappeared or unmounted navigated tab fails closed (`None`, never falling back to `model_part`).
+fn BrowserImportHost::resolve_target(self : BrowserImportHost, tab : Option[Int]) -> Option[(String, String, String)] {
+  if !self.signed_in() {
+    return None
+  }
+  let resolved = signals::untracked(fn() { self.bridge.model.browser_partition_resolved() })
+  match resolved {
+    None => None
+    Some((ws_id, ws_kind, model_part)) => {
+      let base = partition_base(model_part)
+      match tab {
+        None => Some((ws_id, ws_kind, model_part))
+        Some(tab_id) =>
+          match browser_view_partition(tab_id) {
+            Some(view_part) =>
+              if partition_matches_base(view_part, base) {
+                Some((ws_id, ws_kind, view_part))
+              } else {
+                None
+              }
+            None => {
+              let live_blank = signals::untracked(fn() {
+                let mut ok = false
+                for t in self.bridge.model.ui.browser_tabs.get() {
+                  if t.id == tab_id && t.url == "" {
+                    ok = true
+                    break
+                  }
+                }
+                ok
+              })
+              if live_blank {
+                Some((ws_id, ws_kind, model_part))
+              } else {
+                None
+              }
+            }
+          }
+      }
+    }
+  }
+}
+
+fn BrowserImportHost::still_matches_active_target(self : BrowserImportHost) -> Bool {
+  if !self.busy {
+    return false
+  }
+  let base = partition_base(self.import_partition)
+  if self.clear_gen_of(self.import_partition) != self.import_part_gen ||
+    self.clear_gen_of(base) != self.import_base_gen {
+    return false
+  }
+  match self.resolve_target(self.import_tab) {
+    Some((ws_id, ws_kind, part)) =>
+      ws_id == self.import_workspace && ws_kind == self.import_ws_kind && part == self.import_partition
+    None => false
+  }
+}
+
+///|
+/// Cancel the active import (if any), bumping `import_gen` so late worker/batch completions are ignored and
+/// delivering a terminal `"cancelled"` status to the caller so UI never gets stuck in pending.
+pub fn BrowserImportHost::cancel_import(self : BrowserImportHost) -> Unit {
+  let cb = self.import_cb
+  self.import_gen = self.import_gen + 1
+  self.busy = false
+  self.import_partition = ""
+  self.import_workspace = ""
+  self.import_ws_kind = ""
+  self.import_tab = None
+  self.import_part_gen = 0
+  self.import_base_gen = 0
+  self.import_cb = None
+  match cb {
+    Some(done) => done(comma_app::browser_import_status_result("cancelled"))
+    None => ()
+  }
+}
+
+///|
+/// Cancel both in-flight import and discovery waiters.
+pub fn BrowserImportHost::cancel(self : BrowserImportHost) -> Unit {
+  self.cancel_import()
+}
+
+// Promote `partition` to the MRU position in `browserPartitions` AFTER at least one cookie write is confirmed,
+// updating LRU order for already-registered partitions and only evicting the oldest of 64 once writes succeed.
+fn BrowserImportHost::promote_partition(self : BrowserImportHost, partition : String) -> Unit {
+  self.forget_touched(partition)
+  let cur = partitions_kept(self.bridge)
+  if cur.length() > 0 && cur[cur.length() - 1] == partition {
+    return
+  }
+  let (kept, gone) = comma_app_state::browser_partitions_with(cur, partition)
+  for p in gone {
+    ui::browser_drop_partition(p)
+  }
+  partitions_keep(self.bridge, kept)
+}
+
+fn BrowserImportHost::drive_commit(
+  self : BrowserImportHost,
+  gen : Int,
+  partition : String,
+  acc : BrowserImportCommitter,
+) -> Unit {
+  if gen != self.import_gen || !self.busy || !self.still_matches_active_target() {
+    self.cancel_import()
+    return
+  }
+  if !acc.has_next() {
+    let cb = self.import_cb
+    self.busy = false
+    self.import_cb = None
+    self.import_partition = ""
+    self.import_workspace = ""
+    self.import_ws_kind = ""
+    self.import_tab = None
+    let result = acc.finish()
+    if result.imported > 0 {
+      self.promote_partition(partition)
+      reload_views_of([partition])
+    }
+    match cb {
+      Some(done) => done(result)
+      None => ()
+    }
+    return
+  }
+  // Track the target partition as touched BEFORE batch 1 so `clear_browser_logins` can always drop it even if
+  // cancelled mid-batch-1, without prematurely evicting existing 64-cap partitions if batch 1 fails completely.
+  if acc.offset == 0 {
+    self.touch_partition(partition)
+  }
+  let part_gen = self.import_part_gen
+  let base_gen = self.import_base_gen
+  let base = partition_base(partition)
+  let (start, end, batch) = acc.next_batch(chunk_size=IMPORT_BATCH_SIZE)
+  (self.commit_batch)(partition, batch, fn(res : CookieBatchCommitResult) {
+    let mut batch_wrote = false
+    for it in res.items {
+      if it == CookieItemOutcome::ItemWritten {
+        batch_wrote = true
+        break
+      }
+    }
+    if gen != self.import_gen || !self.busy || !self.still_matches_active_target() {
+      // If a cancelled batch still wrote cookies to disk before stopping (and wasn't cleared in between),
+      // promote `partition` into `browserPartitions` so `clear_browser_logins` still finds it even after restart.
+      if batch_wrote && self.clear_gen_of(partition) == part_gen && self.clear_gen_of(base) == base_gen {
+        self.promote_partition(partition)
+      }
+      if gen == self.import_gen && self.busy {
+        self.cancel_import()
+      }
+      return
+    }
+    let prev_imported = acc.imported
+    acc.apply_batch(start, end, res)
+    if acc.imported > prev_imported {
+      self.promote_partition(partition)
+    }
+    self.drive_commit(gen, partition, acc)
+  })
+}
+
+///|
+/// Handle one worker event on the render thread.
+pub fn BrowserImportHost::receive(self : BrowserImportHost, ev : BrowserImportEv) -> Unit {
+  match ev {
+    BrowserImportEv::ProfilesListed(gen, payload) => {
+      if gen != self.list_gen {
+        return
+      }
+      self.listing = false
+      let waiters = self.list_waiters.copy()
+      self.list_waiters.clear()
+      let profiles = decode_profiles(payload)
+      for cb in waiters {
+        cb(Ok(profiles))
+      }
+    }
+    BrowserImportEv::ImportReady(gen, partition, payload) => {
+      if gen != self.import_gen || !self.busy {
+        return
+      }
+      if partition != self.import_partition || !self.still_matches_active_target() {
+        self.cancel_import()
+        return
+      }
+      let prep = decode_prepared_import(payload)
+      let acc = BrowserImportCommitter::new(prep)
+      self.drive_commit(gen, partition, acc)
+    }
+  }
+}
+
+///|
+/// Install `BrowserImportHost` onto `comma_app::set_browser_import` and bind its worker to the render thread.
+pub fn install_browser_import(
+  bridge : comma_bridge::Bridge,
+  worker : ui::Worker[BrowserImportCmd, BrowserImportEv],
+  commit_batch~ : (String, Array[ui::BrowserCookie], (CookieBatchCommitResult) -> Unit) -> Unit = default_commit_batch,
+) -> BrowserImportHost {
+  let h = BrowserImportHost::{
+    bridge,
+    worker,
+    commit_batch,
+    list_gen: 0,
+    listing: false,
+    list_waiters: [],
+    import_gen: 0,
+    busy: false,
+    import_partition: "",
+    import_workspace: "",
+    import_ws_kind: "",
+    import_tab: None,
+    import_part_gen: 0,
+    import_base_gen: 0,
+    import_cb: None,
+    clear_gens: Map::new(),
+    touched_partitions: [],
+  }
+  active_import_hosts.clear()
+  active_import_hosts.push(h)
+  worker.bind(fn(ev : BrowserImportEv) { h.receive(ev) })
+  comma_app::set_browser_import(Some(comma_app::BrowserImportPort::{
+    list_profiles: fn(cb : (Result[Array[comma_app::BrowserImportProfile], String]) -> Unit) {
+      h.list_waiters.push(cb)
+      if !h.listing {
+        h.listing = true
+        h.list_gen = h.list_gen + 1
+        h.worker.send(BrowserImportCmd::ListProfiles(h.list_gen))
+      }
+    },
+    import_cookies: fn(
+      refs : Array[comma_app::BrowserImportProfileRef],
+      target_tab : Option[Int],
+      cb : (comma_app::BrowserImportResult) -> Unit,
+    ) {
+      if h.busy {
+        cb(comma_app::browser_import_status_result("busy"))
+        return
+      }
+      let (ws_id, ws_kind, partition) = match h.resolve_target(target_tab) {
+        Some(t) => t
+        None => {
+          // Fail-closed: never write into personal/shared partition while workspace identity or kind is unresolved.
+          cb(comma_app::browser_import_status_result("failed"))
+          return
+        }
+      }
+      let base = partition_base(partition)
+      h.import_gen = h.import_gen + 1
+      h.busy = true
+      h.import_partition = partition
+      h.import_workspace = ws_id
+      h.import_ws_kind = ws_kind
+      h.import_tab = target_tab
+      h.import_part_gen = h.clear_gen_of(partition)
+      h.import_base_gen = h.clear_gen_of(base)
+      h.import_cb = Some(cb)
+      h.worker.send(BrowserImportCmd::RunImport(h.import_gen, partition, encode_profile_refs(refs)))
+    },
+    cancel: fn() { h.cancel_import() },
+  }))
+  h
+}

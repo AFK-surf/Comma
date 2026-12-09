@@ -1,0 +1,583 @@
+// Tests for the pure Invar custom system tray menu (1:1 port of StatusMenuController.swift, status-tray.ts,
+// status-tray-usage.ts): formatting, usage meters & critical threshold, section/divider invariants, keyboard & pointer
+// actions, and 120 Hz motion judge compliance.
+
+fn tray_test_model() -> comma_app_state::AppModel {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, platform=comma_app_state::Platform::MacOS, version="0.1.116")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"]))))
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Lin's Workspace" }))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(comma_app_state::fixture_now_ms))
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..comma_app_state::settings_feed_empty,
+    billing: Some(comma_app_state::BillingView::{
+      ..comma_app_state::billing_view_none,
+      plan: "Comma Pro",
+      status: "active",
+      subscribed: true,
+      credits: 7000L,
+      plan_usage_used_percent: 42,
+      plan_usage_other_credits: 1200L,
+      plan_usage_ends_ms: comma_app_state::fixture_now_ms + 4L * 86_400_000L,
+      plan_usage_ends_kind: "resets",
+      read_ms: comma_app_state::fixture_now_ms - 8L * 60_000L,
+      org: "Lin's Workspace",
+    }),
+    models: Some(comma_app_state::ModelsView::{
+      ..comma_app_state::models_view_empty,
+      listed: true,
+      profiles: [
+        comma_app_state::ProfileRow::{
+          ..comma_app_state::profile_row_empty,
+          id: "p-claude-1",
+          name: "Personal",
+          source: "claude",
+          provider: "Claude",
+          subscription: true,
+          plan: "max",
+          observed_at: "2024-07-03T09:38:00Z",
+          windows: [
+            comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 65, reset_at: "2024-07-03T12:01:00Z" },
+            comma_app_state::QuotaRow::{ period: "week", model: "", percent: 6, reset_at: "2024-07-07T09:46:00Z" },
+          ],
+        },
+        comma_app_state::ProfileRow::{
+          ..comma_app_state::profile_row_empty,
+          id: "p-codex-1",
+          name: "Work",
+          source: "codex",
+          provider: "Codex",
+          subscription: true,
+          plan: "plus",
+          observed_at: "2024-07-03T09:42:00Z",
+          windows: [
+            comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 82, reset_at: "2024-07-03T13:16:00Z" },
+          ],
+        },
+        // Expired subscription must be filtered out
+        comma_app_state::ProfileRow::{
+          ..comma_app_state::profile_row_empty,
+          id: "p-expired",
+          name: "Old",
+          source: "claude",
+          provider: "Claude",
+          subscription: true,
+          status: "expired",
+          plan: "pro",
+          windows: [
+            comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 50, reset_at: "" },
+          ],
+        },
+      ],
+    }),
+  })))
+  m
+}
+
+fn tray_test_extras() -> TrayMenuExtras {
+  TrayMenuExtras::{
+    open_keys: "Alt+,",
+    quick_chat_enabled: true,
+    quick_chat_hint: tray_shortcut_display("tap:meta", comma_app_state::Platform::MacOS),
+    can_meeting: true,
+    usage_refreshing: false,
+    usage_refresh_failed: false,
+    awake_while_working: true,
+    has_last_download: false,
+    has_desk: true,
+    now_ms: comma_app_state::fixture_now_ms,
+  }
+}
+
+test "tray formatting: credits, durations, meter details, status capsules, and shortcuts" {
+  set_locale(comma_i18n::Locale::En)
+  debug_assert(tray_compact_credits(950L) == "950", "sub-1K credits")
+  debug_assert(tray_compact_credits(1200L) == "1.2K", "compact K credits")
+  debug_assert(tray_compact_credits(2000L) == "2K", "exact K credits drop .0")
+  debug_assert(tray_compact_credits(1_500_000L) == "1.5M", "compact M credits")
+
+  debug_assert(tray_compact_duration(30_000L, false) == "<1m", "sub-minute duration")
+  debug_assert(tray_compact_duration(12L * 60_000L, false) == "12m", "minute duration")
+  debug_assert(tray_compact_duration(2L * 3_600_000L + 15L * 60_000L, false) == "2h 15m", "hour+min duration")
+  debug_assert(tray_compact_duration(4L * 86_400_000L, false) == "4d", "day duration")
+
+  let now = comma_app_state::fixture_now_ms
+  let d_resets = tray_meter_detail(42, now + 4L * 86_400_000L, "resets", now, false)
+  debug_assert(d_resets.contains("42%") && d_resets.contains("4d"), "resets detail: \{d_resets}")
+  let d_ends = tray_meter_detail(80, now + 2L * 86_400_000L, "ends", now, false)
+  debug_assert(d_ends.contains("80%") && d_ends.contains("2d"), "ends detail: \{d_ends}")
+  let d_past = tray_meter_detail(100, now - 1000L, "resets", now, false)
+  debug_assert(d_past == msg("electron_tray_usage_reset"), "past reset shows Reset: \{d_past}")
+
+  let (c_upd, e_upd) = tray_updated_capsule(now, true, false, now - 600_000L, false)
+  debug_assert(c_upd == msg("electron_tray_usage_updating") && !e_upd, "updating capsule")
+  let (c_fail, e_fail) = tray_updated_capsule(now, false, true, now - 600_000L, false)
+  debug_assert(c_fail == msg("electron_tray_usage_update_failed") && e_fail, "failed capsule")
+  let (c_now, _) = tray_updated_capsule(now, false, false, now - 15_000L, false)
+  debug_assert(c_now == msg("electron_tray_usage_updated_now"), "just now capsule")
+  let (c_ago, _) = tray_updated_capsule(now, false, false, now - 8L * 60_000L, false)
+  debug_assert(c_ago == "Updated 8m ago", "8m ago capsule: \{c_ago}")
+
+  debug_assert(tray_shortcut_display("Alt+,", comma_app_state::Platform::MacOS) == "⌥ ,", "mac open shortcut")
+  debug_assert(tray_shortcut_display("Alt+,", comma_app_state::Platform::Windows) == "Alt+,", "win open shortcut")
+  debug_assert(tray_shortcut_display("tap:meta", comma_app_state::Platform::MacOS).contains("⌘"), "mac quick chat tap")
+  debug_assert(tray_shortcut_display("tap:control", comma_app_state::Platform::Windows).contains("Ctrl"), "win quick chat tap")
+}
+
+test "tray snapshot: 1:1 Electron sections, critical <10% meter, duplicate account disambiguation, no double dividers" {
+  set_locale(comma_i18n::Locale::En)
+  let m = tray_test_model()
+  let snap = tray_menu_snapshot(m, tray_test_extras())
+  debug_assert(snap.signed_in && !snap.recording, "signed in, not recording")
+
+  // Invariant: no leading, trailing, or consecutive Separator rows
+  debug_assert(snap.rows.length() > 10, "populated tray snapshot")
+  match snap.rows[0] {
+    TrayRowKind::BrandHeader(t, sub, s, rec) => debug_assert(t == "Lin's Workspace" && sub == "lin@example.com" && s && !rec, "brand header")
+    _ => debug_assert(false, "first row must be BrandHeader")
+  }
+  let mut prev_sep = false
+  let mut saw_monthly = false
+  let mut saw_extra = false
+  let mut saw_critical_week = false
+  let mut saw_refresh_capsule = false
+  let mut saw_expired = false
+  for r in snap.rows {
+    match r {
+      TrayRowKind::Separator => {
+        debug_assert(!prev_sep, "no consecutive separators")
+        prev_sep = true
+      }
+      TrayRowKind::SectionHeader(h) => {
+        prev_sep = false
+        if h.contains("OLD") {
+          saw_expired = true
+        }
+      }
+      TrayRowKind::MeterRow(title, detail, frac, critical) => {
+        prev_sep = false
+        if title == msg("electron_tray_usage_monthly_credits") {
+          saw_monthly = true
+          debug_assert(frac > 0.41 && frac < 0.43 && !critical, "monthly 42% non-critical")
+        }
+        if title == msg("electron_tray_usage_extra_credits") {
+          saw_extra = true
+          debug_assert(frac < 0.0 && detail.contains("1.2K"), "extra credits row without bar")
+        }
+        if title == msg("electron_tray_usage_week") {
+          saw_critical_week = critical && frac > 0.93 && frac < 0.95
+        }
+      }
+      TrayRowKind::ActionRow(_, _, act, _, _, _, _, cap, _) => {
+        prev_sep = false
+        if act == TrayMenuAction::RefreshUsage {
+          saw_refresh_capsule = cap.contains("8m")
+        }
+      }
+      _ => prev_sep = false
+    }
+  }
+  debug_assert(!prev_sep, "no trailing separator")
+  debug_assert(saw_monthly && saw_extra, "Comma monthly + extra credits meters present")
+  debug_assert(saw_critical_week, "Claude weekly 6% remaining (94% used) flagged critical red")
+  debug_assert(saw_refresh_capsule, "Refresh row has oldest-timestamp 8m StatusCapsule")
+  debug_assert(!saw_expired, "expired profile excluded from tray usage")
+
+  // Duplicate provider+plan disambiguation falls back to account name
+  let dup_m = tray_test_model()
+  let _ = dup_m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+    ..dup_m.settings_feed.get(),
+    models: Some(comma_app_state::ModelsView::{
+      ..comma_app_state::models_view_empty,
+      listed: true,
+      profiles: [
+        comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "c1", name: "Work", source: "claude", provider: "Claude", subscription: true, plan: "max", windows: [comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 50, reset_at: "" }] },
+        comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "c2", name: "Studio", source: "claude", provider: "Claude", subscription: true, plan: "max", windows: [comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 80, reset_at: "" }] },
+      ],
+    }),
+  })))
+  let dup_snap = tray_menu_snapshot(dup_m, tray_test_extras())
+  let mut saw_work = false
+  let mut saw_studio = false
+  for r in dup_snap.rows {
+    match r {
+      TrayRowKind::SectionHeader(h) => {
+        if h.contains("WORK") { saw_work = true }
+        if h.contains("STUDIO") { saw_studio = true }
+      }
+      _ => ()
+    }
+  }
+  debug_assert(saw_work && saw_studio, "duplicate provider+plan disambiguated by profile name")
+}
+
+test "tray UI: renders light & dark, dispatches real actions, Esc dismisses, and passes 120Hz motion judge" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let m = tray_test_model()
+  let extras = signals::signal(tray_test_extras())
+  let fired : Array[TrayMenuAction] = []
+  let t = ui::Tester::tree(
+    fn(root : view::View) {
+      tray_menu_tree(root, m, fn() { extras.get() }, fn(a : TrayMenuAction) { fired.push(a) }, shadow_pad=TRAY_SHADOW_PAD)
+    },
+    w=300.0,
+    h=820.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Lin's Workspace"), "shows workspace header, got: \{joined(drawn_words(t))}")
+  debug_assert(shows(t, msg("electron_tray_usage_monthly_credits")), "shows Monthly credits meter")
+  debug_assert(shows(t, msg("electron_tray_usage_5h")), "shows 5-hour limit meter")
+  debug_assert(shows(t, msg("electron_tray_usage_refresh")), "shows Refresh row")
+  debug_assert(shows(t, "Record Meeting"), "shows Record Meeting row")
+
+  // Click real action rows
+  t.tap_text(msg("electron_tray_usage_refresh"))
+  t.run_shown(200.0)
+  debug_assert(fired.contains(TrayMenuAction::RefreshUsage), "Refresh clicked")
+
+  t.tap_text("整理 Q4 季度报告")
+  t.run_shown(200.0)
+  debug_assert(fired.contains(TrayMenuAction::OpenTask("t-q4")), "In-progress task clicked")
+
+  t.tap_text("Record Meeting")
+  t.run_shown(200.0)
+  debug_assert(fired.contains(TrayMenuAction::ToggleMeeting), "Record Meeting clicked")
+
+  // Switch to dark theme and active recording state — exercises reactive tree update under motion judge
+  comma_ui::set_dark(Some(true))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(comma_app_state::fixture_now_ms))))
+  extras.set(TrayMenuExtras::{ ..tray_test_extras(), usage_refreshing: true })
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Stop Meeting Recording") && shows(t, "REC"), "dark mode shows Stop Meeting Recording + REC")
+  debug_assert(shows(t, msg("electron_tray_usage_updating")), "shows Updating… capsule while refreshing")
+
+  // Escape dismisses the popover
+  t.key(ui::key_escape)
+  t.run_shown(200.0)
+  debug_assert(fired.contains(TrayMenuAction::Dismiss), "Escape dispatches Dismiss")
+  t.dispose()
+  comma_ui::set_dark(None)
+}
+
+test "tray R1 probe 1 (P1 #5): header reflects live active workspace from m.ui.workspaces" {
+  set_locale(comma_i18n::Locale::En)
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let _ = m.dispatch(comma_app_state::AppAction::SignedIn)
+  let acc = m.account.get()
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..acc, name: "Alice", email: "alice@example.com" }))
+  let ws_list = [
+    comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Research", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Design", kind: "team", org_name: "Acme", icon_hash: "" },
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws_a")))
+  match tray_menu_snapshot(m, tray_test_extras()).rows[0] {
+    TrayRowKind::BrandHeader(title, sub, _, _) => debug_assert(title == "Research" && sub == "alice@example.com", "active workspace Research, actual: \{title}")
+    _ => debug_assert(false, "missing header")
+  }
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws_b")))
+  match tray_menu_snapshot(m, tray_test_extras()).rows[0] {
+    TrayRowKind::BrandHeader(title, _, _, _) => debug_assert(title == "Design", "switched workspace Design, actual: \{title}")
+    _ => debug_assert(false, "missing header after switch")
+  }
+}
+
+test "tray R1 probe 2 (P1 #3): Refresh remains clickable mid-flight to queue follow-up" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let fired : Array[TrayMenuAction] = []
+  let m = tray_test_model()
+  let extras = TrayMenuExtras::{ ..tray_test_extras(), usage_refreshing: true }
+  let t = ui::Tester::tree(fn(r : view::View) { tray_menu_tree(r, m, fn() { extras }, fn(a : TrayMenuAction) { fired.push(a) }) }, w=300.0, h=960.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  t.tap_text(msg("electron_tray_usage_refresh"))
+  t.run_shown(100.0)
+  debug_assert(fired.contains(TrayMenuAction::RefreshUsage), "mid-flight refresh click delivered actions=\{fired.length()}")
+  t.dispose()
+}
+
+test "tray R1 probes 3-5 (P2 #6): Down+Enter from fresh window and keyboard focus retained when refresh settles" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  // Probe 3: Down + Enter from fresh window activates OpenComma
+  let m1 = tray_test_model()
+  let fired1 : Array[TrayMenuAction] = []
+  let t1 = ui::Tester::tree(fn(r : view::View) { tray_menu_tree(r, m1, tray_test_extras, fn(a : TrayMenuAction) { fired1.push(a) }) }, w=300.0, h=960.0, theme=comma_ui::ui_theme, platform=0)
+  t1.run_shown(300.0)
+  t1.key(ui::key_code_down)
+  t1.key(ui::key_enter)
+  t1.run_shown(100.0)
+  debug_assert(fired1.contains(TrayMenuAction::OpenComma), "Down + Enter from fresh window, fired=\{fired1.length()}")
+  t1.dispose()
+
+  // Probe 4: Down + Down (NewTask) survives refresh settling (Updating -> Updated 8m ago) without losing focus
+  let m2 = tray_test_model()
+  let working = signals::signal(TrayMenuExtras::{ ..tray_test_extras(), usage_refreshing: true })
+  let fired2 : Array[TrayMenuAction] = []
+  let t2 = ui::Tester::tree(fn(r : view::View) { tray_menu_tree(r, m2, fn() { working.get() }, fn(a : TrayMenuAction) { fired2.push(a) }) }, w=300.0, h=960.0, theme=comma_ui::ui_theme, platform=0)
+  t2.run_shown(300.0)
+  t2.key(ui::key_code_down)
+  t2.key(ui::key_code_down)
+  working.set(tray_test_extras())
+  t2.run_shown(100.0)
+  t2.key(ui::key_enter)
+  t2.run_shown(100.0)
+  debug_assert(fired2.contains(TrayMenuAction::NewTask), "Enter on selected New Task after refresh settles, actions=\{fired2.length()}")
+  t2.dispose()
+
+  // Probe 5: control two Down presses with stable snapshot
+  let m3 = tray_test_model()
+  let fired3 : Array[TrayMenuAction] = []
+  let t3 = ui::Tester::tree(fn(r : view::View) { tray_menu_tree(r, m3, tray_test_extras, fn(a : TrayMenuAction) { fired3.push(a) }) }, w=300.0, h=960.0, theme=comma_ui::ui_theme, platform=0)
+  t3.run_shown(300.0)
+  t3.key(ui::key_code_down)
+  t3.key(ui::key_code_down)
+  t3.run_shown(100.0)
+  t3.key(ui::key_enter)
+  t3.run_shown(100.0)
+  debug_assert(fired3.contains(TrayMenuAction::NewTask), "same keys with stable snapshot")
+  t3.dispose()
+}
+
+test "tray R1 probe 6 (P1 #4 & P2 #7): expired/reset meter drops bar (frac < 0) and bar rows are 52pt tall" {
+  set_locale(comma_i18n::Locale::En)
+  let m = tray_test_model()
+  let extras = TrayMenuExtras::{ ..tray_test_extras(), now_ms: comma_app_state::fixture_now_ms + 50L * 86_400_000L }
+  let snap_exp = tray_menu_snapshot(m, extras)
+  let mut checked_monthly = false
+  let mut checked_5h = false
+  for row in snap_exp.rows {
+    match row {
+      TrayRowKind::MeterRow(title, detail, frac, critical) if title == msg("electron_tray_usage_monthly_credits") => {
+        checked_monthly = true
+        debug_assert(detail == msg("electron_tray_usage_reset") && frac < 0.0 && !critical, "expired month got detail=\{detail} fraction=\{frac}")
+      }
+      TrayRowKind::MeterRow(title, detail, frac, critical) if title == msg("electron_tray_usage_5h") => {
+        checked_5h = true
+        debug_assert(detail == msg("electron_tray_usage_reset") && frac < 0.0 && !critical, "expired 5h got detail=\{detail} fraction=\{frac}")
+      }
+      _ => ()
+    }
+  }
+  debug_assert(checked_monthly && checked_5h, "checked expired monthly and 5h meters")
+
+  // P2 #7: adjacent bar meter rows under CLAUDE · MAX sit at exact 52pt vertical pitch (StatusMenuController.swift:378)
+  let live_snap = tray_menu_snapshot(m, tray_test_extras())
+  let h_with_bars = tray_menu_estimated_height(live_snap)
+  let h_no_bars = tray_menu_estimated_height(snap_exp)
+  // 4 bar meters (monthly + 5h + week + codex 5h) drop from 52pt -> 24pt (-28pt each = -112pt)
+  debug_assert((h_with_bars - h_no_bars - 112.0).abs() < 0.01, "52pt bar vs 24pt text-only meter height diff: \{h_with_bars - h_no_bars}")
+}
+
+test "tray R2 probe 1 (P1): cold subscription arrival keeps keyboard focus on chosen action" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let m = tray_test_model()
+  let full = m.settings_feed.get()
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..full, models: None })))
+  let fired : Array[TrayMenuAction] = []
+  let t = ui::Tester::tree(fn(r : view::View) { tray_menu_tree(r, m, tray_test_extras, fn(a : TrayMenuAction) { fired.push(a) }) }, w=300.0, h=920.0, theme=comma_ui::ui_theme, platform=0)
+  t.run_shown(300.0)
+  t.key(ui::key_code_down)
+  t.key(ui::key_code_down)
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(full)))
+  t.run_shown(100.0)
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(fired.contains(TrayMenuAction::NewTask), "cold profile arrival; Enter on New Task, actions=\{fired.length()}")
+  t.dispose()
+}
+
+test "tray R2 probes 2-3 (P2): cold signed-in header never leaks Smoke Workspace; checking profiles excluded" {
+  set_locale(comma_i18n::Locale::En)
+  // Probe 2: cold signed-in session before workspace list arrival must never show fixture "Smoke Workspace"
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Login)
+  let _ = m.dispatch(comma_app_state::AppAction::SignedIn)
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..m.account.get(), name: "Alice", email: "alice@example.com" }))
+  match tray_menu_snapshot(m, tray_test_extras()).rows[0] {
+    TrayRowKind::BrandHeader(title, _, _, _) => debug_assert(title != "Smoke Workspace" && title == "Alice", "signed in before workspace list; heading=\{title}")
+    _ => debug_assert(false, "brand header missing")
+  }
+
+  // Probe 3: status="checking" subscription is excluded (only active/connected pass profile_ok)
+  let checking = comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", source: "claude", subscription: true, status: "checking", windows: [comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 65, reset_at: "" }] }
+  let connected = comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p2", source: "codex", subscription: true, status: "connected", windows: [comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 70, reset_at: "" }] }
+  let rows = tray_usage_profiles([checking, connected])
+  debug_assert(rows.length() == 1 && rows[0].id == "p2", "checking excluded, connected kept: count=\{rows.length()}")
+}
+
+fn tray_r3_update_pointer(change : Bool) -> Unit {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let m = tray_test_model()
+  let open_rev = signals::signal(0)
+  let actions : Array[TrayMenuAction] = []
+  let t = ui::Tester::tree(
+    fn(r : view::View) { tray_menu_tree(r, m, tray_test_extras, fn(a : TrayMenuAction) { actions.push(a) }, open_rev=fn() { open_rev.get() }) },
+    w=320.0,
+    h=1040.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t.run_shown(300.0)
+  let label = msg("electron_tray_check_updates")
+  let (x, y, w, h) = t.rect_of(label).unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(w > 0.0 && h > 0.0, "expected visible Check for Updates")
+  t.move_to(x + w / 2.0, y + h / 2.0)
+  t.run_shown(100.0)
+  if change {
+    let ts = m.tasks.get()
+    let _ = m.dispatch(comma_app_state::AppAction::TasksLoaded([ts[0]]))
+    t.run_shown(300.0)
+  }
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_shown(100.0)
+  debug_assert(actions == [TrayMenuAction::CheckUpdates], "Check for Updates stayed under pointer without misclicking SignOut: count=\{actions.length()}")
+  if change {
+    // Closing and reopening (bumping open_rev while hidden) applies the deferred task removal cleanly
+    t.frames_unjudged(true)
+    open_rev.set(1)
+    t.run_shown(100.0)
+    t.frames_unjudged(false)
+    let (_, y2, _, _) = t.rect_of(label).unwrap_or((0.0, 0.0, 0.0, 0.0))
+    debug_assert(y2 < y - 10.0, "reopen applies deferred task removal: y=\{y} -> y2=\{y2}")
+  }
+  t.dispose()
+}
+
+fn tray_r3_keyboard_usage(arrival : Bool, direction : Bool) -> Unit {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  let m = tray_test_model()
+  let full = m.settings_feed.get()
+  let empty = comma_app_state::SettingsFeed::{ ..full, models: None }
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(empty)))
+  let open_rev = signals::signal(0)
+  let fired : Array[TrayMenuAction] = []
+  let t = ui::Tester::tree(
+    fn(r : view::View) { tray_menu_tree(r, m, tray_test_extras, fn(a : TrayMenuAction) { fired.push(a) }, open_rev=fn() { open_rev.get() }) },
+    w=320.0,
+    h=1040.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t.run_shown(300.0)
+  let target = msg(if direction { "electron_tray_more_tasks" } else { "electron_tray_usage_refresh" })
+  let mut found = false
+  for _i in 0..<30 {
+    t.key(ui::key_code_down)
+    t.run_shown(30.0)
+    match t.focused() {
+      Some(n) if n.label == target => { found = true; break }
+      _ => ()
+    }
+  }
+  debug_assert(found, "failed to reach \{target}")
+  if arrival {
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(full)))
+    t.run_shown(100.0)
+  }
+  if direction {
+    t.key(ui::key_code_down)
+    t.run_shown(30.0)
+  }
+  t.key(ui::key_enter)
+  t.run_shown(100.0)
+  debug_assert(fired == [TrayMenuAction::RefreshUsage], "expected RefreshUsage, actions=\{fired.length()}")
+  if arrival && !direction {
+    // Reopening (bumping open_rev while hidden) applies the newly arrived Claude/Codex subscription meters
+    t.frames_unjudged(true)
+    open_rev.set(1)
+    t.run_shown(100.0)
+    t.frames_unjudged(false)
+    debug_assert(shows(t, msg("electron_tray_usage_5h")), "reopen displays arrived 5h subscription meter")
+  }
+  t.dispose()
+}
+
+test "tray R3 probes 1-2 (P1 #1+#2): open structure stays frozen under task completion & profile arrival, applies on reopen" {
+  tray_r3_update_pointer(false)
+  tray_r3_update_pointer(true)
+  tray_r3_keyboard_usage(false, false)
+  tray_r3_keyboard_usage(true, false)
+  tray_r3_keyboard_usage(false, true)
+  tray_r3_keyboard_usage(true, true)
+}
+
+fn tray_r4_set_billing(m : comma_app_state::AppModel, b : comma_app_state::BillingView) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..m.settings_feed.get(), models: None, billing: Some(b) })))
+}
+
+test "tray R4 probes 1-3: stable row IDs update Reset/plan rename/first billing in place with frozen row heights" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+
+  // Probe 1: 52pt bar meter crossing reset time keeps exact 52pt height (zero shift on rows below) while replacing 42% with Reset
+  let m1 = tray_test_model()
+  let now = signals::signal(comma_app_state::fixture_now_ms)
+  let rev1 = signals::signal(1)
+  let b1 = m1.settings_feed.get().billing.unwrap_or(comma_app_state::billing_view_none)
+  tray_r4_set_billing(m1, comma_app_state::BillingView::{ ..b1, plan_usage_ends_ms: now.get() + 1000L })
+  let t1 = ui::Tester::tree(
+    fn(r : view::View) { tray_menu_tree(r, m1, fn() { TrayMenuExtras::{ ..tray_test_extras(), now_ms: now.get() } }, fn(_ : TrayMenuAction) { () }, open_rev=fn() { rev1.get() }) },
+    w=320.0,
+    h=1040.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t1.run_shown(100.0)
+  let (_, old_y, _, _) = t1.rect_of(msg("electron_tray_check_updates")).unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(t1.rect_of("42%").is_some() && old_y > 0.0, "expected visible monthly figure")
+  now.set(now.get() + 1001L)
+  t1.run_shown(100.0)
+  let (_, new_y, _, _) = t1.rect_of(msg("electron_tray_check_updates")).unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(shows(t1, msg("electron_tray_usage_reset")) && !t1.rect_of("42%").is_some() && new_y == old_y, "expiry replaces 42% with Reset at 0pt shift: delta=\{new_y - old_y}")
+  t1.dispose()
+
+  // Probe 2: Comma Pro (42%) -> Comma Team (87%) updates both section heading and meter value in place via stable IDs
+  let m2 = tray_test_model()
+  let b2 = m2.settings_feed.get().billing.unwrap_or(comma_app_state::billing_view_none)
+  tray_r4_set_billing(m2, b2)
+  let t2 = ui::Tester::tree(fn(r : view::View) { tray_menu_tree(r, m2, tray_test_extras, fn(_ : TrayMenuAction) { () }) }, w=320.0, h=1040.0, theme=comma_ui::ui_theme, platform=0)
+  t2.run_shown(100.0)
+  debug_assert(t2.rect_of("42%").is_some(), "pre-refresh fixture")
+  tray_r4_set_billing(m2, comma_app_state::BillingView::{ ..b2, plan: "Comma Team", plan_usage_used_percent: 87 })
+  t2.run_shown(100.0)
+  debug_assert(shows(t2, "COMMA TEAM") && t2.rect_of("87%").is_some() && !t2.rect_of("42%").is_some(), "plan rename + 87% updated in place")
+  t2.dispose()
+
+  // Probe 3: Cold Loading... (24pt, usage:comma) updates in place to 42% without height jump, then rebuilds on reopen
+  let m3 = tray_test_model()
+  let full3 = m3.settings_feed.get()
+  let _ = m3.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..full3, billing: None, models: None, billing_loading: true })))
+  let rev3 = signals::signal(0)
+  let t3 = ui::Tester::tree(
+    fn(r : view::View) { tray_menu_tree(r, m3, tray_test_extras, fn(_ : TrayMenuAction) { () }, open_rev=fn() { rev3.get() }) },
+    w=320.0,
+    h=1040.0,
+    theme=comma_ui::ui_theme,
+    platform=0,
+  )
+  t3.run_shown(100.0)
+  let loading = msg("electron_tray_usage_loading")
+  let (_, cold_y, _, _) = t3.rect_of(msg("electron_tray_check_updates")).unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(shows(t3, loading), "cold loading text")
+  tray_r4_set_billing(m3, full3.billing.unwrap_or(comma_app_state::billing_view_none))
+  t3.run_shown(100.0)
+  let (_, warm_y, _, _) = t3.rect_of(msg("electron_tray_check_updates")).unwrap_or((0.0, 0.0, 0.0, 0.0))
+  debug_assert(!shows(t3, loading) && t3.rect_of("42%").is_some() && warm_y == cold_y, "first billing read updates 24pt row in place with 0pt shift: delta=\{warm_y - cold_y}")
+  t3.frames_unjudged(true)
+  rev3.set(1)
+  t3.run_shown(100.0)
+  t3.frames_unjudged(false)
+  debug_assert(t3.rect_of("42%").is_some(), "reopened menu displays full billing meter")
+  t3.dispose()
+}

@@ -8,17 +8,39 @@
 //   desktop's files and only those;
 // - the helpers are probed (each said available or unavailable with its guide); a Synchronicity `synch`, an MCP
 //   stdio server and an mDNS browser stood in by scripts on PATH answer through the same code the real ones do
-//   (POSIX systems: Windows has no `/bin/sh`, its helpers said unavailable there).
+//   (POSIX systems: Windows has no `/bin/sh`, its helpers said unavailable there); the Mac apps' switches turned on
+//   (macOS asked first) and off through a MacAppsHost stood in the same way, kept in their file.
 
+import "base64"
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
 import "comma_host"
+import "comma_net"
+import "comma_protocol"
+import "comma_store"
 import "json"
+import "ui"
 
 fn smoke_tmp(w : World) -> String {
-  let base = match env_get(w, "TMPDIR") {
-    Some(t) => if t != "" { t } else { "/tmp" }
-    None => if desktop_os() == DesktopOs::Windows { env_get(w, "TEMP").unwrap_or(".") } else { "/tmp" }
+  let raw = match env_get(w, "TMPDIR") {
+    Some(t) if t != "" => t
+    _ =>
+      if desktop_os() == DesktopOs::Windows {
+        match env_get(w, "TEMP") {
+          Some(t) if t != "" => t
+          _ => env_get(w, "TMP").unwrap_or(".")
+        }
+      } else {
+        "/tmp"
+      }
   }
-  let dir = base + "/comma-smoke-" + clock_monotonic_us().to_string()
+  let mut end = raw.length()
+  while end > 1 && (raw.code_unit_at(end - 1) == 0x2F || raw.code_unit_at(end - 1) == 0x5C) {
+    end = end - 1
+  }
+  let dir = raw.slice(0, end) + "/comma-smoke-" + clock_monotonic_us().to_string()
   let _ = fs_mkdir_p(w, dir)
   dir
 }
@@ -201,6 +223,173 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
         _ => failures.push("the MCP call did not answer")
       }
     })
+    // (helper_rpc P0 regressions: fast-fail on immediate crash, timeout SIGTERM->SIGKILL on hang, chunked large JSON)
+    write_script(w, bin + "/MacAppsCrash", "echo 'crash before answer' >&2\nexit 17\n")
+    let t_crash0 = clock_monotonic_us()
+    let crash_res = helper_rpc(w, bin + "/MacAppsCrash", ["serve"], "tools/list", comma_protocol::jobj([]))
+    let crash_us = clock_monotonic_us() - t_crash0
+    if crash_res is Err(_) && crash_us < 3000000L {
+      mark("helper_rpc_fast_fail_on_exit")
+    } else {
+      failures.push("helper_rpc did not fail fast on immediate exit: elapsed_ms=" + (crash_us / 1000L).to_string())
+    }
+    let hang_pid_file = dir + "/hang.pid"
+    write_script(w, bin + "/MacAppsHang", "echo $$ > " + sh_quote(hang_pid_file) + "\ntrap '' TERM\nexec sleep 60\n")
+    let t_hang0 = clock_monotonic_us()
+    let hang_res = helper_rpc(w, bin + "/MacAppsHang", ["serve"], "tools/list", comma_protocol::jobj([]), steps=15)
+    let hang_us = clock_monotonic_us() - t_hang0
+    let hang_pid = fs_read(w, hang_pid_file).unwrap_or("").trim().to_string()
+    let still_alive = hang_pid != "" && (proc_exec_capture(w, ["/bin/sh", "-c", "kill -0 " + sh_quote(hang_pid) + " 2>/dev/null"]) is Ok(_))
+    if hang_res is Err(_) && hang_us < 5000000L && hang_pid != "" && !still_alive {
+      mark("helper_rpc_timeout_kills_hung_child")
+    } else {
+      failures.push("helper_rpc did not kill hung child on timeout: elapsed_ms=" + (hang_us / 1000L).to_string() + ", pid=" + hang_pid + ", alive=" + still_alive.to_string())
+    }
+    // (P2-2 regression: >64 KB request payload to hung child does not deadlock before timeout)
+    let big_req_sb = StringBuilder::new()
+    for _i in 0..<3000 {
+      big_req_sb.write_string("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345")
+    }
+    let t_big_req0 = clock_monotonic_us()
+    let big_req_res = helper_rpc(w, bin + "/MacAppsHang", ["serve"], "tools/list", comma_protocol::jobj([("pad", comma_protocol::jstr(big_req_sb.to_string()))]), steps=15)
+    let big_req_us = clock_monotonic_us() - t_big_req0
+    if big_req_res is Err(_) && big_req_us < 5000000L {
+      mark("helper_rpc_large_request_timeout")
+    } else {
+      failures.push("helper_rpc large request hung past timeout: elapsed_ms=" + (big_req_us / 1000L).to_string())
+    }
+    // (200+ KB response written in 3 chunks with pauses and an embedded `}` before the final `\n`,
+    // plus an id=1 response carrying a nested `"id":2` to verify top-level framing matches `rpc_answer`)
+    let chunk_sb = StringBuilder::new()
+    for _i in 0..<8000 {
+      chunk_sb.write_string("QUFBQUFBQUFBQUFBQUFBQUFBQUFB")
+    }
+    let big_b64 = chunk_sb.to_string()
+    let big_file = dir + "/big_payload.txt"
+    let _ = fs_write(w, big_file, big_b64)
+    write_script(w, bin + "/MacAppsChunked",
+      "w=''\n" +
+      "while IFS= read -r l; do case \"$l\" in " +
+      "*'\"id\":1'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"nested\":{\"id\":2},\"text\":\"\\\"id\\\":2,}\"}}';; " +
+      "*'\"id\":2'*) (printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"nested\":{},\"icons\":{\"mac\":\"'; sleep 0.15; cat " + sh_quote(big_file) + "; sleep 0.15; printf '\"}}}\\n') & w=$!;; " +
+      "esac; done\n" +
+      "[ -n \"$w\" ] && kill \"$w\" 2>/dev/null\n" +
+      "exit 0\n")
+    match helper_rpc(w, bin + "/MacAppsChunked", ["serve"], "comma/appIcons", comma_protocol::jobj([])) {
+      Ok(v) => {
+        let got_b64 = match v.get("icons") {
+          Some(icons) => icons.get_str("mac").unwrap_or("")
+          None => ""
+        }
+        if got_b64 == big_b64 {
+          mark("helper_rpc_chunked_large_json_intact")
+        } else {
+          failures.push("helper_rpc truncated chunked large JSON: got " + got_b64.length().to_string() + " of " + big_b64.length().to_string())
+        }
+      }
+      Err(e) => failures.push("helper_rpc failed on chunked large JSON: " + e)
+    }
+    // (the Mac apps' switches through MacAppsHost stood in by a script that, as the real one, answers a call while its
+    // input is open and ends with it, its late answer lost were the input closed first)
+    let late = fn(answer : String) { "(sleep 0.3; echo '" + answer + "') & ;;" }
+    write_script(w, bin + "/MacAppsE2E", "while IFS= read -r l; do case \"$l\" in *'\"id\":1'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}';; " +
+      "*'tools/list'*) " + late("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"calendar_list_events\",\"title\":\"List events\"},{\"name\":\"contacts_search\"}]}}") +
+      " *'comma/permissions'*) " + late("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"apps\":[{\"app\":\"calendar\",\"requirements\":[{\"requirement\":\"calendars\",\"state\":\"granted\",\"on_enable\":true,\"tools\":[]}]},{\"app\":\"contacts\",\"requirements\":[{\"requirement\":\"contacts\",\"state\":\"denied\",\"on_enable\":true,\"tools\":[]}]}]}}") +
+      " *'requestPermission'*'calendar'*) " + late("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"app\":\"calendar\",\"requirements\":[{\"requirement\":\"calendars\",\"state\":\"granted\",\"on_enable\":true,\"tools\":[]}]}}") +
+      " *'requestPermission'*) " + late("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"app\":\"contacts\",\"requirements\":[{\"requirement\":\"contacts\",\"state\":\"denied\",\"on_enable\":true,\"tools\":[]}]}}") +
+      " esac; done; exit 0\n")
+    let switches = mac_switches_path(dir + "/mac")
+    let smoke_gen = AtomicInt::new(0)
+    let switched = fn(app : String, on : Bool) -> (Bool, Bool, Bool) {
+      // (what it said: asked, on now, read after)
+      let got : Array[Bool] = [false, false, false]
+      mac_step(w, MacCmd::MacSwitch(bin + "/MacAppsE2E", switches, app, on, 0, 1), smoke_gen, fn(e : MacEv) {
+        match e {
+          MacEv::MacSwitched(a, o, n, failed, _gen, _op) => {
+            got[0] = a == app && o == on && failed == ""
+            got[1] = n
+            if failed != "" {
+              failures.push("the Mac apps' switch could not be asked: " + failed)
+            }
+          }
+          MacEv::MacReadDone(text, tok, tools, pok, perms, _gen) => {
+            let snap = mac_snapshot(1, text, mac_answer(tok, tools), mac_answer(pok, perms))
+            got[2] = snap.status == "ready" && snap.apps[0].tools.length() == 1 && snap.apps[0].enabled == mac_switches_of(fs_read(w, switches).unwrap_or("")).contains("calendar")
+          }
+          _ => ()
+        }
+      })
+      (got[0], got[1], got[2])
+    }
+    let (asked, on, read) = switched("calendar", true)
+    if asked && on && read && fs_read(w, switches).unwrap_or("") == "{\"enabled\":[\"calendar\"]}\n" {
+      mark("mac_apps_switch_kept")
+    } else {
+      failures.push("the Mac apps' switch was not kept: " + fs_read(w, switches).unwrap_or("(no file)"))
+    }
+    let (asked2, on2, _) = switched("contacts", true)
+    let (asked3, on3, _) = switched("calendar", false)
+    if asked2 && !on2 && asked3 && !on3 && fs_read(w, switches).unwrap_or("") == "{\"enabled\":[]}\n" {
+      mark("mac_apps_refused_stays_off")
+    } else {
+      failures.push("a refused or turned-off Mac app was kept on: " + fs_read(w, switches).unwrap_or("(no file)"))
+    }
+    // (P1 regression: in-flight requestPermission blocked while App Reset deletes mac-apps must not recreate switches.json)
+    let race_dir = dir + "/mac-race"
+    let race_switches = mac_switches_path(race_dir)
+    let _ = fs_mkdir_p(w, parent_of_path(race_switches))
+    let _ = fs_write(w, race_switches, "{\"enabled\":[\"notes\"]}\n")
+    let gate_started = dir + "/gate_started"
+    let gate_release = dir + "/gate_release"
+    write_script(w, bin + "/MacAppsGate",
+      "while IFS= read -r l; do case \"$l\" in " +
+      "*'\"id\":1'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\"}}';; " +
+      "*'requestPermission'*) (: > " + sh_quote(gate_started) + "; while [ ! -f " + sh_quote(gate_release) + " ]; do sleep 0.02; done; echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"app\":\"calendar\",\"requirements\":[{\"requirement\":\"calendars\",\"state\":\"granted\",\"on_enable\":true,\"tools\":[]}]}}') & ;; " +
+      "*'tools/list'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"calendar_list_events\",\"title\":\"List events\"}]}}';; " +
+      "*'comma/permissions'*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"apps\":[{\"app\":\"calendar\",\"requirements\":[{\"requirement\":\"calendars\",\"state\":\"granted\",\"on_enable\":true,\"tools\":[]}]}]}}';; " +
+      "esac; done; exit 0\n")
+    let race_gen = AtomicInt::new(0)
+    let race_aborted = AtomicInt::new(0)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        mac_step(w, MacCmd::MacSwitch(bin + "/MacAppsGate", race_switches, "calendar", true, 0, 1), race_gen, fn(e : MacEv) {
+          match e {
+            MacEv::MacSwitched(_, _, _, failed, 0, 1) if failed == "reset" => race_aborted.store(1)
+            _ => ()
+          }
+        })
+      })
+      let t0 = clock_monotonic_us()
+      while !fs_exists(w, gate_started) && clock_monotonic_us() - t0 < 5000000L {
+        sleep_ms(w, 10)
+      }
+      // (App Reset starts while requestPermission is blocked: bump reset_gen and remove mac-apps/)
+      race_gen.store(1)
+      desk_step(w, DeskCmd::Reset(race_dir), fn(_e : DeskEv) { () })
+      // (release blocked permission prompt)
+      let _ = fs_write(w, gate_release, "go")
+    })
+    let clean_snap : Array[Bool] = [false]
+    mac_step(w, MacCmd::MacResetAndRead(bin + "/MacAppsGate", race_switches, 1), race_gen, fn(e : MacEv) {
+      match e {
+        MacEv::MacReadDone(text, tok, tools, pok, perms, 1) => {
+          let snap = mac_snapshot(2, text, mac_answer(tok, tools), mac_answer(pok, perms))
+          let mut any_on = false
+          for a in snap.apps {
+            if a.enabled {
+              any_on = true
+            }
+          }
+          clean_snap[0] = snap.status == "ready" && !any_on
+        }
+        _ => ()
+      }
+    })
+    if race_aborted.load() == 1 && !fs_exists(w, race_switches) && clean_snap[0] {
+      mark("mac_apps_reset_aborts_inflight_switch")
+    } else {
+      failures.push("reset race failed: aborted=" + race_aborted.load().to_string() + ", file_exists=" + fs_exists(w, race_switches).to_string() + ", clean_snap=" + clean_snap[0].to_string())
+    }
     let tool = bin + (if desktop_os() == DesktopOs::MacOS { "/dns-sd" } else { "/avahi-browse" })
     desk_step(w, DeskCmd::Browse(tool, "smoke-self"), fn(e : DeskEv) {
       match e {
@@ -215,6 +404,125 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
       }
     })
   }
+  smoke_meeting_inspect(w, dir, posix, mark, failures)
+  smoke_http_file(w, dir, mark, failures)
+  // Real Chromium browser cookie import smoke step (runs on Windows, macOS, and Linux):
+  // - Keeps a live uncheckpointed WAL SQLite writer open while SQLite Online Backup snapshots it into an exclusive
+  //   private temp directory (owner-only DACL on Windows, 0700/0600 on POSIX).
+  // - On Windows, exercises real CryptProtectData -> Local State DPAPI -> CryptUnprotectData + AES-256-GCM + DB v24.
+  let bi_root = dir + "/browser-import-smoke"
+  let bi_iso = bi_root + "/iso"
+  let _ = fs_mkdir_p(w, bi_iso)
+  let smoke_now_ms = 1791244800000L
+  let exp_us = (smoke_now_ms + 86400000L + CHROMIUM_WINDOWS_TO_UNIX_SECS * 1000L) * 1000L
+  let acc_us = (smoke_now_ms - 60000L + CHROMIUM_WINDOWS_TO_UNIX_SECS * 1000L) * 1000L
+  if desktop_os() == DesktopOs::Windows {
+    let edge_dir = bi_root + "/Microsoft/Edge/User Data"
+    let edge_net = edge_dir + "/Default/Network"
+    let _ = fs_mkdir_p(w, edge_net)
+    let master = Bytes::new(32)
+    for i in 0..<32 { master[i] = (0x31 + i).to_byte() }
+    let nonce = Bytes::new(12)
+    for i in 0..<12 { nonce[i] = (0x61 + i).to_byte() }
+    match native_dpapi_protect(master) {
+      None => failures.push("browser_import smoke: Windows CryptProtectData failed")
+      Some(sealed) => {
+        let wrapped = Bytes::new(5 + sealed.length())
+        wrapped[0] = 0x44.to_byte(); wrapped[1] = 0x50.to_byte(); wrapped[2] = 0x41.to_byte(); wrapped[3] = 0x50.to_byte(); wrapped[4] = 0x49.to_byte()
+        for i in 0..<sealed.length() { wrapped[5 + i] = sealed[i] }
+        let _ = fs_write(w, edge_dir + "/Local State", "{\"os_crypt\":{\"encrypted_key\":\"" + base64::encode(wrapped) + "\"},\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Edge\"}}}}")
+        let db_path = edge_net + "/Cookies"
+        let h_wal = comma_browser_sqlite_open_live_wal(db_path.as_cstr(), 24)
+        let _ = db_path.length()
+        if ptr_is_null(h_wal) {
+          failures.push("browser_import smoke: open live WAL DB failed")
+        } else {
+          let ct = encrypt_chromium_gcm_cookie("win-dpapi-wal-secret", master, nonce, "edge.example.com", 24, prefix="v10")
+          let ct_buf = ptr_alloc(ct.length().to_int64())
+          for i in 0..<ct.length() { ptr_write_u8(ct_buf, i.to_int64(), ct[i].to_int()) }
+          let ins_rc = comma_browser_sqlite_insert_live_cookie(
+            h_wal, "edge.example.com".as_cstr(), "".as_cstr(), "sid".as_cstr(), "".as_cstr(),
+            ct_buf, ct.length().to_int64(), "/".as_cstr(), exp_us, acc_us, 1L, 1L, 1L, 1L, 2L,
+          )
+          ptr_free(ct_buf)
+          let win_env = BrowserImportEnv::{
+            os: DesktopOs::Windows,
+            data_root: bi_root,
+            temp_dir: bi_iso,
+            now_ms: fn() { smoke_now_ms },
+            read_keychain: fn(_s, _a) { KeychainRead::KeyMissing },
+            read_linux_secret: fn(_a) { KeychainRead::KeyMissing },
+            dpapi_unprotect: native_dpapi_unprotect,
+            read_app_icon: fn(_b) { Bytes::new(0) },
+            max_rows_per_profile: default_max_rows_per_profile,
+            max_total_cookies: default_max_total_cookies,
+            max_tracked_sites: default_max_tracked_sites,
+          }
+          // Snapshot & decrypt while live uncheckpointed WAL handle is still OPEN!
+          let prep = prepare_browser_cookie_import(win_env, [comma_app::BrowserImportProfileRef::{ source: "edge", profile_directory: "Default" }])
+          comma_browser_sqlite_close_live_wal(h_wal)
+          let iso_clean = comma_browser_rmdir(bi_iso.as_cstr()) == 0
+          let _ = bi_iso.length()
+          if ins_rc == 0 && prep.status == "imported" && prep.cookies.length() == 1 && prep.cookies[0].cookie.value == "win-dpapi-wal-secret" && prep.cookies[0].cookie.same_site == "strict" && iso_clean {
+            mark("browser_import_windows_dpapi_gcm_live_wal")
+          } else {
+            failures.push("browser_import Windows DPAPI+WAL smoke failed: status=" + prep.status + " count=" + prep.cookies.length().to_string() + " clean=" + iso_clean.to_string())
+          }
+        }
+      }
+    }
+  } else {
+    let chrome_dir = bi_root + (if desktop_os() == DesktopOs::MacOS { "/Google/Chrome" } else { "/google-chrome" })
+    let prof_dir = chrome_dir + "/Default"
+    let _ = fs_mkdir_p(w, prof_dir)
+    let _ = fs_write(w, chrome_dir + "/Local State", "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Person 1\"}}}}")
+    let db_path = prof_dir + "/Cookies"
+    let h_wal = comma_browser_sqlite_open_live_wal(db_path.as_cstr(), 24)
+    let _ = db_path.length()
+    if ptr_is_null(h_wal) {
+      failures.push("browser_import smoke: open live WAL DB failed")
+    } else {
+      let iters = if desktop_os() == DesktopOs::MacOS { 1003 } else { 1 }
+      let pw = if desktop_os() == DesktopOs::MacOS { "smoke-mac-key" } else { "peanuts" }
+      let key = chromium_cookie_key(pw, iterations=iters)
+      let ct = encrypt_chromium_cbc_cookie("posix-live-wal-secret", key, "wal.example.com", 24, prefix="v10")
+      let ct_buf = ptr_alloc(ct.length().to_int64())
+      for i in 0..<ct.length() { ptr_write_u8(ct_buf, i.to_int64(), ct[i].to_int()) }
+      let ins_rc = comma_browser_sqlite_insert_live_cookie(
+        h_wal, "wal.example.com".as_cstr(), "".as_cstr(), "sid".as_cstr(), "".as_cstr(),
+        ct_buf, ct.length().to_int64(), "/".as_cstr(), exp_us, acc_us, 1L, 1L, 1L, 1L, 1L,
+      )
+      ptr_free(ct_buf)
+      let posix_env = BrowserImportEnv::{
+        os: desktop_os(),
+        data_root: bi_root,
+        temp_dir: bi_iso,
+        now_ms: fn() { smoke_now_ms },
+        read_keychain: fn(_s, _a) { KeychainRead::KeyFound("smoke-mac-key") },
+        read_linux_secret: fn(_a) { KeychainRead::KeyMissing },
+        dpapi_unprotect: fn(_b) { None },
+        read_app_icon: fn(_b) { Bytes::new(0) },
+        max_rows_per_profile: default_max_rows_per_profile,
+        max_total_cookies: default_max_total_cookies,
+        max_tracked_sites: default_max_tracked_sites,
+      }
+      // Snapshot & decrypt while live uncheckpointed WAL handle is still OPEN!
+      let prep = prepare_browser_cookie_import(posix_env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Default" }])
+      comma_browser_sqlite_close_live_wal(h_wal)
+      let iso_clean = comma_browser_rmdir(bi_iso.as_cstr()) == 0
+      let _ = bi_iso.length()
+      if ins_rc == 0 && prep.status == "imported" && prep.cookies.length() == 1 && prep.cookies[0].cookie.value == "posix-live-wal-secret" && iso_clean {
+        mark("browser_import_posix_live_wal")
+      } else {
+        failures.push("browser_import POSIX WAL smoke failed: status=" + prep.status + " count=" + prep.cookies.length().to_string() + " clean=" + iso_clean.to_string())
+      }
+    }
+  }
+  match comma_net::run_voice_ws_e2e_checks(w) {
+    Ok(_) => mark("voice_call_loopback_e2e")
+    Err(e) => failures.push("voice_call_loopback_e2e: " + e)
+  }
+  smoke_chat_large_upload_and_fit_path(w, dir, mark, failures)
   // (nothing left behind: the files, then their folders)
   let gone : Array[String] = []
   let _ = remove_tree(w, dir, gone)
@@ -225,5 +533,507 @@ pub fn smoke_host(w : World, mark : (String) -> Unit, failures : Array[String], 
   }
   if !left || fs_exists(w, dir) {
     said.push(("smoke_left", dir))
+  }
+}
+
+fn smoke_header_of(head : String, name : String) -> String {
+  for line in head.split("\r\n") {
+    let c = line.index_of(":")
+    if c > 0 && comma_protocol::ascii_lower(line.slice(0, c)) == name {
+      return line.slice(c + 1, line.length()).trim()
+    }
+  }
+  ""
+}
+
+fn smoke_bytes_slice_eq(raw : Bytes, offset : Int, got : String) -> Bool {
+  let gb = got.to_bytes()
+  if gb.length() < 0 || offset + gb.length() > raw.length() {
+    return false
+  }
+  for i in 0..<gb.length() {
+    if gb[i] != raw[offset + i] {
+      return false
+    }
+  }
+  true
+}
+
+fn smoke_meeting_receipt(occ : String, phase : String, version : Int) -> String {
+  "{\"group_id\":\"g_demo\",\"task_id\":\"t_smoke\",\"status\":\"active\",\"meeting\":{\"occurrence_id\":\"" + occ + "\",\"name\":\"Meeting\",\"archive_date\":\"2023-11-15\",\"started_at\":1,\"phase\":\"" + phase + "\",\"version\":" + version.to_string() + "}}"
+}
+
+// Verifies production `inspect_wav_file` on real files (valid WAV, 0-byte, 44-byte header-only, missing path), and on
+// POSIX verifies real parent-dir `chmod 000` (EACCES) through `audio_util_step` -> `inspect_wav_file` -> `MoreHost`
+// recovery preserves the journal entry & `capture_path`, then finalizes the same `occurrence` once permissions recover.
+fn smoke_meeting_inspect(w : World, dir : String, posix : Bool, mark : (String) -> Unit, failures : Array[String]) -> Unit {
+  let root = dir + "/meeting-inspect"
+  let _ = fs_mkdir_p(w, root)
+  let valid_wav = root + "/recording-valid.wav"
+  match WavSink::open(w, valid_wav, 48000, 2) {
+    Ok(sink) => {
+      let chunk = scripted_frames(0, 960)
+      for _ in 0..<10 {
+        sink.write(chunk)
+      }
+      let _ = sink.finalize_file()
+    }
+    Err(e) => {
+      failures.push("smoke_meeting_inspect: WavSink::open failed: " + e)
+      return
+    }
+  }
+  let empty_wav = root + "/empty.wav"
+  let _ = fs_write_bytes(w, empty_wav, Bytes::new(0))
+  let hdr_wav = root + "/hdr-only.wav"
+  match WavSink::open(w, hdr_wav, 48000, 2) {
+    Ok(sink) => {
+      let _ = sink.finalize_file()
+    }
+    Err(e) => {
+      failures.push("smoke_meeting_inspect: hdr-only open failed: " + e)
+      return
+    }
+  }
+  let missing_wav = root + "/missing.wav"
+  let ok_valid = match inspect_wav_file(w, valid_wav) {
+    WavInspect::Valid(sz, rate, ch, data) => sz > 44L && rate == 16000 && ch == 1 && data > 0L
+    _ => false
+  }
+  let ok_empty = inspect_wav_file(w, empty_wav) == WavInspect::ConfirmedEmpty
+  let ok_hdr = inspect_wav_file(w, hdr_wav) == WavInspect::ConfirmedEmpty
+  let ok_missing = inspect_wav_file(w, missing_wav) == WavInspect::ReadFailed("stat_failed")
+  if ok_valid && ok_empty && ok_hdr && ok_missing {
+    mark("meeting_inspect_wav_file")
+  } else {
+    failures.push("meeting_inspect_wav_file failed: valid=" + ok_valid.to_string() + " empty=" + ok_empty.to_string() + " hdr=" + ok_hdr.to_string() + " missing=" + ok_missing.to_string())
+  }
+  if !posix {
+    return
+  }
+  // Real-entry POSIX EACCES regression: parent dir chmod 000 -> production `audio_util_step` / `inspect_wav_file` ->
+  // `MoreHost` must not discard or clear `capture_path`; restore chmod 0700 -> same occurrence finalizes.
+  let base_dir = dir + "/meeting-eacces"
+  let app1 = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  let b1 = comma_bridge::Bridge::new(app1.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+  app1.on_step(fn() { b1.sync() })
+  app1.start()
+  b1.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b1.act(comma_app_state::AppAction::SubmitEmail)
+  b1.act(comma_app_state::AppAction::TypeCode("424242"))
+  b1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["meeting", comma_app_state::app_menu]))))
+  let (w1, _wc1) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let (u1, _uc1) : (ui::Worker[AudioUtilCmd, AudioEv], ui::WorkerCtx[AudioUtilCmd, AudioEv]) = ui::Worker::pair()
+  let audio1 = AudioHost::new(b1, w1, base_dir, util_worker=u1)
+  let mh1 = MoreHost::new(b1, audio=audio1, reveal=fn(_p : String) { true })
+  b1.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(1000L))))
+  mh1.effect(comma_app_state::MoreCmd::RecordMeeting)
+  audio1.heard(AudioEv::Started(16000, 1))
+  let occ = b1.ports.core.meeting_occurrence(mh1.meeting_key)
+  let wav = audio1.active_path
+  let _ = app1.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks", 200, smoke_meeting_receipt(occ, "awaiting_recording", 0))
+  let _ = app1.host.respond("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ, 200, smoke_meeting_receipt(occ, "recording", 1))
+  let parent = parent_dir(wav)
+  let _ = fs_mkdir_p(w, parent)
+  match WavSink::open(w, wav, 48000, 2) {
+    Ok(sink) => {
+      let chunk = scripted_frames(0, 960)
+      for _ in 0..<10 {
+        sink.write(chunk)
+      }
+      let _ = sink.finalize_file()
+    }
+    Err(e) => {
+      w1.close()
+      u1.close()
+      failures.push("meeting_inspect_eacces: WavSink::open failed: " + e)
+      return
+    }
+  }
+  let wav_size = fs_size(w, wav)
+  let journal = app1.host.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")
+  w1.close()
+  u1.close()
+
+  let app2 = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), comma_bridge::apply_settings)
+  app2.host.store.set(comma_protocol::MEETING_JOURNAL_KEY, journal)
+  let b2 = comma_bridge::Bridge::new(app2.ports(fn(_u : String) { () }, comma_app_state::Platform::MacOS, true))
+  app2.on_step(fn() { b2.sync() })
+  app2.start()
+  app2.host.files.set(wav, wav_size)
+  let (w2, _wc2) : (ui::Worker[AudioCmd, AudioEv], ui::WorkerCtx[AudioCmd, AudioEv]) = ui::Worker::pair()
+  let (u2, _uc2) : (ui::Worker[AudioUtilCmd, AudioEv], ui::WorkerCtx[AudioUtilCmd, AudioEv]) = ui::Worker::pair()
+  let audio2 = AudioHost::new(b2, w2, base_dir, util_worker=u2)
+  let mh2 = MoreHost::new(b2, audio=audio2, reveal=fn(_p : String) { true })
+  b2.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b2.act(comma_app_state::AppAction::SubmitEmail)
+  b2.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  // Revoke traverse permission on parent dir (chmod 000): stat AND fs_exists fail with EACCES.
+  let chmod_ok = fs_chmod(w, parent, 0)
+  let r_denied = inspect_wav_file(w, wav)
+  mh2.check_session_isolation()
+  audio_util_step(w, AudioUtilCmd::RepairRecordings(base_dir, "", false, mh2.host_epoch), fn(ev : AudioEv) { audio2.heard(ev) })
+  audio_util_step(w, AudioUtilCmd::Inspect("recover:" + mh2.host_epoch.to_string(), [wav].to_imm()), fn(ev : AudioEv) { audio2.heard(ev) })
+  let denied_rf = r_denied is WavInspect::ReadFailed(_)
+  let no_discard = app2.host.find("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ).is_none()
+  let no_upload = app2.host.find("POST", "/v1/comma/groups/g_demo/uploads").is_none()
+  let intr = b2.ports.core.meeting_interrupted()
+  let kept_intact = intr.length() == 1 && intr[0].1 == wav
+  // Always restore 0700 unconditionally so cleanup can never fail.
+  let restored_chmod = fs_chmod(w, parent, 448)
+
+  let r_restored = inspect_wav_file(w, wav)
+  let restored_valid = match r_restored {
+    WavInspect::Valid(sz, rate, ch, data) => sz == wav_size && rate == 16000 && ch == 1 && data > 0L
+    _ => false
+  }
+  mh2.recover_meetings()
+  audio_util_step(w, AudioUtilCmd::RepairRecordings(base_dir, "", false, mh2.host_epoch), fn(ev : AudioEv) { audio2.heard(ev) })
+  audio_util_step(w, AudioUtilCmd::Inspect("recover:" + mh2.host_epoch.to_string(), [wav].to_imm()), fn(ev : AudioEv) { audio2.heard(ev) })
+  let up_ok = app2.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_eacces\",\"part_size\":8388608}")
+  let part_ok = app2.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_eacces/parts/1", 200, "{\"etag\":\"e1\"}")
+  let comp_ok = app2.host.respond("POST", "/v1/comma/groups/g_demo/uploads/up_eacces/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-rec.wav\",\"name\":\"rec.wav\",\"size\":" + wav_size.to_string() + "}")
+  let finalized_same = match app2.host.find("POST", "/v1/comma/groups/g_demo/meeting-tasks/" + occ) {
+    Some(r) => r.req.body.unwrap_or("").contains("\"action\":\"finalize\"")
+    None => false
+  }
+  w2.close()
+  u2.close()
+  if chmod_ok && restored_chmod && denied_rf && no_discard && no_upload && kept_intact && restored_valid && up_ok && part_ok && comp_ok && finalized_same {
+    mark("meeting_inspect_eacces_preserves_and_recovers")
+  } else {
+    failures.push("meeting_inspect_eacces failed: chmod=" + chmod_ok.to_string() + " rchmod=" + restored_chmod.to_string() + " rf=" + denied_rf.to_string() + " nodisc=" + no_discard.to_string() + " noup=" + no_upload.to_string() + " kept=" + kept_intact.to_string() + " valid=" + restored_valid.to_string() + " up=" + up_ok.to_string() + " part=" + part_ok.to_string() + " comp=" + comp_ok.to_string() + " fin=" + finalized_same.to_string())
+  }
+  // R3 P1 #4: pre-cancelled meeting exits immediately and subsequent meeting recording starts & saves cleanly.
+  let c1 = AtomicInt::new(3)
+  let evs_cancel : Array[String] = []
+  audio_step(w, AudioCmd::RecordMeetingLive("", root + "/cancel-1.wav", 0, c1, ui::EventQueue::new()), fn(ev : AudioEv) {
+    match ev {
+      AudioEv::Cancelled => evs_cancel.push("cancelled")
+      AudioEv::Started(_, _) => evs_cancel.push("started")
+      _ => ()
+    }
+  })
+  let c2 = AtomicInt::new(0)
+  let saved_next : Array[Bool] = [false]
+  audio_step(w, AudioCmd::RecordMeetingLive("", root + "/after-cancel.wav", 9600, c2, ui::EventQueue::new()), fn(ev : AudioEv) {
+    match ev {
+      AudioEv::Level(_) => c2.store(2)
+      AudioEv::Saved(_, _, _) => saved_next[0] = true
+      _ => ()
+    }
+  })
+  if evs_cancel == ["cancelled"] && saved_next[0] {
+    mark("meeting_cancel_and_restart_clean")
+  } else {
+    failures.push("meeting_cancel_and_restart_clean failed: evs=" + evs_cancel.join(",") + " next=" + saved_next[0].to_string())
+  }
+}
+
+// Verifies `HostCall::HttpFile` on a real temporary binary file over 127.0.0.1 loopback (3 parts at offsets 0, 8192,
+// 16384 byte-for-byte checked), rejects size change without sending over TCP, and releases the file handle immediately
+// so `fs_remove` succeeds (especially critical on Windows where an unclosed handle blocks deletion).
+fn smoke_http_file(w : World, dir : String, mark : (String) -> Unit, failures : Array[String]) -> Unit {
+  let total = 20000
+  let raw = Bytes::new(total)
+  for i in 0..<total {
+    raw[i] = ((i * 131 + i / 17) & 255).to_byte()
+  }
+  let path = dir + "/http-file-smoke.bin"
+  match fs_write_bytes(w, path, raw) {
+    Ok(_) => ()
+    Err(e) => {
+      failures.push("smoke_http_file: temp write failed: " + e)
+      return
+    }
+  }
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let stop = AtomicInt::new(0)
+  let init_reqs : Array[(String, String, String)] = []
+  let reqs : Mutex[Array[(String, String, String)]] = Mutex::new(init_reqs)
+  let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+  let answers : Channel[(Int, Int, String)] = Channel::new(0)
+  let ready : Channel[Bool] = Channel::new(1)
+  let base = "http://127.0.0.1:" + port.to_string()
+  let mut parts_ok = false
+  let mut changed_ok = false
+  let mut removed_ok = false
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while stop.load() == 0 {
+        let c = tcp_accept(w, lfd)
+        if c < 0 || stop.load() != 0 {
+          if c >= 0 {
+            tcp_close(w, c)
+          }
+          break
+        }
+        spawn(s, fn() -> Unit {
+          let sb = StringBuilder::new()
+          let mut head = ""
+          let mut body = ""
+          while true {
+            let got = tcp_read(w, c, 65536)
+            if got.length() == 0 {
+              break
+            }
+            sb.write_string(got)
+            let all = sb.to_string()
+            let end = all.index_of("\r\n\r\n")
+            if end >= 0 {
+              head = all.slice(0, end)
+              let want = smoke_header_of(head, "content-length").to_int().unwrap_or(0)
+              if all.length() - end - 4 >= want {
+                body = all.slice(end + 4, end + 4 + want)
+                break
+              }
+            }
+          }
+          let first = head.split("\r\n")[0]
+          let parts = first.split(" ")
+          if parts.length() >= 2 {
+            reqs.with_lock(fn(xs : Array[(String, String, String)]) -> Unit { xs.push((parts[0], parts[1], body)) })
+          }
+          let resp = "{\"etag\":\"ok\"}"
+          let _ = tcp_write(w, c, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: " + resp.length().to_string() + "\r\nconnection: close\r\n\r\n" + resp)
+          tcp_close(w, c)
+        })
+      }
+    })
+    spawn(s, fn() -> Unit {
+      let host = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), comma_store::MemoryStore::new())
+      host.run(w, fn(ev : comma_net::NetEvent) -> Bool {
+        match ev {
+          comma_net::NetEvent::Kept(_, _, _) => {
+            ready.send(true)
+            true
+          }
+          comma_net::NetEvent::Http(id, st, _, _) => {
+            answers.send((id, st, ""))
+            true
+          }
+          comma_net::NetEvent::HttpFailed(id, why) => {
+            answers.send((id, -1, why))
+            true
+          }
+          _ => true
+        }
+      })
+    })
+    let _ = ready.recv()
+    let send_part = fn(id : Int, target : String, off : Int64, len : Int, sz : Int64) -> (Int, String) {
+      let wr = comma_net::WireRequest::{
+        base,
+        method: "PUT",
+        path: target,
+        headers: [("content-type", "application/octet-stream")].to_imm(),
+        body: None,
+        lease: None,
+        credential: None,
+      }
+      calls.send(comma_net::NetEvent::Call(comma_net::HostCall::HttpFile(id, wr, path, off, len, sz)))
+      match answers.recv() {
+        Some((_, st, why)) => (st, why)
+        None => (-2, "closed")
+      }
+    }
+    let (st1, _) = send_part(1, "/upload/parts/1", 0L, 8192, total.to_int64())
+    let (st2, _) = send_part(2, "/upload/parts/2", 8192L, 8192, total.to_int64())
+    let (st3, _) = send_part(3, "/upload/parts/3", 16384L, 3616, total.to_int64())
+    parts_ok = st1 == 200 && st2 == 200 && st3 == 200
+    let grown = Bytes::new(total + 100)
+    for i in 0..<total {
+      grown[i] = raw[i]
+    }
+    let _ = fs_write_bytes(w, path, grown)
+    let (st4, e4) = send_part(4, "/upload/parts/4", 0L, 4096, total.to_int64())
+    changed_ok = st4 == -1 && e4.starts_with("local_read:")
+    removed_ok = fs_remove(w, path) && !fs_exists(w, path)
+    calls.send(comma_net::NetEvent::Quit)
+    stop.store(1)
+    let wake = tcp_connect(w, "127.0.0.1", port)
+    if wake >= 0 {
+      tcp_close(w, wake)
+    }
+  })
+  tcp_close(w, lfd)
+  let captured : Array[(String, String, String)] = []
+  reqs.with_lock(fn(xs : Array[(String, String, String)]) -> Unit {
+    for x in xs {
+      captured.push(x)
+    }
+  })
+  let bodies_ok = captured.length() == 3 &&
+    captured[0].0 == "PUT" && captured[0].1 == "/upload/parts/1" && captured[0].2.length() == 8192 && smoke_bytes_slice_eq(raw, 0, captured[0].2) &&
+    captured[1].0 == "PUT" && captured[1].1 == "/upload/parts/2" && captured[1].2.length() == 8192 && smoke_bytes_slice_eq(raw, 8192, captured[1].2) &&
+    captured[2].0 == "PUT" && captured[2].1 == "/upload/parts/3" && captured[2].2.length() == 3616 && smoke_bytes_slice_eq(raw, 16384, captured[2].2)
+  if parts_ok && changed_ok && removed_ok && bodies_ok {
+    mark("http_file_loopback_and_handle_release")
+  } else {
+    failures.push("http_file_loopback failed: parts=" + parts_ok.to_string() + " changed=" + changed_ok.to_string() + " removed=" + removed_ok.to_string() + " bodies=" + bodies_ok.to_string() + " count=" + captured.length().to_string())
+  }
+}
+
+// Real 12 MiB .dmg chunked Effect::HttpFile loopback upload + real on-disk FitPath (runs on both Linux and Windows CI).
+fn smoke_chat_large_upload_and_fit_path(w : World, dir : String, mark : (String) -> Unit, failures : Array[String]) -> Unit {
+  match comma_host::smoke_fit_path_io(w, dir) {
+    Ok(_) => mark("fit_path_io_nofollow_and_cancel")
+    Err(e) => failures.push("smoke_fit_path_io: " + e)
+  }
+  let total = 12582912 // 12 MiB
+  let raw = Bytes::new(total)
+  for i in 0..<total {
+    raw[i] = ((i * 73 + (i >> 8) * 19 + 11) & 255).to_byte()
+  }
+  let path = dir + "/smoke-chat-12m.dmg"
+  match fs_write_bytes(w, path, raw) {
+    Ok(_) => ()
+    Err(e) => {
+      failures.push("smoke_chat_large_upload: write failed: " + e)
+      return
+    }
+  }
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  let port = tcp_local_port(w, lfd)
+  let stop = AtomicInt::new(0)
+  let init_parts : Array[(Int, String)] = []
+  let parts_log : Mutex[Array[(Int, String)]] = Mutex::new(init_parts)
+  let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+  let answers : Channel[(Int, Int, String)] = Channel::new(0)
+  let ready : Channel[Bool] = Channel::new(1)
+  let base = "http://127.0.0.1:" + port.to_string()
+  let mut parts_ok = false
+  let mut removed_ok = false
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while stop.load() == 0 {
+        let c = tcp_accept(w, lfd)
+        if c < 0 || stop.load() != 0 {
+          if c >= 0 {
+            tcp_close(w, c)
+          }
+          break
+        }
+        spawn(s, fn() -> Unit {
+          // O(N) HTTP request reader for 5 MiB chunks
+          let hsb = StringBuilder::new()
+          let bsb = StringBuilder::new()
+          let mut head = ""
+          let mut got_head = false
+          let mut want = 0
+          let mut body_len = 0
+          while true {
+            let got = tcp_read(w, c, 65536)
+            if got.length() == 0 {
+              break
+            }
+            if !got_head {
+              hsb.write_string(got)
+              let all = hsb.to_string()
+              let end = all.index_of("\r\n\r\n")
+              if end >= 0 {
+                got_head = true
+                head = all.slice(0, end)
+                want = smoke_header_of(head, "content-length").to_int().unwrap_or(0)
+                let rem = all.slice(end + 4, all.length())
+                bsb.write_string(rem)
+                body_len = rem.length()
+                if body_len >= want {
+                  break
+                }
+              }
+            } else {
+              bsb.write_string(got)
+              body_len = body_len + got.length()
+              if body_len >= want {
+                break
+              }
+            }
+          }
+          let body = bsb.to_string()
+          let first = head.split("\r\n")[0]
+          let toks = first.split(" ")
+          let req_path = if toks.length() >= 2 { toks[1] } else { "" }
+          let part_no = if req_path.ends_with("/parts/1") { 1 } else if req_path.ends_with("/parts/2") { 2 } else if req_path.ends_with("/parts/3") { 3 } else { 0 }
+          if part_no > 0 {
+            parts_log.with_lock(fn(xs : Array[(Int, String)]) -> Unit { xs.push((part_no, body)) })
+          }
+          let resp = "{\"etag\":\"e-" + part_no.to_string() + "\"}"
+          let _ = tcp_write(w, c, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: " + resp.length().to_string() + "\r\nconnection: close\r\n\r\n" + resp)
+          tcp_close(w, c)
+        })
+      }
+    })
+    spawn(s, fn() -> Unit {
+      let host = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), comma_store::MemoryStore::new())
+      host.run(w, fn(ev : comma_net::NetEvent) -> Bool {
+        match ev {
+          comma_net::NetEvent::Kept(_, _, _) => {
+            ready.send(true)
+            true
+          }
+          comma_net::NetEvent::Http(id, st, _, _) => {
+            answers.send((id, st, ""))
+            true
+          }
+          comma_net::NetEvent::HttpFailed(id, why) => {
+            answers.send((id, -1, why))
+            true
+          }
+          _ => true
+        }
+      })
+    })
+    let _ = ready.recv()
+    let send_part = fn(id : Int, target : String, off : Int64, len : Int) -> (Int, String) {
+      let wr = comma_net::WireRequest::{
+        base,
+        method: "PUT",
+        path: target,
+        headers: [("content-type", "application/octet-stream")].to_imm(),
+        body: None,
+        lease: None,
+        credential: None,
+      }
+      calls.send(comma_net::NetEvent::Call(comma_net::HostCall::HttpFile(id, wr, path, off, len, total.to_int64())))
+      match answers.recv() {
+        Some((_, st, why)) => (st, why)
+        None => (-2, "closed")
+      }
+    }
+    let (s1, _) = send_part(101, "/v1/comma/groups/g_smoke/uploads/up_s/parts/1", 0L, 5242880)
+    let (s2, _) = send_part(102, "/v1/comma/groups/g_smoke/uploads/up_s/parts/2", 5242880L, 5242880)
+    let (s3, _) = send_part(103, "/v1/comma/groups/g_smoke/uploads/up_s/parts/3", 10485760L, 2097152)
+    parts_ok = s1 == 200 && s2 == 200 && s3 == 200
+    removed_ok = fs_remove(w, path) && !fs_exists(w, path)
+    calls.send(comma_net::NetEvent::Quit)
+    stop.store(1)
+    let wake = tcp_connect(w, "127.0.0.1", port)
+    if wake >= 0 {
+      tcp_close(w, wake)
+    }
+  })
+  tcp_close(w, lfd)
+  let checked : Array[(Int, String)] = []
+  parts_log.with_lock(fn(xs : Array[(Int, String)]) -> Unit {
+    for x in xs {
+      checked.push(x)
+    }
+  })
+  let mut all_eq = checked.length() == 3
+  let mut sum_len = 0
+  for item in checked {
+    let off = (item.0 - 1) * 5242880
+    sum_len = sum_len + item.1.length()
+    if !smoke_bytes_slice_eq(raw, off, item.1) {
+      all_eq = false
+    }
+  }
+  if parts_ok && removed_ok && all_eq && sum_len == total {
+    mark("chat_large_12m_chunked_upload")
+  } else {
+    failures.push("smoke_chat_large_upload failed: parts_ok=" + parts_ok.to_string() + " removed=" + removed_ok.to_string() + " all_eq=" + all_eq.to_string() + " sum=" + sum_len.to_string())
   }
 }

@@ -75,6 +75,36 @@ defmodule CommaWeb.PluginConnectionsTest do
     def proxy_execute(
           _settings,
           "session-" <> id,
+          %{
+            "endpoint" => "https://graph.microsoft.com/v1.0/me?$select=id,mail,userPrincipalName"
+          },
+          _opts
+        ) do
+      mailboxes = SystemsRuntime.get_env(:comma_web, :plugin_connection_mailboxes, %{})
+      SystemsRuntime.Proc.send(caller(), {:identity_checked, id})
+
+      case mailboxes[id] do
+        :unauthorized ->
+          {:ok, %{"status" => 401, "data" => %{"error" => "invalid_grant"}}}
+
+        {oid, email} ->
+          {:ok, %{"status" => 200, "data" => %{"id" => oid, "mail" => email}}}
+
+        email when is_binary(email) ->
+          {:ok, %{"status" => 200, "data" => %{"id" => "oid-#{id}", "mail" => email}}}
+
+        _ ->
+          {:ok,
+           %{
+             "status" => 200,
+             "data" => %{"id" => "oid-#{id}", "mail" => "#{id}@outlook.test"}
+           }}
+      end
+    end
+
+    def proxy_execute(
+          _settings,
+          "session-" <> id,
           %{"endpoint" => "https://gmail.googleapis.com/gmail/v1/users/me/profile"},
           _opts
         ) do
@@ -134,6 +164,11 @@ defmodule CommaWeb.PluginConnectionsTest do
 
       SystemsRuntime.Proc.send(SystemsRuntime.Proc.self(), {:deleted_connected_account, id})
       :ok
+    end
+
+    def manage_trigger(_settings, _group_id, trigger_id, action) do
+      SystemsRuntime.Proc.send(caller(), {:managed_trigger, trigger_id, action})
+      {:ok, %{"trigger_id" => trigger_id, "status" => action}}
     end
   end
 
@@ -1030,6 +1065,385 @@ defmodule CommaWeb.PluginConnectionsTest do
 
     assert cancelled["authorization"] == nil
     refute Map.has_key?(cancelled, "reauthorized")
+  end
+
+  test "personal_sources projects per-account state and Outlook email labels" do
+    {:ok, user} =
+      Comma.Accounts.create_user(%{
+        "email" => "outlook-labels-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    workspace = create_composio_workspace!(user, "outlook")
+    group = workspace["default_group_id"]
+
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_accounts, [
+      %{
+        "id" => "ca_out_1",
+        "user_id" => group,
+        "toolkit" => %{"slug" => "outlook"},
+        "status" => "ACTIVE",
+        "created_at" => "2026-09-01T00:00:00Z"
+      },
+      %{
+        "id" => "ca_out_2",
+        "user_id" => group,
+        "toolkit" => %{"slug" => "outlook"},
+        "status" => "EXPIRED",
+        "created_at" => "2026-09-02T00:00:00Z"
+      }
+    ])
+
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_mailboxes, %{
+      "ca_out_1" => {"oid-work", "work@outlook.test"},
+      "ca_out_2" => :unauthorized
+    })
+
+    assert {:ok, _} = Comma.Plugins.install(user, %{}, workspace["id"], composio_plugin_id())
+
+    # Pre-existing Outlook receipt with only provider_user_id gets display backfilled on adoption.
+    assert {:ok, :ok} =
+             Comma.MemberSourceConsents.record(
+               user,
+               %{},
+               workspace["id"],
+               "outlook",
+               "ca_out_1",
+               %{"provider_user_id" => "oid-work"}
+             )
+
+    assert {:ok, :ok} =
+             Comma.MemberSourceConsents.record(
+               user,
+               %{},
+               workspace["id"],
+               "outlook",
+               "ca_out_2",
+               %{"provider_user_id" => "oid-personal", "display" => "personal@outlook.test"}
+             )
+
+    assert {:ok, _} = CommaWeb.RecommendationSources.discover(workspace, user["id"], "member")
+
+    assert {:ok, %{"sources" => [source]}} =
+             PluginConnections.personal_sources(user, %{}, workspace["id"], composio_plugin_id())
+
+    assert source["state"] == "ready"
+    assert source["accountLabels"] == ["work@outlook.test"]
+
+    assert source["accounts"] == [
+             %{"id" => "ca_out_1", "label" => "work@outlook.test", "state" => "ready"},
+             %{
+               "id" => "ca_out_2",
+               "label" => "personal@outlook.test",
+               "state" => "needs_reauthorization"
+             }
+           ]
+  end
+
+  test "shared workspace prepare/confirm with mode add keeps existing consents and removal keeps remote account" do
+    {:ok, owner} =
+      Comma.Accounts.create_user(%{
+        "email" => "shared-owner-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    {:ok, member} =
+      Comma.Accounts.create_user(%{
+        "email" => "shared-member-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    workspace = create_composio_workspace!(owner, "gmail")
+    group = workspace["default_group_id"]
+
+    Comma.Repo.insert!(%Comma.Data.WorkspaceMembership{
+      workspace_id: workspace["id"],
+      user_id: member["id"],
+      role: "member",
+      status: "active"
+    })
+
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_accounts, [
+      %{
+        "id" => "ca_work",
+        "user_id" => group,
+        "toolkit" => %{"slug" => "gmail"},
+        "status" => "ACTIVE",
+        "created_at" => "2026-09-01T00:00:00Z"
+      },
+      %{
+        "id" => "ca_personal",
+        "user_id" => group,
+        "toolkit" => %{"slug" => "gmail"},
+        "status" => "ACTIVE",
+        "created_at" => "2026-09-02T00:00:00Z"
+      }
+    ])
+
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_mailboxes, %{
+      "ca_work" => "work@example.com",
+      "ca_personal" => "personal@example.com"
+    })
+
+    assert {:ok, _} = Comma.Plugins.install(owner, %{}, workspace["id"], composio_plugin_id())
+
+    assert {:ok, :ok} =
+             Comma.MemberSourceConsents.record(
+               owner,
+               %{},
+               workspace["id"],
+               "gmail",
+               "ca_work",
+               %{"provider_mailbox" => "work@example.com"}
+             )
+
+    assert {:ok, prepared} =
+             PluginConnections.prepare_existing(
+               owner,
+               %{},
+               workspace["id"],
+               composio_plugin_id(),
+               "gmail",
+               "ca_personal",
+               %{"mode" => "add"}
+             )
+
+    assert {:ok, %{"state" => "ready"}} =
+             PluginConnections.confirm_existing(
+               owner,
+               %{},
+               workspace["id"],
+               composio_plugin_id(),
+               prepared["state"]
+             )
+
+    assert Enum.sort(Comma.MemberSourceConsents.bindings(workspace["id"], owner["id"])["gmail"]) ==
+             ["ca_personal", "ca_work"]
+
+    # Removing one account in a shared workspace only revokes caller's personal consent
+    # and keeps the group's remote Composio account intact.
+    assert {:ok, %{"removed" => true, "remoteDeleted" => false}} =
+             PluginConnections.remove_personal_source_account(
+               owner,
+               %{},
+               workspace["id"],
+               composio_plugin_id(),
+               "ca_personal"
+             )
+
+    refute_received {:deleted_connected_account, "ca_personal"}
+
+    assert Comma.MemberSourceConsents.bindings(workspace["id"], owner["id"])["gmail"] ==
+             ["ca_work"]
+  end
+
+  test "solo removal deletes unshared remote account and trigger, while Loop-bound account opts out without resurrection" do
+    {:ok, user} =
+      Comma.Accounts.create_user(%{
+        "email" => "solo-remove-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    workspace = create_composio_workspace!(user, "gmail")
+    group = workspace["default_group_id"]
+
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_accounts, [
+      %{
+        "id" => "ca_free",
+        "user_id" => group,
+        "toolkit" => %{"slug" => "gmail"},
+        "status" => "ACTIVE",
+        "created_at" => "2026-09-01T00:00:00Z"
+      },
+      %{
+        "id" => "ca_loop",
+        "user_id" => group,
+        "toolkit" => %{"slug" => "gmail"},
+        "status" => "ACTIVE",
+        "created_at" => "2026-09-02T00:00:00Z"
+      }
+    ])
+
+    SystemsRuntime.put_env(:comma_web, :plugin_connection_mailboxes, %{
+      "ca_free" => "free@example.com",
+      "ca_loop" => "loop@example.com"
+    })
+
+    assert {:ok, _} = Comma.Plugins.install(user, %{}, workspace["id"], composio_plugin_id())
+    assert {:ok, _} = Comma.Recommendations.get(user, %{}, workspace["id"])
+    assert {:ok, profile} = Comma.Recommendations.get_runtime_profile(workspace["id"], user["id"])
+
+    assert {:ok, :ok} =
+             Comma.MemberSourceConsents.record(
+               user,
+               %{},
+               workspace["id"],
+               "gmail",
+               "ca_free",
+               %{"provider_mailbox" => "free@example.com"}
+             )
+
+    assert {:ok, :ok} =
+             Comma.MemberSourceConsents.record(
+               user,
+               %{},
+               workspace["id"],
+               "gmail",
+               "ca_loop",
+               %{"provider_mailbox" => "loop@example.com"}
+             )
+
+    now = SystemsClock.utc_now()
+
+    Comma.Repo.insert!(%Comma.Data.MemberSourceState{
+      profile_id: profile.id,
+      source_id: "ca_free",
+      toolkit: "gmail",
+      app: "Gmail",
+      trigger_id: "trg_free",
+      attempted_at: now
+    })
+
+    Comma.Repo.insert!(%Comma.Data.MemberSourceState{
+      profile_id: profile.id,
+      source_id: "ca_loop",
+      toolkit: "gmail",
+      app: "Gmail",
+      trigger_id: "trg_loop",
+      attempted_at: now
+    })
+
+    # Create an active Loop bound to ca_loop + trg_loop.
+    now_ms = SystemsClock.system_time(:millisecond)
+
+    assert {:ok, _loop} =
+             SalixStore.Loops.create(%{
+               "id" => "loop-#{SystemsRuntime.Proc.unique_integer([:positive])}",
+               "tenant_id" => workspace["salix_tenant_id"],
+               "group_id" => group,
+               "agent_id" => workspace["router_agent_id"],
+               "session_id" => "ses-loop-test",
+               "name" => "Mail watch loop",
+               "trigger" => %{"type" => "event"},
+               "status" => "active",
+               "elf_sha256" => String.duplicate("a", 64),
+               "elf_path" => "/loops/mail.elf",
+               "config" => %{},
+               "run_count" => 0,
+               "incarnation" => 0,
+               "restart_count" => 0,
+               "notify_window_count" => 0,
+               "created_at" => now_ms,
+               "updated_at" => now_ms,
+               "composio_trigger" => %{
+                 "trigger_id" => "trg_loop",
+                 "connected_account_id" => "ca_loop",
+                 "trigger_slug" => "GMAIL_NEW_GMAIL_MESSAGE"
+               }
+             })
+
+    # Removing ca_free deletes both its unshared trigger and remote Composio account.
+    assert {:ok, %{"removed" => true, "remoteDeleted" => true}} =
+             PluginConnections.remove_personal_source_account(
+               user,
+               %{},
+               workspace["id"],
+               composio_plugin_id(),
+               "ca_free"
+             )
+
+    assert_received {:managed_trigger, "trg_free", "delete"}
+    assert_received {:deleted_connected_account, "ca_free"}
+
+    # Removing ca_loop preserves remote Composio account & Loop-shared trigger,
+    # and opts out so solo adoption/discovery never resurrects it.
+    assert {:ok, %{"removed" => true, "remoteDeleted" => false}} =
+             PluginConnections.remove_personal_source_account(
+               user,
+               %{},
+               workspace["id"],
+               composio_plugin_id(),
+               "ca_loop"
+             )
+
+    refute_received {:managed_trigger, "trg_loop", "delete"}
+    refute_received {:deleted_connected_account, "ca_loop"}
+
+    assert {:ok, discovered} =
+             CommaWeb.RecommendationSources.discover(workspace, user["id"], "member")
+
+    assert Enum.find(discovered, &(&1["connectionId"] == "ca_loop")) == nil
+    assert Comma.MemberSourceConsents.bindings(workspace["id"], user["id"])["gmail"] == nil
+
+    # Personal sources exposes the opted-out Loop account as a candidate to re-enable.
+    assert {:ok, %{"sources" => [source]}} =
+             PluginConnections.personal_sources(user, %{}, workspace["id"], composio_plugin_id())
+
+    assert source["accounts"] == []
+    assert source["candidates"] == [%{"id" => "ca_loop"}]
+    assert source["state"] == "needs_confirmation"
+
+    # Re-confirming clears the opt-out and restores it.
+    assert {:ok, prepared} =
+             PluginConnections.prepare_existing(
+               user,
+               %{},
+               workspace["id"],
+               composio_plugin_id(),
+               "gmail",
+               "ca_loop",
+               %{"mode" => "add"}
+             )
+
+    assert {:ok, %{"state" => "ready"}} =
+             PluginConnections.confirm_existing(
+               user,
+               %{},
+               workspace["id"],
+               composio_plugin_id(),
+               prepared["state"]
+             )
+
+    assert {:ok, restored} =
+             CommaWeb.RecommendationSources.discover(workspace, user["id"], "member")
+
+    assert Enum.any?(restored, &(&1["connectionId"] == "ca_loop"))
+  end
+
+  test "on_composio_connection_deleted clears stale consent receipts and pooled items" do
+    {:ok, user} =
+      Comma.Accounts.create_user(%{
+        "email" => "ghost-clean-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    workspace = create_composio_workspace!(user, "gmail")
+    group = workspace["default_group_id"]
+
+    assert {:ok, _} = Comma.Plugins.install(user, %{}, workspace["id"], composio_plugin_id())
+    assert {:ok, _} = Comma.Recommendations.get(user, %{}, workspace["id"])
+    assert {:ok, profile} = Comma.Recommendations.get_runtime_profile(workspace["id"], user["id"])
+
+    assert {:ok, :ok} =
+             Comma.MemberSourceConsents.record(
+               user,
+               %{},
+               workspace["id"],
+               "gmail",
+               "ca_ghost",
+               %{"provider_mailbox" => "ghost@example.com"}
+             )
+
+    Comma.Repo.insert!(%Comma.Data.MemberSourceState{
+      profile_id: profile.id,
+      source_id: "ca_ghost",
+      toolkit: "gmail",
+      app: "Gmail",
+      attempted_at: SystemsClock.utc_now()
+    })
+
+    assert :ok = PluginConnections.on_composio_connection_deleted(group, "ca_ghost")
+    assert Comma.MemberSourceConsents.bindings(workspace["id"], user["id"])["gmail"] == nil
+
+    assert Comma.Repo.get_by(Comma.Data.MemberSourceState,
+             profile_id: profile.id,
+             source_id: "ca_ghost"
+           ) == nil
   end
 
   # A product-owned Composio plugin exercises account consent and replacement.

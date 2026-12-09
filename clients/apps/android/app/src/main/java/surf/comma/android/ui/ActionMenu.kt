@@ -40,6 +40,7 @@ class ActionMenu(private val context: Context) {
     private sealed interface Entry
     private class Item(
         val title: CharSequence,
+        val subtitle: CharSequence?,
         @DrawableRes val icon: Int?,
         val iconDrawable: Drawable?,
         val destructive: Boolean,
@@ -47,13 +48,18 @@ class ActionMenu(private val context: Context) {
         val checked: Boolean,
         val action: () -> Unit,
     ) : Entry
+    private class Header(val title: CharSequence) : Entry
     private data object Divider : Entry
 
     private val entries = mutableListOf<Entry>()
 
     fun item(title: CharSequence, @DrawableRes icon: Int? = null, destructive: Boolean = false, enabled: Boolean = true,
-             checked: Boolean = false, iconDrawable: Drawable? = null, action: () -> Unit) = apply {
-        entries += Item(title, icon, iconDrawable, destructive, enabled, checked, action)
+             checked: Boolean = false, iconDrawable: Drawable? = null, subtitle: CharSequence? = null, action: () -> Unit) = apply {
+        entries += Item(title, subtitle, icon, iconDrawable, destructive, enabled, checked, action)
+    }
+
+    fun header(title: CharSequence) = apply {
+        entries += Header(title)
     }
 
     fun divider() = apply { if (entries.isNotEmpty() && entries.last() != Divider) entries += Divider }
@@ -100,6 +106,10 @@ class ActionMenu(private val context: Context) {
             when (entry) {
                 Divider -> rows.addView(View(context).apply { setBackgroundColor(context.getColor(R.color.token_bg_tertiary)) },
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(6)))
+                is Header -> rows.addView(context.label(Level.MINI, R.color.token_text_tertiary, surf.comma.android.ui.theme.DesignFonts.medium).apply {
+                    text = entry.title
+                    setPadding(context.dp(16), context.dp(10), context.dp(14), context.dp(4))
+                }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
                 is Item -> rows.addView(row(entry, { dismiss() }, checkColumn), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             }
         }
@@ -191,9 +201,23 @@ class ActionMenu(private val context: Context) {
                 imageTintList = ColorStateList.valueOf(context.getColor(ink))
                 visibility = if (item.checked) View.VISIBLE else View.INVISIBLE
             }, LinearLayout.LayoutParams(context.dp(20), context.dp(20)).apply { marginEnd = context.dp(8) })
-            addView(context.label(Level.REGULAR, ink, lines = 2).apply { text = item.title }, LinearLayout.LayoutParams(0, -2, 1f))
+            if (item.subtitle != null) {
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, context.dp(6), 0, context.dp(6))
+                    addView(context.label(Level.REGULAR, ink, lines = 2).apply { text = item.title })
+                    addView(context.label(Level.MINI, if (item.enabled) R.color.token_text_tertiary else R.color.token_text_placeholder, lines = 1).apply {
+                        text = item.subtitle
+                    })
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+            } else {
+                addView(context.label(Level.REGULAR, ink, lines = 2).apply { text = item.title }, LinearLayout.LayoutParams(0, -2, 1f))
+            }
             if (item.icon != null || item.iconDrawable != null) addView(ImageView(context).apply {
-                if (item.iconDrawable != null) setImageDrawable(item.iconDrawable) else {
+                if (item.iconDrawable != null) {
+                    setImageDrawable(item.iconDrawable)
+                    alpha = if (item.enabled) 1f else 0.38f
+                } else {
                     setImageResource(item.icon!!)
                     imageTintList = ColorStateList.valueOf(context.getColor(ink))
                 }

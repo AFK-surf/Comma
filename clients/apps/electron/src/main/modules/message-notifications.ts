@@ -14,6 +14,7 @@ const REQUEST_NOTIFICATION_SOUND = "request.wav";
 const CHAT_NOTIFICATION_GROUP_PREFIX = "comma:chat:";
 const TASK_REQUEST_NOTIFICATION_ID_PREFIX = "comma:task-request:";
 export const TASK_REQUEST_NOTIFICATION_GROUP_ID = "comma:task-requests";
+export const ROUTER_NOTIFICATION_ROUTE = "/?router=expanded";
 
 export function taskRequestNotificationRoute(requestId: string): string {
   return `/inbox/request/${encodeURIComponent(requestId)}`;
@@ -215,7 +216,7 @@ export class MessageNotificationsService {
         .restoreDelivered((restored) => {
           const decoded = decodeRestoredNotificationClick(restored);
           if (!decoded) {
-            return { navigateExisting: true, route: "/" };
+            return { navigateExisting: true, route: ROUTER_NOTIFICATION_ROUTE };
           }
           if (decoded.type === "task-request-clicked") {
             return {
@@ -226,7 +227,7 @@ export class MessageNotificationsService {
           return {
             onOpened: () => this.#handleMessageClick(decoded.target),
             onReply: (text) => this.#sendNotificationReply(decoded.target, text),
-            route: "/",
+            route: ROUTER_NOTIFICATION_ROUTE,
           };
         })
         .catch((error: unknown) => {
@@ -311,7 +312,7 @@ export class MessageNotificationsService {
         // Keep the sound until the OS accepts a banner.
         playSound: preferences.notificationSound && deliveredCount === 0,
         replyPlaceholder: notice.replyPlaceholder,
-        route: "/",
+        route: ROUTER_NOTIFICATION_ROUTE,
         title: notice.title,
       });
       if (delivered) deliveredCount += 1;

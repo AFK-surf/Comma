@@ -119,6 +119,8 @@ export class FakeStation {
   runtimes: string[] = ["claude"];
   /** The profiles `GET /overview` says, when a test gives them (else one per runtime). */
   profiles: unknown[] | undefined;
+  /** The updates `GET /overview` says (`SoftwareVersion[]`). */
+  updates: unknown[] = [];
   /** What each new chat was asked with (`POST /sessions`). */
   readonly sessions: unknown[] = [];
   /** Files put on it, by name, and sessions whose chat it made. */
@@ -160,6 +162,7 @@ export class FakeStation {
       reply(200, {
         profiles:
           this.profiles ?? this.runtimes.map((runtime) => ({ id: runtime, runtime })),
+        updates: this.updates,
       })
     );
     this.on("POST", "/uploads", (request) => {

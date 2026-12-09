@@ -35,6 +35,7 @@ import {
   pluginInstallResultSchema,
   pluginPersonalSourcesSchema,
   pluginRegistrationSchema,
+  pluginRemovedAccountSchema,
   pluginSchema,
   mcpServersSchema,
   pluginStationsSchema,
@@ -507,8 +508,9 @@ export class Plugins {
             params.configValues(p),
             undefined,
             params.optionalString(p, "attemptId"),
-            undefined,
-            bindingId
+            params.optionalString(p, "mode"),
+            bindingId,
+            params.optionalString(p, "accountId")
           );
         },
       },
@@ -652,12 +654,22 @@ export class Plugins {
           this.#prepare(
             params.target(p),
             params.string(p, "toolkit"),
-            params.string(p, "account")
+            params.string(p, "account"),
+            params.optionalString(p, "mode")
           ),
       },
       "plugin.sources.confirm": {
         doing: true,
         run: (p) => this.#confirm(params.target(p)),
+      },
+      "plugin.sources.remove": {
+        doing: true,
+        run: (p) =>
+          this.#removeAccount(
+            params.target(p),
+            params.string(p, "toolkit"),
+            params.string(p, "account")
+          ),
       },
       "plugin.sources.cancel": {
         run: (p) =>
@@ -949,7 +961,8 @@ export class Plugins {
     deviceId?: string,
     attemptId?: string,
     mode?: string,
-    bindingId?: string
+    bindingId?: string,
+    accountId?: string
   ): Effect.Effect<PluginInstallAnswer, CoreError> {
     const key = targetKey(target.workspace, target.plugin);
     const reauthTarget = connection ?? bindingId;
@@ -989,7 +1002,8 @@ export class Plugins {
           undefined,
           attemptId,
           mode,
-          bindingId
+          bindingId,
+          accountId
         ).pipe(
           Effect.ensuring(
             Effect.sync(() => {
@@ -1168,7 +1182,8 @@ export class Plugins {
     registration?: string,
     attemptId?: string,
     mode?: string,
-    bindingId?: string
+    bindingId?: string,
+    accountId?: string
   ): Effect.Effect<InstallAnswer, CoreError> {
     const { api } = this.#ctx;
     const path = route`/v1/comma/workspaces/${target.workspace}/plugins/${target.plugin}`;
@@ -1187,6 +1202,8 @@ export class Plugins {
           ...(connection ? { connection_id: connection } : {}),
           ...(bindingId ? { binding_id: bindingId } : {}),
           ...(attemptId ? { attempt_id: attemptId } : {}),
+          ...(mode ? { mode } : {}),
+          ...(accountId ? { account_id: accountId } : {}),
           ...(configValues ? { config_values: configValues } : {}),
           ...verify,
         },
@@ -1669,7 +1686,8 @@ export class Plugins {
   #prepare(
     target: Target,
     toolkit: string,
-    accountId: string
+    accountId: string,
+    mode?: string
   ): Effect.Effect<null, CoreError> {
     const { workspace, plugin } = target;
     if (this.#sourcesState(workspace, plugin).pending) return Effect.succeed(null);
@@ -1686,7 +1704,7 @@ export class Plugins {
             "POST",
             route`/v1/comma/workspaces/${workspace}/plugins/${plugin}/personal-sources/prepare`,
             pluginAccountConfirmationSchema,
-            { toolkit, connection_id: accountId }
+            { toolkit, connection_id: accountId, ...(mode ? { mode } : {}) }
           )
           .pipe(
             Effect.tap((confirmation) =>
@@ -1701,6 +1719,45 @@ export class Plugins {
                     error.code === "member_account_not_personal"
                       ? "not_personal"
                       : "confirm_failed",
+                  pending: null,
+                })
+              )
+            )
+          )
+      ),
+      Effect.as(null)
+    );
+  }
+
+  #removeAccount(
+    target: Target,
+    toolkit: string,
+    accountId: string
+  ): Effect.Effect<null, CoreError> {
+    const { workspace, plugin } = target;
+    if (this.#sourcesState(workspace, plugin).pending) return Effect.succeed(null);
+    this.#cancelConfirmation(workspace, plugin);
+    this.#setSources(workspace, plugin, {
+      pending: { type: "remove", accountId },
+      error: null,
+    });
+    const ctx = this.#ctx;
+    const query = toolkit ? `?toolkit=${encodeURIComponent(toolkit)}` : "";
+    return ctx.session.account().pipe(
+      Effect.flatMap((account) =>
+        ctx.api
+          .request(
+            account,
+            "DELETE",
+            `${route`/v1/comma/workspaces/${workspace}/plugins/${plugin}/personal-sources/accounts/${accountId}`}${query}`,
+            pluginRemovedAccountSchema
+          )
+          .pipe(
+            Effect.flatMap(() => this.#readSources(workspace, plugin)),
+            Effect.tapError(() =>
+              Effect.sync(() =>
+                this.#setSources(workspace, plugin, {
+                  error: "remove_failed",
                   pending: null,
                 })
               )

@@ -1,0 +1,1318 @@
+// The Workers of a few running Tasks, followed for their Task cards (NotchTaskSync.tsx `NotchTaskStepFeed`,
+// `NotchWorkerStep`, task-workers.ts, useWorkerSteps.ts, workerProgress.ts): each Task's participant feed says its
+// bound Worker; that Worker's Session history is read as the activity card reads it (its latest page of 50 and its
+// live stream, `history.ts`) and told as the one step a card shows.
+//
+// Bounds: at most `MAX_WORKER_FOLLOWS` (2) Tasks followed at once (MAX_FOCUS_TASK_FEEDS). Each has one participant
+// feed (a long read of 30 s; a normal end reads again no sooner than 1 s after the last read began, a failure waits
+// 1, 2, 4, 8 then 15 s, from none again after a snapshot or a normal end; the last snapshot kept through reconnects)
+// and, while a Worker is bound (a Task together's only while it works), one history: one page read (given up after
+// 30 s) and one stream (each connection at most 65 s; after one ends or fails the next waits 1, 2, 4, 8 then 10 s,
+// from 1 s again once a frame arrives). A Task the asker no longer names, another workspace or another lease closes
+// them at once. The step in progress is held 1.5 s over a gap (`useSteadyProgress`); the last shown step of at most 32
+// histories is kept for the next follow of the same history (`lastShownSteps`). Nothing is polled.
+
+pub let MAX_WORKER_FOLLOWS : Int = 2
+
+// (useWorkerSteps.ts CURRENT_HOLD_MS, MAX_REMEMBERED_STEPS; workerProgress.ts MAX_WORKER_STEPS; history.ts)
+let STEP_HOLD_MS : Int64 = 1500L
+let MAX_REMEMBERED_STEPS : Int = 32
+let MAX_WORKER_STEPS : Int = 8
+let STEP_PAGE_TIMEOUT_MS : Int64 = 30000L
+let STEP_CONNECTION_MS : Int64 = 65000L
+let STEP_RECENT_MS : Int64 = 180000L
+// (task-workers.ts TASK_FEED_WAIT_MS, TASK_FEED_MIN_INTERVAL_MS, TASK_FEED_MAX_BACKOFF_MS)
+let TASK_FEED_WAIT_MS : Int = 30000
+let TASK_FEED_MIN_INTERVAL_MS : Int64 = 1000L
+let TASK_FEED_MAX_BACKOFF_MS : Int64 = 15000L
+
+///|
+/// A running Task whose Worker a list of Task cards follows (`FollowedNotchTaskItem`): the Task (its conversation),
+/// its group, whether it is a Task together (its Worker followed only while it works) and whether its step counts only
+/// while the Worker works (a Loop's or a Task together's last step stays in its history between runs).
+#derive(Eq, Debug)
+pub struct WorkerAsk {
+  pub task : String
+  pub group : String
+  pub collaborative : Bool
+  pub while_working : Bool
+}
+
+// (a bound Worker's history followed for a Task: the Task, the history (group, conversation, participant), whether
+// its step counts only while the Worker works)
+#derive(Eq, Debug)
+struct HistoryAsk {
+  pub task : String
+  pub group : String
+  pub conversation : String
+  pub participant : String
+  pub while_working : Bool
+}
+
+///|
+/// A Worker's step in the reader's terms (workerProgress.ts `WorkerStep`): `kind` thinking | command | read | write |
+/// edit | delete | browse | organize | search | update | other; `detail` the words the Worker wrote for people, a file
+/// name or a query ("" none); `at` when it started (0 unknown).
+#derive(Eq, Debug)
+pub struct WorkerStep {
+  pub id : String
+  pub at : Int64
+  pub kind : String
+  pub detail : String
+  pub failed : Bool
+}
+
+///|
+/// At most 8 finished steps, oldest first, and the step in progress (`WorkerProgress`).
+#derive(Eq, Debug)
+pub struct WorkerProgress {
+  pub steps : Array[WorkerStep]
+  pub current : Option[WorkerStep]
+}
+
+///|
+/// The step a card shows (`ShownStep`), its words still to be made in the reader's language: `current` when it is the
+/// step in progress (`stepWords`' `current`).
+#derive(Eq, Debug)
+pub struct WorkerShown {
+  pub kind : String
+  pub detail : String
+  pub failed : Bool
+  pub current : Bool
+}
+
+struct WorkerFollow {
+  ask : HistoryAsk
+  // (this follow's own number: timers and answers of a follow let go find none)
+  gen : Int
+  mut records : Array[comma_protocol::HistoryRecord]
+  mut recent : Array[comma_protocol::HistoryRecord]
+  mut live : Array[comma_protocol::HistoryRecord]
+  mut stream_status : String
+  mut loaded : Bool
+  mut failed : Bool
+  mut page_req : Option[Int]
+  mut stream_id : Option[Int]
+  mut reader : comma_protocol::SseReader
+  mut retry : Int
+  mut timer : Option[Int]
+  mut cap_timer : Option[Int]
+  mut checkpoint : Option[String]
+  mut ledger_head : Option[String]
+  // (useSteadyProgress: the last step in progress, whether one is in progress now, whether the gap outlasted the hold)
+  mut held : Option[WorkerStep]
+  mut working_now : Bool
+  mut lapsed : Bool
+  mut hold_timer : Option[Int]
+  mut shown : Option[WorkerShown]
+}
+
+// (a Task's participant feed: its stream, when its read began, its wait after a failure, its reconnect, its last
+// snapshot (None: none yet))
+struct TaskFeed {
+  ask : WorkerAsk
+  gen : Int
+  mut stream_id : Option[Int]
+  mut reader : comma_protocol::SseReader
+  mut started_at : Int64
+  mut backoff : Int64
+  mut timer : Option[Int]
+  mut worker : Option[comma_protocol::TaskWorker]
+}
+
+struct WorkerStepsState {
+  mut feeds : Array[TaskFeed]
+  // Dedicated foreground participant feed for the currently opened Task (independent of MAX_WORKER_FOLLOWS = 2).
+  mut active_feed : Option[TaskFeed]
+  mut active_task_conv : String
+  mut follows : Array[WorkerFollow]
+  mut next_gen : Int
+  // (history key, step last shown), the least recently shown first
+  mut remembered : Array[(String, WorkerShown)]
+}
+
+fn new_worker_steps() -> WorkerStepsState {
+  WorkerStepsState::{ feeds: [], active_feed: None, active_task_conv: "", follows: [], next_gen: 0, remembered: [] }
+}
+
+// --- The projection (sessionHistoryLive.ts, sessionHistoryEntries.ts, workerProgress.ts) ------------------------------
+
+// (workerProgress.ts TOOL_KINDS)
+fn worker_tool_kind(tool : String) -> String {
+  match tool {
+    "env.exec" | "bash" | "exec_command" => "command"
+    "read" | "read_file" | "fs.read_file" => "read"
+    "write" | "write_file" | "fs.write_file" => "write"
+    "edit" | "apply_patch" | "fs.edit_file" => "edit"
+    "fs.delete_file" => "delete"
+    "fs.list_files" => "browse"
+    "fs.copy_file" | "env.copy" | "fs.move_file" => "organize"
+    "fs.grep" | "fs.glob" | "memory.search" => "search"
+    "im_api.internal.send_message" => "update"
+    _ => "other"
+  }
+}
+
+// (sessionRecordStartTime: the measured start, else the record's time; 0 none)
+fn worker_record_start(r : comma_protocol::HistoryRecord) -> Int64 {
+  match r.execution {
+    Some(ex) => ex.started_at_ms
+    None => r.timestamp_ms
+  }
+}
+
+fn worker_record_live(r : comma_protocol::HistoryRecord) -> Bool {
+  match r.execution {
+    Some(ex) => ex.live && ex.completed_at_ms.is_none()
+    None => false
+  }
+}
+
+// (useHistoryRecords: the loaded records, then the owner's live overlays no durable record completed, the oldest start
+// first; an overlay is live only while the stream is)
+fn worker_window(
+  records : Array[comma_protocol::HistoryRecord],
+  recent : Array[comma_protocol::HistoryRecord],
+  live : Array[comma_protocol::HistoryRecord],
+  stream_live : Bool,
+) -> Array[comma_protocol::HistoryRecord] {
+  if live.length() == 0 {
+    return records
+  }
+  let completed : Map[String, Bool] = Map::new()
+  for set in [records, recent] {
+    for r in set {
+      match r.execution {
+        Some(ex) if ex.completed_at_ms.is_some() => completed.set(ex.lane + ":" + ex.id, true)
+        _ => ()
+      }
+    }
+  }
+  let overlays : Array[comma_protocol::HistoryRecord] = []
+  for r in live {
+    match r.execution {
+      Some(ex) =>
+        if !completed.contains(ex.lane + ":" + ex.id) {
+          overlays.push(if stream_live { r } else { comma_protocol::HistoryRecord::{ ..r, live: false, execution: Some(comma_protocol::HistoryExecution::{ ..ex, live: false }) } })
+        }
+      None => ()
+    }
+  }
+  if overlays.length() == 0 {
+    return records
+  }
+  let sorted = core_mergesort(overlays, fn(a, b) {
+    let x = worker_record_start(a)
+    let y = worker_record_start(b)
+    if x < y { -1 } else if x > y { 1 } else { 0 }
+  })
+  let out = records.copy()
+  for r in sorted {
+    out.push(r)
+  }
+  out
+}
+
+// (SessionHistoryEntry, only what a step reads: its item's kind and tools, its records in order)
+struct WorkerEntry {
+  id : String
+  mut record : comma_protocol::HistoryRecord
+  mut kind : String
+  mut tools : Array[String]
+  mut debug : Array[comma_protocol::HistoryRecord]
+  tool : Bool
+}
+
+// (an entry's order key: a decimal id padded as `entryOrderKey` pads it)
+fn worker_entry_compare(a : WorkerEntry, b : WorkerEntry) -> Int {
+  let x = worker_record_start(a.record)
+  let y = worker_record_start(b.record)
+  if x < y {
+    -1
+  } else if x > y {
+    1
+  } else {
+    compare_history_ids(a.id, b.id)
+  }
+}
+
+// (sessionHistoryEntries: each record its own row, except a tool's call and its lifecycle records, joined by their
+// explicit call id into one; then ordered by start)
+fn worker_entries(records : Array[comma_protocol::HistoryRecord]) -> Array[WorkerEntry] {
+  // (a call's tool name by its id, for a tool record that does not say it: the presentation's `tools` map)
+  let call_names : Map[String, String] = Map::new()
+  for r in records {
+    if r.kind == "assistant" {
+      for c in r.tool_calls {
+        if c.id != "" && !call_names.contains(c.id) {
+          call_names.set(c.id, c.name)
+        }
+      }
+    }
+  }
+  let entries : Array[WorkerEntry] = []
+  let tools : Map[String, WorkerEntry] = Map::new()
+  for r in records {
+    if r.kind == "assistant" {
+      entries.push(WorkerEntry::{ id: r.id, record: r, kind: r.event_kind, tools: [], debug: [r], tool: false })
+      for c in r.tool_calls {
+        if c.id == "" {
+          continue
+        }
+        match tools.get(c.id) {
+          Some(e) => {
+            // (a call said again in a later request goes before the records already joined)
+            let d = [r]
+            for x in e.debug {
+              d.push(x)
+            }
+            e.debug = d
+          }
+          None => {
+            let e = WorkerEntry::{ id: "tool:" + c.id, record: r, kind: "call", tools: [c.name], debug: [r], tool: true }
+            tools.set(c.id, e)
+            entries.push(e)
+          }
+        }
+      }
+      continue
+    }
+    let call_id = if r.is_tool_event { r.call_id } else { "" }
+    let own_tools = if r.tool_name != "" {
+      [r.tool_name]
+    } else {
+      match call_names.get(call_id) {
+        Some(n) if n != "" => [n]
+        _ => []
+      }
+    }
+    if call_id == "" {
+      entries.push(WorkerEntry::{ id: r.id, record: r, kind: r.event_kind, tools: own_tools, debug: [r], tool: false })
+      continue
+    }
+    match tools.get(call_id) {
+      None => {
+        let e = WorkerEntry::{ id: "tool:" + call_id, record: r, kind: r.event_kind, tools: own_tools, debug: [r], tool: true }
+        tools.set(call_id, e)
+        entries.push(e)
+      }
+      Some(e) => {
+        e.debug.push(r)
+        // (a delayed receipt never replaces a result already seen in this window)
+        if e.record.kind != "assistant" && e.kind != "running" && e.kind != "call" && r.event_kind == "running" {
+          continue
+        }
+        e.record = r
+        e.kind = r.event_kind
+        if own_tools.length() > 0 {
+          e.tools = own_tools
+        }
+      }
+    }
+  }
+  core_mergesort(entries, worker_entry_compare)
+}
+
+// (entryArguments: the call's arguments, with the last echo of them filling what the call lacks)
+fn worker_entry_args(e : WorkerEntry) -> Array[(String, Option[String])] {
+  let call_id = if e.id.starts_with("tool:") { e.id.view(5, e.id.length()).to_string() } else { "" }
+  let mut echoed : Array[(String, Option[String])] = []
+  let mut called : Array[(String, Option[String])] = []
+  for r in e.debug {
+    if r.kind == "assistant" {
+      for c in r.tool_calls {
+        if c.id == call_id {
+          called = c.step_args.fields
+          break
+        }
+      }
+      continue
+    }
+    if r.step_args.any {
+      echoed = r.step_args.fields
+    }
+  }
+  let out = echoed.copy()
+  for f in called {
+    let mut put = false
+    for i, g in out {
+      if g.0 == f.0 {
+        out[i] = f
+        put = true
+        break
+      }
+    }
+    if !put {
+      out.push(f)
+    }
+  }
+  out
+}
+
+// (`a ?? b ?? ...`: the first of the keys whose value is there and not null, its words; "" none)
+fn worker_first_arg(args : Array[(String, Option[String])], keys : Array[String]) -> String {
+  for k in keys {
+    for f in args {
+      if f.0 == k {
+        match f.1 {
+          Some(w) => return w
+          None => ()
+        }
+      }
+    }
+  }
+  ""
+}
+
+// (stepDetail: only words written for people: a command's description, a message, a query, a file's name)
+fn worker_step_detail(kind : String, args : Array[(String, Option[String])]) -> String {
+  match kind {
+    "command" => worker_first_arg(args, ["description"])
+    "update" => worker_first_arg(args, ["content", "text", "message"])
+    "search" => worker_first_arg(args, ["query", "pattern"])
+    "read" | "write" | "edit" | "delete" => {
+      let path = worker_first_arg(args, ["path", "file_ref"])
+      let mut last = ""
+      for part in path.split("/") {
+        if part.to_string() != "" {
+          last = part.to_string()
+        }
+      }
+      last
+    }
+    _ => ""
+  }
+}
+
+///|
+/// A Worker's recent steps (workerProgress.ts `workerProgress`) from its loaded records, the records it did lately
+/// (`recentRecords`), and the owner's live overlays (live only while `stream_live`). A tool without reader words is
+/// not listed; only the owner's live overlay says that a step runs now.
+pub fn worker_progress(
+  records : Array[comma_protocol::HistoryRecord],
+  recent : Array[comma_protocol::HistoryRecord],
+  live : Array[comma_protocol::HistoryRecord],
+  stream_live : Bool,
+) -> WorkerProgress {
+  let steps : Array[WorkerStep] = []
+  let mut current : Option[WorkerStep] = None
+  for e in worker_entries(worker_window(records, recent, live, stream_live)) {
+    let at = worker_record_start(e.record)
+    let is_live = worker_record_live(e.record)
+    if e.tool {
+      if e.tools.length() == 0 {
+        continue
+      }
+      let kind = worker_tool_kind(e.tools[0])
+      let step = WorkerStep::{ id: e.id, at, kind, detail: worker_step_detail(kind, worker_entry_args(e)), failed: e.kind == "error" }
+      if is_live {
+        current = Some(step)
+      } else if kind != "other" && e.kind != "running" && e.kind != "call" {
+        steps.push(step)
+      }
+      continue
+    }
+    if is_live {
+      match e.record.execution {
+        Some(ex) if ex.lane == "model" => current = Some(WorkerStep::{ id: e.id, at, kind: "thinking", detail: "", failed: false })
+        _ => ()
+      }
+    }
+  }
+  let from = if steps.length() > MAX_WORKER_STEPS { steps.length() - MAX_WORKER_STEPS } else { 0 }
+  let kept : Array[WorkerStep] = []
+  for i in from..<steps.length() {
+    kept.push(steps[i])
+  }
+  WorkerProgress::{ steps: kept, current }
+}
+
+///|
+/// The one step a Task card shows (`latestWorkerStep`): a step in progress the Worker described, else the last
+/// finished step, else whatever runs now; with whether it is the step in progress.
+pub fn latest_worker_step(p : WorkerProgress) -> Option[(WorkerStep, Bool)] {
+  match p.current {
+    Some(c) if c.kind == "command" && c.detail != "" => return Some((c, true))
+    _ => ()
+  }
+  if p.steps.length() > 0 {
+    return Some((p.steps[p.steps.length() - 1], false))
+  }
+  match p.current {
+    Some(c) => Some((c, true))
+    None => None
+  }
+}
+
+// --- The follows -----------------------------------------------------------------------------------------------
+
+fn worker_history_key(a : HistoryAsk) -> String {
+  a.group + "\u{0}" + a.conversation + "\u{0}" + a.participant
+}
+
+///|
+/// What each followed Task's card shows now (task id, step), in the order asked; a Task with nothing to show is left
+/// out (its card says its activity or status).
+pub fn Core::worker_steps(self : Core) -> Array[(String, WorkerShown)] {
+  let out : Array[(String, WorkerShown)] = []
+  for f in self.steps.follows {
+    match f.shown {
+      Some(s) => out.push((f.ask.task, s))
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+/// The Tasks whose Workers are followed now, as last asked.
+pub fn Core::worker_asks(self : Core) -> Array[WorkerAsk] {
+  let out : Array[WorkerAsk] = []
+  for f in self.steps.feeds {
+    out.push(f.ask)
+  }
+  out
+}
+
+///|
+/// The Worker histories read now (task, participant).
+pub fn Core::worker_histories(self : Core) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for f in self.steps.follows {
+    out.push((f.ask.task, f.ask.participant))
+  }
+  out
+}
+
+///|
+/// The bound Worker's participant id for a Task conversation, when known from `task_participant_statuses`.
+pub fn Core::task_browser_participant(self : Core, task_id : String) -> Option[String] {
+  match self.steps.active_feed {
+    Some(d) if d.ask.task == task_id =>
+      match d.worker {
+        Some(w) if w.participant != "" => return Some(w.participant)
+        _ => ()
+      }
+    _ => ()
+  }
+  match self.tasks.bound_workers.get(task_id) {
+    Some(p) if p != "" => return Some(p)
+    _ => ()
+  }
+  for f in self.steps.feeds {
+    if f.ask.task == task_id {
+      match f.worker {
+        Some(w) if w.participant != "" => return Some(w.participant)
+        _ => ()
+      }
+    }
+  }
+  for f in self.steps.follows {
+    if f.ask.task == task_id && f.ask.participant != "" {
+      return Some(f.ask.participant)
+    }
+  }
+  None
+}
+
+fn Core::bump_steps(self : Core) -> Unit {
+  self.ver_tasks = self.ver_tasks + 1
+}
+
+fn Core::steps_follow(self : Core, gen : Int) -> Option[WorkerFollow] {
+  for f in self.steps.follows {
+    if f.gen == gen {
+      return Some(f)
+    }
+  }
+  None
+}
+
+fn Core::steps_by_stream(self : Core, id : Int) -> Option[WorkerFollow] {
+  for f in self.steps.follows {
+    if f.stream_id == Some(id) {
+      return Some(f)
+    }
+  }
+  None
+}
+
+// (useWorkerSteps.ts `rememberShownStep`)
+fn Core::remember_step(self : Core, key : String, shown : Option[WorkerShown]) -> Unit {
+  let kept : Array[(String, WorkerShown)] = []
+  for x in self.steps.remembered {
+    if x.0 != key {
+      kept.push(x)
+    }
+  }
+  match shown {
+    Some(s) => kept.push((key, s))
+    None => ()
+  }
+  if kept.length() > MAX_REMEMBERED_STEPS {
+    let rest : Array[(String, WorkerShown)] = []
+    for i in (kept.length() - MAX_REMEMBERED_STEPS)..<kept.length() {
+      rest.push(kept[i])
+    }
+    self.steps.remembered = rest
+  } else {
+    self.steps.remembered = kept
+  }
+}
+
+fn Core::remembered_step(self : Core, key : String) -> Option[WorkerShown] {
+  for x in self.steps.remembered {
+    if x.0 == key {
+      return Some(x.1)
+    }
+  }
+  None
+}
+
+// The step the card shows, again from what the follow holds (useWorkerSteps, useSteadyProgress, NotchWorkerStep).
+fn Core::steps_show(self : Core, f : WorkerFollow) -> Unit {
+  let raw = worker_progress(f.records, f.recent, f.live, f.stream_status == "live")
+  let working = raw.current.is_some()
+  match raw.current {
+    Some(c) => f.held = Some(c)
+    None => ()
+  }
+  if working != f.working_now {
+    f.working_now = working
+    f.lapsed = false
+    match f.hold_timer {
+      Some(t) => self.cancel_timer(t)
+      None => ()
+    }
+    f.hold_timer = None
+    if !working {
+      f.hold_timer = Some(self.set_timer(Timer::StepHold(f.gen), STEP_HOLD_MS))
+    }
+  }
+  let progress = match f.held {
+    Some(held) if !working && !f.lapsed => {
+      let mut finished = false
+      for s in raw.steps {
+        if s.id == held.id {
+          finished = true
+        }
+      }
+      WorkerProgress::{
+        ..raw,
+        current: Some(if finished { WorkerStep::{ id: held.id + ":after", at: held.at, kind: "other", detail: "", failed: false } } else { held }),
+      }
+    }
+    _ => raw
+  }
+  let key = worker_history_key(f.ask)
+  let loaded = !f.failed && f.loaded
+  let shown = if loaded {
+    let fresh = match latest_worker_step(progress) {
+      Some((s, cur)) => Some(WorkerShown::{ kind: s.kind, detail: s.detail, failed: s.failed, current: cur })
+      None => None
+    }
+    self.remember_step(key, fresh)
+    if f.ask.while_working && progress.current.is_none() { None } else { fresh }
+  } else if f.failed || f.ask.while_working {
+    None
+  } else {
+    self.remembered_step(key)
+  }
+  if shown != f.shown {
+    f.shown = shown
+    self.bump_steps()
+  }
+}
+
+// The Worker histories to read now (`NotchWorkerStep`s): those no longer named let go, new ones read; one named again
+// whose stream the lease closed opens it.
+fn Core::follow_histories(self : Core, asks : Array[HistoryAsk]) -> Unit {
+  let wanted : Array[HistoryAsk] = []
+  for a in asks {
+    if wanted.length() < MAX_WORKER_FOLLOWS && a.task != "" && a.group != "" && a.conversation != "" && a.participant != "" {
+      let mut dup = false
+      for w in wanted {
+        if w.task == a.task {
+          dup = true
+        }
+      }
+      if !dup {
+        wanted.push(a)
+      }
+    }
+  }
+  let kept : Array[WorkerFollow] = []
+  let mut changed = false
+  for f in self.steps.follows {
+    if wanted.contains(f.ask) {
+      kept.push(f)
+    } else {
+      self.steps_let_go(f)
+      changed = true
+    }
+  }
+  let next : Array[WorkerFollow] = []
+  for a in wanted {
+    let mut found : Option[WorkerFollow] = None
+    for f in kept {
+      if f.ask == a {
+        found = Some(f)
+      }
+    }
+    match found {
+      Some(f) => next.push(f)
+      None => {
+        self.steps.next_gen = self.steps.next_gen + 1
+        let f = WorkerFollow::{
+          ask: a,
+          gen: self.steps.next_gen,
+          records: [],
+          recent: [],
+          live: [],
+          stream_status: "closed",
+          loaded: false,
+          failed: false,
+          page_req: None,
+          stream_id: None,
+          reader: comma_protocol::SseReader::new(),
+          retry: 0,
+          timer: None,
+          cap_timer: None,
+          checkpoint: None,
+          ledger_head: None,
+          held: None,
+          working_now: false,
+          lapsed: false,
+          hold_timer: None,
+          shown: None,
+        }
+        next.push(f)
+        changed = true
+      }
+    }
+  }
+  self.steps.follows = next
+  for f in next {
+    if self.lease().is_some() {
+      if !f.loaded && !f.failed && f.page_req.is_none() {
+        self.steps_read_page(f)
+      }
+      if f.stream_id.is_none() && f.timer.is_none() {
+        self.steps_open_stream(f)
+      }
+    }
+    self.steps_show(f)
+  }
+  if changed {
+    self.bump_steps()
+  }
+}
+
+// (a follow no longer named: its stream closed, its timers stopped, its last step kept for the next one)
+fn Core::steps_let_go(self : Core, f : WorkerFollow) -> Unit {
+  match f.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  f.stream_id = None
+  for t in [f.timer, f.cap_timer, f.hold_timer] {
+    match t {
+      Some(id) => self.cancel_timer(id)
+      None => ()
+    }
+  }
+  f.timer = None
+  f.cap_timer = None
+  f.hold_timer = None
+  f.page_req = None
+}
+
+fn Core::steps_read_page(self : Core, f : WorkerFollow) -> Unit {
+  let a = f.ask
+  let path = comma_protocol::session_history_path(a.group, a.conversation, a.participant, None, 50)
+  f.page_req = self.api_request_within("GET", path, None, Pending::Steps(self.lease_gen(), f.gen), STEP_PAGE_TIMEOUT_MS)
+}
+
+fn Core::on_steps_http(self : Core, gen : Int, fgen : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  // (an answer of a lease closed since is no one's: the page asked under the new lease is still under way)
+  if gen != self.lease_gen() {
+    return
+  }
+  let f = match self.steps_follow(fgen) {
+    Some(f) => f
+    None => return
+  }
+  f.page_req = None
+  self.on_product(gen, r, timed_out, fn(v : json::Json) {
+    match comma_protocol::decode_history_page(v, "$") {
+      Ok(page) if page.conversation_id == f.ask.conversation && page.participant_id == f.ask.participant &&
+        !(page.has_more && (page.next_before.unwrap_or("") == "" || page.records.length() == 0)) => {
+        if f.ledger_head.is_none() {
+          f.ledger_head = Some(if page.records.length() > 0 { page.records[page.records.length() - 1].id } else { "0" })
+        }
+        let head = f.ledger_head.unwrap_or("0")
+        let newer : Array[comma_protocol::HistoryRecord] = []
+        for rec in f.recent {
+          if compare_history_ids(rec.id, head) > 0 {
+            newer.push(rec)
+          }
+        }
+        f.records = merge_history_records(merge_history_records(f.records, page.records), newer)
+        f.loaded = true
+        f.failed = false
+      }
+      _ => f.failed = true
+    }
+    self.steps_show(f)
+  }, fn(_e : comma_protocol::ApiError) {
+    // (if the refusal already closed this lease, e.g. Web 409 session_changed, do not poison the next lease's retry)
+    if gen == self.lease_gen() {
+      f.failed = true
+      self.steps_show(f)
+    }
+  })
+}
+
+fn Core::steps_open_stream(self : Core, f : WorkerFollow) -> Unit {
+  let a = f.ask
+  let path = comma_protocol::session_history_events_path(a.group, a.conversation, a.participant, f.checkpoint)
+  match self.open_stream(path) {
+    Some(id) => {
+      f.stream_id = Some(id)
+      f.reader = comma_protocol::SseReader::new()
+      f.stream_status = if f.retry == 0 { "connecting" } else { "reconnecting" }
+      f.cap_timer = Some(self.set_timer(Timer::StepsConnection(f.gen, id), STEP_CONNECTION_MS))
+      self.steps_show(f)
+    }
+    None => ()
+  }
+}
+
+// (a connection over: the next after 1, 2, 4, 8 then 10 s)
+fn Core::steps_reconnect_later(self : Core, f : WorkerFollow) -> Unit {
+  match f.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  f.stream_id = None
+  match f.cap_timer {
+    Some(t) => self.cancel_timer(t)
+    None => ()
+  }
+  f.cap_timer = None
+  f.stream_status = "reconnecting"
+  if self.lease().is_some() && f.timer.is_none() {
+    let idx = if f.retry < HISTORY_RETRY_MS.length() { f.retry } else { HISTORY_RETRY_MS.length() - 1 }
+    f.retry = f.retry + 1
+    f.timer = Some(self.set_timer(Timer::StepsReconnect(f.gen), HISTORY_RETRY_MS[idx]))
+  }
+  self.steps_show(f)
+}
+
+fn Core::on_steps_timer(self : Core, t : Timer) -> Unit {
+  match t {
+    Timer::StepsReconnect(fgen) =>
+      match self.steps_follow(fgen) {
+        Some(f) => {
+          f.timer = None
+          if f.stream_id.is_none() && self.lease().is_some() {
+            self.steps_open_stream(f)
+          }
+        }
+        None => ()
+      }
+    Timer::StepsConnection(fgen, id) =>
+      match self.steps_follow(fgen) {
+        Some(f) if f.stream_id == Some(id) => {
+          f.cap_timer = None
+          self.steps_reconnect_later(f)
+        }
+        _ => ()
+      }
+    Timer::StepsFeed(fgen) =>
+      match self.steps_feed(fgen) {
+        Some(d) => {
+          d.timer = None
+          if d.stream_id.is_none() && self.lease().is_some() {
+            self.feed_open(d)
+          }
+        }
+        None => ()
+      }
+    Timer::StepHold(fgen) =>
+      match self.steps_follow(fgen) {
+        Some(f) => {
+          f.hold_timer = None
+          f.lapsed = true
+          self.steps_show(f)
+        }
+        None => ()
+      }
+    _ => ()
+  }
+}
+
+// (whether a stream is a followed Task's feed or its Worker's history)
+fn Core::steps_owns_stream(self : Core, id : Int) -> Bool {
+  self.steps_by_stream(id).is_some() || self.feed_by_stream(id).is_some()
+}
+
+fn Core::on_steps_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> Unit {
+  match self.feed_by_stream(id) {
+    Some(d) => {
+      self.on_feed_opened(d, status, body)
+      return
+    }
+    None => ()
+  }
+  let f = match self.steps_by_stream(id) {
+    Some(f) => f
+    None => return
+  }
+  if status >= 200 && status < 300 {
+    return
+  }
+  match comma_protocol::session_refusal(status, comma_protocol::parse_body(body)) {
+    comma_protocol::SessionRefusal::Unauthorized => {
+      self.steps_reconnect_later(f)
+      self.product_unauthorized()
+    }
+    comma_protocol::SessionRefusal::SessionChanged => {
+      self.steps_reconnect_later(f)
+      self.product_session_changed()
+    }
+    comma_protocol::SessionRefusal::NotSession => self.steps_reconnect_later(f)
+  }
+}
+
+fn Core::on_steps_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
+  match self.feed_by_stream(id) {
+    Some(d) => {
+      self.on_feed_chunk(d, bytes)
+      return
+    }
+    None => ()
+  }
+  let f = match self.steps_by_stream(id) {
+    Some(f) => f
+    None => return
+  }
+  let events : Array[comma_protocol::SseEvent] = []
+  let res = f.reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () })
+  for ev in events {
+    if ev.event.unwrap_or("message") != "history" {
+      continue
+    }
+    match comma_protocol::decode_history_frame(ev.value, "$") {
+      Ok(frame) if frame.conversation_id == f.ask.conversation && frame.participant_id == f.ask.participant => {
+        f.retry = 0
+        self.steps_apply(f, frame)
+      }
+      // (a frame outside the history's contract, or of another history, ends the connection)
+      _ => {
+        self.steps_reconnect_later(f)
+        return
+      }
+    }
+  }
+  match res {
+    Err(_) => self.steps_reconnect_later(f)
+    Ok(_) => ()
+  }
+}
+
+// (history.ts `#apply`)
+fn Core::steps_apply(self : Core, f : WorkerFollow, frame : comma_protocol::HistoryFrame) -> Unit {
+  if frame.phase == "checkpoint" {
+    f.checkpoint = frame.checkpoint
+  }
+  let incoming = if frame.phase == "update" {
+    frame.records
+  } else {
+    match f.ledger_head {
+      Some(head) => {
+        let newer : Array[comma_protocol::HistoryRecord] = []
+        for rec in frame.records {
+          if compare_history_ids(rec.id, head) > 0 {
+            newer.push(rec)
+          }
+        }
+        newer
+      }
+      None => []
+    }
+  }
+  if incoming.length() > 0 {
+    f.records = merge_history_records(f.records, incoming)
+  }
+  if frame.records.length() > 0 || f.recent.length() > 0 {
+    let recent : Array[comma_protocol::HistoryRecord] = []
+    for rec in merge_history_records(f.recent, frame.records) {
+      let seen = match rec.execution {
+        Some(ex) => ex.observed_at_ms
+        None => rec.timestamp_ms
+      }
+      if seen >= frame.server_time_ms - STEP_RECENT_MS {
+        recent.push(rec)
+      }
+    }
+    f.recent = recent
+  }
+  f.live = frame.live_records
+  f.stream_status = "live"
+  self.steps_show(f)
+}
+
+fn Core::on_steps_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit {
+  match self.feed_by_stream(id) {
+    Some(d) => {
+      self.on_feed_ended(d, reason)
+      return
+    }
+    None => ()
+  }
+  match self.steps_by_stream(id) {
+    Some(f) => {
+      f.reader.finish()
+      self.steps_reconnect_later(f)
+    }
+    None => ()
+  }
+}
+
+// The lease closed: every feed's and Worker's stream and read stops, nothing held over a gap any more; the Tasks still
+// named are read again under the next lease.
+fn Core::close_worker_steps(self : Core) -> Unit {
+  for d in self.steps.feeds {
+    self.feed_let_go(d)
+    d.backoff = 0L
+  }
+  for f in self.steps.follows {
+    self.steps_let_go(f)
+    f.stream_status = "closed"
+    f.failed = false
+    f.retry = 0
+    f.held = None
+    f.working_now = false
+    f.lapsed = true
+    self.steps_show(f)
+  }
+}
+
+// A new lease opened for the same account: any Tasks still followed open their feeds and histories again.
+fn Core::reopen_worker_steps(self : Core) -> Unit {
+  if self.lease().is_none() {
+    return
+  }
+  for d in self.steps.feeds {
+    if d.stream_id.is_none() && d.timer.is_none() {
+      self.feed_open(d)
+    }
+  }
+  match self.steps.active_feed {
+    Some(d) =>
+      if d.stream_id.is_none() && d.timer.is_none() {
+        self.feed_open(d)
+      }
+    None =>
+      if self.steps.active_task_conv != "" && self.tasks.stream_group != "" {
+        self.watch_active_task_worker(self.steps.active_task_conv)
+      }
+  }
+  for f in self.steps.follows {
+    f.failed = false
+    if !f.loaded && f.page_req.is_none() {
+      self.steps_read_page(f)
+    }
+    if f.stream_id.is_none() && f.timer.is_none() {
+      self.steps_open_stream(f)
+    }
+  }
+}
+
+// Another workspace: its Tasks' feeds and Workers are let go at once (what was last shown stays remembered).
+fn Core::clear_worker_steps(self : Core) -> Unit {
+  for d in self.steps.feeds {
+    self.feed_let_go(d)
+  }
+  match self.steps.active_feed {
+    Some(d) => self.feed_let_go(d)
+    None => ()
+  }
+  for f in self.steps.follows {
+    self.steps_let_go(f)
+  }
+  let had = self.steps.feeds.length() > 0 || self.steps.follows.length() > 0 || self.steps.active_feed.is_some()
+  self.steps.feeds = []
+  self.steps.active_feed = None
+  self.steps.active_task_conv = ""
+  self.steps.follows = []
+  if had {
+    self.bump_steps()
+  }
+}
+
+// Another account (or none): nothing followed or shown for the one before is kept.
+fn Core::forget_worker_steps(self : Core) -> Unit {
+  self.clear_worker_steps()
+  self.steps.remembered = []
+}
+
+// --- The Tasks' participant feeds (task-workers.ts) -----------------------------------------------------------------
+
+fn Core::steps_feed(self : Core, gen : Int) -> Option[TaskFeed] {
+  match self.steps.active_feed {
+    Some(d) if d.gen == gen => return Some(d)
+    _ => ()
+  }
+  for d in self.steps.feeds {
+    if d.gen == gen {
+      return Some(d)
+    }
+  }
+  None
+}
+
+fn Core::feed_by_stream(self : Core, id : Int) -> Option[TaskFeed] {
+  match self.steps.active_feed {
+    Some(d) if d.stream_id == Some(id) => return Some(d)
+    _ => ()
+  }
+  for d in self.steps.feeds {
+    if d.stream_id == Some(id) {
+      return Some(d)
+    }
+  }
+  None
+}
+
+// Foreground task-scoped participant feed (`?wait=30000&conversation_id=<id>`): at most one active foreground stream,
+// independent of the background 2-task `FollowWorkers` cap, matching `conversationChannel.ts:2280` & `router.ex:10569`.
+fn Core::watch_active_task_worker(self : Core, conv : String) -> Unit {
+  // Station-hosted local tasks (`station:<id>:<thread>`) have no Salix conversation on the server.
+  let target = if comma_protocol::is_station_hosted_task_id(conv) { "" } else { conv }
+  self.steps.active_task_conv = target
+  let group = self.tasks.stream_group
+  if target == "" || group == "" {
+    match self.steps.active_feed {
+      Some(d) => self.feed_let_go(d)
+      None => ()
+    }
+    self.steps.active_feed = None
+    return
+  }
+  match self.steps.active_feed {
+    Some(d) if d.ask.group == group && d.ask.task == target => {
+      if self.lease().is_some() && d.stream_id.is_none() && d.timer.is_none() {
+        self.feed_open(d)
+      }
+      return
+    }
+    Some(d) => self.feed_let_go(d)
+    None => ()
+  }
+  self.steps.next_gen = self.steps.next_gen + 1
+  let d = TaskFeed::{
+    ask: WorkerAsk::{ task: target, group, collaborative: false, while_working: false },
+    gen: self.steps.next_gen,
+    stream_id: None,
+    reader: comma_protocol::SseReader::new(),
+    started_at: 0L,
+    backoff: 0L,
+    timer: None,
+    worker: None,
+  }
+  self.steps.active_feed = Some(d)
+  if self.lease().is_some() {
+    self.feed_open(d)
+  }
+}
+
+// The Tasks whose Workers to follow now (`NotchTaskSync`'s followed Tasks, the first 2): those no longer named let go
+// with their histories, new ones' feeds read; one named again whose feed the lease closed reads it again.
+fn Core::follow_workers(self : Core, asks : Array[WorkerAsk]) -> Unit {
+  let wanted : Array[WorkerAsk] = []
+  for a in asks {
+    if wanted.length() < MAX_WORKER_FOLLOWS && a.task != "" && a.group != "" {
+      let mut dup = false
+      for w in wanted {
+        if w.task == a.task {
+          dup = true
+        }
+      }
+      if !dup {
+        wanted.push(a)
+      }
+    }
+  }
+  let next : Array[TaskFeed] = []
+  let mut changed = false
+  for d in self.steps.feeds {
+    if wanted.contains(d.ask) {
+      next.push(d)
+    } else {
+      self.feed_let_go(d)
+      changed = true
+    }
+  }
+  for a in wanted {
+    let mut found = false
+    for d in next {
+      if d.ask == a {
+        found = true
+      }
+    }
+    if !found {
+      self.steps.next_gen = self.steps.next_gen + 1
+      next.push(TaskFeed::{ ask: a, gen: self.steps.next_gen, stream_id: None, reader: comma_protocol::SseReader::new(), started_at: 0L, backoff: 0L, timer: None, worker: None })
+      changed = true
+    }
+  }
+  // (in the order asked)
+  let ordered : Array[TaskFeed] = []
+  for a in wanted {
+    for d in next {
+      if d.ask == a {
+        ordered.push(d)
+      }
+    }
+  }
+  self.steps.feeds = ordered
+  if self.lease().is_some() {
+    for d in ordered {
+      if d.stream_id.is_none() && d.timer.is_none() {
+        self.feed_open(d)
+      }
+    }
+  }
+  self.feeds_to_histories()
+  if changed {
+    self.bump_steps()
+  }
+}
+
+// (NotchTaskStepFeed: a bound Worker's history, a Task together's only while its Worker works)
+fn Core::feeds_to_histories(self : Core) -> Unit {
+  let asks : Array[HistoryAsk] = []
+  for d in self.steps.feeds {
+    match d.worker {
+      Some(w) if w.participant != "" && (!d.ask.collaborative || w.active) =>
+        asks.push(HistoryAsk::{ task: d.ask.task, group: d.ask.group, conversation: d.ask.task, participant: w.participant, while_working: d.ask.while_working })
+      _ => ()
+    }
+  }
+  self.follow_histories(asks)
+}
+
+fn Core::feed_let_go(self : Core, d : TaskFeed) -> Unit {
+  match d.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  d.stream_id = None
+  match d.timer {
+    Some(t) => self.cancel_timer(t)
+    None => ()
+  }
+  d.timer = None
+}
+
+fn Core::feed_open(self : Core, d : TaskFeed) -> Unit {
+  match self.open_stream(comma_protocol::task_participant_feed_path(d.ask.group, d.ask.task, TASK_FEED_WAIT_MS)) {
+    Some(id) => {
+      d.stream_id = Some(id)
+      d.reader = comma_protocol::SseReader::new()
+      d.started_at = self.now
+    }
+    None => ()
+  }
+}
+
+// (a read over: a normal end reads again no sooner than a second after it began; a failure waits 1, 2, 4, 8, then 15 s)
+fn Core::feed_again(self : Core, d : TaskFeed, failed : Bool) -> Unit {
+  match d.stream_id {
+    Some(id) => self.emit(Effect::CloseStream(id))
+    None => ()
+  }
+  d.stream_id = None
+  if self.lease().is_none() || d.timer.is_some() {
+    return
+  }
+  let wait = if failed {
+    d.backoff = if d.backoff == 0L { 1000L } else if d.backoff * 2L > TASK_FEED_MAX_BACKOFF_MS { TASK_FEED_MAX_BACKOFF_MS } else { d.backoff * 2L }
+    d.backoff
+  } else {
+    d.backoff = 0L
+    TASK_FEED_MIN_INTERVAL_MS - (self.now - d.started_at)
+  }
+  if wait > 0L {
+    d.timer = Some(self.set_timer(Timer::StepsFeed(d.gen), wait))
+  } else {
+    self.feed_open(d)
+  }
+}
+
+fn Core::on_feed_opened(self : Core, d : TaskFeed, status : Int, body : Bytes) -> Unit {
+  if status >= 200 && status < 300 {
+    return
+  }
+  match comma_protocol::session_refusal(status, comma_protocol::parse_body(body)) {
+    comma_protocol::SessionRefusal::Unauthorized => {
+      self.feed_again(d, true)
+      self.product_unauthorized()
+    }
+    comma_protocol::SessionRefusal::SessionChanged => {
+      self.feed_again(d, true)
+      self.product_session_changed()
+    }
+    comma_protocol::SessionRefusal::NotSession => self.feed_again(d, true)
+  }
+}
+
+fn Core::on_feed_chunk(self : Core, d : TaskFeed, bytes : Bytes) -> Unit {
+  let events : Array[comma_protocol::SseEvent] = []
+  let res = d.reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () })
+  let mut moved = false
+  for ev in events {
+    if ev.event != Some("task_participant_statuses") {
+      continue
+    }
+    match comma_protocol::decode_task_worker(ev.value, "$") {
+      Ok(w) if w.group == d.ask.group && w.conversation == d.ask.task => {
+        d.backoff = 0L
+        // (a Task with no bound Worker yet is a known answer)
+        if d.worker != Some(w) {
+          d.worker = Some(w)
+          if w.participant != "" {
+            self.tasks.bound_workers.set(w.conversation, w.participant)
+          } else {
+            self.tasks.bound_workers.remove(w.conversation)
+          }
+          moved = true
+        }
+      }
+      _ => ()
+    }
+  }
+  if moved {
+    self.feeds_to_histories()
+    self.bump_steps()
+  }
+  match res {
+    Err(_) => self.feed_again(d, true)
+    Ok(_) => ()
+  }
+}
+
+fn Core::on_feed_ended(self : Core, d : TaskFeed, reason : Option[String]) -> Unit {
+  d.reader.finish()
+  d.stream_id = None
+  self.feed_again(d, reason.is_some())
+}
+
+///|
+/// Whether Workers are followed while no list of Task cards is shown: on the desktop, where the Notch follows the
+/// running Tasks (NotchTaskSync.tsx `isDesktop`); elsewhere only while a list shows (`watched`).
+pub fn Core::follows_workers_unwatched(self : Core) -> Bool {
+  self.info.client_kind == comma_protocol::ClientKind::Electron
+}

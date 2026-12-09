@@ -22,6 +22,43 @@ theorem transition_events_ordinary {transition session hwm : Term} {events journ
     | (rename_i member; rcases member with ⟨rfl, rfl⟩)
     | rfl
 
+theorem background_exhausted_events_ordinary {attempts session hwm : Term} {events journal rest : List Term}
+    (call : Presentation.backgroundExhaustedEvents attempts session hwm journal = .ok (events, rest)) :
+    OrdinaryBatch events := by
+  unfold Presentation.backgroundExhaustedEvents at call
+  repeat' first
+    | (rw [pure_ok call]; simp +decide [OrdinaryBatch, OrdinaryKind, BinaryKeys, Term.get, b, Term.text, Term.isBinary])
+    | exact (fail_ok call).elim
+    | (obtain ⟨_, _, _, call⟩ := bind_ok call)
+    | split at call
+  all_goals repeat' first
+    | constructor
+    | intro _
+    | (rename_i member; rcases member with ⟨rfl, rfl⟩ | member)
+    | (rename_i member; rcases member with ⟨rfl, rfl⟩)
+    | rfl
+
+theorem repair_transition_ordinary {state decision session hwm : Term}
+    {out : List Term × Bool} {journal rest : List Term}
+    (call : Presentation.repairTransition state decision session hwm journal = .ok (out, rest)) :
+    OrdinaryBatch out.1 := by
+  unfold Presentation.repairTransition at call
+  split at call
+  · obtain ⟨bg, _, _, call⟩ := bind_ok call
+    split at call
+    · obtain ⟨ev, _, hev, call⟩ := bind_ok call
+      have same := pure_ok call
+      subst out
+      exact background_exhausted_events_ordinary hev
+    · obtain ⟨ev, _, hev, call⟩ := bind_ok call
+      have same := pure_ok call
+      subst out
+      exact transition_events_ordinary hev
+  · obtain ⟨ev, _, hev, call⟩ := bind_ok call
+    have same := pure_ok call
+    subst out
+    exact transition_events_ordinary hev
+
 def finishOutputCall : Op :=
   (Presentation.table.lookup "finish_output").getD (fun _ _ => fail "function_clause")
 
@@ -120,6 +157,7 @@ theorem finish_output_ordinary {state leading assistant hwm phase terminal unset
     | (obtain ⟨_, _, prior, call⟩ := bind_ok call
        first
          | have extraSafe := (transition_events_ordinary prior).raw
+         | have extraSafe := (repair_transition_ordinary prior).raw
          | have inputSafe := leadingSafe _ (asList_ok_iff.mp prior).1
          | skip)
     | split at call
@@ -151,6 +189,7 @@ theorem finish_tool_batch_ordinary {state hwm wait checkpoint results returned :
     | (obtain ⟨_, _, prior, call⟩ := bind_ok call
        first
          | have extraSafe := (transition_events_ordinary prior).raw
+         | have extraSafe := (repair_transition_ordinary prior).raw
          | (have same := (asList_ok_iff.mp prior).1; cases same)
          | (have same := pure_ok prior; cases same)
          | skip)

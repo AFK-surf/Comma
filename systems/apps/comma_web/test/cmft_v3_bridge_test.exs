@@ -954,7 +954,9 @@ defmodule CommaWeb.CmftV3BridgeTest do
         %{"name" => "im_api.telegram.send_message", "description" => "duplicate tg send"},
         %{"name" => "im_api.slack.add_reaction", "description" => "add reaction"},
         %{"name" => "task_request.targets", "description" => "targets"},
-        %{"name" => "task_request.send", "description" => "send"}
+        %{"name" => "task_request.send", "description" => "send"},
+        %{"name" => "task_request.list", "description" => "list"},
+        %{"name" => "task_request.update", "description" => "update"}
       ]
     end)
 
@@ -971,6 +973,8 @@ defmodule CommaWeb.CmftV3BridgeTest do
     assert "im_api__telegram__send_message" in tool_names
     refute "task_request__targets" in tool_names
     refute "task_request__send" in tool_names
+    refute "task_request__list" in tool_names
+    refute "task_request__update" in tool_names
 
     SystemsRuntime.put_env(:comma_web, :station_mcp_executor, fn agent_id,
                                                                  _sid,
@@ -1003,7 +1007,12 @@ defmodule CommaWeb.CmftV3BridgeTest do
 
     # Task requests act for the sender of the message a turn answers, which a
     # station call is not bound to yet: refused by either name, never run.
-    for {name, id} <- [{"task_request__targets", 31}, {"task_request.send", 32}] do
+    for {name, id} <- [
+          {"task_request__targets", 31},
+          {"task_request.send", 32},
+          {"task_request__list", 34},
+          {"task_request.update", 35}
+        ] do
       refused =
         mcp_req(station, %{
           "jsonrpc" => "2.0",

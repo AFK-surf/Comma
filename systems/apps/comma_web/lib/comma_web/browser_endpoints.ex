@@ -71,7 +71,7 @@ defmodule CommaWeb.BrowserEndpoints do
     with {:ok, workspace, user, session} <- authorize(conn, workspace_id),
          {:ok, owner} <- owner(workspace, agent, session_id),
          %{"operation" => op, "viewer_id" => viewer} = body <- conn.body_params,
-         true <- op in ~w(tabs snapshot take_control return_control input close clear_storage),
+         true <- op in ~w(tabs snapshot take_control return_control input navigate close clear_storage),
          true <- valid_viewer?(viewer),
          args when is_map(args) <- Map.get(body, "args", %{}),
          true <- byte_size(Jason.encode!(args)) <= 16_384,

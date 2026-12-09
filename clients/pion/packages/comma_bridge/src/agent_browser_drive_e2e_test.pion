@@ -1,0 +1,236 @@
+// End-to-end Bridge regression tests for Remote Agent Browser (#6949, #6944) and Team Workspace Organization Drive (#6931).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "view"
+
+test "agent browser ready binding reaches task header from dedicated task stream and handles docked dual lifecycle" {
+  let r = signed_in()
+  let h = r.app.host
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
+  // Opening any task automatically opens the dedicated task-scoped participant stream (real server protocol:
+  // router.ex skips task_participant_statuses snapshots on regular group streams without conversation_id).
+  let task_stream = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-smoke"
+  debug_assert(h.stream_accept(task_stream, 200, ""), "dedicated task participant stream opened")
+  debug_assert(h.stream_push(task_stream, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"t-smoke\",\"bound_worker\":{\"name\":\"Worker\",\"participant_id\":\"p_1\"},\"participants\":[]}\n\n"), "task stream pushed bound worker")
+  debug_assert(h.core.task_browser_participant("t-smoke") == Some("p_1"), "bound worker participant recorded from dedicated task stream")
+  r.b.sync()
+  let path = "/v1/comma/workspaces/ws_demo/browsers?conversation_id=t-smoke&participant_id=p_1"
+  debug_assert(asked(r, "GET", path) >= 1, "Bridge auto-dispatched WatchSessionBrowser on task route")
+  // Feed a real 200 discovery response directly into Core (bypassing DemoApp::settle's default 404) and sync Bridge.
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(h.respond("GET", path, 200, "{\"browsers\":[{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-09T10:00:00Z\"}]}"), "discovery request answered")
+  debug_assert(h.core.session_browser() is Some(_), "ready binding in core")
+  r.b.sync()
+  debug_assert(r.b.model.agent_browser.get().binding is Some(_), "ready binding projected to header model")
+
+  // (a) Navigating away from the task keeps both Core view and Docked place across Home navigation and return.
+  r.b.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Docked)))
+  debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Docked, "open and docked")
+  debug_assert(h.core.browser_view() is Some(_), "view open in core")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  r.b.sync()
+  debug_assert(h.core.browser_view() is Some(_), "docked view stays open when navigating to Home")
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
+  r.b.sync()
+  debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Docked, "docked place preserved on return")
+
+  // (b1) Opening another task B whose discovery returns HTTP 200 {"browsers":[]} must render 0 header triggers on B
+  //      and must NOT close A's docked browser.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-other"))))
+  let task_b_stream = "/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=t-other"
+  debug_assert(h.stream_push(task_b_stream, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"t-other\",\"bound_worker\":{\"name\":\"Worker B\",\"participant_id\":\"p_2\"},\"participants\":[]}\n\n"), "task B stream pushed bound worker")
+  r.b.sync()
+  let path_b = "/v1/comma/workspaces/ws_demo/browsers?conversation_id=t-other&participant_id=p_2"
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(h.respond("GET", path_b, 200, "{\"browsers\":[]}"), "task B empty browsers response answered")
+  r.b.sync()
+  debug_assert(r.b.model.agent_browser.get().header_binding is None, "task B header slot is None when B returns empty")
+  let (tb, _) = nt_window(r)
+  let b_triggers = tb.all(view::Role::Button, label=comma_app::msg("chat_browser_open")).length()
+  tb.dispose()
+  debug_assert(b_triggers == 0, "task B header must render 0 browser triggers when B returns empty")
+  debug_assert(h.core.browser_view() is Some(_), "task B empty list must not close task A docked view")
+
+  // (b2) Task B returning its own ready browser updates B's header trigger ONLY; clicking B opens B floating
+  //      WITHOUT removing A's docked state, and leaving B / returning to A keeps A docked with its Core view intact.
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(h.respond("GET", path_b, 200, "{\"browsers\":[{\"agent_id\":\"ag_2\",\"session_id\":\"s_2\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-09T10:01:00Z\"}]}"), "task B ready browser answered")
+  r.b.sync()
+  debug_assert(r.b.model.agent_browser.get().header_binding is Some(_), "task B header slot receives B ready binding")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.agent == "ag_1" && v.session == "s_1", "task B ready discovery must not replace task A docked Core view")
+    None => debug_assert(false, "task B ready discovery must not close task A docked Core view")
+  }
+  // Explicitly open B's floating browser from B's header trigger while A is docked.
+  r.b.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::OpenFromHeader))
+  r.b.sync()
+  debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "task B opened floating")
+  debug_assert(r.b.model.agent_browser.get().docked_bindings.length() == 1, "task A preserved in independent docked_bindings while B floats")
+  // Switch back to A: B's floating panel closes and A's docked browser + Core view are preserved/restored.
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))))
+  r.b.sync()
+  debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Docked, "task A remains docked after returning from floating task B")
+  match h.core.browser_view() {
+    Some(v) => debug_assert(v.agent == "ag_1" && v.session == "s_1", "task A Core view intact after returning from floating task B")
+    None => debug_assert(false, "task A Core view must exist after returning from floating task B")
+  }
+
+  // (b3) Same conversation/worker swapping session (`s_1` -> `s_B`) immediately closes obsolete docked `s_1` view.
+  debug_assert(h.stream_push(task_stream, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"t-smoke\",\"bound_worker\":{\"name\":\"Worker\",\"participant_id\":\"p_1\"},\"participants\":[]}\n\n"), "reopened task stream pushed bound worker")
+  r.b.sync()
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(h.respond("GET", path, 200, "{\"browsers\":[{\"agent_id\":\"ag_1\",\"session_id\":\"s_B\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-09T10:02:00Z\"}]}"), "same-task swapped session s_B answered")
+  r.b.sync()
+  debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Closed, "same-task session swap exits old docked s_1")
+  debug_assert(h.core.browser_view() is None, "same-task session swap closes obsolete Core view")
+
+  // Re-dock `s_B`, then verify authoritative empty list for A closes it cleanly.
+  r.b.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Docked)))
+  r.b.sync()
+  debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Docked, "s_B docked")
+  debug_assert(h.core.browser_view() is Some(_), "s_B view open in core")
+
+  // (c) Authoritative server closure for A itself (HTTP 200 {"browsers":[]}) closes Core view, exits Docked, and clears binding.
+  h.cmd(comma_core::CoreCmd::RefreshSessionBrowser)
+  debug_assert(h.respond("GET", path, 200, "{\"browsers\":[]}"), "empty browsers response answered")
+  debug_assert(h.core.session_browser() is None, "binding cleared in core")
+  debug_assert(h.core.session_browser_server_empty(), "server_empty flagged in core")
+  debug_assert(h.core.browser_view() is None, "core view closed on authoritative server empty")
+  r.b.sync()
+  debug_assert(r.b.model.agent_browser.get().binding is None, "binding cleared in model")
+  debug_assert(r.b.model.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Closed, "docked panel closed on authoritative server empty")
+}
+
+test "station local task opens zero Salix foreground participant streams" {
+  let r = signed_in()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("station:mac-mini-1:42"))))
+  r.b.sync()
+  for req in r.app.host.sent {
+    let p = req.req.path
+    debug_assert(!p.contains("conversation_id=station:") && !p.contains("conversation_id=station%3A") && !p.contains("conversation_id=station%3a"), "station local task must never open a Salix foreground participant stream: " + p)
+  }
+  debug_assert(!r.app.host.stream_open("/v1/comma/groups/g_demo/conversations/events?wait=30000&conversation_id=station:"), "no station Salix participant stream opened")
+}
+
+test "agent browser independent app instances receive distinct server-admissible viewer ids" {
+  let first = signed_in()
+  let second = signed_in()
+  let open = comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_1")
+  first.b.agent_browser_fx(open)
+  second.b.agent_browser_fx(open)
+  match (first.app.host.core.browser_view(), second.app.host.core.browser_view()) {
+    (Some(a), Some(b)) => {
+      debug_assert(a.viewer.length() >= 16 && a.viewer.length() <= 64, "first viewer id valid: " + a.viewer)
+      debug_assert(b.viewer.length() >= 16 && b.viewer.length() <= 64, "second viewer id valid: " + b.viewer)
+      debug_assert(a.viewer != b.viewer, "independent instances must get distinct viewer ids")
+    }
+    _ => debug_assert(false, "both views exist")
+  }
+}
+
+test "agent browser open view supplies unique server-admissible viewer id" {
+  let r = signed_in()
+  r.b.agent_browser_fx(comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_1"))
+  let v1 = match r.app.host.core.browser_view() {
+    Some(v) => v.viewer
+    None => ""
+  }
+  debug_assert(v1.length() >= 16 && v1.length() <= 64, "viewer id within 16..64 chars: " + v1)
+  r.b.agent_browser_fx(comma_app_state::AgentBrowserFx::OpenView("ws_demo", "ag_1", "s_1"))
+  let v2 = match r.app.host.core.browser_view() {
+    Some(v) => v.viewer
+    None => ""
+  }
+  debug_assert(v2.length() >= 16 && v2.length() <= 64 && v2 != v1, "second open generates distinct viewer id")
+}
+
+fn ab_projected_frame(data : String) -> comma_app_state::AgentBrowserState {
+  let r = signed_in()
+  let h = r.app.host
+  let path = "/v1/comma/workspaces/ws_demo/browsers/ag_1/s_1"
+  let binding = "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"2026-12-09T10:00:00Z\""
+  h.cmd(comma_core::CoreCmd::OpenBrowserView("ws_demo", "ag_1", "s_1", "11111111-1111-4111-8111-111111111111"))
+  debug_assert(h.respond("POST", path, 200, binding + ",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Docs\",\"url\":\"https://example.com\"}]}"), "tabs answered")
+  let stream = path + "/events?tab_id=t1&viewer_id=11111111-1111-4111-8111-111111111111"
+  debug_assert(h.stream_accept(stream, 200, ""), "stream accepted")
+  debug_assert(h.stream_push(stream, "data: {\"browser\":" + binding + "},\"can_control\":false,\"frame\":{\"data\":\"" + data + "\",\"tab_id\":\"t1\",\"metadata\":{\"deviceWidth\":16,\"deviceHeight\":16}}}\n\n"), "frame delivered")
+  r.b.sync()
+  let state = r.b.model.agent_browser.get()
+  debug_assert(state.has_frame && state.frame_seq == 1 && state.frame_data == data, "frame pixels projected")
+  state
+}
+
+test "agent browser distinct JPEG frames project to distinct panel states" {
+  let red = ab_projected_frame("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z")
+  let blue = ab_projected_frame("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDxyiiiv3E8w//Z")
+  debug_assert(red != blue, "distinct JPEG frames project to distinct panel states")
+}
+
+test "drive picker uploads into server-writable hosted Drive space" {
+  let r = signed_in()
+  let h = r.app.host
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  h.cmd(comma_core::CoreCmd::RefreshDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_demo/drive/tree", 200, "{\"entries\":[],\"writable\":true}"), "tree answered")
+  r.b.sync()
+  debug_assert(h.core.drive().spaces[0].writable, "server writable")
+  r.b.picked(comma_app_state::PickFor::PickUpload, [("audit.txt", "x".to_bytes())])
+  let rows = r.b.model.ui.transfers.get()
+  debug_assert(rows.length() > 0, "picker created a transfer")
+  match rows[rows.length() - 1].stage {
+    comma_app_state::TransferStage::Refused(reason) => debug_assert(false, "writable upload refused: " + reason)
+    _ => debug_assert(asked(r, "PUT", "/v1/comma/groups/g_demo/drive/file?path=audit.txt") == 1, "one PUT issued")
+  }
+  debug_assert(h.respond("PUT", "/v1/comma/groups/g_demo/drive/file?path=audit.txt", 200, "{\"path\":\"audit.txt\",\"etag\":\"v1\"}"), "upload answered")
+  r.b.sync()
+  let rows2 = r.b.model.ui.transfers.get()
+  match rows2[rows2.length() - 1].stage {
+    comma_app_state::TransferStage::Moved(_) => ()
+    _ => debug_assert(false, "transfer marked Moved")
+  }
+}
+
+test "drive Task Files hides hosted Drive truncation banner and hosted rail hides dead New folder" {
+  let r = signed_in()
+  let h = r.app.host
+  r.b.read_files()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  h.cmd(comma_core::CoreCmd::RefreshDrive)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_demo/drive/tree", 200, "{\"entries\":[],\"writable\":true,\"truncated\":true}"), "hosted tree truncated")
+  r.b.sync()
+  r.b.act(comma_app_state::AppAction::OpenDriveSpace("comma-task-files"))
+  let (t, _) = nt_window(r)
+  debug_assert(r.b.model.drive.get().space == "comma-task-files", "Task Files selected")
+  let leaked = t.query(view::Role::Status, label="drive-listing-truncated") is Some(_)
+  t.dispose()
+  debug_assert(!leaked, "hosted truncation notice must not appear in Task Files")
+}
+
+test "drive delete confirmation sends the ETag frozen when the dialog opened" {
+  let r = signed_in()
+  let h = r.app.host
+  r.b.read_files()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let refresh = fn(etag : String) {
+    h.cmd(comma_core::CoreCmd::RefreshDrive)
+    debug_assert(h.respond("GET", "/v1/comma/groups/g_demo/drive/tree", 200, "{\"entries\":[{\"name\":\"audit.txt\",\"path\":\"audit.txt\",\"kind\":\"file\",\"size\":100,\"modified_at\":100,\"etag\":\"" + etag + "\"}],\"writable\":true}"), "tree answered")
+    let _ = h.respond("GET", "/v1/comma/groups/g_demo/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+    r.b.sync()
+  }
+  refresh("original")
+  r.b.act(comma_app_state::AppAction::OpenDriveSpace("comma-drive"))
+  let (t, _) = nt_window(r)
+  let row = t.get(view::Role::Button, label="audit.txt").rect
+  t.right_click(row.0 + row.2 / 2.0, row.1 + row.3 / 2.0)
+  t.run_shown(300.0)
+  t.click(view::Role::MenuItem, label=comma_app::msg("drive_file_menu_delete"))
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("drive_delete_confirm")) is Some(_), "dialog opened against original")
+  refresh("replacement")
+  t.click(view::Role::Button, label=comma_app::msg("drive_delete_confirm"))
+  t.run_shown(300.0)
+  t.dispose()
+  debug_assert(asked(r, "DELETE", "/v1/comma/groups/g_demo/drive/file?path=audit.txt&expected_etag=original") == 1, "DELETE sent with frozen original ETag")
+}

@@ -400,3 +400,34 @@ test("host-scoped desktop requests isolate threads, sessions, jobs, percent-enco
     await r.close();
   }
 });
+
+test("stale task archive with requireFinished refuses a resumed in_progress task", async () => {
+  const r = rig();
+  try {
+    const [created, task] = await r.ask("POST", "/sessions", { runtime: "codex", profile: "cx" });
+    assert.equal(created, 200);
+    const id = task.thread.id;
+    const path = `/threads/${id}`;
+    const [marked] = await r.ask("PUT", `${path}/status`, { status: "cancelled" });
+    assert.equal(marked, 200);
+    const [posted] = await r.ask("POST", `${path}/messages`, { text: "Continue", clientKey: "second" });
+    assert.equal(posted, 200);
+    assert.equal(r.store.taskStatus(id), "in_progress");
+
+    const [conflict] = await r.ask("POST", `${path}/archive`, { requireFinished: true });
+    assert.equal(conflict, 409);
+    assert.equal(r.store.taskStatus(id), "in_progress");
+
+    const [cancelledAgain] = await r.ask("PUT", `${path}/status`, { status: "cancelled" });
+    assert.equal(cancelledAgain, 200);
+    const [archived] = await r.ask("POST", `${path}/archive`, { requireFinished: true });
+    assert.equal(archived, 200);
+    assert.equal(r.store.taskStatus(id), "archived");
+
+    const [restored] = await r.ask("DELETE", `${path}/archive`);
+    assert.equal(restored, 200);
+    assert.equal(r.store.taskStatus(id), "cancelled");
+  } finally {
+    await r.close();
+  }
+});

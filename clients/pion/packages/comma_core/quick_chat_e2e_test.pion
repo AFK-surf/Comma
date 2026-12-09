@@ -1,0 +1,169 @@
+// Quick Chat core E2E tests (`quick_chat.pion` + `dictation.pion`):
+// - prepareMessage -> sendMessage -> failPreparation
+// - explicit workspace targeting, workspace_lost refusal, QUICK_CHAT_TEXT_MAX_BYTES rejection
+// - 5xx single retry with the exact same `client_request_id` and `message_type: "quick_chat"`
+// - live dictationTicket + clip transcription (`dictation` fail-fast vs `quick_chat_send` wait-for-slot)
+// - sign-out cancellation of in-flight sends and tickets.
+
+import "comma_protocol"
+
+fn qc_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Acme Team\",\"kind\":\"team\",\"org_name\":\"Acme\",\"status\":\"ready\"}]}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\"}}")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+  h
+}
+
+fn qc_pcm_m4a() -> ImmArray[Byte] {
+  let pcm = Bytes::new(640)
+  for i in 0..<320 {
+    pcm[i * 2] = 16.to_byte()
+    pcm[i * 2 + 1] = 0.to_byte()
+  }
+  let m4a = comma_protocol::m4a_of_pcm16(pcm, 16000, 1).unwrap_or(Bytes::new(0))
+  let arr : Array[Byte] = []
+  for i in 0..<m4a.length() {
+    arr.push(m4a[i])
+  }
+  arr.to_imm()
+}
+
+test "quick chat core: prepareMessage holds in open Home, sendMessage ensures Home and retries 5xx once with same client_request_id" {
+  let h = qc_host()
+  // Open Home in ws_1 so Home conversation c_home_1 is known
+  h.cmd(CoreCmd::OpenHomeChat)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "home resolved")
+  let before_http = h.sent.length()
+  // prepareMessage shows provisional words with zero HTTP requests
+  h.cmd(CoreCmd::QuickChatPrepare("ws_1", "qc_req_000000000001", "draft words"))
+  debug_assert(h.sent.length() == before_http, "prepareMessage issues no HTTP request")
+  debug_assert(h.core.quick_chat_send_status("qc_req_000000000001") == Some(QuickChatSendStatus::QuickChatPreparing("ws_1", "draft words")), "preparing recorded")
+  let hv = h.core.home_chat()
+  match hv.chat {
+    Some(cv) => {
+      let mut found = false
+      for r in cv.rows {
+        match r {
+          ChatRow::Outgoing(p) if p.client_request_id == "qc_req_000000000001" && p.text == "draft words" => found = true
+          _ => ()
+        }
+      }
+      debug_assert(found, "provisional message held in Home")
+    }
+    None => panic("expected home chat view")
+  }
+  // Updating preparation replaces text in-place
+  h.cmd(CoreCmd::QuickChatPrepare("ws_1", "qc_req_000000000001", "final spoken words"))
+  match h.core.home_chat().chat {
+    Some(cv) => {
+      let mut updated = false
+      for r in cv.rows {
+        match r {
+          ChatRow::Outgoing(p) if p.client_request_id == "qc_req_000000000001" && p.text == "final spoken words" => updated = true
+          _ => ()
+        }
+      }
+      debug_assert(updated, "preparation updated in place")
+    }
+    None => panic("expected home chat view")
+  }
+  // sendMessage posts message_type quick_chat under same client_request_id
+  h.cmd(CoreCmd::QuickChatSend("ws_1", "qc_req_000000000001", "final spoken words"))
+  match h.find("POST", "/v1/comma/groups/g_1/conversations/c_home_1/messages") {
+    Some(q) => {
+      let body = q.req.body.unwrap_or("")
+      debug_assert(body.contains("\"message_type\":\"quick_chat\"") && body.contains("\"client_request_id\":\"qc_req_000000000001\""), "quick_chat wire body")
+    }
+    None => panic("expected send request")
+  }
+  // 503 triggers a single retry after 1 s with the exact same client_request_id
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/c_home_1/messages", 503, "{\"error\":\"unavailable\"}"), "first attempt 503")
+  debug_assert(h.core.quick_chat_send_status("qc_req_000000000001") == Some(QuickChatSendStatus::QuickChatSending("ws_1", "final spoken words")), "still sending while retry scheduled")
+  h.advance(1000L)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/conversations/c_home_1/messages", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_qc_1\",\"messages\":[]}"), "retry accepted")
+  debug_assert(h.core.quick_chat_send_status("qc_req_000000000001") == Some(QuickChatSendStatus::QuickChatSent("ws_1", "g_1", "c_home_1", "m_qc_1")), "accepted message recorded")
+}
+
+test "quick chat core: explicit non-active workspace ensures Home without switching main workspace; failPreparation & too_long" {
+  let h = qc_host()
+  // Main workspace is ws_1; send explicitly to ws_2 (Home not yet resolved)
+  h.cmd(CoreCmd::QuickChatSend("ws_2", "qc_req_000000000002", "team update"))
+  debug_assert(h.core.current_workspace() == Some("ws_1"), "main workspace unchanged")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_2/assistant-chat?message_limit=1", 200, "{\"id\":\"c_home_2\",\"group_id\":\"g_2\",\"title\":\"Team Home\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "ws_2 Home ensured")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_2/conversations/c_home_2/messages", 200, "{\"id\":\"c_home_2\",\"group_id\":\"g_2\",\"title\":\"Team Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_qc_2\"}"), "ws_2 message accepted")
+  debug_assert(h.core.quick_chat_send_status("qc_req_000000000002") == Some(QuickChatSendStatus::QuickChatSent("ws_2", "g_2", "c_home_2", "m_qc_2")), "sent to ws_2")
+
+  // failPreparation marks held send as failed
+  h.cmd(CoreCmd::OpenHomeChat)
+  let _ = h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"id\":\"c_home_1\",\"group_id\":\"g_1\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}")
+  h.cmd(CoreCmd::QuickChatPrepare("ws_1", "qc_req_000000000003", "abort me"))
+  h.cmd(CoreCmd::QuickChatFailPreparation("ws_1", "qc_req_000000000003"))
+  // Cancelled preparation clears its temporary preparing status from Core (zero orphan terminal entries)
+  // while leaving the provisional Home row marked failed so its draft stays retryable.
+  debug_assert(h.core.quick_chat_send_status("qc_req_000000000003") is None, "cancelled preparation cleared from qc_sends")
+  match h.core.home_chat().chat {
+    Some(cv) => {
+      let mut marked_failed = false
+      for r in cv.rows {
+        match r {
+          ChatRow::Outgoing(p) if p.client_request_id == "qc_req_000000000003" =>
+            match p.status {
+              SendStatus::Failed("quick_chat_failed") => marked_failed = true
+              _ => ()
+            }
+          _ => ()
+        }
+      }
+      debug_assert(marked_failed, "Home provisional marked failed")
+    }
+    None => panic("expected home chat view")
+  }
+
+  // Over QUICK_CHAT_TEXT_MAX_BYTES rejected locally with zero HTTP
+  let sb = StringBuilder::new()
+  for _ in 0..<16005 {
+    sb.write_string("a")
+  }
+  let before = h.sent.length()
+  h.cmd(CoreCmd::QuickChatSend("ws_1", "qc_req_000000000004", sb.to_string()))
+  debug_assert(h.sent.length() == before, "too_long sends no HTTP")
+  debug_assert(h.core.quick_chat_send_status("qc_req_000000000004") is Some(QuickChatSendStatus::QuickChatFailed("ws_1", "too_long", _)), "too_long status")
+}
+
+test "quick chat core: dictationTicket, clip purpose dictation vs quick_chat_send wait-for-slot, and sign-out cancellation" {
+  let h = qc_host()
+  h.cmd(CoreCmd::QuickChatDictationTicket("tk_req_1"))
+  debug_assert(h.core.quick_chat_ticket("tk_req_1") == Some(QuickChatTicketStatus::TicketPending), "ticket pending")
+  debug_assert(h.respond("POST", "/v1/comma/me/dictation/tickets", 201, "{\"url\":\"wss://api.example.com/v1/comma/dictation\",\"ticket\":\"tok_live\",\"expires_at\":1796769999}"), "ticket answered")
+  match h.core.quick_chat_ticket("tk_req_1") {
+    Some(QuickChatTicketStatus::TicketReady(t)) => debug_assert(t.ticket == "tok_live" && t.url == "wss://api.example.com/v1/comma/dictation", "ticket ready")
+    _ => panic("expected TicketReady")
+  }
+  // Fill all 3 dictation slots; a 4th background clip fails busy, while quick_chat_send waits and drains when a slot frees
+  let audio = qc_pcm_m4a()
+  h.cmd(CoreCmd::TranscribeQuickChatClip("c1", audio, false))
+  h.cmd(CoreCmd::TranscribeQuickChatClip("c2", audio, false))
+  h.cmd(CoreCmd::TranscribeQuickChatClip("c3", audio, false))
+  h.cmd(CoreCmd::TranscribeQuickChatClip("c_bg", audio, false))
+  debug_assert(h.core.dictation_transcript("c_bg") == Some(DictationTranscript::TranscribeFailed("busy")), "background dictation fails fast when busy")
+  h.cmd(CoreCmd::TranscribeQuickChatClip("c_send", audio, true))
+  debug_assert(h.core.dictation_transcript("c_send") == Some(DictationTranscript::Transcribing), "quick_chat_send queues instead of failing busy")
+  debug_assert(h.respond("POST", "/v1/comma/me/recordings/transcribe?purpose=dictation", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"one\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "slot 1 answered")
+  // Answering one slot drains c_send onto the wire
+  debug_assert(h.respond("POST", "/v1/comma/me/recordings/transcribe?purpose=dictation", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"two\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "slot 2 answered")
+  debug_assert(h.respond("POST", "/v1/comma/me/recordings/transcribe?purpose=dictation", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"three\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "slot 3 answered")
+  debug_assert(h.respond("POST", "/v1/comma/me/recordings/transcribe?purpose=dictation", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"final send\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "queued quick_chat_send answered")
+  debug_assert(h.core.dictation_transcript("c_send") == Some(DictationTranscript::Transcribed("final send")), "queued send transcribed")
+
+  // Sign-out cancels in-flight Quick Chat ticket and send cleanly
+  h.cmd(CoreCmd::QuickChatDictationTicket("tk_req_2"))
+  h.cmd(CoreCmd::SignOut)
+  debug_assert(h.core.quick_chat_ticket("tk_req_2") is None, "sign-out forgets account quick chat state")
+}

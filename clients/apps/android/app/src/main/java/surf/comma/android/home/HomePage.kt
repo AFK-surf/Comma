@@ -71,6 +71,8 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
     private val routineActions = RoutineActions(activity, usePrompt = shell::insertIntoRouter, openTask = store::openTask)
     /** The cloud meeting bot's current meeting, shown under the greeting while there is one. */
     private val meetings = HomeMeetings(activity, store) { render() }
+    /** Upcoming calendar meetings from bound calendar plugins, shown under the greeting when due. */
+    private val upcomingMeetings = HomeUpcomingMeetings(activity, store) { render() }
 
     /** What the list shows: the switcher and the filter sheet edit the same filter. Home opens on Needs review. */
     private val savedFilter = HomeFilterState(activity.savedStateRegistry)
@@ -141,6 +143,7 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
                 }
                 launch { SettingsGraph.account(activity).state.collect { greeting.render() } }
                 launch { meetings.follow() }
+                launch { upcomingMeetings.follow() }
                 launch {
                     store.auth.state.collect { state ->
                         // Transient session validation must not discard restored workspace state.
@@ -236,7 +239,38 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
         val out = mutableListOf(
             Row("greeting", TYPE_GREETING, null, create = { greeting.detach() }),
         )
-        meetings.active?.let { meeting ->
+        val dueUpcoming = upcomingMeetings.dueMeetings
+        if (dueUpcoming.isNotEmpty()) {
+            val sendingKey = upcomingMeetings.sendingOccurrenceKey
+            val nowMs = upcomingMeetings.nowMs
+            val botSupported = meetings.botSupported
+            val botMeetings = meetings.botMeetings
+            out += Row(
+                "upcoming-meetings",
+                TYPE_UPCOMING_MEETING,
+                listOf(dueUpcoming, nowMs / 15_000L, botSupported, sendingKey, botMeetings),
+                create = ::upcomingMeetingCard,
+            ) { view ->
+                val card = view as UpcomingMeetingCard
+                card.show(
+                    meetings = dueUpcoming,
+                    nowMs = nowMs,
+                    botSupported = botSupported,
+                    sendingOccurrenceKey = sendingKey,
+                    activeBotFor = { m -> botMeetings.firstOrNull { m.matchesBot(it) } },
+                    isBotLeaving = { bot -> meetings.leaving(bot) },
+                    onJoin = { m -> upcomingMeetings.openMeeting(m) },
+                    onDismiss = { m -> upcomingMeetings.dismiss(m) },
+                    onSendBot = { m -> upcomingMeetings.sendBot(m, meetings.botModel) },
+                    onLeaveBot = { bot -> meetings.leave(bot) },
+                    onOpenBotTask = { bot -> bot.conversationId?.let(store::openTask) },
+                )
+            }
+        }
+        val activeBotCovered = meetings.active?.let { active ->
+            meetings.botSupported && surf.comma.android.settings.desktop.UpcomingMeeting.coversActiveBot(active, dueUpcoming)
+        } == true
+        meetings.active?.takeUnless { activeBotCovered }?.let { meeting ->
             val leaving = meetings.leaving(meeting)
             out += Row("meeting:${meeting.meetingId}", TYPE_MEETING, meeting to leaving, create = ::meetingBar) { view ->
                 val bar = view as MeetingBotBar
@@ -316,6 +350,12 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
     private fun meetingBar(parent: ViewGroup): View = MeetingBotBar(parent.context).apply {
         layoutParams = RecyclerView.LayoutParams(RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT).apply {
             marginStart = activity.dp(16); marginEnd = activity.dp(16); topMargin = activity.dp(8); bottomMargin = activity.dp(10)
+        }
+    }
+
+    private fun upcomingMeetingCard(parent: ViewGroup): View = UpcomingMeetingCard(parent.context).apply {
+        layoutParams = RecyclerView.LayoutParams(RecyclerView.LayoutParams.MATCH_PARENT, RecyclerView.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = activity.dp(8); bottomMargin = activity.dp(10)
         }
     }
 
@@ -499,6 +539,7 @@ class HomePage(private val shell: Shell) : FrameLayout(shell.activity) {
         const val TYPE_EMPTY = 5
         const val TYPE_FOOTER = 6
         const val TYPE_MEETING = 7
+        const val TYPE_UPCOMING_MEETING = 8
 
     }
 }

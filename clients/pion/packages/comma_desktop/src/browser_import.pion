@@ -1,0 +1,2115 @@
+// Real Chromium browser profile discovery, SQLite cookie reading, decryption, and site-ownership deduplication
+// (1:1 port of clients/apps/electron/src/main/modules/browser-sidebar/browser-import.ts, extended cross-platform
+// across macOS, Windows, and Linux):
+//
+// - 6 Chromium browsers: Google Chrome, Arc, Brave, Microsoft Edge, Dia, Comet.
+// - Reads `Local State` (`profile.info_cache`) and checks for readable `Cookies` or `Network/Cookies` files.
+// - Copies the live SQLite database (plus `-wal`, `-shm`, `-journal` if present) into a 0700 private temporary
+//   directory with 0600 file permissions before reading, and always cleans up files and directory on every exit path.
+// - Decrypts encrypted cookie values:
+//   - macOS: Keychain (`security find-generic-password -w -s "<service>" -a "<account>"`, cached once per browser,
+//     distinguishing Found/Denied/Missing/Failed) + PBKDF2-HMAC-SHA1("saltysalt", 1003, 16) + AES-128-CBC (IV=16 spaces)
+//     + v10 prefix + Chromium v130+ (DB version >= 24) 32-byte SHA-256(host_key) prefix verification & stripping.
+//   - Windows: `Local State` `os_crypt.encrypted_key` -> Base64 -> strip "DPAPI" -> CryptUnprotectData -> AES-256-GCM
+//     for `v10`/`v11` (+ DB version >= 24 32-byte SHA-256(host_key) stripping), honest error if DPAPI/APPB fails.
+//   - Linux: `v10` with "peanuts" (PBKDF2-HMAC-SHA1, 1 iteration) and `v11` with Secret Service (`secret-tool lookup`)
+//     (+ DB version >= 24 32-byte SHA-256(host_key) stripping).
+// - Converts Chromium 1601-01-01 UTC microsecond timestamps to Unix seconds, filters expired & partitioned cookies,
+//   picks the most recently used profile per registrable domain (`psl::registrable_domain`), and validates cookies
+//   against RFC 6265 / `ui::browser_set_cookies` before returning them for render-thread injection.
+
+import "base64"
+import "comma_app"
+import "comma_host"
+import "comma_net"
+import "comma_protocol"
+import "comma_store"
+import "crypto"
+import "hostapi"
+import "json"
+import "psl"
+import "ui"
+
+extern "C" fn comma_browser_probe_file_under(root : Ptr, rel_path : Ptr) -> Int
+extern "C" fn comma_browser_read_file_under(root : Ptr, rel_path : Ptr, out_len : Ptr, out_err : Ptr) -> Ptr
+extern "C" fn comma_browser_write_private(path : Ptr, data : Ptr, len : Int64) -> Int
+extern "C" fn comma_browser_mkdir_exclusive(path : Ptr) -> Int
+extern "C" fn comma_browser_create_exclusive_file(path : Ptr) -> Int
+extern "C" fn comma_browser_mkdir_private(path : Ptr) -> Int
+extern "C" fn comma_browser_unlink(path : Ptr) -> Int
+extern "C" fn comma_browser_rmdir(path : Ptr) -> Int
+extern "C" fn comma_browser_chmod_path(path : Ptr, mode : Int) -> Int
+extern "C" fn comma_browser_snapshot_sqlite(root : Ptr, rel_path : Ptr, dst_db_path : Ptr) -> Int
+extern "C" fn comma_browser_read_sqlite(db_path : Ptr, max_rows : Int, out_version : Ptr, out_truncated : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_browser_dpapi_unprotect(data : Ptr, len : Int64, out_len : Ptr) -> Ptr
+extern "C" fn comma_browser_dpapi_protect(data : Ptr, len : Int64, out_len : Ptr) -> Ptr
+extern "C" fn comma_browser_macos_app_icon_png(bundle_path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn comma_browser_sqlite_init_test_db(db_path : Ptr, version : Int, wal_mode : Int) -> Int
+extern "C" fn comma_browser_sqlite_insert_test_cookie(
+  db_path : Ptr,
+  host_key : Ptr,
+  top_frame_site_key : Ptr,
+  name : Ptr,
+  value : Ptr,
+  encrypted_value : Ptr,
+  encrypted_len : Int64,
+  path : Ptr,
+  expires_utc : Int64,
+  last_access_utc : Int64,
+  is_secure : Int64,
+  is_httponly : Int64,
+  has_expires : Int64,
+  is_persistent : Int64,
+  samesite : Int64,
+) -> Int
+extern "C" fn comma_browser_sqlite_open_live_wal(db_path : Ptr, version : Int) -> Ptr
+extern "C" fn comma_browser_sqlite_insert_live_cookie(
+  handle : Ptr,
+  host_key : Ptr,
+  top_frame_site_key : Ptr,
+  name : Ptr,
+  value : Ptr,
+  encrypted_value : Ptr,
+  encrypted_len : Int64,
+  path : Ptr,
+  expires_utc : Int64,
+  last_access_utc : Int64,
+  is_secure : Int64,
+  is_httponly : Int64,
+  has_expires : Int64,
+  is_persistent : Int64,
+  samesite : Int64,
+) -> Int
+extern "C" fn comma_browser_sqlite_close_live_wal(handle : Ptr) -> Unit
+extern "C" fn comma_browser_symlink_test(target : Ptr, link_path : Ptr) -> Int
+extern "C" fn comma_browser_exec_capture_posix(
+  args_nul : Ptr,
+  args_len : Int64,
+  argc : Int,
+  out_buf : Ptr,
+  out_cap : Int64,
+  out_len : Ptr,
+  err_buf : Ptr,
+  err_cap : Int64,
+  err_len : Ptr,
+) -> Int
+extern "C" fn comma_browser_test_pipe_cloexec_unrelated_child() -> Int
+extern "C" fn comma_browser_free(p : Ptr) -> Unit
+
+// Chromium stores timestamps as microseconds since 1601-01-01 UTC.
+pub let CHROMIUM_WINDOWS_TO_UNIX_SECS : Int64 = 11644473600L
+
+// Maximum expiration Unix timestamp accepted by `hostapi::browser_set_cookies` (9999-12-31T23:59:59Z).
+let cookie_expires_max_sec : Double = 253402300799.0
+
+let max_browser_profiles : Int = 64
+let default_max_rows_per_profile : Int = 100000
+let default_max_total_cookies : Int = 50000
+let default_max_total_bytes : Int = 16 * 1024 * 1024
+let default_max_tracked_sites : Int = 16384
+
+///|
+/// Definition of one supported Chromium browser across macOS, Windows, and Linux.
+pub struct ChromiumBrowserSpec {
+  pub source : String
+  pub app_name : String
+  pub mac_bundle : String
+  pub mac_dirs : Array[String]
+  pub win_dirs : Array[String]
+  pub linux_dirs : Array[String]
+  pub keychain_service : String
+  pub keychain_account : String
+  pub linux_secret_app : String
+}
+
+///|
+/// The 6 supported Chromium browsers (1:1 with `chromiumBrowsers` in browser-import.ts).
+pub fn chromium_browsers() -> Array[ChromiumBrowserSpec] {
+  [
+    ChromiumBrowserSpec::{
+      source: "chrome",
+      app_name: "Google Chrome",
+      mac_bundle: "Google Chrome.app",
+      mac_dirs: ["Google/Chrome"],
+      win_dirs: ["Google/Chrome/User Data"],
+      linux_dirs: ["google-chrome"],
+      keychain_service: "Chrome Safe Storage",
+      keychain_account: "Chrome",
+      linux_secret_app: "chrome",
+    },
+    ChromiumBrowserSpec::{
+      source: "arc",
+      app_name: "Arc",
+      mac_bundle: "Arc.app",
+      mac_dirs: ["Arc/User Data"],
+      win_dirs: ["Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4/LocalCache/Local/Arc/User Data", "Arc/User Data"],
+      linux_dirs: ["arc"],
+      keychain_service: "Arc Safe Storage",
+      keychain_account: "Arc",
+      linux_secret_app: "arc",
+    },
+    ChromiumBrowserSpec::{
+      source: "brave",
+      app_name: "Brave",
+      mac_bundle: "Brave Browser.app",
+      mac_dirs: ["BraveSoftware/Brave-Browser"],
+      win_dirs: ["BraveSoftware/Brave-Browser/User Data"],
+      linux_dirs: ["BraveSoftware/Brave-Browser"],
+      keychain_service: "Brave Safe Storage",
+      keychain_account: "Brave",
+      linux_secret_app: "brave",
+    },
+    ChromiumBrowserSpec::{
+      source: "edge",
+      app_name: "Microsoft Edge",
+      mac_bundle: "Microsoft Edge.app",
+      mac_dirs: ["Microsoft Edge"],
+      win_dirs: ["Microsoft/Edge/User Data"],
+      linux_dirs: ["microsoft-edge"],
+      keychain_service: "Microsoft Edge Safe Storage",
+      keychain_account: "Microsoft Edge",
+      linux_secret_app: "edge",
+    },
+    ChromiumBrowserSpec::{
+      source: "dia",
+      app_name: "Dia",
+      mac_bundle: "Dia.app",
+      mac_dirs: ["Dia/User Data"],
+      win_dirs: ["Dia/User Data"],
+      linux_dirs: ["dia"],
+      keychain_service: "Dia Safe Storage",
+      keychain_account: "Dia",
+      linux_secret_app: "dia",
+    },
+    ChromiumBrowserSpec::{
+      source: "comet",
+      app_name: "Comet",
+      mac_bundle: "Comet.app",
+      mac_dirs: ["Comet"],
+      win_dirs: ["Perplexity/Comet/User Data", "Comet/User Data"],
+      linux_dirs: ["comet"],
+      keychain_service: "Comet Safe Storage",
+      keychain_account: "Comet",
+      linux_secret_app: "comet",
+    },
+  ]
+}
+
+pub fn chromium_browser_by_source(source : String) -> Option[ChromiumBrowserSpec] {
+  for b in chromium_browsers() {
+    if b.source == source {
+      return Some(b)
+    }
+  }
+  None
+}
+
+///|
+/// Outcome of reading a browser's keychain / secret service password.
+#derive(Eq, Debug)
+pub enum KeychainRead {
+  KeyFound(String)
+  KeyDenied
+  KeyMissing
+  KeyFailed
+}
+
+///|
+/// Platform environment for browser discovery & cookie import (injectable for deterministic cross-platform tests).
+pub struct BrowserImportEnv {
+  pub os : DesktopOs
+  // macOS: ~/Library/Application Support, Windows: %LOCALAPPDATA%, Linux: ~/.config
+  pub data_root : String
+  pub temp_dir : String
+  pub now_ms : () -> Int64
+  pub read_keychain : (String, String) -> KeychainRead
+  pub read_linux_secret : (String) -> KeychainRead
+  pub dpapi_unprotect : (Bytes) -> Option[Bytes]
+  pub read_app_icon : (String) -> Bytes
+  pub max_rows_per_profile : Int
+  pub max_total_cookies : Int
+  pub max_tracked_sites : Int
+}
+
+// --- Native FFI wrappers ----------------------------------------------------------------------------------------------
+
+// 0 readable regular file under root, 1 not-found, 2 permission-denied, 3 symlink/non-regular/failed.
+fn native_probe_file_under(root : String, rel_path : String) -> Int {
+  let rc = comma_browser_probe_file_under(root.as_cstr(), rel_path.as_cstr())
+  let _ = root.length()
+  let _ = rel_path.length()
+  rc
+}
+
+// Returns (err_code, bytes) where err_code is 0 ok, 1 not-found, 2 permission-denied, 3 symlink/non-regular/failed.
+fn native_read_file_under(root : String, rel_path : String) -> (Int, Bytes) {
+  let lb = ptr_alloc(8L)
+  let eb = ptr_alloc(4L)
+  ptr_write_i64(lb, 0L, -1L)
+  ptr_write_i32(eb, 0L, 3)
+  let p = comma_browser_read_file_under(root.as_cstr(), rel_path.as_cstr(), lb, eb)
+  let _ = root.length()
+  let _ = rel_path.length()
+  let n = ptr_read_i64(lb, 0L)
+  let err = ptr_read_i32(eb, 0L)
+  ptr_free(lb)
+  ptr_free(eb)
+  if ptr_is_null(p) {
+    return (err, Bytes::new(0))
+  }
+  let out = if n > 0L { bytes_from_ptr(p, n.to_int()) } else { Bytes::new(0) }
+  comma_browser_free(p)
+  (err, out)
+}
+
+fn native_write_private(path : String, data : Bytes) -> Bool {
+  let n = data.length()
+  let rc = if n > 0 {
+    let buf = ptr_alloc(n.to_int64())
+    for i in 0..<n {
+      ptr_write_u8(buf, i.to_int64(), data[i].to_int())
+    }
+    let r = comma_browser_write_private(path.as_cstr(), buf, n.to_int64())
+    let _ = path.length()
+    ptr_free(buf)
+    r
+  } else {
+    let dummy = ptr_alloc(1L)
+    let r = comma_browser_write_private(path.as_cstr(), dummy, 0L)
+    let _ = path.length()
+    ptr_free(dummy)
+    r
+  }
+  rc == 0
+}
+
+fn native_mkdir_private(path : String) -> Bool {
+  let rc = comma_browser_mkdir_private(path.as_cstr())
+  let _ = path.length()
+  rc == 0
+}
+
+fn native_mkdir_exclusive(path : String) -> Int {
+  let rc = comma_browser_mkdir_exclusive(path.as_cstr())
+  let _ = path.length()
+  rc
+}
+
+fn native_unlink_ok(path : String) -> Bool {
+  let rc = comma_browser_unlink(path.as_cstr())
+  let _ = path.length()
+  rc == 0
+}
+
+fn native_rmdir_ok(path : String) -> Bool {
+  let rc = comma_browser_rmdir(path.as_cstr())
+  let _ = path.length()
+  rc == 0
+}
+
+fn native_unlink(path : String) -> Unit {
+  let _ = native_unlink_ok(path)
+}
+
+fn native_macos_app_icon_png(bundle_path : String) -> Bytes {
+  let lb = ptr_alloc(8L)
+  ptr_write_i64(lb, 0L, 0L)
+  let p = comma_browser_macos_app_icon_png(bundle_path.as_cstr(), lb)
+  let _ = bundle_path.length()
+  let n = ptr_read_i64(lb, 0L)
+  ptr_free(lb)
+  if ptr_is_null(p) || n <= 0L {
+    if !ptr_is_null(p) {
+      comma_browser_free(p)
+    }
+    return Bytes::new(0)
+  }
+  let out = bytes_from_ptr(p, n.to_int())
+  comma_browser_free(p)
+  out
+}
+
+///|
+/// Windows DPAPI CryptUnprotectData (NULL entropy, matching Chromium). Returns None outside Windows or on error.
+pub fn native_dpapi_unprotect(sealed : Bytes) -> Option[Bytes] {
+  let n = sealed.length()
+  if n <= 0 {
+    return None
+  }
+  let in_buf = ptr_alloc(n.to_int64())
+  for i in 0..<n {
+    ptr_write_u8(in_buf, i.to_int64(), sealed[i].to_int())
+  }
+  let lb = ptr_alloc(8L)
+  ptr_write_i64(lb, 0L, -1L)
+  let p = comma_browser_dpapi_unprotect(in_buf, n.to_int64(), lb)
+  ptr_free(in_buf)
+  let out_n = ptr_read_i64(lb, 0L)
+  ptr_free(lb)
+  if ptr_is_null(p) || out_n < 0L {
+    return None
+  }
+  let out = if out_n > 0L { bytes_from_ptr(p, out_n.to_int()) } else { Bytes::new(0) }
+  comma_browser_free(p)
+  Some(out)
+}
+
+///|
+/// Windows DPAPI CryptProtectData (NULL entropy, for Windows regression tests). Returns None outside Windows.
+pub fn native_dpapi_protect(plain : Bytes) -> Option[Bytes] {
+  let n = plain.length()
+  if n <= 0 {
+    return None
+  }
+  let in_buf = ptr_alloc(n.to_int64())
+  for i in 0..<n {
+    ptr_write_u8(in_buf, i.to_int64(), plain[i].to_int())
+  }
+  let lb = ptr_alloc(8L)
+  ptr_write_i64(lb, 0L, -1L)
+  let p = comma_browser_dpapi_protect(in_buf, n.to_int64(), lb)
+  ptr_free(in_buf)
+  let out_n = ptr_read_i64(lb, 0L)
+  ptr_free(lb)
+  if ptr_is_null(p) || out_n < 0L {
+    return None
+  }
+  let out = if out_n > 0L { bytes_from_ptr(p, out_n.to_int()) } else { Bytes::new(0) }
+  comma_browser_free(p)
+  Some(out)
+}
+
+// --- Real OS Keychain & Secret Service readers ------------------------------------------------------------------------
+
+///|
+/// Classify stderr/output from `security find-generic-password` on macOS.
+pub fn classify_macos_keychain_error(err : String) -> KeychainRead {
+  let lower = ascii_lower_str(err)
+  if lower.contains("user interaction is not allowed") ||
+    lower.contains("user canceled") ||
+    lower.contains("user cancelled") ||
+    lower.contains("authfailed") ||
+    lower.contains("denied") ||
+    lower.contains("-128") ||
+    lower.contains("-25293") {
+    return KeychainRead::KeyDenied
+  }
+  if lower.contains("could not be found") ||
+    lower.contains("seckeychainsearchcopynext") ||
+    lower.contains("itemnotfound") ||
+    lower.contains("-25300") ||
+    lower.contains("exit 44") ||
+    lower.contains("status 44") {
+    return KeychainRead::KeyMissing
+  }
+  KeychainRead::KeyFailed
+}
+
+fn ascii_lower_str(s : String) -> String {
+  comma_host::ascii_lower(s)
+}
+
+fn trim_trailing_newlines(s : String) -> String {
+  let mut end = s.length()
+  while end > 0 && (s.code_unit_at(end - 1) == 0x0A || s.code_unit_at(end - 1) == 0x0D) {
+    end = end - 1
+  }
+  s.slice(0, end)
+}
+
+///|
+/// Run a POSIX command directly via `execvp` (no shell) capturing `stdout` and `stderr` separately so OS keyring
+/// refusal diagnostics printed to `stderr` (`secret-tool`, `/usr/bin/security`) are never lost.
+pub fn native_exec_capture_posix(args : Array[String]) -> (Int, String, String) {
+  let argc = args.length()
+  if argc <= 0 || argc > 16 {
+    return (-1, "", "")
+  }
+  let mut total_len = 0
+  for a in args {
+    total_len = total_len + a.to_bytes().length() + 1
+  }
+  let packed = ptr_alloc(total_len.to_int64())
+  let mut pos = 0L
+  for a in args {
+    let b = a.to_bytes()
+    for i in 0..<b.length() {
+      ptr_write_u8(packed, pos, b[i].to_int())
+      pos = pos + 1L
+    }
+    ptr_write_u8(packed, pos, 0)
+    pos = pos + 1L
+  }
+  let cap = 16384L
+  let out_buf = ptr_alloc(cap)
+  let err_buf = ptr_alloc(cap)
+  let out_len_p = ptr_alloc(8L)
+  let err_len_p = ptr_alloc(8L)
+  ptr_write_i64(out_len_p, 0L, 0L)
+  ptr_write_i64(err_len_p, 0L, 0L)
+  let rc = comma_browser_exec_capture_posix(packed, pos, argc, out_buf, cap, out_len_p, err_buf, cap, err_len_p)
+  let out_n = ptr_read_i64(out_len_p, 0L).to_int()
+  let err_n = ptr_read_i64(err_len_p, 0L).to_int()
+  let out_bytes = Bytes::new(if out_n > 0 { out_n } else { 0 })
+  for i in 0..<out_bytes.length() {
+    out_bytes[i] = ptr_read_u8(out_buf, i.to_int64()).to_byte()
+  }
+  let err_bytes = Bytes::new(if err_n > 0 { err_n } else { 0 })
+  for i in 0..<err_bytes.length() {
+    err_bytes[i] = ptr_read_u8(err_buf, i.to_int64()).to_byte()
+  }
+  ptr_free(packed)
+  ptr_free(out_buf)
+  ptr_free(err_buf)
+  ptr_free(out_len_p)
+  ptr_free(err_len_p)
+  (rc, out_bytes.to_string(), err_bytes.to_string())
+}
+
+fn real_read_macos_keychain(_w : World, service : String, account : String) -> KeychainRead {
+  let (rc, out, err) = native_exec_capture_posix(["/usr/bin/security", "find-generic-password", "-w", "-s", service, "-a", account])
+  if rc == 0 {
+    KeychainRead::KeyFound(trim_trailing_newlines(out))
+  } else {
+    classify_macos_keychain_error(if err != "" { err } else { out })
+  }
+}
+
+///|
+/// Classify Linux Secret Service (`secret-tool lookup`) error output while preserving user refusal/locked status.
+pub fn classify_linux_secret_error(err : String) -> KeychainRead {
+  let lower = ascii_lower_str(err)
+  if lower.contains("dismissed") ||
+    lower.contains("denied") ||
+    lower.contains("locked") ||
+    lower.contains("cancel") ||
+    lower.contains("rejected") ||
+    lower.contains("unauthorized") ||
+    lower.contains("not authorized") {
+    return KeychainRead::KeyDenied
+  }
+  if lower.contains("no such") || lower.contains("not found") || lower == "" {
+    return KeychainRead::KeyMissing
+  }
+  KeychainRead::KeyFailed
+}
+
+///|
+/// Query Linux Secret Service via `tool` (`"secret-tool"` in production; injectable executable path in tests),
+/// capturing `stderr` directly so user refusal/locked diagnostics are preserved and never trigger a second prompt.
+pub fn read_linux_secret_with_tool(tool : String, app : String) -> KeychainRead {
+  // Always keep `application = app` scoped so another Chromium browser's secret is never returned.
+  let (rc1, out1, err1) = native_exec_capture_posix([tool, "lookup", "xdg:schema", "chrome_libsecret_os_crypt_password_v2", "application", app])
+  if rc1 == 0 {
+    let pw = trim_trailing_newlines(out1)
+    if pw != "" {
+      return KeychainRead::KeyFound(pw)
+    }
+  } else if rc1 == 127 || rc1 < 0 {
+    // Tool missing or unexecutable: do not attempt a second spawn.
+    return KeychainRead::KeyMissing
+  } else {
+    let cls = classify_linux_secret_error(if err1 != "" { err1 } else { out1 })
+    if cls == KeychainRead::KeyDenied || cls == KeychainRead::KeyFailed {
+      return cls
+    }
+  }
+  let (rc2, out2, err2) = native_exec_capture_posix([tool, "lookup", "application", app])
+  if rc2 == 0 {
+    let pw = trim_trailing_newlines(out2)
+    if pw != "" { KeychainRead::KeyFound(pw) } else { KeychainRead::KeyMissing }
+  } else if rc2 == 127 || rc2 < 0 {
+    KeychainRead::KeyMissing
+  } else {
+    classify_linux_secret_error(if err2 != "" { err2 } else { out2 })
+  }
+}
+
+fn real_read_linux_secret(_w : World, app : String) -> KeychainRead {
+  read_linux_secret_with_tool("secret-tool", app)
+}
+
+fn real_read_macos_app_icon(w : World, bundle_name : String) -> Bytes {
+  if bundle_name == "" {
+    return Bytes::new(0)
+  }
+  let sys = native_macos_app_icon_png("/Applications/" + bundle_name)
+  if sys.length() > 0 {
+    return sys
+  }
+  let home = env_get(w, "HOME").unwrap_or("")
+  if home != "" {
+    let usr = native_macos_app_icon_png(home + "/Applications/" + bundle_name)
+    if usr.length() > 0 {
+      return usr
+    }
+  }
+  Bytes::new(0)
+}
+
+///|
+/// Real OS environment for browser discovery and cookie import on this desktop.
+pub fn real_browser_import_env(w : World, os : DesktopOs) -> BrowserImportEnv {
+  let data_root = match os {
+    DesktopOs::MacOS => env_get(w, "HOME").unwrap_or(".") + "/Library/Application Support"
+    DesktopOs::Windows => {
+      let local_app = env_get(w, "LOCALAPPDATA").unwrap_or("")
+      if local_app != "" {
+        normalize_slashes(local_app)
+      } else {
+        normalize_slashes(env_get(w, "USERPROFILE").unwrap_or(".") + "/AppData/Local")
+      }
+    }
+    DesktopOs::Linux => {
+      let xdg = env_get(w, "XDG_CONFIG_HOME").unwrap_or("")
+      if xdg != "" { xdg } else { env_get(w, "HOME").unwrap_or(".") + "/.config" }
+    }
+  }
+  BrowserImportEnv::{
+    os,
+    data_root,
+    temp_dir: comma_store::temp_dir(),
+    now_ms: fn() { clock_now_ms(w) },
+    read_keychain: fn(service : String, account : String) { real_read_macos_keychain(w, service, account) },
+    read_linux_secret: fn(app : String) { real_read_linux_secret(w, app) },
+    dpapi_unprotect: native_dpapi_unprotect,
+    read_app_icon: fn(bundle : String) {
+      if os == DesktopOs::MacOS { real_read_macos_app_icon(w, bundle) } else { Bytes::new(0) }
+    },
+    max_rows_per_profile: default_max_rows_per_profile,
+    max_total_cookies: default_max_total_cookies,
+    max_tracked_sites: default_max_tracked_sites,
+  }
+}
+
+fn normalize_slashes(p : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<p.length() {
+    if p.code_unit_at(i) == 0x5C {
+      sb.write_string("/")
+    } else {
+      sb.write_string(p.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn join_path(a : String, b : String) -> String {
+  if a == "" {
+    return b
+  }
+  if a.ends_with("/") {
+    a + b
+  } else {
+    a + "/" + b
+  }
+}
+
+// --- Validation & Crypto primitives -----------------------------------------------------------------------------------
+
+///|
+/// Profile directory name guard (1:1 with `browserImportProfileRefSchema`: single safe folder segment, no traversal).
+pub fn browser_profile_dir_ok(dir : String) -> Bool {
+  let n = dir.length()
+  if n == 0 || n > 128 || dir == "." || dir == ".." {
+    return false
+  }
+  for i in 0..<n {
+    let c = dir.code_unit_at(i)
+    if c == 0x2F || c == 0x5C || c == 0x00 || c < 0x20 || c == 0x7F {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// PBKDF2-HMAC-SHA1 (RFC 2898) for `dk_len <= 20` (Chromium uses `dk_len = 16`, salt = `"saltysalt"`,
+/// iterations = 1003 on macOS / 1 on Linux).
+pub fn pbkdf2_hmac_sha1(password : Bytes, salt : Bytes, iterations : Int, dk_len : Int) -> Bytes {
+  let out_len = if dk_len < 0 { 0 } else if dk_len > 20 { 20 } else { dk_len }
+  if iterations <= 0 || out_len == 0 {
+    return Bytes::new(0)
+  }
+  // U_1 = HMAC-SHA1(password, salt || INT(1))
+  let s1 = Bytes::new(salt.length() + 4)
+  for i in 0..<salt.length() {
+    s1[i] = salt[i]
+  }
+  s1[salt.length() + 3] = 1.to_byte()
+  let mut u = crypto::hmac_sha1(password, s1)
+  let acc = FixedArray::make(20, 0)
+  for i in 0..<20 {
+    acc[i] = u[i].to_int() & 0xFF
+  }
+  let mut iter = 1
+  while iter < iterations {
+    u = crypto::hmac_sha1(password, u)
+    for i in 0..<20 {
+      acc[i] = acc[i] ^ (u[i].to_int() & 0xFF)
+    }
+    iter = iter + 1
+  }
+  let out = Bytes::new(out_len)
+  for i in 0..<out_len {
+    out[i] = (acc[i] & 0xFF).to_byte()
+    acc[i] = 0
+  }
+  out
+}
+
+///|
+/// Derive the 16-byte AES-128 key for Chromium cookies (`iterations = 1003` on macOS, `1` on Linux).
+pub fn chromium_cookie_key(password : String, iterations~ : Int = 1003) -> Bytes {
+  pbkdf2_hmac_sha1(password.to_bytes(), "saltysalt".to_bytes(), iterations, 16)
+}
+
+fn zero_bytes(b : Bytes) -> Unit {
+  for i in 0..<b.length() {
+    b[i] = 0.to_byte()
+  }
+}
+
+fn bytes_slice(b : Bytes, start : Int, end : Int) -> Bytes {
+  let s = if start < 0 { 0 } else { start }
+  let e = if end > b.length() { b.length() } else { end }
+  if e <= s {
+    return Bytes::new(0)
+  }
+  let out = Bytes::new(e - s)
+  for i in 0..<(e - s) {
+    out[i] = b[s + i]
+  }
+  out
+}
+
+fn bytes_eq(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut diff = 0
+  for i in 0..<a.length() {
+    diff = diff | ((a[i].to_int() & 0xFF) ^ (b[i].to_int() & 0xFF))
+  }
+  diff == 0
+}
+
+fn prefix_is(b : Bytes, p0 : Int, p1 : Int, p2 : Int) -> Bool {
+  b.length() >= 3 &&
+    (b[0].to_int() & 0xFF) == p0 &&
+    (b[1].to_int() & 0xFF) == p1 &&
+    (b[2].to_int() & 0xFF) == p2
+}
+
+// Verify & strip Chromium v130+ (DB version >= 24) 32-byte SHA-256(host_key) binding prefix.
+fn strip_host_hash_if_v24(plain : Bytes, host_key : String, db_version : Int) -> Option[Bytes] {
+  if db_version < 24 {
+    return Some(plain)
+  }
+  if plain.length() < 32 {
+    return None
+  }
+  let expected = crypto::sha256(host_key.to_bytes())
+  let head = bytes_slice(plain, 0, 32)
+  if !bytes_eq(head, expected) {
+    return None
+  }
+  Some(bytes_slice(plain, 32, plain.length()))
+}
+
+// Strict UTF-8 check for decrypted cookie value bytes.
+fn bytes_to_valid_utf8(b : Bytes) -> Option[String] {
+  let n = b.length()
+  let mut i = 0
+  while i < n {
+    let c0 = b[i].to_int() & 0xFF
+    if c0 < 0x80 {
+      i = i + 1
+    } else if c0 >= 0xC2 && c0 <= 0xDF {
+      if i + 1 >= n || ((b[i + 1].to_int() & 0xC0) != 0x80) {
+        return None
+      }
+      i = i + 2
+    } else if c0 >= 0xE0 && c0 <= 0xEF {
+      if i + 2 >= n {
+        return None
+      }
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 {
+        return None
+      }
+      if (c0 == 0xE0 && c1 < 0xA0) || (c0 == 0xED && c1 >= 0xA0) {
+        return None
+      }
+      i = i + 3
+    } else if c0 >= 0xF0 && c0 <= 0xF4 {
+      if i + 3 >= n {
+        return None
+      }
+      let c1 = b[i + 1].to_int() & 0xFF
+      let c2 = b[i + 2].to_int() & 0xFF
+      let c3 = b[i + 3].to_int() & 0xFF
+      if (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 || (c3 & 0xC0) != 0x80 {
+        return None
+      }
+      if (c0 == 0xF0 && c1 < 0x90) || (c0 == 0xF4 && c1 >= 0x90) {
+        return None
+      }
+      i = i + 4
+    } else {
+      return None
+    }
+  }
+  Some(b.to_string())
+}
+
+///|
+/// Decrypt a Chromium `v10` (or Linux `v11`) AES-128-CBC cookie value (IV = 16 spaces, PKCS#7, optional v24 SHA-256
+/// domain binding prefix). 1:1 with `decryptChromiumCookieValue` in browser-import.ts.
+pub fn decrypt_chromium_cbc_cookie(
+  encrypted : Bytes,
+  key : Bytes,
+  host_key : String,
+  db_version : Int,
+  allow_v11~ : Bool = false,
+) -> Option[String] {
+  if encrypted.length() <= 3 || key.length() != 16 {
+    return None
+  }
+  let is_v10 = prefix_is(encrypted, 0x76, 0x31, 0x30)
+  let is_v11 = prefix_is(encrypted, 0x76, 0x31, 0x31)
+  if !is_v10 && !(allow_v11 && is_v11) {
+    return None
+  }
+  let iv = Bytes::new(16)
+  for i in 0..<16 {
+    iv[i] = 0x20.to_byte()
+  }
+  let ct = bytes_slice(encrypted, 3, encrypted.length())
+  match crypto::aes128_cbc_decrypt(key, iv, ct) {
+    Ok(plain) =>
+      match strip_host_hash_if_v24(plain, host_key, db_version) {
+        Some(unwrapped) => bytes_to_valid_utf8(unwrapped)
+        None => None
+      }
+    Err(_) => None
+  }
+}
+
+///|
+/// Encrypt a Chromium `v10` (or `v11`) AES-128-CBC cookie value (for deterministic regression tests).
+pub fn encrypt_chromium_cbc_cookie(
+  value : String,
+  key : Bytes,
+  host_key : String,
+  db_version : Int,
+  prefix~ : String = "v10",
+) -> Bytes {
+  let val_bytes = value.to_bytes()
+  let plain = if db_version >= 24 {
+    let digest = crypto::sha256(host_key.to_bytes())
+    let buf = Bytes::new(32 + val_bytes.length())
+    for i in 0..<32 {
+      buf[i] = digest[i]
+    }
+    for i in 0..<val_bytes.length() {
+      buf[32 + i] = val_bytes[i]
+    }
+    buf
+  } else {
+    val_bytes
+  }
+  let iv = Bytes::new(16)
+  for i in 0..<16 {
+    iv[i] = 0x20.to_byte()
+  }
+  let ct = match crypto::aes128_cbc_encrypt(key, iv, plain) {
+    Ok(b) => b
+    Err(_) => return Bytes::new(0)
+  }
+  let p = prefix.to_bytes()
+  let out = Bytes::new(p.length() + ct.length())
+  for i in 0..<p.length() {
+    out[i] = p[i]
+  }
+  for i in 0..<ct.length() {
+    out[p.length() + i] = ct[i]
+  }
+  out
+}
+
+///|
+/// Decrypt a Windows Chromium `v10`/`v11` AES-256-GCM cookie value (`"v10" || nonce(12B) || ct || tag(16B)`).
+pub fn decrypt_chromium_gcm_cookie(
+  encrypted : Bytes,
+  master_key : Bytes,
+  host_key : String,
+  db_version : Int,
+) -> Option[String] {
+  if master_key.length() != 32 || encrypted.length() < 3 + 12 + 16 {
+    return None
+  }
+  if !prefix_is(encrypted, 0x76, 0x31, 0x30) && !prefix_is(encrypted, 0x76, 0x31, 0x31) {
+    return None
+  }
+  let nonce = bytes_slice(encrypted, 3, 15)
+  let ct_and_tag = bytes_slice(encrypted, 15, encrypted.length())
+  match crypto::aes256_gcm_open(master_key, nonce, Bytes::new(0), ct_and_tag) {
+    Ok(plain) =>
+      match strip_host_hash_if_v24(plain, host_key, db_version) {
+        Some(unwrapped) => bytes_to_valid_utf8(unwrapped)
+        None => None
+      }
+    Err(_) => None
+  }
+}
+
+///|
+/// Encrypt a Windows Chromium `v10` AES-256-GCM cookie value (for cross-platform regression tests).
+pub fn encrypt_chromium_gcm_cookie(
+  value : String,
+  master_key : Bytes,
+  nonce : Bytes,
+  host_key : String,
+  db_version : Int,
+  prefix~ : String = "v10",
+) -> Bytes {
+  let val_bytes = value.to_bytes()
+  let plain = if db_version >= 24 {
+    let digest = crypto::sha256(host_key.to_bytes())
+    let buf = Bytes::new(32 + val_bytes.length())
+    for i in 0..<32 {
+      buf[i] = digest[i]
+    }
+    for i in 0..<val_bytes.length() {
+      buf[32 + i] = val_bytes[i]
+    }
+    buf
+  } else {
+    val_bytes
+  }
+  let sealed = match crypto::aes256_gcm_seal(master_key, nonce, Bytes::new(0), plain) {
+    Ok(b) => b
+    Err(_) => return Bytes::new(0)
+  }
+  let p = prefix.to_bytes()
+  let out = Bytes::new(p.length() + nonce.length() + sealed.length())
+  for i in 0..<p.length() {
+    out[i] = p[i]
+  }
+  for i in 0..<nonce.length() {
+    out[p.length() + i] = nonce[i]
+  }
+  for i in 0..<sealed.length() {
+    out[p.length() + nonce.length() + i] = sealed[i]
+  }
+  out
+}
+
+///|
+/// Decode Windows `Local State` `os_crypt.encrypted_key` (base64 -> strip `"DPAPI"` -> DPAPI unprotect -> 32-byte key).
+pub fn decrypt_windows_master_key(local_state_json : String, dpapi_unprotect : (Bytes) -> Option[Bytes]) -> Option[Bytes] {
+  let root = match json::parse(local_state_json) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let os_crypt = match root.get("os_crypt") {
+    Some(v) => v
+    None => return None
+  }
+  let b64 = match os_crypt.get_str("encrypted_key") {
+    Some(s) if s != "" => s
+    _ => return None
+  }
+  let raw = match base64::decode(b64) {
+    Ok(b) => b
+    Err(_) => return None
+  }
+  // Must start with ASCII "DPAPI" (5 bytes). Chrome App-Bound Encryption ("APPB") fails closed cleanly.
+  if raw.length() <= 5 ||
+    (raw[0].to_int() & 0xFF) != 0x44 ||
+    (raw[1].to_int() & 0xFF) != 0x50 ||
+    (raw[2].to_int() & 0xFF) != 0x41 ||
+    (raw[3].to_int() & 0xFF) != 0x50 ||
+    (raw[4].to_int() & 0xFF) != 0x49 {
+    return None
+  }
+  let sealed = bytes_slice(raw, 5, raw.length())
+  match dpapi_unprotect(sealed) {
+    Some(k) if k.length() == 32 => Some(k)
+    Some(k) => {
+      zero_bytes(k)
+      None
+    }
+    None => None
+  }
+}
+
+// --- Browser directories & profile discovery --------------------------------------------------------------------------
+
+fn browser_rel_dirs(spec : ChromiumBrowserSpec, os : DesktopOs) -> Array[String] {
+  match os {
+    DesktopOs::MacOS => spec.mac_dirs
+    DesktopOs::Windows => spec.win_dirs
+    DesktopOs::Linux => spec.linux_dirs
+  }
+}
+
+// Find the first candidate browser root directory on disk (either Local State readable or permission-denied),
+// enforcing strict root containment and rejecting symlinks / non-regular files.
+fn resolve_browser_root(env : BrowserImportEnv, spec : ChromiumBrowserSpec) -> Option[(String, Int, String)] {
+  for rel in browser_rel_dirs(spec, env.os) {
+    let root = join_path(env.data_root, rel)
+    let (err, bytes) = native_read_file_under(root, "Local State")
+    if err == 0 {
+      return Some((root, 0, bytes.to_string()))
+    }
+    if err == 2 {
+      return Some((root, 2, ""))
+    }
+  }
+  None
+}
+
+// Probe `<profile_dir>/Cookies` and `<profile_dir>/Network/Cookies` strictly under `browser_root` (no symlinks).
+// Returns: (status, rel_db_path) where status is "found" | "not-found" | "permission-required" | "failed".
+fn find_cookie_database_under(browser_root : String, profile_dir : String) -> (String, String) {
+  for rel in [profile_dir + "/Cookies", profile_dir + "/Network/Cookies"] {
+    let rc = native_probe_file_under(browser_root, rel)
+    if rc == 0 {
+      return ("found", rel)
+    }
+    if rc == 2 {
+      return ("permission-required", "")
+    }
+    if rc == 3 {
+      return ("failed", "")
+    }
+  }
+  ("not-found", "")
+}
+
+fn json_trimmed_text(v : json::Json, field : String, max_len : Int) -> String {
+  match v.get_str(field) {
+    Some(s) => {
+      let t = s.trim()
+      if t == "" { "" } else if t.length() > max_len { t.slice(0, max_len) } else { t }
+    }
+    None => ""
+  }
+}
+
+fn json_active_time(v : json::Json) -> Double {
+  match v.get("active_time") {
+    Some(json::Json::Float(n)) => n
+    Some(json::Json::Int(n)) => n.to_double()
+    _ => 0.0
+  }
+}
+
+///|
+/// List every supported Chromium browser profile found on this machine, sorted by most recently active first
+/// (`permission-required` listed last). Filters out stale `info_cache` entries that have no Cookies database.
+pub fn list_browser_import_profiles(env : BrowserImportEnv) -> Array[comma_app::BrowserImportProfile] {
+  let found : Array[(Double, comma_app::BrowserImportProfile)] = []
+  for spec in chromium_browsers() {
+    match resolve_browser_root(env, spec) {
+      None => continue
+      Some((_, 2, _)) => {
+        let icon_png = (env.read_app_icon)(spec.mac_bundle)
+        found.push((
+          -1.0,
+          comma_app::BrowserImportProfile::{
+            source: spec.source,
+            app_name: spec.app_name,
+            profile_directory: "Default",
+            profile_name: spec.app_name,
+            user_name: "",
+            icon_png,
+            status: "permission-required",
+          },
+        ))
+        continue
+      }
+      Some((root, _, text)) => {
+        let parsed = match json::parse(text) {
+          Ok(v) => v
+          Err(_) => continue
+        }
+        let info_cache = match parsed.get("profile") {
+          Some(prof) =>
+            match prof.get("info_cache") {
+              Some(json::Json::Object(m)) => m
+              _ => continue
+            }
+          None => continue
+        }
+        let mut icon_loaded = false
+        let mut cached_icon = Bytes::new(0)
+        for dir in info_cache.keys() {
+          if !browser_profile_dir_ok(dir) {
+            continue
+          }
+          let entry = match info_cache.get(dir) {
+            Some(v) => v
+            None => continue
+          }
+          let (db_status, _) = find_cookie_database_under(root, dir)
+          if db_status == "not-found" || db_status == "failed" {
+            continue
+          }
+          if !icon_loaded {
+            cached_icon = (env.read_app_icon)(spec.mac_bundle)
+            icon_loaded = true
+          }
+          let prof_name_raw = json_trimmed_text(entry, "name", 256)
+          let prof_name = if prof_name_raw != "" { prof_name_raw } else { dir }
+          let user_name = json_trimmed_text(entry, "user_name", 256)
+          let active = if db_status == "permission-required" { -1.0 } else { json_active_time(entry) }
+          let status = if db_status == "permission-required" { "permission-required" } else { "ready" }
+          found.push((
+            active,
+            comma_app::BrowserImportProfile::{
+              source: spec.source,
+              app_name: spec.app_name,
+              profile_directory: dir,
+              profile_name: prof_name,
+              user_name,
+              icon_png: cached_icon,
+              status,
+            },
+          ))
+        }
+      }
+    }
+  }
+  // Stable insertion sort descending by active_time.
+  let n = found.length()
+  let mut i = 1
+  while i < n {
+    let cur = found[i]
+    let mut j = i - 1
+    while j >= 0 && found[j].0 < cur.0 {
+      found[j + 1] = found[j]
+      j = j - 1
+    }
+    found[j + 1] = cur
+    i = i + 1
+  }
+  let out : Array[comma_app::BrowserImportProfile] = []
+  for idx in 0..<n {
+    if out.length() >= max_browser_profiles {
+      break
+    }
+    out.push(found[idx].1)
+  }
+  out
+}
+
+// --- SQLite binary stream decoding & private copy ---------------------------------------------------------------------
+
+pub struct RawCookieRow {
+  pub host_key : String
+  pub top_frame_site_key : String
+  pub name : String
+  pub value : String
+  pub encrypted_value : Bytes
+  pub path : String
+  pub expires_utc : Int64
+  pub last_access_utc : Int64
+  pub is_secure : Int64
+  pub is_httponly : Int64
+  pub has_expires : Int64
+  pub is_persistent : Int64
+  pub samesite : Int64
+}
+
+fn read_u32_le(b : Bytes, off : Int) -> Int {
+  (b[off].to_int() & 0xFF) |
+    ((b[off + 1].to_int() & 0xFF) << 8) |
+    ((b[off + 2].to_int() & 0xFF) << 16) |
+    ((b[off + 3].to_int() & 0xFF) << 24)
+}
+
+fn read_i64_le(b : Bytes, off : Int) -> Int64 {
+  let mut v = 0L
+  for i in 0..<8 {
+    v = v | ((b[off + i].to_int() & 0xFF).to_int64() << (i * 8))
+  }
+  v
+}
+
+fn decode_cookie_stream(data : Bytes) -> Option[Array[RawCookieRow]] {
+  if data.length() < 4 {
+    return None
+  }
+  let count = read_u32_le(data, 0)
+  if count < 0 || count > 100000 {
+    return None
+  }
+  let rows : Array[RawCookieRow] = []
+  let mut off = 4
+  let n = data.length()
+  for _ in 0..<count {
+    let fields : Array[Bytes] = []
+    for _c in 0..<6 {
+      if off + 4 > n {
+        return None
+      }
+      let flen = read_u32_le(data, off)
+      off = off + 4
+      if flen < 0 || off + flen > n {
+        return None
+      }
+      fields.push(bytes_slice(data, off, off + flen))
+      off = off + flen
+    }
+    if off + 56 > n {
+      return None
+    }
+    let expires_utc = read_i64_le(data, off)
+    let last_access_utc = read_i64_le(data, off + 8)
+    let is_secure = read_i64_le(data, off + 16)
+    let is_httponly = read_i64_le(data, off + 24)
+    let has_expires = read_i64_le(data, off + 32)
+    let is_persistent = read_i64_le(data, off + 40)
+    let samesite = read_i64_le(data, off + 48)
+    off = off + 56
+    rows.push(RawCookieRow::{
+      host_key: fields[0].to_string(),
+      top_frame_site_key: fields[1].to_string(),
+      name: fields[2].to_string(),
+      value: fields[3].to_string(),
+      encrypted_value: fields[4],
+      path: fields[5].to_string(),
+      expires_utc,
+      last_access_utc,
+      is_secure,
+      is_httponly,
+      has_expires,
+      is_persistent,
+      samesite,
+    })
+  }
+  Some(rows)
+}
+
+fn hex_u64(v : Int64) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  let mut shift = 60
+  while shift >= 0 {
+    let d = ((v >> shift) & 0xFL).to_int()
+    sb.write_string(digits.slice(d, d + 1))
+    shift = shift - 4
+  }
+  sb.to_string()
+}
+
+// Exclusively create a new private temporary directory (`0700` on POSIX, current-user protected DACL on Windows).
+// Never reuses an existing directory (retries with fresh 128-bit random suffixes on collision).
+fn create_exclusive_temp_dir(temp_dir : String) -> Option[String] {
+  for _ in 0..<16 {
+    let tag = hex_u64(comma_net::os_random_i64()) + hex_u64(comma_net::os_random_i64())
+    let folder = join_path(temp_dir, "comma-cookie-import-" + tag)
+    let rc = native_mkdir_exclusive(folder)
+    if rc == 0 {
+      return Some(folder)
+    }
+    if rc != -3 {
+      return None
+    }
+  }
+  None
+}
+
+fn cleanup_snapshot_temp(folder : String, copy_main : String) -> Bool {
+  let ok1 = native_unlink_ok(copy_main)
+  let ok2 = native_unlink_ok(copy_main + "-wal")
+  let ok3 = native_unlink_ok(copy_main + "-shm")
+  let ok4 = native_unlink_ok(copy_main + "-journal")
+  let ok5 = native_rmdir_ok(folder)
+  let ok = ok1 && ok2 && ok3 && ok4 && ok5
+  if !ok {
+    hostapi::log("browser_import: failed to remove private snapshot temp files in " + folder)
+  }
+  ok
+}
+
+// Take a transactionally consistent SQLite Online Backup snapshot of `rel_db_path` under `browser_root` into an
+// exclusively-created owner-only temp folder, read bounded rows (flagging truncation), and strictly clean up.
+fn read_cookie_rows_isolated(
+  browser_root : String,
+  rel_db_path : String,
+  temp_dir : String,
+  max_rows~ : Int = default_max_rows_per_profile,
+) -> Result[(Int, Array[RawCookieRow], Bool), String] {
+  let folder = match create_exclusive_temp_dir(temp_dir) {
+    Some(f) => f
+    None => return Err("failed")
+  }
+  let copy_main = join_path(folder, "Cookies")
+
+  let snap_rc = comma_browser_snapshot_sqlite(browser_root.as_cstr(), rel_db_path.as_cstr(), copy_main.as_cstr())
+  let _ = browser_root.length()
+  let _ = rel_db_path.length()
+  let _ = copy_main.length()
+  if snap_rc != 0 {
+    let _ = cleanup_snapshot_temp(folder, copy_main)
+    return Err(if snap_rc == 2 { "permission-required" } else if snap_rc == 1 { "not-found" } else { "failed" })
+  }
+
+  let vb = ptr_alloc(4L)
+  let tb = ptr_alloc(4L)
+  let lb = ptr_alloc(8L)
+  ptr_write_i32(vb, 0L, 0)
+  ptr_write_i32(tb, 0L, 0)
+  ptr_write_i64(lb, 0L, -1L)
+  let p = comma_browser_read_sqlite(copy_main.as_cstr(), max_rows, vb, tb, lb)
+  let _ = copy_main.length()
+  let version = ptr_read_i32(vb, 0L)
+  let truncated = ptr_read_i32(tb, 0L) != 0
+  let n = ptr_read_i64(lb, 0L)
+  ptr_free(vb)
+  ptr_free(tb)
+  ptr_free(lb)
+
+  let cleaned = cleanup_snapshot_temp(folder, copy_main)
+  if ptr_is_null(p) || n < 0L {
+    if !ptr_is_null(p) {
+      comma_browser_free(p)
+    }
+    return Err("failed")
+  }
+  let raw = if n > 0L { bytes_from_ptr(p, n.to_int()) } else { Bytes::new(0) }
+  comma_browser_free(p)
+  if !cleaned {
+    return Err("failed")
+  }
+
+  match decode_cookie_stream(raw) {
+    Some(rows) => Ok((version, rows, truncated))
+    None => Err("failed")
+  }
+}
+
+// --- Decrypted cookie candidate & preparation -------------------------------------------------------------------------
+
+///|
+/// One validated, decrypted cookie ready for render-thread injection via `ui::browser_set_cookies_async`.
+#derive(Eq, Debug)
+pub struct PreparedCookie {
+  pub cookie : ui::BrowserCookie
+  pub site : String
+  pub profile_index : Int
+}
+
+///|
+/// Worker output ready for the render thread to inject into the target browser partition in bounded batches.
+pub struct PreparedImport {
+  pub status : String
+  pub cookies : Array[PreparedCookie]
+  pub profiles : Array[comma_app::BrowserImportProfileRef]
+  pub unread : Array[comma_app::BrowserImportProfileOutcome]
+  pub skipped_expired : Int
+  pub skipped_unsupported : Int
+  pub truncated : Bool
+}
+
+///|
+/// Convert Chromium 1601-01-01 microsecond timestamp to Unix seconds.
+pub fn chromium_unix_seconds(chromium_us : Int64) -> Int64 {
+  (chromium_us / 1000000L) - CHROMIUM_WINDOWS_TO_UNIX_SECS
+}
+
+///|
+/// Registrable domain (eTLD+1, allowing private suffixes) for site-level grouping & ownership.
+pub fn cookie_site(host_key : String) -> String {
+  let trimmed = if host_key.starts_with(".") { host_key.slice(1, host_key.length()) } else { host_key }
+  let host = ascii_lower_str(trimmed)
+  psl::registrable_domain(host).unwrap_or(host)
+}
+
+fn cookie_dedup_key(host_key : String, path : String, name : String) -> String {
+  let host_only = !host_key.starts_with(".")
+  let bare = ascii_lower_str(if host_only { host_key } else { host_key.slice(1, host_key.length()) })
+  (if host_only { bare } else { "." + bare }) + "|" + path + "|" + name
+}
+
+// Mirror `hostapi::browser_set_cookies` RFC 6265 validation so an unsupported cookie never fails a batch.
+fn rfc6265_name_ok(name : String) -> Bool {
+  let bs = name.to_bytes()
+  let n = bs.length()
+  if n == 0 {
+    return false
+  }
+  for i in 0..<n {
+    let b = bs[i].to_int() & 0xFF
+    if b <= 0x20 || b >= 0x7F || b == 0x3B || b == 0x3D || b == 0x2C {
+      return false
+    }
+  }
+  true
+}
+
+fn rfc6265_value_ok(value : String) -> Bool {
+  let bs = value.to_bytes()
+  let n = bs.length()
+  for i in 0..<n {
+    let b = bs[i].to_int() & 0xFF
+    if b <= 0x20 || b >= 0x7F || b == 0x22 || b == 0x2C || b == 0x3B || b == 0x5C {
+      return false
+    }
+  }
+  true
+}
+
+fn rfc6265_path_ok(path : String) -> Bool {
+  let bs = path.to_bytes()
+  let n = bs.length()
+  if n == 0 || (bs[0].to_int() & 0xFF) != 0x2F {
+    return false
+  }
+  for i in 0..<n {
+    let b = bs[i].to_int() & 0xFF
+    if b < 0x20 || b == 0x7F || b == 0x3B {
+      return false
+    }
+  }
+  true
+}
+
+fn rfc6265_domain_ok(domain : String) -> Bool {
+  let bs = domain.to_bytes()
+  let n = bs.length()
+  if n == 0 {
+    return false
+  }
+  let mut prev_dot = false
+  let mut has_label_char = false
+  for i in 0..<n {
+    let b = bs[i].to_int() & 0xFF
+    if b <= 0x20 || b >= 0x7F || b == 0x2F || b == 0x3A || b == 0x3B {
+      return false
+    }
+    if b == 0x2E {
+      if prev_dot || i == n - 1 {
+        return false
+      }
+      prev_dot = true
+    } else {
+      prev_dot = false
+      has_label_char = true
+    }
+  }
+  has_label_char
+}
+
+fn chromium_same_site(raw : Int64, secure : Bool) -> String {
+  if raw == 2L {
+    "strict"
+  } else if raw == 0L {
+    if secure { "none" } else { "lax" }
+  } else {
+    // Chromium UNSPECIFIED (-1) and LAX (1) both map to "lax" in modern browsers & invar#751.
+    "lax"
+  }
+}
+
+enum ProfileKeys {
+  MacKey(Bytes)
+  WinKey(Bytes)
+  LinuxKeys(Bytes, Option[Bytes])
+}
+
+fn zero_profile_keys(k : ProfileKeys) -> Unit {
+  match k {
+    ProfileKeys::MacKey(b) => zero_bytes(b)
+    ProfileKeys::WinKey(b) => zero_bytes(b)
+    ProfileKeys::LinuxKeys(v10, v11) => {
+      zero_bytes(v10)
+      match v11 {
+        Some(b) => zero_bytes(b)
+        None => ()
+      }
+    }
+  }
+}
+
+struct ReadProfileData {
+  ref_info : comma_app::BrowserImportProfileRef
+  keys : ProfileKeys
+  rows : Array[RawCookieRow]
+  version : Int
+  truncated : Bool
+}
+
+fn read_single_profile(
+  env : BrowserImportEnv,
+  prof : comma_app::BrowserImportProfileRef,
+  keychain_cache : Map[String, KeychainRead],
+  win_key_cache : Map[String, Option[Bytes]],
+) -> Result[ReadProfileData, String] {
+  if !browser_profile_dir_ok(prof.profile_directory) {
+    return Err("failed")
+  }
+  let spec = match chromium_browser_by_source(prof.source) {
+    Some(s) => s
+    None => return Err("not-found")
+  }
+  let (root, local_state_text) = match resolve_browser_root(env, spec) {
+    Some((_, 2, _)) => return Err("permission-required")
+    Some((r, 0, t)) => (r, t)
+    _ => {
+      // Fallback: check the first candidate dir directly (allows profiles without Local State in tests).
+      let rels = browser_rel_dirs(spec, env.os)
+      if rels.length() == 0 {
+        return Err("not-found")
+      }
+      (join_path(env.data_root, rels[0]), "")
+    }
+  }
+  let (db_status, rel_db_path) = find_cookie_database_under(root, prof.profile_directory)
+  if db_status != "found" {
+    return Err(db_status)
+  }
+
+  let keys = match env.os {
+    DesktopOs::MacOS => {
+      let secret = match keychain_cache.get(prof.source) {
+        Some(cached) => cached
+        None => {
+          let read = (env.read_keychain)(spec.keychain_service, spec.keychain_account)
+          keychain_cache.set(prof.source, read)
+          read
+        }
+      }
+      match secret {
+        KeychainRead::KeyFound(pw) => ProfileKeys::MacKey(chromium_cookie_key(pw, iterations=1003))
+        KeychainRead::KeyDenied => return Err("keychain-denied")
+        _ => return Err("failed")
+      }
+    }
+    DesktopOs::Windows => {
+      let mk = match win_key_cache.get(prof.source) {
+        Some(cached) => cached
+        None => {
+          let dec = decrypt_windows_master_key(local_state_text, env.dpapi_unprotect)
+          win_key_cache.set(prof.source, dec)
+          dec
+        }
+      }
+      match mk {
+        Some(k) => ProfileKeys::WinKey(bytes_slice(k, 0, k.length()))
+        None => return Err("unsupported-encryption")
+      }
+    }
+    DesktopOs::Linux => {
+      let v10 = chromium_cookie_key("peanuts", iterations=1)
+      let secret = match keychain_cache.get(prof.source) {
+        Some(cached) => cached
+        None => {
+          let read = (env.read_linux_secret)(spec.linux_secret_app)
+          keychain_cache.set(prof.source, read)
+          read
+        }
+      }
+      let v11 = match secret {
+        KeychainRead::KeyFound(pw) => Some(chromium_cookie_key(pw, iterations=1))
+        KeychainRead::KeyDenied => {
+          zero_bytes(v10)
+          return Err("keychain-denied")
+        }
+        _ => None
+      }
+      ProfileKeys::LinuxKeys(v10, v11)
+    }
+  }
+
+  let row_cap = if env.max_rows_per_profile > 0 { env.max_rows_per_profile } else { default_max_rows_per_profile }
+  match read_cookie_rows_isolated(root, rel_db_path, env.temp_dir, max_rows=row_cap) {
+    Ok((version, rows, truncated)) => Ok(ReadProfileData::{ ref_info: prof, keys, rows, version, truncated })
+    Err(code) => {
+      zero_profile_keys(keys)
+      Err(code)
+    }
+  }
+}
+
+fn decrypt_row_value(row : RawCookieRow, keys : ProfileKeys, db_version : Int, dpapi_unprotect : (Bytes) -> Option[Bytes]) -> Option[String] {
+  if row.value != "" {
+    return Some(row.value)
+  }
+  if row.encrypted_value.length() == 0 {
+    return None
+  }
+  match keys {
+    ProfileKeys::MacKey(k) => decrypt_chromium_cbc_cookie(row.encrypted_value, k, row.host_key, db_version)
+    ProfileKeys::WinKey(mk) => {
+      if prefix_is(row.encrypted_value, 0x76, 0x31, 0x30) || prefix_is(row.encrypted_value, 0x76, 0x31, 0x31) {
+        decrypt_chromium_gcm_cookie(row.encrypted_value, mk, row.host_key, db_version)
+      } else if prefix_is(row.encrypted_value, 0x76, 0x32, 0x30) {
+        // Windows Chrome App-Bound Encryption (`v20`) cannot be decrypted without elevation: fail closed cleanly.
+        None
+      } else {
+        // Legacy pre-v80 Windows DPAPI-encrypted cookie row.
+        match dpapi_unprotect(row.encrypted_value) {
+          Some(plain) =>
+            match strip_host_hash_if_v24(plain, row.host_key, db_version) {
+              Some(unwrapped) => bytes_to_valid_utf8(unwrapped)
+              None => None
+            }
+          None => None
+        }
+      }
+    }
+    ProfileKeys::LinuxKeys(v10, v11) => {
+      if prefix_is(row.encrypted_value, 0x76, 0x31, 0x30) {
+        decrypt_chromium_cbc_cookie(row.encrypted_value, v10, row.host_key, db_version)
+      } else if prefix_is(row.encrypted_value, 0x76, 0x31, 0x31) {
+        match v11 {
+          Some(k11) => decrypt_chromium_cbc_cookie(row.encrypted_value, k11, row.host_key, db_version, allow_v11=true)
+          None => None
+        }
+      } else {
+        None
+      }
+    }
+  }
+}
+
+fn empty_prepared_import(status : String, unread~ : Array[comma_app::BrowserImportProfileOutcome] = []) -> PreparedImport {
+  PreparedImport::{
+    status,
+    cookies: [],
+    profiles: [],
+    unread,
+    skipped_expired: 0,
+    skipped_unsupported: 0,
+    truncated: false,
+  }
+}
+
+fn cookie_approx_bytes(c : ui::BrowserCookie) -> Int {
+  c.name.length() + c.value.length() + c.domain.length() + c.path.length() + 64
+}
+
+///|
+/// Snapshot, decrypt, filter, and deduplicate cookies one profile at a time (bounded memory, explicit truncation,
+/// site ownership by most recent `last_access_utc` across all non-partitioned rows before expiry/decrypt filtering).
+/// Existing target-store login preservation is enforced via Invar's `skip_existing=true`, which snapshots the target
+/// native cookie store before each batch on the partition's FIFO queue (matching Electron `browser-import.ts`;
+/// concurrent web page `Set-Cookie` writes are outside the framework queue).
+pub fn prepare_browser_cookie_import(
+  env : BrowserImportEnv,
+  requested : Array[comma_app::BrowserImportProfileRef],
+) -> PreparedImport {
+  // Deduplicate requested profiles preserving order.
+  let profiles : Array[comma_app::BrowserImportProfileRef] = []
+  let seen_req : Array[String] = []
+  for p in requested {
+    if !browser_profile_dir_ok(p.profile_directory) {
+      return empty_prepared_import("failed")
+    }
+    let key = p.source + "/" + p.profile_directory
+    if !seen_req.contains(key) {
+      seen_req.push(key)
+      profiles.push(p)
+    }
+  }
+  if profiles.length() == 0 {
+    return empty_prepared_import("failed")
+  }
+
+  let keychain_cache : Map[String, KeychainRead] = Map::new()
+  let win_key_cache : Map[String, Option[Bytes]] = Map::new()
+  let read_refs : Array[comma_app::BrowserImportProfileRef] = []
+  let unread : Array[comma_app::BrowserImportProfileOutcome] = []
+
+  // Stream one profile at a time: keep only the winning profile's decrypted cookies per site so raw SQLite rows of
+  // multiple profiles are never held in memory concurrently.
+  let site_owner : Map[String, (Int64, Int)] = Map::new()
+  let site_cookies : Map[String, Array[PreparedCookie]] = Map::new()
+  let site_in_order : Map[String, Bool] = Map::new()
+  let site_order : Array[String] = []
+  // Profiles whose site-access metadata was truncated (`(req_idx, has_unknown_ts, dropped_max_at)`):
+  // in multi-profile imports, any candidate site whose winner cannot be proven newer than another
+  // truncated profile's dropped rows is skipped fail-closed (never releasing a stale older account).
+  let trunc_profiles : Array[(Int, Bool, Int64)] = []
+  let mut tracked_sites = 0
+  let now_sec = (env.now_ms)() / 1000L
+  let cookie_cap = if env.max_total_cookies > 0 { env.max_total_cookies } else { default_max_total_cookies }
+  let site_cap = if env.max_tracked_sites > 0 { env.max_tracked_sites } else { default_max_tracked_sites }
+  let mut kept_count = 0
+  let mut kept_bytes = 0
+  let mut skipped_expired = 0
+  let mut skipped_unsupported = 0
+  let mut truncated = false
+
+  for req_idx, p in profiles {
+    match read_single_profile(env, p, keychain_cache, win_key_cache) {
+      Err(code) =>
+        unread.push(comma_app::BrowserImportProfileOutcome::{
+          read: false,
+          source: p.source,
+          profile_directory: p.profile_directory,
+          imported_sites: 0,
+          kept_sites: 0,
+          unchanged_sites: 0,
+          status: code,
+        })
+      Ok(data) => {
+        if data.truncated {
+          truncated = true
+        }
+        let prof_idx = read_refs.length()
+        let prof_site_max : Map[String, Int64] = Map::new()
+        let mut prof_site_max_count = 0
+        let mut prof_dropped_any = false
+        let mut prof_dropped_max_at : Int64 = 0L
+        let prof_unknown_ts = data.truncated
+        let prof_site_cookies : Map[String, Array[PreparedCookie]] = Map::new()
+        let prof_seen : Map[String, Bool] = Map::new()
+        let mut encrypted_rows = 0
+        let mut decrypt_failed_rows = 0
+        let mut usable_rows = 0
+        let mut prof_expired = 0
+        let mut prof_unsupported = 0
+
+        for row in data.rows {
+          if row.top_frame_site_key != "" {
+            prof_unsupported = prof_unsupported + 1
+            continue
+          }
+          // P1 #3: Record site recency across ALL non-partitioned rows BEFORE expiry/decrypt/RFC6265 filtering
+          // (matching Electron browser-import.ts:432-442) so a more-recently-used profile with only expired or
+          // undecryptable rows still owns the site and prevents an older profile from importing a stale account.
+          let site = cookie_site(row.host_key)
+          let mut site_tracked = false
+          if site != "" {
+            match prof_site_max.get(site) {
+              Some(prev) => {
+                if row.last_access_utc > prev {
+                  prof_site_max.set(site, row.last_access_utc)
+                }
+                site_tracked = true
+              }
+              None =>
+                if prof_site_max_count < site_cap {
+                  prof_site_max.set(site, row.last_access_utc)
+                  prof_site_max_count = prof_site_max_count + 1
+                  site_tracked = true
+                } else {
+                  truncated = true
+                  if !prof_dropped_any || row.last_access_utc > prof_dropped_max_at {
+                    prof_dropped_max_at = row.last_access_utc
+                    prof_dropped_any = true
+                  }
+                }
+            }
+          }
+          let path = if row.path == "" { "/" } else { row.path }
+          let persistent = row.has_expires == 1L && row.is_persistent == 1L
+          let exp_sec = chromium_unix_seconds(row.expires_utc)
+          if persistent && exp_sec <= now_sec {
+            prof_expired = prof_expired + 1
+            continue
+          }
+          if row.value == "" && row.encrypted_value.length() > 0 {
+            encrypted_rows = encrypted_rows + 1
+          }
+          let cval = match decrypt_row_value(row, data.keys, data.version, env.dpapi_unprotect) {
+            Some(v) => v
+            None => {
+              if row.value == "" && row.encrypted_value.length() > 0 {
+                decrypt_failed_rows = decrypt_failed_rows + 1
+              }
+              prof_unsupported = prof_unsupported + 1
+              continue
+            }
+          }
+          let secure = row.is_secure == 1L
+          let http_only = row.is_httponly == 1L
+          let same_site = chromium_same_site(row.samesite, secure)
+          let exp_f = if persistent && exp_sec > 0L {
+            let f = exp_sec.to_double()
+            if f > cookie_expires_max_sec { cookie_expires_max_sec } else { f }
+          } else {
+            0.0
+          }
+          if !rfc6265_name_ok(row.name) ||
+            !rfc6265_value_ok(cval) ||
+            !rfc6265_domain_ok(row.host_key) ||
+            !rfc6265_path_ok(path) {
+            prof_unsupported = prof_unsupported + 1
+            continue
+          }
+          usable_rows = usable_rows + 1
+          if !site_tracked {
+            continue
+          }
+          let dkey = cookie_dedup_key(row.host_key, path, row.name)
+          if prof_seen.get(dkey) == Some(true) {
+            continue
+          }
+          prof_seen.set(dkey, true)
+          let pc = PreparedCookie::{
+            cookie: ui::BrowserCookie::new(
+              row.name,
+              cval,
+              row.host_key,
+              path=path,
+              secure=secure,
+              http_only=http_only,
+              expires_unix_sec=exp_f,
+              same_site=same_site,
+            ),
+            site,
+            profile_index: prof_idx,
+          }
+          match prof_site_cookies.get(site) {
+            Some(arr) => arr.push(pc)
+            None => prof_site_cookies.set(site, [pc])
+          }
+        }
+        zero_profile_keys(data.keys)
+
+        // Distinguish an empty DB from a DB whose encrypted cookies all use an unsupported scheme (e.g. Windows v20 APPB).
+        // Even when whole-profile decryption fails (0 usable cookies), still merge `prof_site_max` into `site_owner`
+        // (evicting any lower-priority profile's cookies for those sites) so an older profile never leaks a stale
+        // account for a site more recently visited in this profile.
+        let all_decrypt_failed = encrypted_rows > 0 && decrypt_failed_rows == encrypted_rows && usable_rows == 0
+        if all_decrypt_failed {
+          unread.push(comma_app::BrowserImportProfileOutcome::{
+            read: false,
+            source: p.source,
+            profile_directory: p.profile_directory,
+            imported_sites: 0,
+            kept_sites: 0,
+            unchanged_sites: 0,
+            status: "unsupported-encryption",
+          })
+        } else {
+          read_refs.push(p)
+          skipped_expired = skipped_expired + prof_expired
+          skipped_unsupported = skipped_unsupported + prof_unsupported
+        }
+
+        for site in prof_site_max.keys() {
+          let at = prof_site_max.get(site).unwrap_or(0L)
+          let had_owner = site_owner.get(site)
+          let wins = match had_owner {
+            Some((prev_at, _)) => at > prev_at
+            None => true
+          }
+          if !wins {
+            continue
+          }
+          // Reclaim memory from any previous lower-priority owner of this site (including when the newer winning
+          // profile only had expired/undecryptable/unusable cookies for this site).
+          match site_cookies.get(site) {
+            Some(old_list) => {
+              for old_c in old_list {
+                kept_count = kept_count - 1
+                kept_bytes = kept_bytes - cookie_approx_bytes(old_c.cookie)
+              }
+              site_cookies.remove(site)
+            }
+            None => ()
+          }
+          let incoming = if all_decrypt_failed { [] } else { prof_site_cookies.get(site).unwrap_or([]) }
+          // P2 #5: Once global budget is exhausted, never retain empty arrays or site_order entries for truncated
+          // sites; keep cross-profile ownership metadata strictly bounded.
+          if had_owner is None && (kept_count >= cookie_cap || kept_bytes >= default_max_total_bytes) {
+            if incoming.length() > 0 {
+              truncated = true
+            }
+            if profiles.length() > 1 {
+              if tracked_sites < site_cap {
+                site_owner.set(site, (at, req_idx))
+                tracked_sites = tracked_sites + 1
+              } else {
+                truncated = true
+                if !prof_dropped_any || at > prof_dropped_max_at {
+                  prof_dropped_max_at = at
+                  prof_dropped_any = true
+                }
+              }
+            }
+            continue
+          }
+          if had_owner is None {
+            if tracked_sites < site_cap {
+              site_owner.set(site, (at, req_idx))
+              tracked_sites = tracked_sites + 1
+            } else {
+              truncated = true
+              if !prof_dropped_any || at > prof_dropped_max_at {
+                prof_dropped_max_at = at
+                prof_dropped_any = true
+              }
+              continue
+            }
+          } else {
+            site_owner.set(site, (at, req_idx))
+          }
+          if incoming.length() == 0 {
+            continue
+          }
+          let accepted : Array[PreparedCookie] = []
+          for pc in incoming {
+            let sz = cookie_approx_bytes(pc.cookie)
+            if kept_count >= cookie_cap || kept_bytes + sz > default_max_total_bytes {
+              truncated = true
+              break
+            }
+            kept_count = kept_count + 1
+            kept_bytes = kept_bytes + sz
+            accepted.push(pc)
+          }
+          if accepted.length() > 0 {
+            if site_in_order.get(site) is None {
+              site_in_order.set(site, true)
+              site_order.push(site)
+            }
+            site_cookies.set(site, accepted)
+          }
+        }
+        if profiles.length() > 1 && (prof_unknown_ts || prof_dropped_any) {
+          trunc_profiles.push((req_idx, prof_unknown_ts, prof_dropped_max_at))
+        }
+      }
+    }
+  }
+
+  for k in win_key_cache.keys() {
+    match win_key_cache.get(k) {
+      Some(Some(b)) => zero_bytes(b)
+      _ => ()
+    }
+  }
+
+  if read_refs.length() == 0 {
+    let first_status = if unread.length() > 0 { unread[0].status } else { "failed" }
+    return empty_prepared_import(first_status, unread~)
+  }
+
+  let cookies : Array[PreparedCookie] = []
+  for site in site_order {
+    if trunc_profiles.length() > 0 {
+      match site_owner.get(site) {
+        Some((win_at, win_req_idx)) => {
+          let mut uncertain = false
+          for tp in trunc_profiles {
+            let (tp_idx, unknown_ts, dropped_max_at) = tp
+            if tp_idx != win_req_idx && (unknown_ts || dropped_max_at >= win_at) {
+              uncertain = true
+              break
+            }
+          }
+          if uncertain {
+            truncated = true
+            continue
+          }
+        }
+        None => continue
+      }
+    }
+    match site_cookies.get(site) {
+      Some(arr) => {
+        for pc in arr {
+          cookies.push(pc)
+        }
+      }
+      None => ()
+    }
+  }
+
+  PreparedImport::{
+    status: "imported",
+    cookies,
+    profiles: read_refs,
+    unread,
+    skipped_expired,
+    skipped_unsupported,
+    truncated,
+  }
+}
+
+///|
+/// Per-cookie outcome returned by the target cookie store (`ui::browser_set_cookies_async`).
+#derive(Eq, Debug)
+pub enum CookieItemOutcome {
+  ItemWritten
+  ItemSkippedExisting
+  ItemFailed
+}
+
+///|
+/// Result of committing one bounded cookie batch into the target browser partition.
+pub struct CookieBatchCommitResult {
+  pub ok : Bool
+  pub error : String
+  pub items : Array[CookieItemOutcome]
+}
+
+///|
+/// Stateful bounded-batch accumulator converting per-cookie target-store outcomes into `BrowserImportResult`.
+pub struct BrowserImportCommitter {
+  pub prep : PreparedImport
+  pub mut offset : Int
+  pub mut imported : Int
+  pub mut skipped_existing : Int
+  pub mut failed : Int
+  imported_site_owner : Map[String, Int]
+  kept_site_owner : Map[String, Int]
+}
+
+pub fn BrowserImportCommitter::new(prep : PreparedImport) -> BrowserImportCommitter {
+  BrowserImportCommitter::{
+    prep,
+    offset: 0,
+    imported: 0,
+    skipped_existing: 0,
+    failed: 0,
+    imported_site_owner: Map::new(),
+    kept_site_owner: Map::new(),
+  }
+}
+
+pub fn BrowserImportCommitter::has_next(self : BrowserImportCommitter) -> Bool {
+  self.prep.status == "imported" && self.offset < self.prep.cookies.length()
+}
+
+pub fn BrowserImportCommitter::next_batch(self : BrowserImportCommitter, chunk_size~ : Int = 64) -> (Int, Int, Array[ui::BrowserCookie]) {
+  let start = self.offset
+  let total = self.prep.cookies.length()
+  let end = if start + chunk_size < total { start + chunk_size } else { total }
+  let batch : Array[ui::BrowserCookie] = []
+  for i in start..<end {
+    batch.push(self.prep.cookies[i].cookie)
+  }
+  (start, end, batch)
+}
+
+pub fn BrowserImportCommitter::apply_batch(
+  self : BrowserImportCommitter,
+  start : Int,
+  end : Int,
+  res : CookieBatchCommitResult,
+) -> Unit {
+  let count = end - start
+  for k in 0..<count {
+    let item = self.prep.cookies[start + k]
+    // Fail-closed: only explicit per-item receipts can record Written/Skipped; missing entries are Failed.
+    let outcome = if k < res.items.length() {
+      res.items[k]
+    } else {
+      CookieItemOutcome::ItemFailed
+    }
+    match outcome {
+      CookieItemOutcome::ItemWritten => {
+        self.imported = self.imported + 1
+        self.imported_site_owner.set(item.site, item.profile_index)
+      }
+      CookieItemOutcome::ItemSkippedExisting => {
+        self.skipped_existing = self.skipped_existing + 1
+        self.kept_site_owner.set(item.site, item.profile_index)
+      }
+      CookieItemOutcome::ItemFailed => {
+        self.failed = self.failed + 1
+      }
+    }
+  }
+  self.offset = end
+  // Store-level failure (`!res.ok`): stop without replaying this batch or issuing further batches to a failed store.
+  if !res.ok && self.offset < self.prep.cookies.length() {
+    self.failed = self.failed + (self.prep.cookies.length() - self.offset)
+    self.offset = self.prep.cookies.length()
+  }
+}
+
+pub fn BrowserImportCommitter::finish(self : BrowserImportCommitter) -> comma_app::BrowserImportResult {
+  let prep = self.prep
+  if prep.status != "imported" {
+    return comma_app::BrowserImportResult::{
+      ..comma_app::browser_import_status_result(prep.status),
+      unread: prep.unread,
+      truncated: prep.truncated,
+    }
+  }
+  // Count each site once under its owning profile: imported > kept (1:1 with browser-import.ts:545-571).
+  let p_imp = FixedArray::make(prep.profiles.length(), 0)
+  let p_kept = FixedArray::make(prep.profiles.length(), 0)
+  let mut imported_sites = 0
+  let mut kept_sites = 0
+
+  for s in self.imported_site_owner.keys() {
+    match self.imported_site_owner.get(s) {
+      Some(idx) if idx >= 0 && idx < prep.profiles.length() => {
+        imported_sites = imported_sites + 1
+        p_imp[idx] = p_imp[idx] + 1
+      }
+      _ => ()
+    }
+  }
+  for s in self.kept_site_owner.keys() {
+    if self.imported_site_owner.get(s) is None {
+      match self.kept_site_owner.get(s) {
+        Some(idx) if idx >= 0 && idx < prep.profiles.length() => {
+          kept_sites = kept_sites + 1
+          p_kept[idx] = p_kept[idx] + 1
+        }
+        _ => ()
+      }
+    }
+  }
+
+  let all_failed = self.failed > 0 && self.imported == 0 && self.skipped_existing == 0
+  let final_status = if all_failed { "failed" } else { "imported" }
+  let profile_outcomes : Array[comma_app::BrowserImportProfileOutcome] = []
+  for idx in 0..<prep.profiles.length() {
+    let r = prep.profiles[idx]
+    profile_outcomes.push(comma_app::BrowserImportProfileOutcome::{
+      read: !all_failed,
+      source: r.source,
+      profile_directory: r.profile_directory,
+      imported_sites: p_imp[idx],
+      kept_sites: p_kept[idx],
+      unchanged_sites: 0,
+      status: final_status,
+    })
+  }
+
+  comma_app::BrowserImportResult::{
+    status: final_status,
+    imported: self.imported,
+    imported_sites,
+    kept_sites,
+    unchanged_sites: 0,
+    unchanged: 0,
+    skipped_existing: self.skipped_existing,
+    skipped_expired: prep.skipped_expired,
+    skipped_unsupported: prep.skipped_unsupported,
+    failed: self.failed,
+    profiles: profile_outcomes,
+    unread: prep.unread,
+    truncated: prep.truncated,
+  }
+}
+
+///|
+/// Synchronous convenience wrapper committing a `PreparedImport` through a per-batch callback (used by unit tests).
+pub fn commit_prepared_browser_import(
+  prep : PreparedImport,
+  commit_batch : (Array[ui::BrowserCookie]) -> CookieBatchCommitResult,
+  chunk_size~ : Int = 64,
+) -> comma_app::BrowserImportResult {
+  let acc = BrowserImportCommitter::new(prep)
+  while acc.has_next() {
+    let (start, end, batch) = acc.next_batch(chunk_size~)
+    acc.apply_batch(start, end, commit_batch(batch))
+  }
+  acc.finish()
+}

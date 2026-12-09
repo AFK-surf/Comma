@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ClaudeDriver, classifyResult } from "../src/agents/claude.ts";
+import { ClaudeDriver, classifyResult, formatErrorResult } from "../src/agents/claude.ts";
 import { existingRunners } from "../src/agents/runner.ts";
 import type { AgentSession, OpenOptions, RuntimeEvent } from "../src/agents/runtime.ts";
 
@@ -160,6 +160,13 @@ describe("the Claude Code driver", { concurrency: true }, () => {
     assert.deepEqual(outcome(events, 3), { kind: "completed" }, "a successful text saying a limit is no failure");
     assert.equal(classifyResult("Claude AI usage limit reached"), "rate_limit");
     assert.equal(classifyResult("session limit configuration is invalid"), "model");
+    assert.equal(
+      formatErrorResult(
+        'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Claude Code 2.1.72 does not support this model; version 2.1.280 or newer is required. Run \'claude update\', or update the Claude desktop app, then try again.","details":{"error_code":"claude_code_version_too_old"}},"request_id":"req_011ChqbQxXnmAU1rop7gPUin"}'
+      ),
+      "Claude Code 2.1.72 does not support this model; version 2.1.280 or newer is required. Run 'claude update', or update the Claude desktop app, then try again."
+    );
+    assert.equal(formatErrorResult("API Error: 401 invalid x-api-key"), "API Error: 401 invalid x-api-key");
     await session.dispose();
   });
 

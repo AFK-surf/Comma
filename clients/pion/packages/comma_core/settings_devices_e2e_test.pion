@@ -1,0 +1,249 @@
+// Settings › Devices through `FakeHost`: the visit's reads (the first page with the Cloud VM, this computer by its id,
+// the next page, every 15 s while shown and none once left), the automatic and asked runtime checks, an access change,
+// a rename and a removal on their real paths and bodies, a refusal kept as such, a Comma device's voice keys revoked
+// before its removal, and this computer and the Cloud VM never removed. Also the chat's credit warning following a
+// workspace switch (`credit_watchers`). No network, no sleep.
+
+import "comma_protocol"
+
+let SD_WS : String = "/v1/comma/workspaces/ws_1/devices"
+
+fn sd_dev(id : String, name : String, connected : Bool, access : String, extra~ : String = "", source~ : String = "comma") -> String {
+  "{\"device_id\":\"" + id + "\",\"name\":\"" + name + "\",\"status\":\"" + (if connected { "connected" } else { "disconnected" }) + "\",\"allows_operations\":" + (if access == "full" { "true" } else { "false" }) + ",\"access\":\"" + access + "\",\"os\":\"darwin\",\"system_info\":{\"client_source\":\"" + source + "\",\"hostname\":\"" + id + ".local\",\"memory_total\":34359738368,\"os_version\":\"15.2\"}" + extra + "}"
+}
+
+fn sd_page(rows : Array[String], cloud~ : String = "null", next~ : String = "null") -> String {
+  let sb = StringBuilder::new()
+  for i, r in rows {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(r)
+  }
+  "{\"devices\":[" + sb.to_string() + "],\"cloud_vm\":" + cloud + ",\"next_cursor\":" + next + "}"
+}
+
+fn sd_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Team\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}"), "bootstrap asked")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, "{\"data\":[]}")
+  h
+}
+
+fn sd(c : DevicesCmd) -> CoreCmd {
+  CoreCmd::Extra(ExtraCmd::Devices(c))
+}
+
+fn sd_count(h : FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == method && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn sd_body(h : FakeHost, method : String, path : String) -> String {
+  let mut out = ""
+  for r in h.sent {
+    if r.req.method == method && r.req.path == path {
+      out = r.req.body.unwrap_or("")
+    }
+  }
+  out
+}
+
+test "devices e2e: a visit reads the first page with the Cloud VM and this computer, every 15 s while shown, none once left" {
+  let h = sd_host()
+  h.cmd(sd(DevicesCmd::Open("mac-1")))
+  debug_assert(h.core.settings_devices().loading, "loading at first")
+  debug_assert(sd_count(h, "GET", SD_WS + "?limit=20") == 1 && sd_count(h, "GET", SD_WS + "/mac-1") == 1, "the page and this computer")
+  let cloud = sd_dev("vm-1", "Cloud VM", true, "full")
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "read"), sd_dev("pc-3", "Desk", false, "off")], cloud~, next="\"c2\"")), "page")
+  debug_assert(h.core.settings_devices().loading, "still waiting on this computer")
+  debug_assert(h.respond("GET", SD_WS + "/mac-1", 200, sd_dev("mac-1", "Lin's Mac", true, "full")), "this computer")
+  let v = h.core.settings_devices()
+  debug_assert(!v.loading && !v.failed && v.has_more && v.local == "mac-1", "read")
+  debug_assert(v.devices.length() == 3 && v.devices[2].id == "mac-1" && v.devices[0].access == "read" && v.devices[1].access == "off" && !v.devices[1].connected, "rows")
+  debug_assert(v.devices[0].memory_total == 34359738368.0 && v.devices[0].os == "darwin" && v.devices[0].os_version == "15.2", "facts")
+  match v.cloud {
+    Some(c) => debug_assert(c.id == "vm-1", "the Cloud VM")
+    None => debug_assert(false, "the Cloud VM")
+  }
+  // (the next page adds its rows)
+  h.cmd(sd(DevicesCmd::More))
+  debug_assert(h.core.settings_devices().more_loading, "a page on its way")
+  debug_assert(h.respond("GET", SD_WS + "?limit=20&cursor=c2", 200, sd_page([sd_dev("pi-4", "Pi", true, "read")])), "next page")
+  debug_assert(h.core.settings_devices().devices.length() == 4 && !h.core.settings_devices().has_more, "joined")
+  // (15 s later, the first page again, replacing what it covers)
+  h.advance(15000L)
+  debug_assert(sd_count(h, "GET", SD_WS + "?limit=20") == 2, "polled")
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "read")], cloud~)), "polled page")
+  debug_assert(h.respond("GET", SD_WS + "/mac-1", 404, "{\"error\":{\"code\":\"not_found\"}}"), "this computer gone")
+  let w = h.core.settings_devices()
+  debug_assert(w.devices.length() == 1 && w.devices[0].id == "mbp-2" && !w.failed, "a computer deleted elsewhere leaves; this computer not listed")
+  // (left: nothing read any more)
+  h.cmd(sd(DevicesCmd::Close))
+  h.advance(60000L)
+  debug_assert(sd_count(h, "GET", SD_WS + "?limit=20") == 2, "no read once left")
+  // (a failed read says so; Refresh reads again)
+  h.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 500, "{}"), "refused")
+  debug_assert(h.core.settings_devices().failed, "failed")
+  h.cmd(sd(DevicesCmd::Refresh))
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([])), "again")
+  debug_assert(!h.core.settings_devices().failed, "read")
+}
+
+test "devices e2e: a stale runtime is checked once on entry, a still.fail station never; Check again; a failed check said" {
+  let h = sd_host()
+  let stale = ",\"device_runtimes\":[{\"provider\":\"codex\",\"device_runtime_id\":\"r1\",\"status\":\"stale\",\"version\":\"0.9\"}]"
+  h.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "full", extra=stale), sd_dev("st-9", "Station", true, "full", extra=",\"device_kind\":\"stillfail\"" + stale)])), "page")
+  debug_assert(sd_count(h, "POST", SD_WS + "/mbp-2/probe") == 1 && sd_count(h, "POST", SD_WS + "/st-9/probe") == 0, "checked once; the station never")
+  debug_assert(sd_body(h, "POST", SD_WS + "/mbp-2/probe") == "{}", "probe body")
+  debug_assert(h.core.settings_devices().checks == [("mbp-2", "pending")], "pending")
+  debug_assert(h.respond("POST", SD_WS + "/mbp-2/probe", 502, "{\"error\":{\"code\":\"connector_unavailable\"}}"), "refused")
+  debug_assert(h.core.settings_devices().checks == [("mbp-2", "failed")], "failed")
+  // (read again: not checked again by itself; Check again does)
+  h.cmd(sd(DevicesCmd::Refresh))
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "full", extra=stale)])), "again")
+  debug_assert(sd_count(h, "POST", SD_WS + "/mbp-2/probe") == 1, "once a visit")
+  h.cmd(sd(DevicesCmd::Check("mbp-2")))
+  debug_assert(h.respond("POST", SD_WS + "/mbp-2/probe", 200, sd_dev("mbp-2", "Studio", true, "full", extra=",\"device_runtimes\":[{\"provider\":\"codex\",\"device_runtime_id\":\"r1\",\"status\":\"ready\",\"readiness_valid_until\":4102444800}]")), "probed")
+  let v = h.core.settings_devices()
+  debug_assert(v.checks.length() == 0 && v.devices[0].runtimes[0].status == "ready", "the probe's answer shown")
+}
+
+test "devices e2e: access, rename and removal on their paths; refusals kept; this computer and the Cloud VM never removed" {
+  let h = sd_host()
+  h.cmd(sd(DevicesCmd::Open("mac-1")))
+  let cloud = sd_dev("vm-1", "Cloud VM", true, "full")
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "read"), sd_dev("dot-5", "Desk dot", true, "read", source="t-circle")], cloud~)), "page")
+  debug_assert(h.respond("GET", SD_WS + "/mac-1", 200, sd_dev("mac-1", "Lin's Mac", true, "full")), "this computer")
+  // (access: PUT …/access {access}; the answer shown, then the list read again)
+  h.cmd(sd(DevicesCmd::SetAccess("mbp-2", "full")))
+  debug_assert(sd_body(h, "PUT", SD_WS + "/mbp-2/access") == "{\"access\":\"full\"}" && h.core.settings_devices().access_busy == ["mbp-2"], "access body, busy")
+  debug_assert(h.respond("PUT", SD_WS + "/mbp-2/access", 200, "{\"access\":\"full\",\"allows_operations\":true}"), "access")
+  debug_assert(h.core.settings_devices().devices[0].access == "full" && h.core.settings_devices().access_busy.length() == 0, "full now")
+  debug_assert(sd_count(h, "GET", SD_WS + "?limit=20") == 2, "read again after it")
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "full"), sd_dev("dot-5", "Desk dot", true, "read", source="t-circle")], cloud~)), "page")
+  debug_assert(h.respond("GET", SD_WS + "/mac-1", 200, sd_dev("mac-1", "Lin's Mac", true, "full")), "this computer")
+  // (a refused access change: counted, the row as it was)
+  h.cmd(sd(DevicesCmd::SetAccess("mbp-2", "off")))
+  debug_assert(h.respond("PUT", SD_WS + "/mbp-2/access", 403, "{\"error\":{\"code\":\"forbidden\"}}"), "refused")
+  debug_assert(h.core.settings_devices().access_failed && h.core.settings_devices().devices[0].access == "full", "refused, kept")
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "full"), sd_dev("dot-5", "Desk dot", true, "read", source="t-circle")], cloud~)), "page")
+  debug_assert(h.respond("GET", SD_WS + "/mac-1", 200, sd_dev("mac-1", "Lin's Mac", true, "full")), "this computer")
+  // (rename: PUT {name} trimmed; a refusal's code kept, nothing done)
+  h.cmd(sd(DevicesCmd::Rename("mbp-2", "  Studio Mac ")))
+  debug_assert(sd_body(h, "PUT", SD_WS + "/mbp-2") == "{\"name\":\"Studio Mac\"}" && h.core.settings_devices().manage_busy == "mbp-2", "rename body")
+  debug_assert(h.respond("PUT", SD_WS + "/mbp-2", 422, "{\"error\":{\"code\":\"invalid_name\"}}"), "refused")
+  debug_assert(h.core.settings_devices().manage_error == "invalid_name" && h.core.settings_devices().manage_done == 0 && h.core.settings_devices().manage_busy == "", "refused")
+  h.cmd(sd(DevicesCmd::Rename("mbp-2", "Studio Mac")))
+  debug_assert(h.respond("PUT", SD_WS + "/mbp-2", 200, sd_dev("mbp-2", "Studio Mac", true, "full")), "renamed")
+  debug_assert(h.core.settings_devices().manage_done == 1 && h.core.settings_devices().manage_error == "" && h.core.settings_devices().devices[0].name == "Studio Mac", "renamed")
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio Mac", true, "full"), sd_dev("dot-5", "Desk dot", true, "read", source="t-circle")], cloud~)), "page")
+  debug_assert(h.respond("GET", SD_WS + "/mac-1", 200, sd_dev("mac-1", "Lin's Mac", true, "full")), "this computer")
+  // (this computer and the Cloud VM: no DELETE at all)
+  h.cmd(sd(DevicesCmd::Remove("mac-1", false)))
+  h.cmd(sd(DevicesCmd::Remove("vm-1", false)))
+  debug_assert(sd_count(h, "DELETE", SD_WS + "/mac-1") == 0 && sd_count(h, "DELETE", SD_WS + "/vm-1") == 0 && h.core.settings_devices().manage_busy == "", "protected")
+  // (a removal: DELETE, the row gone, the list read again)
+  h.cmd(sd(DevicesCmd::Remove("mbp-2", false)))
+  debug_assert(h.respond("DELETE", SD_WS + "/mbp-2", 200, "{\"removed\":true}"), "removed")
+  debug_assert(h.core.settings_devices().manage_done == 2 && h.core.settings_devices().devices.length() == 2, "gone")
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("dot-5", "Desk dot", true, "read", source="t-circle")], cloud~)), "page")
+  debug_assert(h.respond("GET", SD_WS + "/mac-1", 200, sd_dev("mac-1", "Lin's Mac", true, "full")), "this computer")
+  // (a Comma device: its voice keys revoked first, then removed)
+  h.cmd(sd(DevicesCmd::Remove("dot-5", true)))
+  debug_assert(sd_count(h, "DELETE", SD_WS + "/dot-5") == 0, "not yet")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/voice-api-keys", 200, "{\"data\":[{\"key_id\":\"vk_1\",\"name\":\"Desk dot (dot-5)\",\"prefix\":\"cvk_\",\"status\":\"active\"},{\"key_id\":\"vk_2\",\"name\":\"Other (pi-4)\",\"prefix\":\"cvk_\",\"status\":\"active\"}]}"), "keys")
+  debug_assert(sd_count(h, "DELETE", "/v1/comma/workspaces/ws_1/voice-api-keys/vk_1") == 1 && sd_count(h, "DELETE", "/v1/comma/workspaces/ws_1/voice-api-keys/vk_2") == 0, "its key alone")
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/voice-api-keys/vk_1", 200, "{}"), "key revoked")
+  debug_assert(h.respond("DELETE", SD_WS + "/dot-5", 200, "{\"removed\":true}"), "removed")
+  debug_assert(h.core.settings_devices().manage_done == 3 && h.core.settings_devices().devices.length() == 1, "gone")
+}
+
+test "credit warning e2e: watched, the workspace switched, the next minute reads the new workspace's summary" {
+  let h = sd_host()
+  h.cmd(CoreCmd::Extra(ExtraCmd::WatchCreditWarning(true)))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/billing/summary", 200, "{\"billing_account_id\":\"ba_1\",\"current_credits\":\"1200\",\"active_grants\":[]}"), "ws_1 summary")
+  let _ = h.respond("GET", comma_protocol::BILLING_PLANS_PATH, 200, "{\"plans\":[]}")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.advance(60000L)
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_2/billing/summary"), "the new workspace's summary read")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_2/billing/summary", 200, "{\"billing_account_id\":\"ba_2\",\"current_credits\":\"900\",\"active_grants\":[]}"), "ws_2 summary")
+  // (and it keeps watching there)
+  h.advance(60000L)
+  debug_assert(h.has_request("GET", "/v1/comma/workspaces/ws_2/billing/summary"), "polled again in ws_2")
+}
+
+test "P1-3 devices e2e: late write responses from workspace A never disturb workspace B and returning to A is clean" {
+  let h = sd_host()
+  let ws1 = "/v1/comma/workspaces/ws_1/devices"
+  let ws2 = "/v1/comma/workspaces/ws_2/devices"
+  h.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(h.respond("GET", ws1 + "?limit=20", 200, sd_page([sd_dev("a-1", "Alpha", true, "read"), sd_dev("a-2", "Alpha2", true, "read")])), "ws1 page")
+  // Start both a Rename and a SetAccess in workspace A, leave both in flight.
+  h.cmd(sd(DevicesCmd::Rename("a-1", "Alpha Renamed")))
+  h.cmd(sd(DevicesCmd::SetAccess("a-2", "full")))
+  debug_assert(h.core.settings_devices().manage_busy == "a-1" && h.core.settings_devices().access_busy == ["a-2"], "in flight in ws1")
+
+  // Switch to workspace B and open Devices there.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(h.respond("GET", ws2 + "?limit=20", 200, sd_page([sd_dev("b-1", "Beta", true, "read")])), "ws2 page")
+  let before_b = h.core.settings_devices()
+  debug_assert(before_b.workspace == "ws_2" && before_b.manage_busy == "" && before_b.manage_error == "" && before_b.access_busy.length() == 0 && !before_b.access_failed, "ws2 starts clean")
+  let done_before = before_b.manage_done
+
+  // Late 200 success for ws1 Rename and late 500 error for ws1 SetAccess arrive while in ws2: MUST NOT touch ws2!
+  debug_assert(h.respond("PUT", ws1 + "/a-1", 200, sd_dev("a-1", "Alpha Renamed", true, "read")), "late ws1 rename 200")
+  debug_assert(h.respond("PUT", ws1 + "/a-2/access", 500, "{\"error\":{\"code\":\"server_error\"}}"), "late ws1 access 500")
+  let during_b = h.core.settings_devices()
+  debug_assert(during_b.workspace == "ws_2" && during_b.manage_done == done_before && during_b.manage_error == "" && during_b.manage_busy == "" && !during_b.access_failed, "ws2 untouched by late ws1 answers")
+
+  // Start a Rename in ws1 again, switch to ws2, then late failure arrives: still ignored.
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(h.respond("GET", ws1 + "?limit=20", 200, sd_page([sd_dev("a-1", "Alpha Renamed", true, "read")])), "ws1 reload")
+  let back_a = h.core.settings_devices()
+  debug_assert(back_a.workspace == "ws_1" && back_a.manage_busy == "" && back_a.manage_error == "" && back_a.access_busy.length() == 0 && !back_a.access_failed, "returning to ws1 is clean")
+
+  h.cmd(sd(DevicesCmd::Remove("a-1", false)))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(h.respond("GET", ws2 + "?limit=20", 200, sd_page([sd_dev("b-1", "Beta", true, "read")])), "ws2 page 2")
+  // Switch right back to ws1 BEFORE ws1's earlier DELETE returns: op token changed, so late failure MUST be ignored too!
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(sd(DevicesCmd::Open("")))
+  debug_assert(h.respond("GET", ws1 + "?limit=20", 200, sd_page([sd_dev("a-1", "Alpha Renamed", true, "read")])), "ws1 page 3")
+  debug_assert(h.respond("DELETE", ws1 + "/a-1", 500, "{\"error\":{\"code\":\"stale_fail\"}}"), "stale ws1 delete 500")
+  let final_a = h.core.settings_devices()
+  debug_assert(final_a.manage_done == done_before && final_a.manage_error == "" && final_a.manage_busy == "" && final_a.devices.length() == 1, "stale op from earlier visit dropped cleanly")
+}
+
+test "P2-1 & P1-2 devices e2e: DELETE 200 removed:false keeps row and reports error; offline local SetAccess sends 0 remote PUT" {
+  let h = sd_host()
+  h.cmd(sd(DevicesCmd::Open("mac-1")))
+  debug_assert(h.respond("GET", SD_WS + "?limit=20", 200, sd_page([sd_dev("mbp-2", "Studio", true, "read")])), "page")
+  debug_assert(h.respond("GET", SD_WS + "/mac-1", 200, sd_dev("mac-1", "Lin's Mac", false, "read")), "offline local")
+  // P2-1: 200 {"removed":false} must NOT delete the row or increment manage_done.
+  h.cmd(sd(DevicesCmd::Remove("mbp-2", false)))
+  debug_assert(h.respond("DELETE", SD_WS + "/mbp-2", 200, "{\"removed\":false}"), "removed false")
+  let v = h.core.settings_devices()
+  debug_assert(v.manage_done == 0 && v.manage_error == "failed" && v.manage_busy == "" && v.devices.length() == 2, "row kept and error set on removed:false")
+  // P1-2 defense in depth: core refuses remote PUT .../access for an offline local computer.
+  h.cmd(sd(DevicesCmd::SetAccess("mac-1", "off")))
+  h.cmd(sd(DevicesCmd::SetAccess("mac-1", "full")))
+  debug_assert(sd_count(h, "PUT", SD_WS + "/mac-1/access") == 0 && h.core.settings_devices().access_failed, "0 remote PUT for offline local computer")
+}

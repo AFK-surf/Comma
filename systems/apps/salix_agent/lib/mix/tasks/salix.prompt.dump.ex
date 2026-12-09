@@ -31,7 +31,9 @@ defmodule Mix.Tasks.Salix.Prompt.Dump do
     cloud_vm_retired: :boolean,
     guest: :boolean,
     triage: :boolean,
+    chat: :boolean,
     concise: :boolean,
+    standard: :boolean,
     with_screens: :boolean,
     matrix: :boolean,
     json: :boolean,
@@ -47,7 +49,7 @@ defmodule Mix.Tasks.Salix.Prompt.Dump do
         "usage: mix salix.prompt.dump [--role router|worker|meeting] " <>
           "[--runtime internal|script] [--agent-prompt TEXT] [--no-skill] " <>
           "[--builtin-skills] [--cloud-vm-retired|--no-cloud-vm-retired] " <>
-          "[--guest] [--triage] [--concise] [--no-with-screens] " <>
+          "[--guest] [--triage] [--chat|--standard] [--no-with-screens] " <>
           "[--matrix] [--json] [--out PATH]"
       )
     end
@@ -65,7 +67,9 @@ defmodule Mix.Tasks.Salix.Prompt.Dump do
         |> put_if(:cloud_vm_retired, opts[:cloud_vm_retired])
         |> put_if(:guest, opts[:guest])
         |> put_if(:triage, opts[:triage])
+        |> put_if(:chat, opts[:chat])
         |> put_if(:concise, opts[:concise])
+        |> put_if(:standard, opts[:standard])
         |> put_if(:with_screens, opts[:with_screens])
 
       if opts[:json] do

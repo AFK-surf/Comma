@@ -520,6 +520,9 @@ export const settingsModelsSchema = z.object({
   default_options: z
     .object({ router: z.array(modelOptionSchema), task: z.array(modelOptionSchema) })
     .catch({ router: [], task: [] }),
+  platform_options: z
+    .object({ router: z.array(modelOptionSchema), task: z.array(modelOptionSchema) })
+    .catch({ router: [], task: [] }),
   platform_defaults: z
     .object({ router: platformDefaultSchema, task: platformDefaultSchema })
     .catch({ router: null, task: null }),

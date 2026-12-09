@@ -93,16 +93,20 @@ int32_t comma_kv_close(int64_t h) {
     return 0;
 }
 
-static int32_t kv_run(int64_t h, const char *sql, const char *a, const char *b) {
-    sqlite3 *db = kv_db(h);
-    if (!db) return -1;
+static int32_t kv_run_db(sqlite3 *db, const char *sql, const char *a, int an, const char *b, int bn) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != 0) return -2;
-    if (a) sqlite3_bind_text(st, 1, a, -1, KV_TRANSIENT);
-    if (b) sqlite3_bind_text(st, 2, b, -1, KV_TRANSIENT);
+    if (a) sqlite3_bind_text(st, 1, a, an, KV_TRANSIENT);
+    if (b) sqlite3_bind_text(st, 2, b, bn, KV_TRANSIENT);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     return rc == KV_DONE ? 0 : -3;
+}
+
+static int32_t kv_run(int64_t h, const char *sql, const char *a, const char *b) {
+    sqlite3 *db = kv_db(h);
+    if (!db) return -1;
+    return kv_run_db(db, sql, a, -1, b, -1);
 }
 
 int32_t comma_kv_put(int64_t h, const char *k, const char *v) {
@@ -116,6 +120,58 @@ int32_t comma_kv_delete(int64_t h, const char *k) {
 // Deletes every key starting with `prefix` (substr compare: no LIKE wildcards to escape).
 int32_t comma_kv_delete_prefix(int64_t h, const char *prefix) {
     return kv_run(h, "DELETE FROM kv WHERE substr(k, 1, length(?1)) = ?1", prefix, NULL);
+}
+
+static uint32_t kv_read_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// Runs a batch of [op u8][klen u32][vlen u32][key][value] records (1=put, 2=delete, 3=delete_prefix, 4=put_if_exists)
+// inside one SQLite IMMEDIATE transaction; any failure rolls back the entire batch.
+int32_t comma_kv_batch(int64_t h, const uint8_t *buf, int64_t len) {
+    if (len < 0) return -1;
+    if (len == 0) return 0;
+    if (!buf) return -1;
+    sqlite3 *db = kv_db(h);
+    if (!db) return -1;
+    size_t n = (size_t)len, at = 0;
+    while (at < n) {
+        if (n - at < 9) return -2;
+        uint8_t op = buf[at];
+        uint32_t kn = kv_read_u32(buf + at + 1);
+        uint32_t vn = kv_read_u32(buf + at + 5);
+        if (op < 1 || op > 4 || (size_t)kn > n - at - 9 || (size_t)vn > n - at - 9 - (size_t)kn) return -2;
+        at += 9 + (size_t)kn + (size_t)vn;
+    }
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != 0) return -3;
+    at = 0;
+    while (at < n) {
+        uint8_t op = buf[at];
+        uint32_t kn = kv_read_u32(buf + at + 1);
+        uint32_t vn = kv_read_u32(buf + at + 5);
+        const char *k = kn > 0 ? (const char *)(buf + at + 9) : "";
+        const char *v = vn > 0 ? (const char *)(buf + at + 9 + kn) : "";
+        int32_t rc = 0;
+        if (op == 1) {
+            rc = kv_run_db(db, "INSERT INTO kv(k, v) VALUES(?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", k, (int)kn, v, (int)vn);
+        } else if (op == 2) {
+            rc = kv_run_db(db, "DELETE FROM kv WHERE k = ?1", k, (int)kn, NULL, 0);
+        } else if (op == 3) {
+            rc = kv_run_db(db, "DELETE FROM kv WHERE substr(k, 1, length(?1)) = ?1", k, (int)kn, NULL, 0);
+        } else {
+            rc = kv_run_db(db, "UPDATE kv SET v = ?2 WHERE k = ?1", k, (int)kn, v, (int)vn);
+        }
+        if (rc != 0) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            return rc;
+        }
+        at += 9 + (size_t)kn + (size_t)vn;
+    }
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != 0) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        return -3;
+    }
+    return 0;
 }
 
 static void *dup_bytes(const unsigned char *p, int n) {

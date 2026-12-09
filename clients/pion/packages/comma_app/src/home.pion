@@ -601,7 +601,7 @@ fn editable_draft(parent : view::View, value : String, label : String, edited : 
         // text-primary into border-primary and a 3px halo of text-primary at 6%. Its box never changes size.)
         let size = if soft { comma_tokens::type_scale_text_sm.size } else { 13.5 }
         let line = if soft { comma_tokens::type_scale_text_sm.line } else { 13.5 * 1.6 }
-        let _ = box.padding(view::Live::Is(if soft { (card_inset, 9.0, card_inset, 9.0) } else { (8.0, 6.0, 8.0, 6.0) })).margin(view::Live::Is(if soft { (0.0, 0.0, 0.0, 0.0) } else { (-8.0, -6.0, -8.0, -6.0) })).min_height(view::Live::Is(Some(if soft { line + comma_tokens::space_md * 2.0 + 2.0 } else { line + 12.0 }))).cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+        let _ = box.padding(view::Live::Is(if soft { (card_inset, 9.0, card_inset, 9.0) } else { (8.0, 6.0, 8.0, 6.0) })).margin(view::Live::Is(if soft { (0.0, 0.0, 0.0, 0.0) } else { (-8.0, -6.0, -8.0, -6.0) })).min_height(view::Live::Is(Some(if soft { line + comma_tokens::space_md * 2.0 + 2.0 } else { line + 12.0 }))).cursor(view::Live::Is(Some(view::Cursor::IBeam))).on_menu(fn(_ev : view::Menu) { () })
         comma_ui::face(box, fn() { if soft { comma_tokens::radius_xl } else { comma_tokens::radius_lg } }, fn() {
           let c = comma_ui::colors()
           if focused() { card_bg() } else if soft { well_bg() } else { comma_ui::alpha(comma_ui::mix(c.bg_secondary, 0.52, 0L), hand.shown(box)) }
@@ -1010,6 +1010,40 @@ fn preview_line(text : String, max : Int) -> String {
   }
 }
 
+// (Link context menu for Home cards and daily meeting links: Open in External Browser, Open in Comma, Copy link)
+fn home_link_menu(layer : comma_ui::Layer, anchor : view::View, m : comma_app_state::AppModel, url : String, allow~ : () -> Bool = fn() { true }) -> Unit {
+  if url == "" {
+    return
+  }
+  let cm = comma_ui::ContextMenu::new()
+  let _ = anchor.on_menu(fn(ev : view::Menu) {
+    if allow() {
+      cm.open_at(ev.x, ev.y)
+    }
+  })
+  let _ = anchor.on_key(fn(k : view::Key) -> Bool {
+    if ((k.code == ui::key_code_f10 && k.mods == ui::mod_shift_key) || (k.code == ui::key_code_context_menu && k.mods == 0)) && allow() {
+      let (_, h) = anchor.laid_size()
+      cm.open_at(0.0, h)
+      true
+    } else {
+      false
+    }
+  })
+  comma_ui::context_menu_node(layer, anchor, cm, fn() {
+    comma_ui::link_menu_entries(fn(what : String) {
+      if what == "open-external-browser" {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url)))
+      } else if what == "open-in-comma" {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(url)))
+      } else if what == "copy-link" {
+        ui::clipboard_set(url)
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("common_copied"), "", comma_app_state::NoticeTone::NoticeDone)))
+      }
+    }, open_external=msg("chat_open_in_external_browser"), open_in_comma=msg("chat_open_in_comma"), copy_link=msg("chat_copy_link"))
+  }, label=msg("chat_link_menu"), ground_first=true)
+}
+
 ///|
 /// A briefing row's card in the deck (HomeFirstPrinciples.tsx renderCard for a routine item), `r` its review
 /// (comma_app_state `routine_review`): its head (the source's mark in its badge, its title, and where it came from at
@@ -1128,6 +1162,9 @@ pub fn deck_review_card(parent : view::View, f : Frame, r : comma_app_state::Rou
           None => ()
         }
         m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(source_link)))
+      })
+      home_link_menu(f.layer, card, m, source_link, allow=fn() {
+        !(match foot_ref.v { Some(ft) => pointer_over(ft); None => false })
       })
     }
     // (head: `gap 10px; padding 12px pad-x` on the platform's tint; briefed: `gap lg; padding 2xl pad-x 0`, no ground,
@@ -1698,10 +1735,9 @@ pub fn settled_summary(r : comma_app_state::DeckSettled) -> String {
 /// The decision deck in `parent` (`.comma-fp-deck-hemisphere`): its header and the feed.
 pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task~ : (String) -> Unit, resize? : (Double) -> Unit, resize_commit? : (Double) -> Unit, collapse? : () -> Unit, desk~ : Bool = false, scrolls~ : Bool = true) -> view::View {
   let m = f.model
-  let snoozed_open = signals::signal(false)
-  // (the deck's own width is `.comma-fp-deck-hemisphere`'s, the container the query reads)
-  // (read once for all the cards: a change of width reaches one reader, not each card's every part)
-  let local = DeckLocal::new(parent.memo_by(fn() { width() < deck_narrow_width }, fn(a, b) { a == b }))
+  // (the deck's own width is `.comma-fp-deck-hemisphere`'s, the container the query reads; read once for all the cards:
+  // a change of width reaches one reader, not each card's every part)
+  let deck_narrow = parent.memo_by(fn() { width() < deck_narrow_width }, fn(a, b) { a == b })
   // Outer wrapper holds the `space_xl` gutter as positive left padding so the 16px resize splitter stays entirely
   // within positive coordinates instead of hanging off a negative left edge.
   parent.box(fn(outer : view::View) -> Unit {
@@ -1766,7 +1802,12 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
       }
       None => ()
     }
-    let _ = outer.box(fn(deck : view::View) -> Unit {
+    // (key the entire deck subtree and its interactive local state — drafts, chosen options, expanded cards, snoozed
+    // tray, leaving cards, and cleared celebration — on workspace identity so switching workspaces resets all of them
+    // atomically with zero cross-workspace carryover, matching HomeFirstPrinciples.tsx's workspace boundary)
+    outer.switch_by(fn() { (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.workspace_team.get()) }, fn(deck : view::View, _ws : (Int, String, Bool)) -> Unit {
+      let snoozed_open = signals::signal(false)
+      let local = DeckLocal::new(deck_narrow)
       let _ = deck.width(view::Live::By(fn() { Some(width()) })).shrink(view::Live::Is(0.0)).padding(view::Live::Is(if desk { (0.0, 0.0, 0.0, 0.0) } else { (0.0, comma_tokens::space_xl, 0.0, comma_tokens::space_xl) }))
       // (`.comma-fp-deck-header`: one 20px row (the greeting date's line), `padding 0 (xxs + pad-x - 5px) 0 xxs`: its words
       // on the cards' left edge, the refresh glyph ending on the cards' content edge; To decide (sm semibold primary)
@@ -1797,7 +1838,10 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
         // (Refresh: Home's tasks and the briefing read again (`home_review_refresh_briefing`); its arrows turn as the
         // loading circle while the briefing refreshes (`motion-safe:animate-spin`, still with motion reduced), the
         // button resting till it ends; dimmed while no source can be read)
-        let refreshing = fn() { m.recommendations.get().refreshing }
+        let refreshing = fn() {
+          let f0 = m.recommendations.get()
+          f0.refreshing || (f0.state == "refreshing" && f0.failure == "")
+        }
         let no_source = fn() {
           let f0 = m.recommendations.get()
           f0.state != "" && f0.failure != "unavailable" && briefing_sources(m).length() == 0 && m.settings_feed.get().briefing.is_some()
@@ -1854,6 +1898,9 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
         if scrolls {
           let _ = scroll.fill()
         }
+        // (each card drawn off where it is laid out by its glide's way (FLIP, down), back to its place; also tracked
+        // so an empty overlay waits for leaving cards to finish fading out before appearing over the rail)
+        let rows : Array[(view::View, motion::Eased)] = []
         let feed_body = fn(s : view::View) {
           // (the snoozed tray (`.comma-fp-snoozed-tray`) at the feed's top: Snoozed for later and its close; each card's
           // title (xs medium secondary) and time (xs quaternary) with Restore (xs medium brand), hairlines between)
@@ -1905,8 +1952,6 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
           let _ = s.box(fn(feed : view::View) -> Unit {
             // (on the Decision Desk, 88 under the last card: the floating Router's launcher clears it)
             let _ = feed.padding(view::Live::Is((comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_xxs, if desk { desk_feed_foot } else { comma_tokens::space_xl }))).gap(view::Live::Is(comma_tokens::space_2xl))
-            // (each card drawn off where it is laid out by its glide's way (FLIP, down), back to its place)
-            let rows : Array[(view::View, motion::Eased)] = []
             let card_row = fn(r : view::View) {
               let glide = motion::Eased::new(0.0)
               rows.push((r, glide))
@@ -1976,27 +2021,75 @@ pub fn deck_node(parent : view::View, f : Frame, width : () -> Double, open_task
           let _ = scroll.box(feed_body)
         }
         // (no card in the feed: its place says why, centred in the rail over the empty scroller (HomeFirstPrinciples'
-        // `comma-fp-deck-empty`); cleared just now, by the reader's hand or not, it is the cleared note and it
-        // celebrates once (`justCleared`): never on a deck that opened empty)
+        // `comma-fp-deck-empty`); cleared just now by an explicit user action in the same workspace with a loaded
+        // snapshot (never on a deck that opened empty, a workspace switch, a briefing revoked to no snapshot
+        // (`revokedToNoBriefing`), or a background refresh returning an empty fresh snapshot), it celebrates once
+        // (`justCleared`))
+        let ws_key = fn() {
+          (m.ui.workspace_gen.get(), m.ui.workspace_id.get(), m.recommendations.get().workspace, m.workspace_team.get())
+        }
         let shown_count : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { deck_count(m) }))
-        let just_cleared = signals::signal(false)
-        scroll.reacts(fn() { deck_count(m) }, fn(n : Int) -> Unit {
+        let shown_ws : signals::Ref[(Int, String, String, Bool)] = signals::ref_new(signals::untracked(ws_key))
+        let shown_act : signals::Ref[Int] = signals::ref_new(signals::untracked(fn() { m.ui.deck_user_act.get() }))
+        let cards_just_left : signals::Ref[Bool] = signals::ref_new(false)
+        // (one-shot celebration token: set to the clearing user action serial on N -> 0 and consumed once when the
+        // cleared view mounts, so mid-burst envelope updates keep playing and an empty-deck Refresh (`5 -> 1 -> 5`)
+        // can never replay the burst)
+        let pending_celebrate_act : signals::Ref[Int] = signals::ref_new(0)
+        let consumed_celebrate_act : signals::Ref[Int] = signals::ref_new(0)
+        scroll.reacts(fn() { (deck_count(m), revoked_to_no_briefing(m), ws_key(), m.ui.deck_user_act.get()) }, fn(st : (Int, Bool, (Int, String, String, Bool), Int)) -> Unit {
+          let (n, revoked, ws, act) = st
+          let user_acted = act != shown_act.v
+          shown_act.v = act
           let before = shown_count.v
+          if ws != shown_ws.v {
+            shown_ws.v = ws
+            shown_count.v = n
+            cards_just_left.v = false
+            pending_celebrate_act.v = 0
+            return
+          }
+          cards_just_left.v = before > 0 && n == 0
           shown_count.v = n
-          if n > 0 {
-            just_cleared.set(false)
-          } else if before > 0 {
-            just_cleared.set(true)
+          if n > 0 || revoked {
+            pending_celebrate_act.v = 0
+          } else if before > 0 && user_acted {
+            pending_celebrate_act.v = act
           }
         })
-        scroll.switch_by(fn() { let w = deck_empty_state(m); (if just_cleared.get() && deck_count(m) == 0 { 5 } else { w }, just_cleared.get()) }, fn(e : view::View, which : (Int, Bool)) -> Unit {
-          if which.0 == 0 {
+        scroll.switch_by(fn() {
+          deck_empty_state(m)
+        }, fn(e : view::View, w : Int) -> Unit {
+          if w == 0 {
             return
+          }
+          let celebrate = w == 5 && pending_celebrate_act.v != 0 && pending_celebrate_act.v != consumed_celebrate_act.v
+          if celebrate {
+            consumed_celebrate_act.v = pending_celebrate_act.v
           }
           if scrolls {
             let _ = e.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
           }
-          deck_empty_node(e, m, which.0, celebrate=which.1)
+          // (when non-celebrating cards just left the feed, wait card_exit_ms for their fading copies to clear before
+          // fading the centered empty overlay in so copy never overlaps leaving cards mid-exit)
+          let mut leaving = cards_just_left.v
+          cards_just_left.v = false
+          if !leaving {
+            for row in rows {
+              if row.0.alive() && row.0.leaving_now() {
+                leaving = true
+                break
+              }
+            }
+          }
+          if !celebrate && leaving && !ui::reduced_motion() {
+            let enter = comma_ui::Eased::new(0.0)
+            let _ = e.alpha(view::Live::By(fn() { enter.shown(e) }))
+            signals::untracked(fn() {
+              enter.go(e, 1.0, comma_tokens::ms_state_swap_enter, comma_tokens::ease_calm_out, delay=card_exit_ms)
+            })
+          }
+          deck_empty_node(e, m, w, celebrate~)
         })
       })
     })
@@ -2040,6 +2133,17 @@ let card_glide_ms : Double = 220.0
 
 let fp_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.23, y1: 1.0, x2: 0.32, y2: 1.0 }
 
+// (HomeFirstPrinciples.tsx `revokedToNoBriefing`: personal workspace has no loaded snapshot or an empty envelope,
+// so a N -> 0 drop is NOT a user-cleared celebration; an active Refresh over an existing snapshot is NOT revoked,
+// so genuinely clearing the last card while Refresh runs still celebrates)
+fn revoked_to_no_briefing(m : comma_app_state::AppModel) -> Bool {
+  if m.workspace_team.get() {
+    return false
+  }
+  let f = m.recommendations.get()
+  !f.has_snapshot || f.state == ""
+}
+
 // (what the deck's empty place says: 0 there are cards; 1 the briefing being made; 2 its sources being found; 3 ready
 // to be made, its sources read; 4 nothing to read it from; 5 cleared. Nothing (0) too while no briefing was read
 // (RecommendationsNoBriefing: nothing without an envelope))
@@ -2047,14 +2151,17 @@ fn deck_empty_state(m : comma_app_state::AppModel) -> Int {
   if deck_count(m) > 0 {
     return 0
   }
+  if m.workspace_team.get() {
+    return 5
+  }
   let f = m.recommendations.get()
-  if f.refreshing {
+  if f.refreshing || (f.state == "refreshing" && !f.has_snapshot && f.failure == "") {
     return 1
   }
   if f.state == "" {
     return 0
   }
-  if f.cards.length() > 0 || f.state == "fresh" || f.state == "stale" {
+  if f.has_snapshot {
     return 5
   }
   if f.discovering {
@@ -2090,7 +2197,7 @@ fn deck_empty_node(e : view::View, m : comma_app_state::AppModel, which : Int, c
     let _ = cleared_node(e, msg("home_deck_cleared_title"), msg("home_deck_cleared_detail"), celebrate)
     return
   }
-  let names = { let own = briefing_sources(m); if own.length() > 0 { own } else { ["Linear", "Slack", "GitHub", "Google Drive"] } }
+  let names = { let own = daily_sources(m); if own.length() > 0 { own } else { ["Linear", "Slack", "GitHub", "Google Drive"] } }
   let _ = e.box(fn(logos : view::View) -> Unit {
     let _ = logos.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
     let mut first = true

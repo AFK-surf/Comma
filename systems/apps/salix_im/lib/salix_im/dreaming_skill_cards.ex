@@ -250,7 +250,7 @@ defmodule SalixIM.DreamingSkillCards do
         do: [button.(:approve, "approve", "primary_filled"), button.(:reject, "reject", "danger")],
         else: [plain_block(label(locale, :too_long)), button.(:reject, "reject", "danger")]
 
-    document(locale, summary(locale, view) ++ buttons)
+    document(locale, summary(locale, view) ++ buttons, "violet")
   end
 
   defp decided_card(locale, view) do
@@ -260,18 +260,26 @@ defmodule SalixIM.DreamingSkillCards do
         open_id -> "<at id=#{escape(open_id)}></at>"
       end
 
-    line =
+    {line, template} =
       case text(view["status"]) do
-        "approved" -> label(locale, :approved, who: who) <> "\n" <> delivery(locale, view)
-        "rejected" -> label(locale, :rejected, who: who)
-        "revoked" -> label(locale, :revoked, who: who)
-        _other -> label(locale, :expired)
+        "approved" ->
+          {label(locale, :approved, who: who) <> "\n" <> delivery(locale, view), "green"}
+
+        "rejected" ->
+          {label(locale, :rejected, who: who), "grey"}
+
+        "revoked" ->
+          {label(locale, :revoked, who: who), "grey"}
+
+        _other ->
+          {label(locale, :expired), "grey"}
       end
 
     document(
       locale,
       summary(locale, view) ++
-        [%{"tag" => "markdown", "content" => "<font color='grey'>#{line}</font>"}]
+        [%{"tag" => "markdown", "content" => "<font color='grey'>#{line}</font>"}],
+      template
     )
   end
 
@@ -337,11 +345,11 @@ defmodule SalixIM.DreamingSkillCards do
     if String.length(body) > limit, do: String.slice(body, 0, limit) <> "…", else: body
   end
 
-  defp document(locale, elements),
+  defp document(locale, elements, template),
     do: %{
       "schema" => "2.0",
       "config" => %{"update_multi" => true, "enable_forward" => false},
-      "header" => %{"title" => plain(label(locale, :title)), "template" => "violet"},
+      "header" => %{"title" => plain(label(locale, :title)), "template" => template},
       "body" => %{"elements" => elements}
     }
 

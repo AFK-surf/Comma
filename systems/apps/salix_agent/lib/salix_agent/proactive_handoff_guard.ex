@@ -74,9 +74,146 @@ defmodule SalixAgent.ProactiveHandoffGuard do
 
   def model_calls(_calls), do: nil
 
+  @doc """
+  The single unrecorded automatic internal `proactive_handoff` target of this
+  activation, eligible for one-round `end_turn(outcome: "done", reply: ...)`
+  Home delivery with atomic pre-send `proactive.act(notify)`.
+
+  Returns `{:ok, %{key, generation, conversation_id}}` only when the session is
+  a Router activation with `:proactive_adapter` configured, no `proactive.act`
+  recorded yet in this activation, no human-authored or `close_advice` origin,
+  and exactly one internal automatic proactive handoff carrying its key and
+  generation.
+  """
+  def single_handoff_notify_target(session, role) when InternalSession.is_session(session) do
+    with true <- role in ["router", :router],
+         true <- not is_nil(SystemsRuntime.get_env(:salix_agent, :proactive_adapter)),
+         true <- unrecorded_in_activation?(session),
+         ids when is_list(ids) and ids != [] <- InternalSession.current_source_ids(session),
+         origins when is_list(origins) and origins != [] <-
+           InternalSession.current_turn_trusted_origins(session, ids),
+         false <- Enum.any?(origins, &Principal.human_authored?/1),
+         false <-
+           Enum.any?(
+             origins,
+             &(field(&1, :provider) == "loop" or
+                 field(&1, :proactive_handoff_kind) == "close_advice")
+           ),
+         [single] <-
+           origins
+           |> Enum.filter(&proactive_handoff_origin?/1)
+           |> Enum.uniq_by(
+             &{field(&1, :proactive_handoff_key), field(&1, :proactive_handoff_generation)}
+           ),
+         "internal" <- field(single, :provider),
+         "system" <- field(single, :source_actor_type),
+         home_id when is_binary(home_id) and home_id != "" <- field(single, :conversation_id),
+         key when is_binary(key) and key != "" <- field(single, :proactive_handoff_key),
+         generation when is_integer(generation) and generation >= 1 <-
+           field(single, :proactive_handoff_generation) do
+      {:ok, %{key: key, generation: generation, conversation_id: home_id}}
+    else
+      _ -> :none
+    end
+  end
+
+  def single_handoff_notify_target(_session, _role), do: :none
+
+  @doc """
+  Atomically commits `proactive.act` `notify` immediately before executing a
+  single-round `end_turn` Home reply on an unrecorded automatic handoff.
+
+  Raises on failure so the Home message is never sent when the notification
+  budget is closed or the matter changed; the failed tool result leaves the
+  turn open so the Router can `snooze` or inspect `proactive.state`.
+  """
+  def commit_before_terminal_reply!("im_api.internal.send_message", args, ctx)
+      when is_map(args) and is_map(ctx) do
+    with %{key: key, generation: generation, conversation_id: home_id} <-
+           ctx[:proactive_implicit_notify],
+         "done" <- ctx[:terminal_decision_outcome],
+         %{"kind" => "internal_system"} <- ctx[:terminal_reply_binding],
+         ^home_id <- field(args, :conversation_id),
+         "internal" <- field(args, :connect_id) do
+      commit_implicit_notify!(key, generation, ctx)
+    else
+      _ -> :ok
+    end
+  end
+
+  def commit_before_terminal_reply!(_name, _args, _ctx), do: :ok
+
+  defp commit_implicit_notify!(key, generation, ctx) do
+    module = SystemsRuntime.get_env(:salix_agent, :proactive_adapter)
+    if is_nil(module), do: raise("Comma proactive controls are unavailable")
+
+    tool_call_id = ctx[:tool_call_id] || ctx["tool_call_id"]
+
+    if not is_binary(tool_call_id) or tool_call_id == "" do
+      raise("proactive implicit notify requires tool_call_id")
+    end
+
+    request_id =
+      "proactive:" <>
+        (:crypto.hash(:sha256, tool_call_id) |> Base.url_encode64(padding: false))
+
+    act_args = %{
+      "action" => "notify",
+      "key" => key,
+      "generation" => generation,
+      "request_id" => request_id
+    }
+
+    case apply(module, :act, [act_args, ctx]) do
+      {:ok, _result} ->
+        :ok
+
+      {:error, :proactive_notification_budget_exhausted} ->
+        raise(
+          "Proactive notify failed before sending to Home (nothing was sent): " <>
+            ":proactive_notification_budget_exhausted. The notification pool is closed. " <>
+            "Read proactive.state and call proactive.act with action=\"snooze\" using that pool's next_at instead of sending."
+        )
+
+      {:error, :mail_source_changed} ->
+        raise(
+          "Proactive notify failed before sending to Home (nothing was sent): " <>
+            ":mail_source_changed. Read proactive.state to inspect the current generation before deciding."
+        )
+
+      {:error, reason} ->
+        raise(
+          "Proactive notify failed before sending to Home (nothing was sent): #{inspect(reason)}. " <>
+            "Call proactive.act explicitly or check proactive.state before sending."
+        )
+    end
+  end
+
   defp refuse?(call, session, role, phase) do
     role in ["router", :router] and phase == :clean and done_end_turn?(call) and
-      proactive_handoff_active?(session) and unrecorded_in_activation?(session)
+      proactive_handoff_active?(session) and unrecorded_in_activation?(session) and
+      not single_handoff_terminal_reply?(call, session, role)
+  end
+
+  defp single_handoff_terminal_reply?(call, session, role) do
+    with {:ok, %{conversation_id: home_id}} <- single_handoff_notify_target(session, role) do
+      carried_home_send?(call, home_id)
+    else
+      _ -> false
+    end
+  end
+
+  defp carried_home_send?(call, home_id) do
+    args = field(call, :args)
+    reply = if is_map(args), do: field(args, :reply), else: nil
+    params = if is_map(reply), do: field(reply, :params), else: nil
+    filter = if is_map(params), do: field(params, :delivery_filter), else: nil
+
+    is_map(args) and field(args, :no_reply) != true and is_map(reply) and
+      field(reply, :tool) == "im_api.internal.send_message" and is_map(params) and
+      field(params, :connect_id) == "internal" and
+      field(params, :conversation_id) == home_id and
+      (is_nil(filter) or filter == %{})
   end
 
   defp done_end_turn?(call) do
@@ -97,7 +234,10 @@ defmodule SalixAgent.ProactiveHandoffGuard do
   end
 
   defp proactive_handoff_origin?(origin) when is_map(origin),
-    do: field(origin, :proactive_handoff) == true and not Principal.human_authored?(origin)
+    do:
+      field(origin, :proactive_handoff) == true and
+        field(origin, :proactive_handoff_kind) != "close_advice" and
+        not Principal.human_authored?(origin)
 
   defp proactive_handoff_origin?(_origin), do: false
 

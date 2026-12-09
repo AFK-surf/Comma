@@ -223,7 +223,7 @@ test "composer: `@` offers Add, the models by vendor and recent Tasks in the Rou
   let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4"] }] }),
+    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", listed: true, profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4"] }], models: [comma_app_state::PickModel::{ id: "claude-opus-4", name: "Claude Opus 4", family: "Claude", vendor: "anthropic", efforts: [], serving: ["p1"] }] }),
   })))
   let t = page(m)
   t.run_shown(300.0)
@@ -262,13 +262,17 @@ test "chat: the task find in the header shows its place, 1 of 2 then 2 of 2, wit
   t.dispose()
 }
 
-// React: TasksRoute.test.tsx:215/236 "offers New task …" (the New task panel: its model chip, Create waits for words)
-test "new task: the panel names Comma's built-in model, Create waits for the first message, the chip opens Model & API" {
+// React: TasksRoute.test.tsx:215/236 + NewStationTaskDialog.tsx:2347 (the New task panel: disabled Model chip when
+// no models are loaded, active built-in chip once models arrive, Create waits for words)
+test "new task: empty models disables Model chip without redirecting to Settings, Create waits for the first message" {
   let (m, fx, t) = ct_tasks(comma_app_state::TasksView::Board)
   t.click(view::Role::Button, label=msg("tasks_create_new"))
   t.run_shown(400.0)
   debug_assert(t.query(view::Role::Dialog, label=msg("station_task_new")) is Some(_), "the panel")
-  debug_assert(shows(t, msg("station_task_builtin_model")), "the built-in model: \{joined(drawn_words(t))}")
+  // Empty model list: disabled "Model" button (no Settings redirect), matching NewStationTaskDialog.tsx:2347
+  let empty_chip = t.get(view::Role::Button, label=msg("station_task_model"))
+  debug_assert(empty_chip.disabled, "empty cloud models disables Model chip")
+  debug_assert(!shows(t, msg("station_task_builtin_model")), "no Comma built-in shown while model list is empty")
   debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "nothing typed: Create disabled")
   t.click(view::Role::TextField, label=msg("station_task_first_message"))
   t.type_text("   ")
@@ -276,11 +280,17 @@ test "new task: the panel names Comma's built-in model, Create waits for the fir
   debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "blank: still disabled")
   t.type_text("Draft the launch notes")
   t.run_shown(100.0)
-  debug_assert(!t.get(view::Role::Button, label=msg("station_task_create")).disabled, "words: enabled")
+  debug_assert(t.get(view::Role::Button, label=msg("station_task_create")).disabled, "empty cloud models: Create stays disabled even with words")
   let _ = fx
-  t.click(view::Role::Button, label=msg("station_task_builtin_model"))
-  t.run_shown(400.0)
-  debug_assert(m.settings.get() == Some(comma_app_state::SettingsTab::Models), "the chip opens Model & API")
+  debug_assert(m.settings.get() is None, "Model chip does not open Settings when empty")
+  // Once cloud models load with built-in Comma, both Model chip and Create enable
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "", family: "", efforts: [], explicit: false, default: true },
+  ]))
+  t.run_shown(200.0)
+  let loaded_chip = t.get(view::Role::Button, label=msg("station_task_builtin_model"))
+  debug_assert(!loaded_chip.disabled, "loaded built-in model chip is enabled")
+  debug_assert(!t.get(view::Role::Button, label=msg("station_task_create")).disabled, "words + loaded cloud model: Create enabled")
   t.dispose()
 }
 

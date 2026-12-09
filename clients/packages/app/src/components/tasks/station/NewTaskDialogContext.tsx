@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -33,6 +34,12 @@ type NewTaskDialogContextValue = {
    * request target's grant) it opens as a New request to it.
    */
   open: (workspace?: string, options?: NewTaskOpenOptions) => void;
+  /**
+   * Registers an inline New Task handler for the current view (e.g. Tasks
+   * split-pane Inbox) so plain `open()` calls focus it instead of opening the
+   * modal dialog.
+   */
+  registerInlineHandler: (handler: () => void) => () => void;
 };
 
 const NewTaskDialogContext = createContext<NewTaskDialogContextValue | null>(null);
@@ -64,14 +71,36 @@ export function NewTaskDialogProvider({ children }: { children: ReactNode }) {
         () => undefined
       );
   }, [available, call, workspace]);
+  const inlineHandlerRef = useRef<(() => void) | null>(null);
+  const registerInlineHandler = useCallback((handler: () => void) => {
+    inlineHandlerRef.current = handler;
+    return () => {
+      if (inlineHandlerRef.current === handler) {
+        inlineHandlerRef.current = null;
+      }
+    };
+  }, []);
   const open = useCallback(
     (shown?: string, options?: NewTaskOpenOptions) => {
       const target = guest ? undefined : (shown ?? workspace);
-      if (target) setOpenIn({ workspace: target, ...options });
+      if (!target) return;
+      if (
+        !options?.requestTo &&
+        !options?.onCreated &&
+        (!shown || shown === workspace) &&
+        inlineHandlerRef.current
+      ) {
+        inlineHandlerRef.current();
+        return;
+      }
+      setOpenIn({ workspace: target, ...options });
     },
     [guest, workspace]
   );
-  const value = useMemo(() => ({ available, open }), [available, open]);
+  const value = useMemo(
+    () => ({ available, open, registerInlineHandler }),
+    [available, open, registerInlineHandler]
+  );
   return (
     <NewTaskDialogContext.Provider value={value}>
       {children}
@@ -93,9 +122,25 @@ export function NewTaskDialogProvider({ children }: { children: ReactNode }) {
   );
 }
 
-const unavailable: NewTaskDialogContextValue = { available: false, open: () => {} };
+const unavailable: NewTaskDialogContextValue = {
+  available: false,
+  open: () => {},
+  registerInlineHandler: () => () => {},
+};
 
 /** The window's New Task panel; outside the provider it is never available. */
 export function useNewTaskDialog(): NewTaskDialogContextValue {
   return useContext(NewTaskDialogContext) ?? unavailable;
+}
+
+/**
+ * Registers a view's inline New Task panel to handle plain `newTask.open()`
+ * calls (shortcut, menu bar, command palette) instead of opening the modal.
+ */
+export function useRegisterInlineNewTask(handler: (() => void) | undefined) {
+  const { registerInlineHandler } = useNewTaskDialog();
+  useEffect(() => {
+    if (!handler) return undefined;
+    return registerInlineHandler(handler);
+  }, [handler, registerInlineHandler]);
 }

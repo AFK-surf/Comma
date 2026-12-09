@@ -16,6 +16,7 @@ class WorkspaceCalls(
     private val api: CommaApi,
     val workspaceId: String,
     val groupId: String,
+    val workspaceKind: String? = null,
     private val isCurrent: () -> Boolean,
 ) {
     val current: Boolean get() = isCurrent()

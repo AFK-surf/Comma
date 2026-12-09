@@ -115,7 +115,7 @@ test "New task places: the account's machines are its enrolled stations, its com
   debug_assert(!h.core.task_machines().known, "while read")
   debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/stations", 200, "{\"stations\":[{\"id\":\"st_lab\",\"name\":\"Lab Mac\",\"version\":\"1.2.0\",\"online\":true,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"},{\"id\":\"st_off\",\"name\":\"Old Mac\",\"version\":null,\"online\":false,\"enrolled_at\":1720000000,\"enrolled_by\":\"u_1\"}]}"), "the roster")
   let devices = "{\"devices\":[" +
-    "{\"device_id\":\"dev_mini\",\"name\":\"mac-mini\",\"alias\":\"Mini\",\"status\":\"connected\",\"station_id\":\"st_mini\",\"tasks_readiness\":\"ready\"}," +
+    "{\"device_id\":\"dev_mini\",\"name\":\"mac-mini\",\"alias\":\"Default workspace Station\",\"status\":\"connected\",\"station_id\":\"st_mini\",\"tasks_readiness\":\"ready\"}," +
     "{\"device_id\":\"dev_air\",\"name\":\"Air\",\"status\":\"connected\",\"station_id\":null,\"tasks_readiness\":\"device_needs_station\"}," +
     "{\"device_id\":\"dev_old\",\"name\":\"Lab Mac\",\"status\":\"connected\",\"station_id\":\"st_old\",\"tasks_readiness\":\"station_outdated\"}," +
     "{\"device_id\":\"dev_sf\",\"name\":\"Monoid\",\"status\":\"connected\",\"station_id\":\"st_sf\",\"device_kind\":\"stillfail\",\"tasks_readiness\":\"device_needs_station\"}," +
@@ -130,7 +130,7 @@ test "New task places: the account's machines are its enrolled stations, its com
     ids.push(s.id)
   }
   debug_assert(ids == ["st_lab", "st_off", "st_mini"], "enrolled first, then a computer's own station; an outdated one and a still.fail station not: \{ids.length()}")
-  debug_assert(v.stations[0].online && !v.stations[1].online && v.stations[2].name == "Mini" && v.stations[2].online, "online as said; a computer by its alias")
+  debug_assert(v.stations[0].online && !v.stations[1].online && v.stations[2].name == "mac-mini" && v.stations[2].online, "online as said; a computer by its name over default alias")
   debug_assert(v.installs.length() == 2 && v.installs[0].device_id == "dev_air" && !v.installs[0].outdated && v.installs[1].device_id == "dev_old" && v.installs[1].outdated && v.installs[1].name == "Lab Mac", "the computers that need their station: \{v.installs.length()}")
   debug_assert(comma_protocol::device_short_id("dev_a1b2c3d4") == "ID c3d4" && comma_protocol::device_short_id("abc") == "ID abc", "deviceShortId")
 }

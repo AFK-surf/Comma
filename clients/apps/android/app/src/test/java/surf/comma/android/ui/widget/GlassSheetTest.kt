@@ -1,5 +1,6 @@
 package surf.comma.android.ui.widget
 
+import android.animation.ValueAnimator
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -12,10 +13,15 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageView
 import androidx.activity.ComponentActivity
+import surf.comma.android.ui.ActionMenu
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -25,6 +31,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowChoreographer
 import org.robolectric.shadows.ShadowLooper
 import surf.comma.android.R
 import java.util.concurrent.TimeUnit
@@ -394,6 +401,84 @@ class GlassSheetTest {
         assertTrue("expected top band to blur stripes smoothly (contrast=$blurredContrast)", blurredContrast <= 8)
         assertTrue("expected content below band to stay sharp (contrast=$sharpContrast)", sharpContrast > 150)
         shot.bitmap.recycle()
+    }
+
+    @Config(sdk = [35], qualifiers = LIGHT)
+    @Test fun `opening a submenu over a closing glass menu restores the anchor alpha and dims disabled icons`() {
+        // Clear any stale AnimationHandler bound to an earlier Robolectric test's Choreographer in this sandbox.
+        resetSpringFrames()
+        ShadowChoreographer.setPaused(false)
+        setDurationScale(1f)
+        LiquidGlass.enabled = true
+        try {
+            Robolectric.buildActivity(ComponentActivity::class.java).use { controller ->
+                val activity = controller.get()
+                activity.setTheme(R.style.Theme_Chat)
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
+                controller.create()
+                val density = activity.resources.displayMetrics.density
+                val anchor = View(activity)
+                val root = FrameLayout(activity).apply {
+                    addView(anchor, FrameLayout.LayoutParams((140 * density).roundToInt(), (44 * density).roundToInt(), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                        topMargin = (40 * density).roundToInt()
+                    })
+                }
+                activity.setContentView(root)
+                controller.start().resume().visible()
+                ShadowLooper.idleMainLooper()
+
+                var pickedSub = false
+                ActionMenu(activity)
+                    .item("Workspace") {
+                        anchor.post {
+                            ActionMenu(activity).item("Station A") { pickedSub = true }.show(anchor)
+                        }
+                    }
+                    .item("Waiting", iconDrawable = ColorDrawable(Color.BLACK), enabled = false) {}
+                    .show(anchor)
+                ShadowLooper.idleMainLooper()
+
+                val decor = activity.window.decorView as ViewGroup
+                fun findDesc(v: View, desc: String): View? {
+                    if (v.contentDescription?.toString() == desc) return v
+                    if (v is ViewGroup) for (i in 0 until v.childCount) findDesc(v.getChildAt(i), desc)?.let { return it }
+                    return null
+                }
+                val disabledRow = findDesc(decor, "Waiting") as ViewGroup
+                val disabledIcon = (0 until disabledRow.childCount).map(disabledRow::getChildAt).filterIsInstance<ImageView>().last()
+                assertTrue("disabled iconDrawable row should dim its icon", disabledIcon.alpha < 0.5f)
+
+                // Triggering the submenu dismisses the first menu asynchronously while anchor.alpha is 0f, then opens the second.
+                findDesc(decor, "Workspace")!!.performClick()
+                ShadowLooper.idleMainLooper()
+                val layersAfterSubmenu = (0 until decor.childCount).map(decor::getChildAt).filterIsInstance<GlassMenuLayer>()
+                assertEquals("only the submenu's GlassMenuLayer remains attached", 1, layersAfterSubmenu.size)
+
+                findDesc(decor, "Station A")!!.performClick()
+                repeat(60) { ShadowLooper.idleMainLooper(16, TimeUnit.MILLISECONDS) }
+                ShadowLooper.idleMainLooper()
+                assertTrue("submenu action ran", pickedSub)
+                assertEquals("anchor alpha returns to full visibility after submenu closes", 1f, anchor.alpha, 0.01f)
+                val remainingLayers = (0 until decor.childCount).map(decor::getChildAt).filterIsInstance<GlassMenuLayer>()
+                assertEquals("no GlassMenuLayer leaks after close", 0, remainingLayers.size)
+            }
+        } finally {
+            ShadowChoreographer.setPaused(false)
+            setDurationScale(1f)
+            resetSpringFrames()
+        }
+    }
+
+    private fun setDurationScale(scale: Float) {
+        ValueAnimator::class.java.getDeclaredMethod("setDurationScale", Float::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+            .invoke(null, scale)
+    }
+
+    private fun resetSpringFrames() {
+        Class.forName("androidx.dynamicanimation.animation.AnimationHandler")
+            .getDeclaredField("sAnimatorHandler").apply { isAccessible = true }
+            .let { (it.get(null) as ThreadLocal<*>).remove() }
     }
 
     private class Shot(val bitmap: Bitmap, val density: Float)

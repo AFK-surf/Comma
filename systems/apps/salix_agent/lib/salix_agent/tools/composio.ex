@@ -255,6 +255,8 @@ defmodule SalixAgent.Tools.Composio do
       {:ok, _account} ->
         case client().delete_connected_account(settings, connected_account_id) do
           :ok ->
+            notify_connection_deleted(group_id, connected_account_id)
+
             Jason.encode!(%{
               "status" => "deleted",
               "connected_account_id" => connected_account_id
@@ -513,6 +515,21 @@ defmodule SalixAgent.Tools.Composio do
 
   defp client do
     SystemsRuntime.get_env(:salix_agent, :composio_client_mod, SalixStore.Composio)
+  end
+
+  defp notify_connection_deleted(group_id, connected_account_id) do
+    case SystemsRuntime.get_env(:salix_agent, :composio_connection_observer) do
+      mod when is_atom(mod) and not is_nil(mod) ->
+        if Code.ensure_loaded?(mod) and
+             function_exported?(mod, :on_composio_connection_deleted, 2) do
+          mod.on_composio_connection_deleted(group_id, connected_account_id)
+        end
+
+      _ ->
+        :ok
+    end
+  rescue
+    _ -> :ok
   end
 
   # ---- arg helpers (same conventions as SalixAgent.Tools.OAuth) ----

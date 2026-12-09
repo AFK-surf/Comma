@@ -1,0 +1,166 @@
+// The Mac apps' host held to the Electron app's MacAppsService (modules/mac-apps/index.ts): the switches' file, the
+// snapshot made from MacAppsHost's answers, a switch turned on only where a tool can run, System Settings' panes, the
+// icons; and the chain from the page's switch through this host to the model and back, macOS only.
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_protocol"
+import "json"
+import "signals"
+import "ui"
+
+fn mah_json(s : String) -> json::Json {
+  match json::parse(s) {
+    Ok(v) => v
+    Err(_) => json::Json::Null
+  }
+}
+
+let mah_tools : String = "{\"tools\":[{\"name\":\"calendar_list_events\",\"title\":\"List events\",\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"calendar_delete_event\",\"annotations\":{\"destructiveHint\":true}},{\"name\":\"contacts_search\",\"title\":\"Search contacts\"},{\"name\":\"system_screenshot\",\"title\":\"Screenshot\"},{\"name\":\"system_volume\",\"title\":\"Volume\"}]}"
+
+let mah_perms : String = "{\"apps\":[{\"app\":\"calendar\",\"requirements\":[{\"requirement\":\"calendars\",\"state\":\"granted\",\"on_enable\":true,\"tools\":[]}]},{\"app\":\"contacts\",\"requirements\":[{\"requirement\":\"contacts\",\"state\":\"denied\",\"on_enable\":true,\"tools\":[]}]},{\"app\":\"system\",\"requirements\":[{\"requirement\":\"screen_recording\",\"state\":\"not_granted\",\"on_enable\":false,\"tools\":[\"system_screenshot\"]}]},{\"app\":\"safari\",\"requirements\":[]}]}"
+
+test "mac apps host: the switches' file read and written as FileMacAppsSwitches keeps it" {
+  debug_assert(mac_switches_of("{\"enabled\":[\"notes\",\"calendar\"]}") == ["notes", "calendar"], "read")
+  debug_assert(mac_switches_of("") == [] && mac_switches_of("{}") == [] && mac_switches_of("not json") == [], "none yet: every app off")
+  debug_assert(mac_switches_of("{\"enabled\":[\"calendar\",\"safari\"]}") == [], "an app that is none: not a switches' file")
+  debug_assert(mac_switches_json(["notes", "calendar"]) == "{\"enabled\":[\"calendar\",\"notes\"]}\n", "written in the apps' order")
+  debug_assert(mac_switches_of(mac_switches_json(["vision", "maps"])) == ["maps", "vision"], "round trip")
+  debug_assert(mac_switches_path("/d") == "/d/mac-apps/switches.json", "beside the app's data")
+}
+
+test "mac apps host: a snapshot from the server's tools and permissions; the switches alone when it could not be read" {
+  let s = mac_snapshot(7, "{\"enabled\":[\"calendar\",\"system\"]}", Ok(mah_json(mah_tools)), Ok(mah_json(mah_perms)))
+  debug_assert(s.revision == 7 && s.status == "ready" && s.apps.length() == 10 && s.activity.length() == 0, "ready, ten apps, no calls served")
+  let cal = s.apps[0]
+  debug_assert(cal.id == "calendar" && cal.enabled && cal.tools.length() == 2 && cal.tools[0].title == "List events" && cal.tools[0].read_only && cal.tools[1].title == "calendar_delete_event" && cal.tools[1].destructive, "its tools, titled")
+  debug_assert(cal.requirements == [comma_app_state::MacAppRequirement::{ requirement: "calendars", state: "granted", on_enable: true, tools: [] }], "its permission")
+  debug_assert(!s.apps[2].enabled && s.apps[2].requirements[0].state == "denied", "contacts: off, denied")
+  let err = mac_snapshot(8, "{\"enabled\":[\"notes\"]}", Err("the helper did not answer tools/list"), Ok(mah_json(mah_perms)))
+  debug_assert(err.status == "error" && err.message == "the helper did not answer tools/list" && err.apps[5].enabled && err.apps[5].tools.length() == 0, "error: the switches alone")
+  debug_assert(mac_unavailable(9).status == "unavailable" && mac_unavailable(9).apps.length() == 0, "no MacAppsHost")
+}
+
+test "mac apps host: a tool runs where each permission it needs is granted; System Settings' pane of each permission" {
+  let reqs = mac_permissions_of(mah_json(mah_perms))
+  debug_assert(reqs.length() == 3, "the apps it knows")
+  let sys = reqs[2].1
+  debug_assert(!mac_tool_usable("system_screenshot", sys) && mac_tool_usable("system_volume", sys), "only the tool that needs it")
+  debug_assert(!mac_tool_usable("contacts_search", reqs[1].1), "every tool needs a permission that names none")
+  // (comma/requestPermission's answer: one app)
+  let one = mac_permissions_of(mah_json("{\"app\":\"notes\",\"requirements\":[{\"requirement\":\"automation:com.apple.Notes\",\"state\":\"granted\",\"on_enable\":true}]}"))
+  debug_assert(one.length() == 1 && one[0].0 == "notes" && one[0].1[0].tools.length() == 0, "one app")
+  debug_assert(mac_privacy_url("calendars") == Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars") && mac_privacy_url("automation:com.apple.Notes") == Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") && mac_privacy_url("screen_recording") == Some("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") && mac_privacy_url("microphone") is None, "panes")
+  debug_assert(mac_app_of("calendar_list_events") == "calendar" && mac_app_of("finder_open") == "", "a tool's app")
+}
+
+test "mac apps host: the icons as PNG bytes by key; the call's session held open till it is answered" {
+  let icons = mac_icons_of(mah_json("{\"icons\":{\"mac\":\"iVBORw0KGgo=\",\"notes\":7}}"))
+  debug_assert(icons.length() == 1 && icons[0].0 == "mac" && icons[0].1.length() == 8 && icons[0].1[1].to_int() == 0x50, "Finder's PNG; a value that is none left out")
+  let cmd = helper_rpc_command("/opt/Mac Apps/MacAppsHost", ["serve"], "comma/permissions", comma_protocol::jobj([]), steps=15)
+  debug_assert(cmd.contains("mkfifo") && cmd.contains("'/opt/Mac Apps/MacAppsHost' 'serve' < \"$d/in\"") && cmd.contains("& wp=$!") && cmd.contains("kill -0") && cmd.contains("kill -TERM") && cmd.contains("kill -KILL") && cmd.contains("top2(") && cmd.contains("-lt 15") && cmd.contains("\"method\":\"comma/permissions\""), cmd)
+  // (framed=true requires newline-terminated top-level id=2, ignoring nested id=2 and partial trailing lines)
+  debug_assert(rpc_answer("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}", 2, framed=true) is None, "unterminated line rejected when framed")
+  debug_assert(rpc_answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"nested\":{\"id\":2}}}\n", 2, framed=true) is None, "nested id=2 rejected")
+  debug_assert(rpc_answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"nested\":{\"id\":2}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n", 2, framed=true) is Some(Ok(_)), "complete framed top-level id=2 accepted")
+}
+
+// (a bridge on the demo's model, its Mac apps' worker never run: what the host asks is read off the worker's queue)
+fn mah_host(on_mac : Bool) -> (comma_bridge::Bridge, MacAppsHost, ui::WorkerCtx[MacCmd, MacEv]) {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, platform_now(), false))
+  let (worker, ctx) : (ui::Worker[MacCmd, MacEv], ui::WorkerCtx[MacCmd, MacEv]) = ui::Worker::pair()
+  (b, MacAppsHost::new(b, worker, "/data", on_mac), ctx)
+}
+
+fn mah_now(b : comma_bridge::Bridge) -> comma_app_state::MacAppsSnapshot {
+  match signals::untracked(fn() { b.model.mac.snapshot.get() }) {
+    Some(s) => s
+    None => abort("no snapshot")
+  }
+}
+
+let mah_found : String = "[{\"helper\":\"mac-apps\",\"status\":\"available\",\"path\":\"/A/MacAppsHost\"}]"
+
+test "mac apps host: off macOS nothing is said; on a Mac without MacAppsHost, unavailable; with it, read and its icons asked" {
+  let (b, h, _ctx) = mah_host(false)
+  h.probed(mah_found)
+  debug_assert(signals::untracked(fn() { b.model.mac.snapshot.get() }) is None, "Windows, Linux: nothing")
+  let (b2, h2, _ctx2) = mah_host(true)
+  h2.probed("[{\"helper\":\"mac-apps\",\"status\":\"unavailable\",\"reason\":\"not-installed\"}]")
+  debug_assert(mah_now(b2).status == "unavailable", "unavailable")
+  let (b3, h3, _ctx3) = mah_host(true)
+  h3.probed(mah_found)
+  debug_assert(h3.program == "/A/MacAppsHost" && h3.reading == 1 && h3.icons_read, "read, icons asked")
+  h3.heard(MacEv::MacReadDone("{\"enabled\":[\"calendar\"]}", true, mah_tools, true, mah_perms, 0))
+  h3.heard(MacEv::MacIconsDone(true, "{\"icons\":{\"mac\":\"iVBORw0KGgo=\"}}"))
+  debug_assert(signals::untracked(fn() { b3.model.mac.available() }) && mah_now(b3).apps[0].enabled && (match signals::untracked(fn() { b3.model.mac.icons.get() }) { Some(xs) => xs.length(); None => -1 }) == 1, "told to the model")
+  h3.focused()
+  debug_assert(h3.reading == 1, "the window's focus reads again")
+  h3.focused()
+  debug_assert(h3.reading == 1, "not twice while one waits")
+}
+
+test "mac apps host: a switch from the page through the host and back: on, refused by macOS, not asked" {
+  let (b, h, _ctx) = mah_host(true)
+  h.probed(mah_found)
+  h.heard(MacEv::MacReadDone("", true, mah_tools, true, mah_perms, 0))
+  let m = b.model
+  // (the page's switch: the model asks, the bridge carries the effect to its shell, the shell to this host)
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::MacApps(fx) => h.effect(fx)
+      _ => ()
+    }
+  })
+  b.act(comma_app_state::AppAction::MacApps(comma_app_state::MacAppsAct::MacSetEnabled("calendar", true)))
+  debug_assert(signals::untracked(fn() { m.mac.pending.get() }) == ["calendar"] && h.reading == 1, "asked of the worker, waiting")
+  h.heard(MacEv::MacSwitched("calendar", true, true, "", 0, 1))
+  h.heard(MacEv::MacReadDone("{\"enabled\":[\"calendar\"]}", true, mah_tools, true, mah_perms, 0))
+  debug_assert(signals::untracked(fn() { m.mac.pending.get() }).length() == 0 && mah_now(b).apps[0].enabled, "on, free again")
+  b.act(comma_app_state::AppAction::MacApps(comma_app_state::MacAppsAct::MacSetEnabled("contacts", true)))
+  h.heard(MacEv::MacSwitched("contacts", true, false, "", 0, 2))
+  h.heard(MacEv::MacReadDone("{\"enabled\":[\"calendar\"]}", true, mah_tools, true, mah_perms, 0))
+  debug_assert(signals::untracked(fn() { m.mac.not_allowed.get() }) == ["contacts"], "macOS did not allow it: off, remembered")
+  b.act(comma_app_state::AppAction::MacApps(comma_app_state::MacAppsAct::MacSetEnabled("notes", true)))
+  h.heard(MacEv::MacSwitched("notes", true, false, "the helper did not answer comma/requestPermission", 0, 3))
+  debug_assert(signals::untracked(fn() { m.mac.pending.get() }).length() == 0 && !signals::untracked(fn() { m.mac.not_allowed.get() }).contains("notes") && h.reading == 0, "could not be asked: free again, nothing said refused, reading decremented")
+  h.focused()
+  debug_assert(h.reading == 1, "focused reads again after failed switch did not leak reading")
+}
+
+test "mac apps host: DeskHost begin_reset + reset_done drops stale pre-reset switch/read events and reads fresh state" {
+  let (b, h, _ctx) = mah_host(true)
+  let (dw, _dctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let opened : Array[String] = []
+  let closed : Array[Int] = []
+  let desk = DeskHost::new(b, dw, "/tmp/desk-reset-test", script_book(opened, closed))
+  desk.on_reset_close(fn() { h.begin_reset() })
+  desk.on_reset_done(fn() { h.reset_done() })
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::MacApps(fx) => h.effect(fx)
+      _ => ()
+    }
+  })
+  h.probed(mah_found)
+  h.heard(MacEv::MacReadDone("{\"enabled\":[\"calendar\"]}", true, mah_tools, true, mah_perms, 0))
+  debug_assert(h.reading == 0 && mah_now(b).apps[0].enabled, "calendar on before reset")
+  b.act(comma_app_state::AppAction::MacApps(comma_app_state::MacAppsAct::MacSetEnabled("contacts", true)))
+  debug_assert(h.reading == 1, "in-flight switch gen=0")
+  // (App Reset starts while switch is in flight: bumps reset_gen to 1)
+  debug_assert(desk.reset(), "reset started")
+  debug_assert(h.reset_gen.load() == 1 && signals::untracked(fn() { b.model.mac.pending.get() }).length() == 0, "reset_gen bumped and pending cleared")
+  // (stale pre-reset switch/read arriving from worker must be dropped without restoring old switches or not_allowed)
+  h.heard(MacEv::MacSwitched("contacts", true, false, "reset", 0, 1))
+  debug_assert(h.reading == 0 && signals::untracked(fn() { b.model.mac.not_allowed.get() }).length() == 0, "stale aborted switch decremented reading and was dropped")
+  // (DeskEv::ResetDone queues MacResetAndRead at gen=1)
+  desk.heard(DeskEv::ResetDone(3, [].to_imm()))
+  debug_assert(h.reading == 1, "ResetDone queued gen=1 MacResetAndRead")
+  // (an even later stale gen=0 read is ignored, while gen=1 read sets all switches off)
+  h.heard(MacEv::MacReadDone("{\"enabled\":[\"calendar\"]}", true, mah_tools, true, mah_perms, 0))
+  debug_assert(mah_now(b).apps[0].enabled, "gen=0 read dropped")
+  h.reading = 1
+  h.heard(MacEv::MacReadDone("", true, mah_tools, true, mah_perms, 1))
+  debug_assert(h.reading == 0 && !mah_now(b).apps[0].enabled && signals::untracked(fn() { b.model.mac.not_allowed.get() }).length() == 0, "gen=1 read cleared switches cleanly")
+}

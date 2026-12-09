@@ -270,6 +270,79 @@ defmodule BridgeForTeamsWeb.DashboardAPISettingsTest do
       assert reloaded.default_task_model == @opus
       assert reloaded.allowed_models == [@opus]
     end
+
+    test "offers platform-served models for default Task and Router and resolves them as platform-funded",
+         %{conn: conn, org: org} do
+      SalixAgent.TestSupport.configure_platform_models!()
+
+      {:ok, key} =
+        SalixAgent.AccountPool.create(SalixAgent.AccountPool.platform_tenant(), %{
+          "credential_kind" => "provider_api_key",
+          "source" => "openrouter",
+          "api_key" => "sk-or-v1-platform-models-0000"
+        })
+
+      on_exit(fn ->
+        SalixAgent.SubscriptionStore.query("DELETE FROM subscription_accounts WHERE id=$1", [
+          key["id"]
+        ])
+      end)
+
+      data = conn |> get(settings_path(org, "models")) |> json_response(200) |> data()
+
+      assert Enum.any?(data["platform_options"]["task"], fn option ->
+               option["choice"] == %{
+                 "kind" => "platform",
+                 "tier" => "worker",
+                 "model" => "gpt-5.5"
+               } and option["served_by"] == "platform"
+             end)
+
+      assert Enum.any?(data["platform_options"]["router"], fn option ->
+               option["choice"] == %{
+                 "kind" => "platform",
+                 "tier" => "router",
+                 "model" => "gpt-5.5"
+               } and option["served_by"] == "platform"
+             end)
+
+      platform_task = %{"kind" => "platform", "tier" => "worker", "model" => "gpt-5.5"}
+      platform_router = %{"kind" => "platform", "tier" => "router", "model" => "gpt-5.5"}
+
+      # Mismatched tier (router choice in default_task_model) is refused.
+      assert %{"error" => %{"code" => "invalid_model_settings"}} =
+               conn
+               |> put(settings_path(org, "models"), %{"default_task_model" => platform_router})
+               |> json_response(422)
+
+      # Saving platform-provided defaults works even when allowed_models is restricted.
+      saved =
+        conn
+        |> put(settings_path(org, "models"), %{
+          "allowed_models" => [@opus],
+          "default_task_model" => platform_task,
+          "default_router_model" => platform_router
+        })
+        |> json_response(200)
+        |> data()
+
+      assert saved["default_task_model"]["choice"] == platform_task
+      assert saved["default_task_model"]["served_by"] == "platform"
+      assert saved["default_router_model"]["choice"] == platform_router
+      assert saved["default_router_model"]["served_by"] == "platform"
+
+      {:ok, reloaded} = Orgs.get_org(org.id)
+      assert reloaded.default_task_model == platform_task
+      assert reloaded.default_router_model == platform_router
+
+      # Both choices resolve to the exact model with platform credentials (not tenant-funded).
+      for choice <- [platform_task, platform_router] do
+        assert {:ok, llm} = SalixAgent.ModelChoice.resolve_llm(choice, org.salix_tenant_id)
+        llm = Map.new(llm, fn {k, v} -> {to_string(k), v} end)
+        assert llm["credential_scope"] == "platform"
+        refute SalixAgent.LLMMetering.tenant_funded_route?(llm)
+      end
+    end
   end
 
   describe "Single sign-on" do

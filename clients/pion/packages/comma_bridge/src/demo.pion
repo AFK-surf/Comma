@@ -353,7 +353,11 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
       ("POST", ws + "/recommendations/dismissals", DEMO_ROUTINES),
       ("POST", ws + "/coding/sessions", "{\"task_id\":\"t-new\",\"group_id\":\"g_demo\"}"),
       // The New task window's repositories and a repository's branches (the branches first: the repositories' path
-      // begins theirs), and the account's machines: its enrolled stations and its own computers.
+      // begins theirs), the workspace's cloud Task models (Comma built-in by default), and the account's machines:
+      // its enrolled stations and its own computers.
+      ("GET", "/v1/comma/model-catalog", "{\"sources\":{},\"models\":[]}"),
+      ("GET", ws + "/subscription-accounts?view=profiles&after=", "{\"accounts\":[],\"next\":\"\"}"),
+      ("GET", ws + "/agent-models", "{\"agents\":{\"router\":{\"agent_id\":\"default\",\"selection\":{\"kind\":\"builtin\"}}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}}}"),
       ("GET", ws + "/coding/repos/example/demo-site/branches", "{\"branches\":[\"main\",\"release/1.4\"]}"),
       ("GET", ws + "/coding/repos", "{\"repos\":[{\"owner\":\"example\",\"name\":\"demo-site\",\"default_branch\":\"main\",\"private\":false}]}"),
       ("GET", ws + "/stations", "{\"stations\":[]}"),
@@ -493,8 +497,18 @@ pub fn DemoApp::settle(self : DemoApp) -> Unit {
         None => ()
       }
     }
+    // A running Task's participant feed (task-workers.ts): no Worker bound in the demo until a test binds one.
+    let task_feed = g + "/conversations/events?wait="
+    match h.find("GET", task_feed) {
+      Some(r) if h.stream_accept(r.req.path, 200, "") => {
+        let conv = r.req.path.slice(r.req.path.index_of("conversation_id=") + 16, r.req.path.length())
+        let _ = h.stream_push(r.req.path, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"" + conv + "\",\"bound_worker\":null,\"participants\":[]}\n\n")
+        moved = true
+      }
+      _ => ()
+    }
     // The group's stream.
-    let group_events = g + "/conversations/events"
+    let group_events = g + "/conversations/events?with="
     if h.find("GET", group_events).is_some() && h.stream_accept(group_events, 200, "") {
       let _ = h.stream_push(group_events,
         "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g_demo\",\"conversation_id\":\"t-smoke\",\"participants\":[{\"conversation_id\":\"t-smoke\",\"participant_id\":\"worker-smoke\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":1720000000}]}\n\n")

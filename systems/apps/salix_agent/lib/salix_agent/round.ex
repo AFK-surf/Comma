@@ -1618,7 +1618,7 @@ defmodule SalixAgent.Round do
 
       {:guard_parked, {guard, detail}} ->
         log_guard_parked(host, guard, detail)
-        report_task_failure(host, :guard)
+        report_task_failure(host, :guard, %{"guard" => guard})
 
       {:llm_parked, {streak, meta}} ->
         Logger.error(
@@ -1661,12 +1661,13 @@ defmodule SalixAgent.Round do
 
   # The kernel's own failure notice answers only a human source; a Worker's
   # Task gets its report here.
-  defp report_task_failure(host, reason) do
+  defp report_task_failure(host, reason, extra_detail \\ nil) do
     detail =
-      case host[:response] do
-        {:error, %{} = info} -> info
-        _ -> nil
-      end
+      extra_detail ||
+        case host[:response] do
+          {:error, %{} = info} -> info
+          _ -> nil
+        end
 
     SalixAgent.WorkerTaskFailureReport.maybe_send(
       loop_state(host.context),
@@ -1864,6 +1865,18 @@ defmodule SalixAgent.Round do
       tool_disclosure: config[:tool_disclosure],
       llm_tool_envelope: true,
       terminal_decision_outcome: terminal_decision_outcome,
+      proactive_implicit_notify:
+        if(terminal_decision_outcome == "done" and visible_phase(host) == :clean,
+          do:
+            case SalixAgent.ProactiveHandoffGuard.single_handoff_notify_target(
+                   session,
+                   config[:role]
+                 ) do
+              {:ok, target} -> target
+              :none -> nil
+            end,
+          else: nil
+        ),
       trace_ctx: host.trace_ctx,
       billing_context: session_billing_context(session),
       defer_tool_observations: true,

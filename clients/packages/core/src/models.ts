@@ -40,6 +40,7 @@ import {
   taskModelSelectionSchema,
   taskPlaceSchema,
   taskPlaceSelectionSchema,
+  wireReplyStyleSchema,
 } from "./comma/schemas.ts";
 import type {
   AgentModels,
@@ -247,10 +248,17 @@ export class Models {
           ? ctx.session.current()?.doc<{
               agent: string;
               name: string;
-              reply_style?: ReplyStyle;
+              reply_style?: unknown;
             }>(`router:${workspace}`)?.value
           : undefined;
-        if (cached) this.#router.set(routerKey(topic), cached);
+        if (cached) {
+          const parsedStyle = wireReplyStyleSchema.safeParse(cached.reply_style);
+          this.#router.set(routerKey(topic), {
+            agent: cached.agent,
+            name: cached.name,
+            ...(parsedStyle.success ? { reply_style: parsedStyle.data } : {}),
+          });
+        }
         this.#live.run(topic, this.#readRouter(topic));
       },
       stop: (topic) => {
@@ -525,7 +533,7 @@ export class Models {
           const parsed = replyStyleSchema.safeParse(
             (p as { style?: unknown } | null)?.style
           );
-          if (!parsed.success) throw CoreError.invalid("style is default or concise");
+          if (!parsed.success) throw CoreError.invalid("style is default or chat");
           return this.#setReplyStyle(workspace, parsed.data);
         },
       },

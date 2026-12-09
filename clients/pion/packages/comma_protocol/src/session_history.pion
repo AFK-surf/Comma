@@ -51,6 +51,87 @@ pub struct HistoryInputSource {
   pub chat_type : String
 }
 
+// What a Worker's step reads of a tool's arguments (workerProgress.ts `stepDetail`, `entryArguments`): whether the
+// arguments are an object with any key (an echo replaces the one before only then), and each key the step reads that
+// they have, with its words on one line (`words`), or None where it is null. `file_ref` holds the words of its `path`.
+#derive(Eq, Debug)
+pub struct HistoryStepArgs {
+  pub any : Bool
+  pub fields : Array[(String, Option[String])]
+}
+
+pub let history_step_args_none : HistoryStepArgs = HistoryStepArgs::{ any: false, fields: [] }
+
+let STEP_ARG_KEYS : FixedArray[String] = ["description", "content", "text", "message", "query", "pattern", "path", "file_ref"]
+
+// (workerProgress.ts `words`: a string, or the text of content blocks, on one line)
+fn sh_step_words(v : json::Json) -> String {
+  let raw = match v {
+    json::Json::Str(s) => s
+    json::Json::Array(arr) => {
+      let parts : Array[String] = []
+      for b in arr {
+        match b {
+          json::Json::Object(_) =>
+            match b.get("text") {
+              Some(json::Json::Str(t)) => parts.push(t)
+              _ => ()
+            }
+          _ => ()
+        }
+      }
+      parts.join(" ")
+    }
+    _ => ""
+  }
+  let sb = StringBuilder::new()
+  let mut gap = false
+  let mut started = false
+  for i in 0..<raw.length() {
+    let c = raw.code_unit_at(i)
+    // (`\s` of a JS regular expression: the ASCII spaces, NBSP, LS/PS, the Unicode spaces and BOM)
+    let space = c == 32 || (c >= 9 && c <= 13) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) ||
+      c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+    if space {
+      gap = true
+    } else {
+      if gap && started {
+        sb.write_char(' ')
+      }
+      gap = false
+      started = true
+      sb.write_string(raw.view(i, i + 1).to_string())
+    }
+  }
+  sb.to_string()
+}
+
+pub fn history_step_args(args : json::Json) -> HistoryStepArgs {
+  let any = match args {
+    json::Json::Object(entries) => entries.keys().length() > 0
+    _ => false
+  }
+  if !any {
+    return history_step_args_none
+  }
+  let fields : Array[(String, Option[String])] = []
+  for k in STEP_ARG_KEYS {
+    match args.get(k) {
+      None => ()
+      Some(json::Json::Null) => fields.push((k, None))
+      Some(v) =>
+        if k == "file_ref" {
+          let o = sh_decode_json_str(v)
+          let path = if sh_is_obj(o) { o.get("path").unwrap_or(json::Json::Null) } else { json::Json::Null }
+          fields.push((k, Some(sh_step_words(path))))
+        } else {
+          fields.push((k, Some(sh_step_words(v))))
+        }
+    }
+  }
+  HistoryStepArgs::{ any, fields }
+}
+
 #derive(Eq, Debug)
 pub struct HistoryToolCall {
   pub id : String
@@ -60,6 +141,7 @@ pub struct HistoryToolCall {
   pub dest_id : String
   pub dest_name : String
   pub action : String
+  pub step_args : HistoryStepArgs
 }
 
 #derive(Eq, Debug)
@@ -98,6 +180,8 @@ pub struct HistoryRecord {
   pub dest_name : String
   pub metrics : Option[HistoryModelMetrics]
   pub raw_json : String
+  // A tool event's echo of its call's arguments (`input`, `arguments` or its result's `input`), as a step reads it.
+  pub step_args : HistoryStepArgs
 }
 
 #derive(Eq, Debug)
@@ -451,7 +535,7 @@ fn sh_extract_tool_calls(v : Option[json::Json]) -> Array[HistoryToolCall] {
     let operation = sh_op_summary(args)
     let (dest_id, dest_name) = sh_op_dest(args)
     let action = if name == "env.exec" { sh_field_text(args, ["description"]) } else { "" }
-    out.push(HistoryToolCall::{ id, name, summary, operation, dest_id, dest_name, action })
+    out.push(HistoryToolCall::{ id, name, summary, operation, dest_id, dest_name, action, step_args: history_step_args(args) })
   }
   out
 }
@@ -721,6 +805,7 @@ pub fn decode_history_record(v : json::Json, path : String) -> Result[HistoryRec
   let mut dest_id = ""
   let mut dest_name = ""
   let mut duration_ms : Option[Int64] = None
+  let mut step_args = history_step_args_none
   if kind == "user" {
     event_kind = "input"
     summary = match input_text {
@@ -805,6 +890,7 @@ pub fn decode_history_record(v : json::Json, path : String) -> Result[HistoryRec
     }
     let args_dec = sh_decode_json_str(args_src)
     let args = if sh_is_obj(args_dec) { args_dec } else { json::Json::obj([]) }
+    step_args = history_step_args(args)
     operation = sh_op_summary(args)
     let (did, dname) = sh_op_dest(args)
     dest_id = did
@@ -978,6 +1064,7 @@ pub fn decode_history_record(v : json::Json, path : String) -> Result[HistoryRec
     dest_name,
     metrics,
     raw_json,
+    step_args,
   })
 }
 

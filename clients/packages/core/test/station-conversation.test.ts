@@ -1209,17 +1209,55 @@ describe("a Task a station hosts", () => {
       topic: "archivedTasks",
       workspace: WS,
     });
+    const summaries = t.watch<{
+      summaries: {
+        id: string;
+        updated_at?: number;
+        archive_availability?: { allowed: boolean; reason: string | null };
+      }[];
+    }>({
+      topic: "taskSummaries",
+      group: GROUP,
+      ids: ID,
+    });
     await t.time.pass(500);
     const listed = () => list()?.items.map((item) => item.conversationId);
     expect(listed()).toEqual([ID]);
     expect(archived()?.tasks).toEqual([]);
+    expect(list()?.items[0]?.archiveAvailability).toEqual({
+      allowed: false,
+      reason: "not_finished",
+    });
+    expect(summaries()?.summaries[0]).toMatchObject({
+      id: ID,
+      updated_at: 3_000,
+      archive_availability: { allowed: false, reason: "not_finished" },
+    });
+
+    // Once cancelled (or finished), both the list item and taskSummaries report archive_availability allowed.
+    await t.client.call("chatView.setTaskStatus", {
+      ...view,
+      status: "cancelled",
+      expectedUpdatedAt: 3_000,
+    });
+    await t.time.pass(100);
+    expect(list()?.items[0]?.archiveAvailability).toEqual({
+      allowed: true,
+      reason: null,
+    });
+    expect(summaries()?.summaries[0]).toMatchObject({
+      id: ID,
+      archive_availability: { allowed: true, reason: null },
+    });
 
     let answer!: () => void;
+    let archiveBody: unknown;
     t.a.on(
       "POST",
       "/threads/7/archive",
-      () =>
+      (_request, body) =>
         new Promise((resolve) => {
+          archiveBody = body;
           answer = () =>
             resolve({ status: 200, headers: [], body: new TextEncoder().encode("{}") });
         })
@@ -1237,6 +1275,7 @@ describe("a Task a station hosts", () => {
     answer();
     expect(await archiving).toBe(true);
     expect(t.a.asked).toContain("POST /threads/7/archive");
+    expect(archiveBody).toEqual({ requireFinished: true });
     // Its page says it is archived, as any archived Task's.
     await t.time.pass(100);
     expect(t.state().conversation?.status).toBe("archived");
@@ -1252,11 +1291,20 @@ describe("a Task a station hosts", () => {
     expect(listed()).toEqual([ID]);
     expect(archived()?.tasks).toEqual([]);
 
-    // Refused by its station, it is where it was.
+    // Refused by its station with 409 (resumed elsewhere while this list still showed cancelled):
+    // it comes back as active and disables archive again.
+    await t.client.call("chatView.setTaskStatus", {
+      ...view,
+      status: "cancelled",
+      expectedUpdatedAt: 3_000,
+    });
+    await t.time.pass(100);
     t.a.on("POST", "/threads/7/archive", () => ({
-      status: 500,
+      status: 409,
       headers: [],
-      body: new TextEncoder().encode(JSON.stringify({ error: "disk full" })),
+      body: new TextEncoder().encode(
+        JSON.stringify({ error: "Task cannot be archived: not_finished" })
+      ),
     }));
     await expect(
       t.client.call("tasks.archive", {
@@ -1265,9 +1313,16 @@ describe("a Task a station hosts", () => {
         action: "archive",
         version: 3_000,
       })
-    ).rejects.toMatchObject({ message: "disk full" });
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "Task cannot be archived: not_finished",
+    });
     await t.time.pass(100);
     expect(listed()).toEqual([ID]);
+    expect(list()?.items[0]).toMatchObject({
+      status: "active",
+      archiveAvailability: { allowed: false, reason: "not_finished" },
+    });
   });
 
   it("attributes the signed-in viewer's station messages to their userId, names other people, and projects worker/router roles", async () => {
@@ -1375,5 +1430,106 @@ describe("a Task a station hosts", () => {
         authorName: undefined,
       },
     ]);
+  });
+
+  it.each([
+    { status: "cancelled", code: 409 },
+    { status: "archived", code: 409 },
+    { status: "archived", code: 500 },
+  ])("keeps confirmed $status after a late HTTP $code", async ({ status, code }) => {
+    const t = setup();
+    const list = t.watch<ProductInboxListResult>({
+      topic: "tasks",
+      workspace: WS,
+      hosted: "1",
+    });
+    const archived = t.watch<ArchivedTasksValue>({
+      topic: "archivedTasks",
+      workspace: WS,
+    });
+    await t.time.pass(500);
+    await t.client.call("chatView.setTaskStatus", {
+      ...view,
+      status: "cancelled",
+      expectedUpdatedAt: 3_000,
+    });
+    await t.time.pass(100);
+    expect(list()?.items[0]?.status).toBe("cancelled");
+    let reply!: () => void;
+    t.a.on(
+      "POST",
+      "/threads/7/archive",
+      () =>
+        new Promise((resolve) => {
+          reply = () =>
+            resolve({
+              status: code,
+              headers: [],
+              body: new TextEncoder().encode(
+                '{"error":"Task cannot be archived: not_finished"}'
+              ),
+            });
+        })
+    );
+    const pending = t.client
+      .call("tasks.archive", {
+        group: GROUP,
+        conversation: ID,
+        action: "archive",
+        version: 3_000,
+      })
+      .catch((error) => error);
+    await t.time.pass(100);
+    expect(list()?.items).toHaveLength(0);
+
+    const newIndex = {
+      tasks: [
+        {
+          station_id: "st_a",
+          device_id: null,
+          thread: "7",
+          task: "EMBER/7.0",
+          title: "Fix CI",
+          status,
+          created_by: "user-1@example.test",
+          created_at: 1_000,
+          last_activity_at: 5_000,
+          runtime: "claude",
+          model: "opus",
+          labels: [],
+          rev: 4,
+        },
+      ],
+    };
+    t.host.api.on("GET", `/v1/comma/groups/${GROUP}/station-tasks`, (r) =>
+      r.headers?.some(
+        ([key, value]) => key.toLowerCase() === "if-none-match" && value === '"rev4"'
+      )
+        ? json(304, null)
+        : { ...json(200, newIndex), headers: [["etag", '"rev4"']] }
+    );
+    t.host.api
+      .open(`/v1/comma/groups/${GROUP}/conversations/events`)!
+      .event({ type: "station_tasks_invalidated", group_id: GROUP });
+    await t.time.pass(100);
+    const checkConfirmed = () => {
+      if (status === "archived") {
+        expect(archived()?.tasks).toMatchObject([
+          { id: ID, status, updated_at: 5_000 },
+        ]);
+        expect(list()?.items).toHaveLength(0);
+      } else {
+        expect(list()?.items[0]).toMatchObject({
+          status,
+          updatedAt: 5_000,
+          archiveAvailability: { allowed: true, reason: null },
+        });
+      }
+    };
+    checkConfirmed();
+    reply();
+    expect(await pending).toMatchObject({ status: code });
+    await t.time.pass(100);
+    checkConfirmed();
   });
 });

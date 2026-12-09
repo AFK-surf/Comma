@@ -61,7 +61,7 @@ test "settings: a Team Workspace's sidebar lists the organization's seven pages 
   for g in ["settings_group_preferences", "settings_group_work", "settings_group_advanced"] {
     debug_assert(!shows(t, msg(g)), "no personal group \{g}")
   }
-  debug_assert(!shows(t, tab_label(comma_app_state::SettingsTab::UsageBilling)) && !shows(t, tab_label(comma_app_state::SettingsTab::Briefing)), "no personal billing or briefing")
+  debug_assert(!shows(t, tab_label(comma_app_state::SettingsTab::UsageBilling)) && shows(t, tab_label(comma_app_state::SettingsTab::Briefing)), "no personal billing; briefing shown in Your workspace")
   t.dispose()
 }
 

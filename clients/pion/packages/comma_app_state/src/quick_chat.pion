@@ -1,0 +1,1471 @@
+// Pure state and effects for Quick Chat (the floating voice + text capture overlay).
+// Zero IO: UI and desktop host interact through `AppAction::QuickChat` and `Effect::QuickChat`.
+
+import "signals"
+
+///|
+/// UTF-8 byte cap for a Quick Chat message (`QUICK_CHAT_TEXT_MAX_BYTES` in `quick-chat.ts`).
+pub let QUICK_CHAT_TEXT_MAX_BYTES : Int = 16000
+
+///|
+/// Prefix for Quick Chat's workspace-scoped attachment thread keys (`"__quick_chat__:<workspace_id>"`),
+/// isolating Quick Chat staged attachments from the main window's `"home"` composer and across workspaces.
+pub let quick_chat_thread_prefix : String = "__quick_chat__:"
+
+///|
+/// Dedicated attachment thread key bound explicitly to Quick Chat target workspace `ws_id`.
+pub fn quick_chat_thread_for(ws_id : String) -> String {
+  quick_chat_thread_prefix + ws_id
+}
+
+///|
+/// Extracts the explicit target workspace id from a Quick Chat attachment thread key, or `None` for other threads.
+pub fn quick_chat_thread_workspace(thread : String) -> Option[String] {
+  if thread.starts_with(quick_chat_thread_prefix) {
+    Some(thread.slice(quick_chat_thread_prefix.length(), thread.length()))
+  } else {
+    None
+  }
+}
+
+///|
+/// One ordered staged attachment submitted with Quick Chat: either already uploaded (`ready_path != ""`)
+/// or still uploading / preparing (`ready_path == ""`, tracked by `upload_key`).
+#derive(Eq, Debug)
+pub struct QuickChatAttachment {
+  pub name : String
+  pub upload_key : String
+  pub ready_path : String
+}
+
+fn qc_all_ready(files : Array[QuickChatAttachment]) -> Bool {
+  for f in files {
+    if f.ready_path == "" {
+      return false
+    }
+  }
+  true
+}
+
+fn qc_ready_pairs(files : Array[QuickChatAttachment]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for f in files {
+    if f.ready_path != "" {
+      out.push((f.name, f.ready_path))
+    }
+  }
+  out
+}
+
+///|
+/// One ordered staged attachment restored into Quick Chat after a failed send (preserving both already-uploaded
+/// `ready_path` items and failed/in-flight `upload_key` items so partial upload failures never drop attachments).
+#derive(Eq, Debug)
+pub struct QuickChatRestoredFile {
+  pub name : String
+  pub upload_key : String
+  pub ready_path : String
+  pub error : String
+}
+
+fn qc_restored_all_ready(files : Array[QuickChatRestoredFile]) -> Bool {
+  for f in files {
+    if f.ready_path == "" || f.error != "" {
+      return false
+    }
+  }
+  true
+}
+
+fn qc_restored_ready_pairs(files : Array[QuickChatRestoredFile]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for f in files {
+    if f.ready_path != "" && f.error == "" {
+      out.push((f.name, f.ready_path))
+    }
+  }
+  out
+}
+
+fn qc_ready_to_restored(pairs : Array[(String, String)]) -> Array[QuickChatRestoredFile] {
+  let out : Array[QuickChatRestoredFile] = []
+  for p in pairs {
+    out.push(QuickChatRestoredFile::{ name: p.0, upload_key: "", ready_path: p.1, error: "" })
+  }
+  out
+}
+
+fn qc_upload_keys(files : Array[QuickChatAttachment]) -> Array[String] {
+  let out : Array[String] = []
+  for f in files {
+    if f.upload_key != "" {
+      out.push(f.upload_key)
+    }
+  }
+  out
+}
+
+///|
+/// Lifecycle phase of the Quick Chat overlay.
+#derive(Eq, Debug)
+pub enum QuickChatOverlayPhase {
+  QcClosed
+  QcListening
+  QcEditing
+  QcSending
+  // Playing the exit wave: true = sent, false = cancelled.
+  QcLeaving(Bool)
+}
+
+///|
+/// Microphone & speech recognition status shown in Quick Chat.
+#derive(Eq, Debug)
+pub enum QuickChatMicStatus {
+  QcMicOff
+  QcMicStarting
+  QcMicLive
+  QcMicClips
+  QcMicMuted
+  QcMicDenied
+  QcMicUnavailable
+}
+
+///|
+/// Immutable preparation record frozen when `PrepareSend` begins so workspace switches, edits,
+/// cancellations, external closes, or mic errors can never retarget or strand a `PrepareMessage`.
+/// `reused_from` carries `Some((failed_workspace_id, failed_text, failed_files))` whenever `request_id` was
+/// provisionally reused from an earlier failed send, so `SubmitClip` can verify immutably whether
+/// the final dictated text and ordered files still match that original failed snapshot.
+#derive(Eq, Debug)
+pub struct QuickChatPendingPrep {
+  pub workspace_id : String
+  pub request_id : String
+  pub session_id : Int
+  pub preview_prepared : Bool
+  pub reused_from : Option[(String, String, Array[(String, String)])]
+  pub files : Array[QuickChatAttachment]
+}
+
+///|
+/// Immutable per-request send record keyed by `client_request_id`, ensuring late or out-of-order
+/// send failures always restore the exact `(workspace_id, text, files)` snapshot of that request
+/// and idempotency keys are only ever reused for an exact `(workspace_id, text, files)` retry.
+#derive(Eq, Debug)
+pub struct QuickChatSentRecord {
+  pub workspace_id : String
+  pub workspace_explicit : Bool
+  pub text : String
+  pub ready_files : Array[(String, String)]
+  pub had_uploads : Bool
+  pub send_epoch : Int
+}
+
+///|
+/// Observable state of the Quick Chat panel.
+#derive(Eq, Debug)
+pub struct QuickChatState {
+  pub phase : QuickChatOverlayPhase
+  pub text : String
+  pub workspace_id : String
+  pub workspace_explicit : Bool
+  pub active_request_id : String
+  pub pending_prep : Option[QuickChatPendingPrep]
+  pub mic_status : QuickChatMicStatus
+  pub voice_level : Double
+  pub error_banner : String
+  pub kept_draft : String
+  pub kept_draft_files : Array[(String, String)]
+  pub kept_draft_workspace_id : String
+  pub kept_draft_workspace_explicit : Bool
+  pub kept_draft_is_failed_retry : Bool
+  pub kept_draft_retry_request_id : String
+  pub kept_draft_superseded_request_id : String
+  pub kept_draft_superseded_workspace_id : String
+  pub restored_from_id : String
+  pub restored_epoch : Int
+  pub failed_request_id : String
+  pub failed_workspace_id : String
+  pub failed_workspace_explicit : Bool
+  pub failed_text : String
+  pub failed_files : Array[(String, String)]
+  pub workspace_picker_open : Bool
+  pub session_id : Int
+}
+
+pub let quick_chat_closed_state : QuickChatState = QuickChatState::{
+  phase: QuickChatOverlayPhase::QcClosed,
+  text: "",
+  workspace_id: "",
+  workspace_explicit: false,
+  active_request_id: "",
+  pending_prep: None,
+  mic_status: QuickChatMicStatus::QcMicOff,
+  voice_level: 0.0,
+  error_banner: "",
+  kept_draft: "",
+  kept_draft_files: [],
+  kept_draft_workspace_id: "",
+  kept_draft_workspace_explicit: false,
+  kept_draft_is_failed_retry: false,
+  kept_draft_retry_request_id: "",
+  kept_draft_superseded_request_id: "",
+  kept_draft_superseded_workspace_id: "",
+  restored_from_id: "",
+  restored_epoch: 0,
+  failed_request_id: "",
+  failed_workspace_id: "",
+  failed_workspace_explicit: false,
+  failed_text: "",
+  failed_files: [],
+  workspace_picker_open: false,
+  session_id: 0,
+}
+
+///|
+/// Reactive container for Quick Chat state on `AppModel`.
+pub struct QuickChatModel {
+  pub state : signals::Signal[QuickChatState]
+  mut send_seq : Int
+  mut draft_epoch : Int
+  // Non-zero monotonic epoch of the current unsent draft (text or staged attachments, open or blurred);
+  // cleared to 0 once submitted to Core or explicitly discarded, so concurrent in-flight sends can still
+  // recover when no unsent draft exists, while any newer unsent draft (even attachment-only & blurred) is protected.
+  mut unsent_draft_epoch : Int
+  sent_records : Map[String, QuickChatSentRecord]
+}
+
+pub fn QuickChatModel::new() -> QuickChatModel {
+  QuickChatModel::{
+    state: signals::signal(quick_chat_closed_state),
+    send_seq: 0,
+    draft_epoch: 0,
+    unsent_draft_epoch: 0,
+    sent_records: Map::new(),
+  }
+}
+
+///|
+/// Clears Quick Chat state on sign-out or account switch.
+pub fn QuickChatModel::forget(self : QuickChatModel) -> Unit {
+  let cur = signals::untracked(fn() { self.state.get() })
+  self.sent_records.clear()
+  self.draft_epoch = self.draft_epoch + 1
+  self.unsent_draft_epoch = 0
+  self.state.set(QuickChatState::{ ..quick_chat_closed_state, session_id: cur.session_id + 1 })
+}
+
+///|
+/// Advances the monotonic Quick Chat draft epoch and detaches any prior failed-send restoration binding
+/// whenever the user edits text, switches workspace, or adds/enqueues/removes a Quick Chat attachment.
+/// Shared single source of truth so late acceptance of an older send never wipes user-modified drafts or attachments.
+pub fn AppModel::bump_quick_chat_draft_epoch(self : AppModel) -> Unit {
+  self.quick_chat.draft_epoch = self.quick_chat.draft_epoch + 1
+  self.quick_chat.unsent_draft_epoch = self.quick_chat.draft_epoch
+  let cur = signals::untracked(fn() { self.quick_chat.state.get() })
+  if cur.restored_from_id != "" || cur.restored_epoch != 0 {
+    self.quick_chat.state.set(QuickChatState::{ ..cur, restored_from_id: "", restored_epoch: 0 })
+  }
+}
+
+///|
+/// Applies restored Quick Chat staged attachments from a failed send without treating the system restore itself
+/// as a user edit (preserving `restored_from_id` / `restored_epoch` until the user actually modifies the draft).
+pub fn AppModel::restore_quick_chat_attachments(self : AppModel, a : ThreadAttachments) -> Unit {
+  for entry in a.by {
+    for d in entry.1.items {
+      let _ = self.note_attachment_order(d.key)
+    }
+  }
+  self.more.attachments.set(a)
+}
+
+///|
+/// Actions changing Quick Chat state (`AppAction::QuickChat`).
+#derive(Eq, Debug)
+pub enum QuickChatAct {
+  Open
+  // Cancel (click outside, blur, silence): closes overlay while preserving current non-empty draft.
+  Dismiss
+  // Explicit close (Close button / Esc): closes overlay and discards the draft.
+  Close
+  FinishClose
+  SetText(String)
+  TranscriptUpdated(Int, String)
+  SelectWorkspace(String)
+  ToggleWorkspacePicker
+  ToggleMic
+  SetMicStatus(Int, QuickChatMicStatus)
+  SetVoiceLevel(Int, Double)
+  PrepareSend
+  Submit
+  // Submit with staged attachments ordered strictly by user insertion sequence across pasted/picked/preparing items.
+  SubmitPayload(Array[QuickChatAttachment])
+  SubmitClip(Int, String)
+  FailClip(Int, String, String)
+  SendResult(String, Bool, String)
+  // Failed send carrying the ordered per-file attachment outcomes frozen in Core (ready paths and failed/in-flight uploads).
+  SendFailedWithFiles(String, String, Array[QuickChatRestoredFile])
+  FailPrepare(String)
+  Reset
+}
+
+///|
+/// Host & core effects requested by Quick Chat (`Effect::QuickChat`).
+#derive(Eq, Debug)
+pub enum QuickChatFx {
+  // (workspace_id, client_request_id, text)
+  PrepareMessage(String, String, String)
+  // (workspace_id, client_request_id, text)
+  SendMessage(String, String, String)
+  // (workspace_id, client_request_id, text, ordered attachments)
+  SendMessageAfterUploads(String, String, String, Array[QuickChatAttachment])
+  // (workspace_id ("" = global reset of all Quick Chat threads), claimed_upload_keys handed to Core)
+  ClearStaged(String, Array[String])
+  // (workspace_id, ordered attachment outcomes restored from a failed send)
+  RestoreStaged(String, Array[QuickChatRestoredFile])
+  // (workspace_id, client_request_id)
+  FailPreparation(String, String)
+  // (workspace_id, superseded_client_request_id): dismisses a superseded/discarded failed Quick Chat PendingSend in Home.
+  DismissFailedInHome(String, String)
+  // (session_id)
+  StartMic(Int)
+  // (session_id, workspace_id, client_request_id): stop mic hardware now, flush final WS/clip with deadline, then SubmitClip.
+  FinishMic(Int, String, String)
+  StopMic
+  // (sent)
+  DismissOverlay(Bool)
+  ResetSession
+}
+
+///|
+/// UTF-8 byte length of a Quick Chat message.
+pub fn quick_chat_text_bytes(text : String) -> Int {
+  text.to_bytes().length()
+}
+
+///|
+/// Whether Quick Chat is currently open (including while playing its exit wave).
+pub fn QuickChatState::is_open(self : QuickChatState) -> Bool {
+  self.phase != QuickChatOverlayPhase::QcClosed
+}
+
+///|
+/// Whether the microphone is actively capturing audio.
+pub fn QuickChatMicStatus::is_active(self : QuickChatMicStatus) -> Bool {
+  match self {
+    QuickChatMicStatus::QcMicStarting | QuickChatMicStatus::QcMicLive | QuickChatMicStatus::QcMicClips => true
+    _ => false
+  }
+}
+
+///|
+/// Resolves the target workspace id for Quick Chat without switching the main window.
+/// When an explicit workspace was chosen (`workspace_explicit`), it stays frozen and never silently falls back to
+/// another workspace even if the workspace list refreshes and removes it.
+pub fn AppModel::quick_chat_workspace(self : AppModel) -> String {
+  let st = signals::untracked(fn() { self.quick_chat.state.get() })
+  match st.pending_prep {
+    Some(p) if p.workspace_id != "" => return p.workspace_id
+    _ => ()
+  }
+  if st.workspace_explicit && st.workspace_id != "" {
+    return st.workspace_id
+  }
+  let spaces = signals::untracked(fn() { self.ui.workspaces.get() })
+  let active = signals::untracked(fn() { self.ui.workspace_id.get() })
+  if st.workspace_id != "" {
+    if spaces.length() == 0 {
+      return st.workspace_id
+    }
+    for w in spaces {
+      if w.id == st.workspace_id {
+        return st.workspace_id
+      }
+    }
+  }
+  if active != "" {
+    return active
+  }
+  if spaces.length() > 0 { spaces[0].id } else { "" }
+}
+
+fn AppModel::quick_chat_workspace_missing(self : AppModel, ws_id : String) -> Bool {
+  if ws_id == "" {
+    return false
+  }
+  let spaces = signals::untracked(fn() { self.ui.workspaces.get() })
+  if spaces.length() == 0 {
+    return false
+  }
+  for w in spaces {
+    if w.id == ws_id {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Whether the frozen explicit Quick Chat target workspace is missing from the current workspace list.
+pub fn AppModel::quick_chat_target_lost(self : AppModel) -> Bool {
+  let st = signals::untracked(fn() { self.quick_chat.state.get() })
+  match st.pending_prep {
+    Some(p) if p.workspace_id != "" => return self.quick_chat_workspace_missing(p.workspace_id)
+    _ => ()
+  }
+  if !st.workspace_explicit || st.workspace_id == "" {
+    return false
+  }
+  self.quick_chat_workspace_missing(st.workspace_id)
+}
+
+fn AppModel::quick_chat_has_staged(self : AppModel, ws_id : String) -> Bool {
+  if ws_id == "" {
+    return false
+  }
+  let thr = quick_chat_thread_for(ws_id)
+  signals::untracked(fn() {
+    self.pasted_for(thr).items.length() > 0 || self.attachments_for(thr).length() > 0
+  })
+}
+
+fn AppModel::quick_chat_has_failed_staged(self : AppModel, ws_id : String) -> Bool {
+  if ws_id == "" {
+    return false
+  }
+  let thr = quick_chat_thread_for(ws_id)
+  signals::untracked(fn() {
+    for d in self.pasted_for(thr).items {
+      if d.status is AttachmentStatus::AttachFailed(_) {
+        return true
+      }
+    }
+    for a in self.attachments_for(thr) {
+      if a.stage is AttachStage::AttachRefused(_) {
+        return true
+      }
+    }
+    false
+  })
+}
+
+fn AppModel::next_quick_chat_request_id(self : AppModel) -> String {
+  self.quick_chat.send_seq = self.quick_chat.send_seq + 1
+  let now = signals::untracked(fn() { self.clock.get() })
+  let raw = "quickchat-" + now.to_string() + "-" + self.quick_chat.send_seq.to_string()
+  if raw.length() >= 16 { raw } else { raw + "-0000000000000000".slice(0, 16 - raw.length()) }
+}
+
+///|
+/// Returns the previous failed `client_request_id` ONLY when retrying the exact immutable failed snapshot
+/// bound to `(workspace_id, text, ready_files)`. Any edit to text, attachments, or destination allocates a new key.
+fn reusable_failed_request_id(
+  cur : QuickChatState,
+  ws : String,
+  trimmed_text : String,
+  ready_files : Array[(String, String)],
+) -> String {
+  if cur.kept_draft_is_failed_retry &&
+     cur.kept_draft_retry_request_id != "" &&
+     cur.kept_draft_workspace_id == ws &&
+     (trimmed_text != "" || ready_files.length() > 0) &&
+     cur.kept_draft.trim().to_string() == trimmed_text &&
+     cur.kept_draft_files == ready_files {
+    cur.kept_draft_retry_request_id
+  } else {
+    ""
+  }
+}
+
+fn push_fail_prep(fx : Array[Effect], prep : Option[QuickChatPendingPrep]) -> Unit {
+  match prep {
+    Some(p) if p.preview_prepared && p.workspace_id != "" && p.request_id != "" =>
+      fx.push(Effect::QuickChat(QuickChatFx::FailPreparation(p.workspace_id, p.request_id)))
+    _ => ()
+  }
+}
+
+fn AppModel::apply_quick_chat(self : AppModel, a : QuickChatAct) -> Array[Effect] {
+  let none : Array[Effect] = []
+  let cur = signals::untracked(fn() { self.quick_chat.state.get() })
+  match a {
+    QuickChatAct::Open => {
+      if signals::untracked(fn() { self.login.get() }) != LoginStage::SignedIn {
+        return none
+      }
+      let open_ws = if cur.kept_draft_workspace_id != "" {
+        cur.kept_draft_workspace_id
+      } else {
+        self.quick_chat_workspace()
+      }
+      let has_staged = self.quick_chat_has_staged(open_ws)
+      let has_kept = cur.kept_draft.trim().to_string() != "" || cur.kept_draft_files.length() > 0 || has_staged
+      let has_failed = has_kept && cur.kept_draft_is_failed_retry && cur.kept_draft_retry_request_id != ""
+      let ws = if has_kept && cur.kept_draft_workspace_id != "" {
+        cur.kept_draft_workspace_id
+      } else {
+        self.quick_chat_workspace()
+      }
+      let ws_explicit = if has_kept {
+        cur.kept_draft_workspace_explicit
+      } else {
+        false
+      }
+      match cur.phase {
+        QuickChatOverlayPhase::QcClosed | QuickChatOverlayPhase::QcLeaving(_) => {
+          let sid = cur.session_id + 1
+          let next_text = if has_kept { cur.kept_draft } else { "" }
+          let next_phase = if has_kept { QuickChatOverlayPhase::QcEditing } else { QuickChatOverlayPhase::QcListening }
+          let next_mic = if has_kept { QuickChatMicStatus::QcMicMuted } else { QuickChatMicStatus::QcMicStarting }
+          self.quick_chat.state.set(QuickChatState::{
+            phase: next_phase,
+            text: next_text,
+            workspace_id: ws,
+            workspace_explicit: ws_explicit,
+            active_request_id: "",
+            pending_prep: None,
+            mic_status: next_mic,
+            voice_level: 0.0,
+            error_banner: if has_kept { cur.error_banner } else { "" },
+            kept_draft: if has_kept { cur.kept_draft } else { "" },
+            kept_draft_files: if has_kept { cur.kept_draft_files } else { [] },
+            kept_draft_workspace_id: if has_kept { ws } else { "" },
+            kept_draft_workspace_explicit: if has_kept { ws_explicit } else { false },
+            kept_draft_is_failed_retry: has_failed,
+            kept_draft_retry_request_id: if has_failed { cur.kept_draft_retry_request_id } else { "" },
+            kept_draft_superseded_request_id: if has_kept { cur.kept_draft_superseded_request_id } else { "" },
+            kept_draft_superseded_workspace_id: if has_kept { cur.kept_draft_superseded_workspace_id } else { "" },
+            restored_from_id: if has_kept { cur.restored_from_id } else { "" },
+            restored_epoch: if has_kept { cur.restored_epoch } else { 0 },
+            failed_request_id: if has_failed { cur.kept_draft_retry_request_id } else { "" },
+            failed_workspace_id: if has_failed { ws } else { "" },
+            failed_workspace_explicit: if has_failed { ws_explicit } else { false },
+            failed_text: if has_failed { cur.kept_draft } else { "" },
+            failed_files: if has_failed { cur.kept_draft_files } else { [] },
+            workspace_picker_open: false,
+            session_id: sid,
+          })
+          if has_kept {
+            none
+          } else {
+            [Effect::QuickChat(QuickChatFx::StartMic(sid))]
+          }
+        }
+        QuickChatOverlayPhase::QcEditing => {
+          self.quick_chat.state.set(QuickChatState::{
+            ..cur,
+            phase: QuickChatOverlayPhase::QcListening,
+            mic_status: QuickChatMicStatus::QcMicStarting,
+            voice_level: 0.0,
+            error_banner: "",
+            workspace_picker_open: false,
+          })
+          [Effect::QuickChat(QuickChatFx::StartMic(cur.session_id))]
+        }
+        _ => {
+          // Already listening or sending: keep state, close workspace picker if open, never restart mic.
+          if cur.workspace_picker_open {
+            self.quick_chat.state.set(QuickChatState::{ ..cur, workspace_picker_open: false })
+          }
+          none
+        }
+      }
+    }
+    QuickChatAct::Dismiss => {
+      // Cancel (click outside / blur / silence): settle any pending preparation once and preserve current visible text & attachments.
+      match cur.phase {
+        QuickChatOverlayPhase::QcClosed | QuickChatOverlayPhase::QcLeaving(_) => none
+        _ => {
+          let fx : Array[Effect] = [Effect::QuickChat(QuickChatFx::StopMic)]
+          push_fail_prep(fx, cur.pending_prep)
+          let preserved = cur.text
+          let has_staged = self.quick_chat_has_staged(cur.workspace_id)
+          let has_preserved = preserved.trim().to_string() != "" || cur.kept_draft_files.length() > 0 || has_staged
+          let keep_failed = has_preserved &&
+            cur.kept_draft_is_failed_retry &&
+            cur.kept_draft_retry_request_id != "" &&
+            preserved.trim().to_string() == cur.kept_draft.trim().to_string() &&
+            (cur.kept_draft_workspace_id == "" || cur.workspace_id == cur.kept_draft_workspace_id)
+          if !has_preserved {
+            self.quick_chat.unsent_draft_epoch = 0
+          }
+          self.quick_chat.state.set(QuickChatState::{
+            ..cur,
+            phase: QuickChatOverlayPhase::QcLeaving(false),
+            active_request_id: "",
+            pending_prep: None,
+            mic_status: QuickChatMicStatus::QcMicOff,
+            voice_level: 0.0,
+            kept_draft: preserved,
+            kept_draft_files: if keep_failed { cur.kept_draft_files } else { [] },
+            kept_draft_workspace_id: if has_preserved { cur.workspace_id } else { "" },
+            kept_draft_workspace_explicit: if has_preserved { cur.workspace_explicit } else { false },
+            kept_draft_is_failed_retry: keep_failed,
+            kept_draft_retry_request_id: if keep_failed { cur.kept_draft_retry_request_id } else { "" },
+            kept_draft_superseded_request_id: if has_preserved { cur.kept_draft_superseded_request_id } else { "" },
+            kept_draft_superseded_workspace_id: if has_preserved { cur.kept_draft_superseded_workspace_id } else { "" },
+            restored_from_id: if has_preserved { cur.restored_from_id } else { "" },
+            restored_epoch: if has_preserved { cur.restored_epoch } else { 0 },
+            failed_request_id: if keep_failed { cur.kept_draft_retry_request_id } else { "" },
+            failed_workspace_id: if keep_failed { cur.workspace_id } else { "" },
+            failed_workspace_explicit: if keep_failed { cur.workspace_explicit } else { false },
+            failed_text: if keep_failed { preserved } else { "" },
+            failed_files: if keep_failed { cur.kept_draft_files } else { [] },
+            workspace_picker_open: false,
+          })
+          fx.push(Effect::QuickChat(QuickChatFx::DismissOverlay(false)))
+          fx
+        }
+      }
+    }
+    QuickChatAct::Close => {
+      // Explicit close (Close button / Esc): settle any pending preparation once and discard current draft & staged files.
+      match cur.phase {
+        QuickChatOverlayPhase::QcClosed | QuickChatOverlayPhase::QcLeaving(_) => none
+        _ => {
+          let fx : Array[Effect] = [Effect::QuickChat(QuickChatFx::StopMic)]
+          push_fail_prep(fx, cur.pending_prep)
+          self.quick_chat.unsent_draft_epoch = 0
+          self.quick_chat.state.set(QuickChatState::{
+            ..cur,
+            phase: QuickChatOverlayPhase::QcLeaving(false),
+            text: "",
+            active_request_id: "",
+            pending_prep: None,
+            mic_status: QuickChatMicStatus::QcMicOff,
+            voice_level: 0.0,
+            error_banner: "",
+            kept_draft: "",
+            kept_draft_files: [],
+            kept_draft_workspace_id: "",
+            kept_draft_workspace_explicit: false,
+            kept_draft_is_failed_retry: false,
+            kept_draft_retry_request_id: "",
+            kept_draft_superseded_request_id: "",
+            kept_draft_superseded_workspace_id: "",
+            restored_from_id: "",
+            restored_epoch: 0,
+            failed_request_id: "",
+            failed_workspace_id: "",
+            failed_workspace_explicit: false,
+            failed_text: "",
+            failed_files: [],
+            workspace_picker_open: false,
+          })
+          if cur.kept_draft_superseded_request_id != "" {
+            fx.push(Effect::QuickChat(QuickChatFx::DismissFailedInHome(cur.kept_draft_superseded_workspace_id, cur.kept_draft_superseded_request_id)))
+          }
+          let close_ws = self.quick_chat_workspace()
+          fx.push(Effect::QuickChat(QuickChatFx::ClearStaged(close_ws, [])))
+          fx.push(Effect::QuickChat(QuickChatFx::DismissOverlay(false)))
+          fx
+        }
+      }
+    }
+    QuickChatAct::FinishClose => {
+      // External OS window close or `quickChatEnabled = false` may reach `FinishClose` directly while
+      // active (`QcListening`/`QcEditing`/`QcSending`): settle any pending preparation exactly once
+      // and ALWAYS preserve the user's latest visible `cur.text` and staged attachments.
+      // For `QcLeaving(_)` / `QcClosed`, the prior `Dismiss`/`Close`/`Submit` already settled `kept_draft`.
+      let fx : Array[Effect] = []
+      push_fail_prep(fx, cur.pending_prep)
+      let from_active = match cur.phase {
+        QuickChatOverlayPhase::QcListening | QuickChatOverlayPhase::QcEditing | QuickChatOverlayPhase::QcSending => true
+        QuickChatOverlayPhase::QcLeaving(_) | QuickChatOverlayPhase::QcClosed => false
+      }
+      let preserved = if from_active { cur.text } else { cur.kept_draft }
+      let cand_ws = if from_active {
+        cur.workspace_id
+      } else if cur.kept_draft_workspace_id != "" {
+        cur.kept_draft_workspace_id
+      } else {
+        cur.workspace_id
+      }
+      let has_staged = self.quick_chat_has_staged(cand_ws)
+      let has_kept = preserved.trim().to_string() != "" || cur.kept_draft_files.length() > 0 || has_staged
+      let kept_ws = if !has_kept { "" } else { cand_ws }
+      let kept_ws_explicit = if !has_kept {
+        false
+      } else if from_active {
+        cur.workspace_explicit
+      } else {
+        cur.kept_draft_workspace_explicit
+      }
+      let keep_failed = has_kept &&
+        cur.kept_draft_is_failed_retry &&
+        cur.kept_draft_retry_request_id != "" &&
+        preserved.trim().to_string() == cur.kept_draft.trim().to_string() &&
+        (cur.kept_draft_workspace_id == "" || kept_ws == "" || kept_ws == cur.kept_draft_workspace_id)
+      if !has_kept {
+        self.quick_chat.unsent_draft_epoch = 0
+      }
+      self.quick_chat.state.set(QuickChatState::{
+        ..quick_chat_closed_state,
+        workspace_id: kept_ws,
+        workspace_explicit: kept_ws_explicit,
+        kept_draft: preserved,
+        kept_draft_files: if keep_failed { cur.kept_draft_files } else { [] },
+        kept_draft_workspace_id: kept_ws,
+        kept_draft_workspace_explicit: kept_ws_explicit,
+        kept_draft_is_failed_retry: keep_failed,
+        kept_draft_retry_request_id: if keep_failed { cur.kept_draft_retry_request_id } else { "" },
+        kept_draft_superseded_request_id: if has_kept { cur.kept_draft_superseded_request_id } else { "" },
+        kept_draft_superseded_workspace_id: if has_kept { cur.kept_draft_superseded_workspace_id } else { "" },
+        restored_from_id: if has_kept { cur.restored_from_id } else { "" },
+        restored_epoch: if has_kept { cur.restored_epoch } else { 0 },
+        failed_request_id: if keep_failed { cur.kept_draft_retry_request_id } else { "" },
+        failed_workspace_id: if keep_failed { kept_ws } else { "" },
+        failed_workspace_explicit: if keep_failed { kept_ws_explicit } else { false },
+        failed_text: if keep_failed { preserved } else { "" },
+        failed_files: if keep_failed { cur.kept_draft_files } else { [] },
+        error_banner: if has_kept { cur.error_banner } else { "" },
+        session_id: cur.session_id + 1,
+      })
+      fx
+    }
+    QuickChatAct::SetText(next_text) => {
+      match cur.phase {
+        QuickChatOverlayPhase::QcClosed | QuickChatOverlayPhase::QcLeaving(_) => none
+        _ => {
+          let fx : Array[Effect] = []
+          let was_sending = cur.phase == QuickChatOverlayPhase::QcSending || cur.pending_prep.is_some()
+          if was_sending {
+            fx.push(Effect::QuickChat(QuickChatFx::StopMic))
+            push_fail_prep(fx, cur.pending_prep)
+          }
+          let over = quick_chat_text_bytes(next_text) > QUICK_CHAT_TEXT_MAX_BYTES
+          let err = if over {
+            "quick_chat_task_too_long"
+          } else if cur.error_banner == "quick_chat_task_too_long" {
+            ""
+          } else {
+            cur.error_banner
+          }
+          let stop_mic = !was_sending && cur.mic_status.is_active()
+          if stop_mic {
+            fx.push(Effect::QuickChat(QuickChatFx::StopMic))
+          }
+          let next_mic = if was_sending || stop_mic { QuickChatMicStatus::QcMicMuted } else { cur.mic_status }
+          // Editing text away from the failed send body (or clearing it) allocates a fresh client_request_id on next submit.
+          let trimmed_next = next_text.trim().to_string()
+          if next_text != cur.text {
+            self.bump_quick_chat_draft_epoch()
+          }
+          let edited_failed = cur.kept_draft_retry_request_id != "" &&
+            trimmed_next != cur.kept_draft.trim().to_string()
+          let keep_retry = cur.kept_draft_is_failed_retry &&
+            cur.kept_draft_retry_request_id != "" &&
+            !edited_failed
+          self.quick_chat.state.set(QuickChatState::{
+            ..cur,
+            phase: QuickChatOverlayPhase::QcEditing,
+            text: next_text,
+            active_request_id: if was_sending { "" } else { cur.active_request_id },
+            pending_prep: None,
+            kept_draft: if was_sending && trimmed_next != "" { next_text } else { cur.kept_draft },
+            kept_draft_files: if keep_retry { cur.kept_draft_files } else if edited_failed { [] } else { cur.kept_draft_files },
+            kept_draft_workspace_id: if was_sending && trimmed_next != "" { cur.workspace_id } else { cur.kept_draft_workspace_id },
+            kept_draft_workspace_explicit: if was_sending && trimmed_next != "" { cur.workspace_explicit } else { cur.kept_draft_workspace_explicit },
+            kept_draft_is_failed_retry: if keep_retry { true } else { false },
+            kept_draft_retry_request_id: if keep_retry { cur.kept_draft_retry_request_id } else { "" },
+            restored_from_id: if next_text != cur.text { "" } else { cur.restored_from_id },
+            restored_epoch: if next_text != cur.text { 0 } else { cur.restored_epoch },
+            failed_request_id: if keep_retry { cur.kept_draft_retry_request_id } else if edited_failed { "" } else { cur.failed_request_id },
+            failed_workspace_id: if keep_retry { cur.kept_draft_workspace_id } else if edited_failed { "" } else { cur.failed_workspace_id },
+            failed_workspace_explicit: if keep_retry { cur.kept_draft_workspace_explicit } else if edited_failed { false } else { cur.failed_workspace_explicit },
+            failed_text: if keep_retry { cur.kept_draft } else if edited_failed { "" } else { cur.failed_text },
+            failed_files: if keep_retry { cur.kept_draft_files } else if edited_failed { [] } else { cur.failed_files },
+            mic_status: next_mic,
+            voice_level: if was_sending || stop_mic { 0.0 } else { cur.voice_level },
+            error_banner: err,
+          })
+          fx
+        }
+      }
+    }
+    QuickChatAct::TranscriptUpdated(sid, text) => {
+      if sid != cur.session_id || !cur.is_open() || cur.phase is QuickChatOverlayPhase::QcLeaving(_) {
+        return none
+      }
+      let over = quick_chat_text_bytes(text) > QUICK_CHAT_TEXT_MAX_BYTES
+      if text != cur.text {
+        self.bump_quick_chat_draft_epoch()
+      }
+      let err = if over { "quick_chat_task_too_long" } else if cur.error_banner == "quick_chat_task_too_long" { "" } else { cur.error_banner }
+      // Voice modifying a previously failed draft invalidates the failed idempotency key.
+      let changed_failed = cur.kept_draft_retry_request_id != "" && text.trim().to_string() != cur.kept_draft.trim().to_string()
+      self.quick_chat.state.set(QuickChatState::{
+        ..cur,
+        text,
+        kept_draft_files: if changed_failed { [] } else { cur.kept_draft_files },
+        kept_draft_is_failed_retry: if changed_failed { false } else { cur.kept_draft_is_failed_retry },
+        kept_draft_retry_request_id: if changed_failed { "" } else { cur.kept_draft_retry_request_id },
+        restored_from_id: if text != cur.text { "" } else { cur.restored_from_id },
+        restored_epoch: if text != cur.text { 0 } else { cur.restored_epoch },
+        failed_request_id: if changed_failed { "" } else { cur.failed_request_id },
+        failed_workspace_id: if changed_failed { "" } else { cur.failed_workspace_id },
+        failed_workspace_explicit: if changed_failed { false } else { cur.failed_workspace_explicit },
+        failed_text: if changed_failed { "" } else { cur.failed_text },
+        failed_files: if changed_failed { [] } else { cur.failed_files },
+        error_banner: err,
+      })
+      none
+    }
+    QuickChatAct::SelectWorkspace(ws_id) => {
+      // Workspace switching is strictly disabled while a preparation is frozen in flight.
+      if ws_id == "" || !cur.is_open() || (cur.phase is QuickChatOverlayPhase::QcLeaving(_)) || cur.phase == QuickChatOverlayPhase::QcSending || cur.pending_prep.is_some() {
+        return none
+      }
+      if ws_id != cur.workspace_id {
+        self.bump_quick_chat_draft_epoch()
+      }
+      let switched_failed = cur.kept_draft_retry_request_id != "" && cur.kept_draft_workspace_id != "" && ws_id != cur.kept_draft_workspace_id
+      self.quick_chat.state.set(QuickChatState::{
+        ..cur,
+        workspace_id: ws_id,
+        workspace_explicit: true,
+        kept_draft_files: if switched_failed { [] } else { cur.kept_draft_files },
+        kept_draft_is_failed_retry: if switched_failed { false } else { cur.kept_draft_is_failed_retry },
+        kept_draft_retry_request_id: if switched_failed { "" } else { cur.kept_draft_retry_request_id },
+        restored_from_id: if ws_id != cur.workspace_id { "" } else { cur.restored_from_id },
+        restored_epoch: if ws_id != cur.workspace_id { 0 } else { cur.restored_epoch },
+        failed_request_id: if switched_failed { "" } else { cur.failed_request_id },
+        failed_workspace_id: if switched_failed { "" } else { cur.failed_workspace_id },
+        failed_workspace_explicit: if switched_failed { false } else { cur.failed_workspace_explicit },
+        failed_text: if switched_failed { "" } else { cur.failed_text },
+        failed_files: if switched_failed { [] } else { cur.failed_files },
+        error_banner: if cur.error_banner == "quick_chat_task_workspace_lost" { "" } else { cur.error_banner },
+        workspace_picker_open: false,
+      })
+      none
+    }
+    QuickChatAct::ToggleWorkspacePicker => {
+      if !cur.is_open() || (cur.phase is QuickChatOverlayPhase::QcLeaving(_)) || cur.phase == QuickChatOverlayPhase::QcSending || cur.pending_prep.is_some() {
+        return none
+      }
+      self.quick_chat.state.set(QuickChatState::{ ..cur, workspace_picker_open: !cur.workspace_picker_open })
+      none
+    }
+    QuickChatAct::ToggleMic => {
+      match cur.phase {
+        QuickChatOverlayPhase::QcClosed | QuickChatOverlayPhase::QcLeaving(_) | QuickChatOverlayPhase::QcSending => none
+        _ =>
+          if cur.mic_status.is_active() {
+            self.quick_chat.state.set(QuickChatState::{
+              ..cur,
+              phase: QuickChatOverlayPhase::QcEditing,
+              mic_status: QuickChatMicStatus::QcMicMuted,
+              voice_level: 0.0,
+            })
+            [Effect::QuickChat(QuickChatFx::StopMic)]
+          } else {
+            self.quick_chat.state.set(QuickChatState::{
+              ..cur,
+              phase: QuickChatOverlayPhase::QcListening,
+              mic_status: QuickChatMicStatus::QcMicStarting,
+              error_banner: "",
+            })
+            [Effect::QuickChat(QuickChatFx::StartMic(cur.session_id))]
+          }
+      }
+    }
+    QuickChatAct::SetMicStatus(sid, status) => {
+      if sid != cur.session_id || !cur.is_open() || cur.phase is QuickChatOverlayPhase::QcLeaving(_) {
+        return none
+      }
+      let level = if status.is_active() { cur.voice_level } else { 0.0 }
+      let device_failed = status == QuickChatMicStatus::QcMicDenied || status == QuickChatMicStatus::QcMicUnavailable
+      if cur.phase == QuickChatOverlayPhase::QcSending && device_failed {
+        // Microphone denied/unavailable while finalizing a prepared send: record status and immediately settle
+        // the pending preparation (sending existing draft if non-empty, or failing preparation if empty).
+        self.quick_chat.state.set(QuickChatState::{ ..cur, mic_status: status, voice_level: 0.0 })
+        return self.apply_quick_chat(QuickChatAct::SubmitClip(sid, cur.text))
+      }
+      let phase = match status {
+        QuickChatMicStatus::QcMicDenied | QuickChatMicStatus::QcMicUnavailable | QuickChatMicStatus::QcMicMuted =>
+          if cur.phase == QuickChatOverlayPhase::QcListening { QuickChatOverlayPhase::QcEditing } else { cur.phase }
+        _ => cur.phase
+      }
+      self.quick_chat.state.set(QuickChatState::{ ..cur, phase, mic_status: status, voice_level: level })
+      none
+    }
+    QuickChatAct::SetVoiceLevel(sid, level) => {
+      if sid != cur.session_id || !cur.is_open() || cur.phase is QuickChatOverlayPhase::QcLeaving(_) {
+        return none
+      }
+      let clamped = if level < 0.0 { 0.0 } else if level > 1.0 { 1.0 } else { level }
+      if clamped != cur.voice_level {
+        self.quick_chat.state.set(QuickChatState::{ ..cur, voice_level: clamped })
+      }
+      none
+    }
+    QuickChatAct::PrepareSend =>
+      self.prepare_quick_chat_send(cur, [])
+    QuickChatAct::Submit =>
+      self.submit_quick_chat_payload(cur, [])
+    QuickChatAct::SubmitPayload(files) =>
+      self.submit_quick_chat_payload(cur, files)
+    QuickChatAct::SubmitClip(sid, final_text) => {
+      let prep = match cur.pending_prep {
+        Some(p) => p
+        None => return none
+      }
+      if sid != prep.session_id || cur.phase != QuickChatOverlayPhase::QcSending {
+        return none
+      }
+      let trimmed = final_text.trim().to_string()
+      let ws = prep.workspace_id
+      let has_files = prep.files.length() > 0
+      let all_ready = qc_all_ready(prep.files)
+      let ready_pairs = if all_ready { qc_ready_pairs(prep.files) } else { [] }
+      if ws == "" || self.quick_chat_workspace_missing(ws) {
+        let fx : Array[Effect] = []
+        push_fail_prep(fx, Some(prep))
+        let next_kept = if trimmed != "" { trimmed } else { cur.kept_draft }
+        let keep_retry = (next_kept.trim().to_string() != "" || cur.kept_draft_files.length() > 0) &&
+          cur.kept_draft_is_failed_retry &&
+          cur.kept_draft_retry_request_id != "" &&
+          next_kept.trim().to_string() == cur.kept_draft.trim().to_string() &&
+          (cur.kept_draft_workspace_id == "" || ws == "" || ws == cur.kept_draft_workspace_id)
+        self.quick_chat.state.set(QuickChatState::{
+          ..cur,
+          phase: QuickChatOverlayPhase::QcEditing,
+          text: if trimmed != "" { trimmed } else { cur.text },
+          active_request_id: "",
+          pending_prep: None,
+          error_banner: "quick_chat_task_workspace_lost",
+          kept_draft: next_kept,
+          kept_draft_files: if keep_retry { cur.kept_draft_files } else { [] },
+          kept_draft_workspace_id: if next_kept.trim().to_string() != "" || has_files { ws } else { cur.kept_draft_workspace_id },
+          kept_draft_workspace_explicit: if next_kept.trim().to_string() != "" || has_files { cur.workspace_explicit } else { cur.kept_draft_workspace_explicit },
+          kept_draft_is_failed_retry: keep_retry,
+          kept_draft_retry_request_id: if keep_retry { cur.kept_draft_retry_request_id } else { "" },
+        })
+        return fx
+      }
+      if trimmed == "" && !has_files {
+        let fx : Array[Effect] = []
+        push_fail_prep(fx, Some(prep))
+        self.quick_chat.state.set(QuickChatState::{
+          ..cur,
+          phase: QuickChatOverlayPhase::QcEditing,
+          active_request_id: "",
+          pending_prep: None,
+        })
+        return fx
+      }
+      let wire_text = if !all_ready {
+        trimmed
+      } else if ready_pairs.length() > 0 {
+        compose_with_attachments(trimmed, ready_pairs)
+      } else {
+        trimmed
+      }
+      if quick_chat_text_bytes(wire_text) > QUICK_CHAT_TEXT_MAX_BYTES {
+        let fx : Array[Effect] = []
+        push_fail_prep(fx, Some(prep))
+        let keep_retry = all_ready &&
+          cur.kept_draft_is_failed_retry &&
+          cur.kept_draft_retry_request_id != "" &&
+          trimmed == cur.kept_draft.trim().to_string() &&
+          ready_pairs == cur.kept_draft_files &&
+          (cur.kept_draft_workspace_id == "" || ws == cur.kept_draft_workspace_id)
+        self.quick_chat.state.set(QuickChatState::{
+          ..cur,
+          phase: QuickChatOverlayPhase::QcEditing,
+          text: trimmed,
+          active_request_id: "",
+          pending_prep: None,
+          error_banner: "quick_chat_task_too_long",
+          kept_draft: trimmed,
+          kept_draft_files: if keep_retry { cur.kept_draft_files } else { [] },
+          kept_draft_workspace_id: ws,
+          kept_draft_workspace_explicit: cur.workspace_explicit,
+          kept_draft_is_failed_retry: keep_retry,
+          kept_draft_retry_request_id: if keep_retry { cur.kept_draft_retry_request_id } else { "" },
+        })
+        return fx
+      }
+      // Check the immutable `prep.reused_from` (never mutable UI fields, which `TranscriptUpdated` may have cleared):
+      // if final speech or attachments changed away from the original failed snapshot, cancel the stale
+      // failed idempotency key once and allocate a brand-new `client_request_id`.
+      let fx : Array[Effect] = []
+      let send_crid = match prep.reused_from {
+        Some((orig_ws, orig_text, orig_files)) if !all_ready || orig_ws != ws || orig_text != trimmed || orig_files != ready_pairs => {
+          push_fail_prep(fx, Some(prep))
+          self.next_quick_chat_request_id()
+        }
+        _ => prep.request_id
+      }
+      let send_epoch = self.quick_chat.draft_epoch
+      self.quick_chat.unsent_draft_epoch = 0
+      self.quick_chat.sent_records.set(send_crid, QuickChatSentRecord::{
+        workspace_id: ws,
+        workspace_explicit: true,
+        text: trimmed,
+        ready_files: ready_pairs,
+        had_uploads: !all_ready,
+        send_epoch,
+      })
+      self.quick_chat.state.set(QuickChatState::{
+        ..cur,
+        phase: QuickChatOverlayPhase::QcLeaving(true),
+        text: trimmed,
+        workspace_id: ws,
+        workspace_explicit: true,
+        active_request_id: send_crid,
+        pending_prep: None,
+        kept_draft: "",
+        kept_draft_files: [],
+        kept_draft_workspace_id: "",
+        kept_draft_workspace_explicit: false,
+        kept_draft_is_failed_retry: false,
+        kept_draft_retry_request_id: "",
+        kept_draft_superseded_request_id: "",
+        kept_draft_superseded_workspace_id: "",
+        restored_from_id: "",
+        restored_epoch: 0,
+        failed_request_id: "",
+        failed_workspace_id: "",
+        failed_workspace_explicit: false,
+        failed_text: "",
+        failed_files: [],
+        error_banner: "",
+      })
+      if cur.kept_draft_superseded_request_id != "" && cur.kept_draft_superseded_request_id != send_crid {
+        fx.push(Effect::QuickChat(QuickChatFx::DismissFailedInHome(cur.kept_draft_superseded_workspace_id, cur.kept_draft_superseded_request_id)))
+      }
+      if !all_ready {
+        fx.push(Effect::QuickChat(QuickChatFx::SendMessageAfterUploads(ws, send_crid, trimmed, prep.files)))
+        fx.push(Effect::QuickChat(QuickChatFx::ClearStaged(ws, qc_upload_keys(prep.files))))
+      } else {
+        fx.push(Effect::QuickChat(QuickChatFx::PrepareMessage(ws, send_crid, wire_text)))
+        fx.push(Effect::QuickChat(QuickChatFx::SendMessage(ws, send_crid, wire_text)))
+        if prep.files.length() > 0 {
+          fx.push(Effect::QuickChat(QuickChatFx::ClearStaged(ws, qc_upload_keys(prep.files))))
+        }
+      }
+      fx.push(Effect::QuickChat(QuickChatFx::DismissOverlay(true)))
+      fx
+    }
+    QuickChatAct::FailClip(sid, best_text, err_key) => {
+      if sid != cur.session_id || !cur.is_open() || cur.phase is QuickChatOverlayPhase::QcLeaving(_) {
+        return none
+      }
+      let trimmed = best_text.trim().to_string()
+      let kept = if trimmed != "" { trimmed } else { cur.text.trim().to_string() }
+      let keep_retry = (kept != "" || cur.kept_draft_files.length() > 0) &&
+        cur.kept_draft_is_failed_retry &&
+        cur.kept_draft_retry_request_id != "" &&
+        kept == cur.kept_draft.trim().to_string() &&
+        (cur.kept_draft_workspace_id == "" || cur.workspace_id == cur.kept_draft_workspace_id)
+      let fx : Array[Effect] = []
+      push_fail_prep(fx, cur.pending_prep)
+      self.quick_chat.state.set(QuickChatState::{
+        ..cur,
+        phase: QuickChatOverlayPhase::QcEditing,
+        text: if kept != "" { kept } else { cur.text },
+        active_request_id: "",
+        pending_prep: None,
+        mic_status: QuickChatMicStatus::QcMicOff,
+        voice_level: 0.0,
+        error_banner: if err_key != "" { err_key } else { "quick_chat_send_failed" },
+        kept_draft: if kept != "" { kept } else { cur.kept_draft },
+        kept_draft_files: if keep_retry { cur.kept_draft_files } else { [] },
+        kept_draft_workspace_id: if kept != "" || self.quick_chat_has_staged(cur.workspace_id) { cur.workspace_id } else { cur.kept_draft_workspace_id },
+        kept_draft_workspace_explicit: if kept != "" || self.quick_chat_has_staged(cur.workspace_id) { cur.workspace_explicit } else { cur.kept_draft_workspace_explicit },
+        kept_draft_is_failed_retry: keep_retry,
+        kept_draft_retry_request_id: if keep_retry { cur.kept_draft_retry_request_id } else { "" },
+        failed_request_id: if keep_retry { cur.kept_draft_retry_request_id } else { "" },
+        failed_workspace_id: if keep_retry { cur.workspace_id } else { "" },
+        failed_workspace_explicit: if keep_retry { cur.workspace_explicit } else { false },
+        failed_text: if keep_retry { kept } else { "" },
+        failed_files: if keep_retry { cur.kept_draft_files } else { [] },
+      })
+      fx
+    }
+    QuickChatAct::SendResult(crid, ok, err) =>
+      self.handle_quick_chat_send_result(cur, crid, ok, err, [])
+    QuickChatAct::SendFailedWithFiles(crid, err, resolved_files) =>
+      self.handle_quick_chat_send_result(cur, crid, false, err, resolved_files)
+    QuickChatAct::FailPrepare(crid) => {
+      let fx : Array[Effect] = []
+      let settled_prep = match cur.pending_prep {
+        Some(p) if crid == "" || crid == p.request_id => {
+          push_fail_prep(fx, Some(p))
+          true
+        }
+        _ => false
+      }
+      if settled_prep {
+        self.quick_chat.state.set(QuickChatState::{
+          ..cur,
+          phase: if cur.phase == QuickChatOverlayPhase::QcSending { QuickChatOverlayPhase::QcEditing } else { cur.phase },
+          active_request_id: "",
+          pending_prep: None,
+        })
+      }
+      fx
+    }
+    QuickChatAct::Reset => {
+      let fx : Array[Effect] = [Effect::QuickChat(QuickChatFx::StopMic)]
+      push_fail_prep(fx, cur.pending_prep)
+      if cur.kept_draft_superseded_request_id != "" {
+        fx.push(Effect::QuickChat(QuickChatFx::DismissFailedInHome(cur.kept_draft_superseded_workspace_id, cur.kept_draft_superseded_request_id)))
+      }
+      self.quick_chat.forget()
+      fx.push(Effect::QuickChat(QuickChatFx::ClearStaged("", [])))
+      fx.push(Effect::QuickChat(QuickChatFx::ResetSession))
+      fx
+    }
+  }
+}
+
+fn AppModel::handle_quick_chat_send_result(
+  self : AppModel,
+  cur : QuickChatState,
+  crid : String,
+  ok : Bool,
+  err : String,
+  resolved_files : Array[QuickChatRestoredFile],
+) -> Array[Effect] {
+  let fx : Array[Effect] = []
+  let rec_opt = self.quick_chat.sent_records.get(crid)
+  self.quick_chat.sent_records.remove(crid)
+  if ok {
+    let clear_active = cur.active_request_id == crid
+    let clear_failed = cur.failed_request_id == crid
+    let clear_retry = cur.kept_draft_retry_request_id == crid
+    let clear_superseded = cur.kept_draft_superseded_request_id == crid
+    // Clear the open editor, blurred draft, and staged attachments ONLY if the draft is still the exact unedited
+    // restored snapshot of `crid` (`restored_from_id == crid` and `draft_epoch == restored_epoch`); any user edit or
+    // newly added/queued attachment advances `draft_epoch` and clears `restored_from_id`, protecting all new work.
+    let clear_draft = cur.restored_from_id == crid && cur.restored_epoch > 0 && self.quick_chat.draft_epoch == cur.restored_epoch
+    if clear_draft {
+      self.quick_chat.unsent_draft_epoch = 0
+    }
+    self.quick_chat.state.set(QuickChatState::{
+      ..cur,
+      text: if clear_draft { "" } else { cur.text },
+      active_request_id: if clear_active { "" } else { cur.active_request_id },
+      kept_draft: if clear_draft { "" } else { cur.kept_draft },
+      kept_draft_files: if clear_draft || clear_retry { [] } else { cur.kept_draft_files },
+      kept_draft_workspace_id: if clear_draft { "" } else { cur.kept_draft_workspace_id },
+      kept_draft_workspace_explicit: if clear_draft { false } else { cur.kept_draft_workspace_explicit },
+      kept_draft_is_failed_retry: if clear_draft || clear_retry { false } else { cur.kept_draft_is_failed_retry },
+      kept_draft_retry_request_id: if clear_draft || clear_retry { "" } else { cur.kept_draft_retry_request_id },
+      kept_draft_superseded_request_id: if clear_draft || clear_superseded { "" } else { cur.kept_draft_superseded_request_id },
+      kept_draft_superseded_workspace_id: if clear_draft || clear_superseded { "" } else { cur.kept_draft_superseded_workspace_id },
+      restored_from_id: if clear_draft { "" } else { cur.restored_from_id },
+      restored_epoch: if clear_draft { 0 } else { cur.restored_epoch },
+      failed_request_id: if clear_failed { "" } else { cur.failed_request_id },
+      failed_workspace_id: if clear_failed { "" } else { cur.failed_workspace_id },
+      failed_workspace_explicit: if clear_failed { false } else { cur.failed_workspace_explicit },
+      failed_text: if clear_failed { "" } else { cur.failed_text },
+      failed_files: if clear_failed { [] } else { cur.failed_files },
+      error_banner: if clear_draft { "" } else { cur.error_banner },
+    })
+    if clear_draft {
+      let clear_ws = if cur.kept_draft_workspace_id != "" {
+        cur.kept_draft_workspace_id
+      } else if cur.workspace_id != "" {
+        cur.workspace_id
+      } else {
+        self.quick_chat_workspace()
+      }
+      if clear_ws != "" {
+        fx.push(Effect::QuickChat(QuickChatFx::ClearStaged(clear_ws, [])))
+      }
+    }
+  } else {
+    // Bind the failed `client_request_id` directly to the restored immutable `(workspace_id, text, files)` snapshot
+    // ONLY when restoring it; an older failure MUST NEVER overwrite a newer draft (whether open or closed/blurred).
+    match rec_opt {
+      Some(rec) => {
+        let banner = if err == "too_long" {
+          "quick_chat_task_too_long"
+        } else if err == "workspace_lost" {
+          "quick_chat_task_workspace_lost"
+        } else if err == "budget_exhausted" {
+          "quick_chat_task_budget"
+        } else if err == "refused" {
+          "quick_chat_task_refused"
+        } else {
+          "quick_chat_send_failed"
+        }
+        let final_restored = if resolved_files.length() > 0 {
+          resolved_files
+        } else {
+          qc_ready_to_restored(rec.ready_files)
+        }
+        let all_restored_ready = qc_restored_all_ready(final_restored)
+        let final_files = if all_restored_ready { qc_restored_ready_pairs(final_restored) } else { [] }
+        // Only allow reusing `crid` when we hold the complete all-uploaded attachment list actually posted with `crid`.
+        let can_reuse_id = (!rec.had_uploads || resolved_files.length() > 0) && all_restored_ready
+        let has_staged_draft =
+          self.quick_chat_has_staged(rec.workspace_id) ||
+          (cur.kept_draft_workspace_id != "" && self.quick_chat_has_staged(cur.kept_draft_workspace_id)) ||
+          (cur.workspace_id != "" && self.quick_chat_has_staged(cur.workspace_id))
+        let has_newer_draft =
+          self.quick_chat.unsent_draft_epoch > rec.send_epoch ||
+          cur.kept_draft.trim().to_string() != "" ||
+          cur.kept_draft_files.length() > 0 ||
+          has_staged_draft ||
+          (cur.is_open() && !(cur.phase is QuickChatOverlayPhase::QcLeaving(_)) &&
+            cur.text.trim().to_string() != "")
+        let restore_draft = !has_newer_draft
+        if restore_draft {
+          self.quick_chat.draft_epoch = self.quick_chat.draft_epoch + 1
+          self.quick_chat.unsent_draft_epoch = self.quick_chat.draft_epoch
+        }
+        let next_restored_epoch = if restore_draft { self.quick_chat.draft_epoch } else { cur.restored_epoch }
+        let keep_existing_retry = !restore_draft && cur.kept_draft_retry_request_id != ""
+        self.quick_chat.state.set(QuickChatState::{
+          ..cur,
+          active_request_id: if cur.active_request_id == crid { "" } else { cur.active_request_id },
+          kept_draft: if restore_draft { rec.text } else { cur.kept_draft },
+          kept_draft_files: if restore_draft { final_files } else { cur.kept_draft_files },
+          kept_draft_workspace_id: if restore_draft { rec.workspace_id } else { cur.kept_draft_workspace_id },
+          kept_draft_workspace_explicit: if restore_draft { rec.workspace_explicit } else { cur.kept_draft_workspace_explicit },
+          kept_draft_is_failed_retry: if restore_draft { can_reuse_id } else { cur.kept_draft_is_failed_retry },
+          kept_draft_retry_request_id: if restore_draft && can_reuse_id { crid } else { cur.kept_draft_retry_request_id },
+          kept_draft_superseded_request_id: if restore_draft { crid } else { cur.kept_draft_superseded_request_id },
+          kept_draft_superseded_workspace_id: if restore_draft { rec.workspace_id } else { cur.kept_draft_superseded_workspace_id },
+          restored_from_id: if restore_draft { crid } else { cur.restored_from_id },
+          restored_epoch: next_restored_epoch,
+          failed_request_id: if keep_existing_retry { cur.failed_request_id } else if can_reuse_id { crid } else { "" },
+          failed_workspace_id: if keep_existing_retry { cur.failed_workspace_id } else { rec.workspace_id },
+          failed_workspace_explicit: if keep_existing_retry { cur.failed_workspace_explicit } else { rec.workspace_explicit },
+          failed_text: if keep_existing_retry { cur.failed_text } else { rec.text },
+          failed_files: if keep_existing_retry { cur.failed_files } else { final_files },
+          error_banner: if restore_draft { banner } else { cur.error_banner },
+        })
+        if restore_draft && final_restored.length() > 0 {
+          fx.push(Effect::QuickChat(QuickChatFx::RestoreStaged(rec.workspace_id, final_restored)))
+        }
+      }
+      None =>
+        if cur.active_request_id == crid {
+          self.quick_chat.state.set(QuickChatState::{ ..cur, active_request_id: "" })
+        }
+    }
+  }
+  fx
+}
+
+fn AppModel::prepare_quick_chat_send(
+  self : AppModel,
+  cur : QuickChatState,
+  files : Array[QuickChatAttachment],
+) -> Array[Effect] {
+  let none : Array[Effect] = []
+  match cur.phase {
+    QuickChatOverlayPhase::QcClosed | QuickChatOverlayPhase::QcLeaving(_) | QuickChatOverlayPhase::QcSending => none
+    _ => {
+      if cur.pending_prep.is_some() {
+        return none
+      }
+      let preview = cur.text.trim().to_string()
+      let all_ready = qc_all_ready(files)
+      let ready_pairs = if all_ready { qc_ready_pairs(files) } else { [] }
+      if self.quick_chat_target_lost() {
+        self.quick_chat.state.set(QuickChatState::{
+          ..cur,
+          phase: QuickChatOverlayPhase::QcEditing,
+          mic_status: QuickChatMicStatus::QcMicOff,
+          voice_level: 0.0,
+          error_banner: "quick_chat_task_workspace_lost",
+          kept_draft: if preview != "" { preview } else { cur.kept_draft },
+          workspace_picker_open: false,
+        })
+        return [Effect::QuickChat(QuickChatFx::StopMic)]
+      }
+      let ws = self.quick_chat_workspace()
+      if ws == "" || self.quick_chat_has_failed_staged(ws) {
+        return none
+      }
+      let preview_wire = if all_ready && ready_pairs.length() > 0 {
+        compose_with_attachments(preview, ready_pairs)
+      } else {
+        preview
+      }
+      if quick_chat_text_bytes(preview_wire) > QUICK_CHAT_TEXT_MAX_BYTES {
+        self.quick_chat.state.set(QuickChatState::{
+          ..cur,
+          phase: QuickChatOverlayPhase::QcEditing,
+          mic_status: QuickChatMicStatus::QcMicOff,
+          voice_level: 0.0,
+          error_banner: "quick_chat_task_too_long",
+          kept_draft: preview,
+          workspace_picker_open: false,
+        })
+        return [Effect::QuickChat(QuickChatFx::StopMic)]
+      }
+      let reuse = if all_ready { reusable_failed_request_id(cur, ws, preview, ready_pairs) } else { "" }
+      let (crid, reused_from) = if reuse != "" {
+        (reuse, Some((cur.kept_draft_workspace_id, cur.kept_draft.trim().to_string(), cur.kept_draft_files.copy())))
+      } else {
+        (self.next_quick_chat_request_id(), None)
+      }
+      let prep = QuickChatPendingPrep::{
+        workspace_id: ws,
+        request_id: crid,
+        session_id: cur.session_id,
+        preview_prepared: preview != "" && all_ready,
+        reused_from,
+        files,
+      }
+      // Keep `kept_draft*` (including `kept_draft_retry_request_id` and staged attachments) intact across
+      // `Editing -> Listening -> Preparing` until `SubmitClip` actually hands ownership to Core; if preparation
+      // times out (`FailClip`), fails (`FailPrepare`), or is dismissed (`Dismiss`/`FinishClose`), both staged
+      // uploads and any bound retry idempotency snapshot survive untouched.
+      self.quick_chat.state.set(QuickChatState::{
+        ..cur,
+        phase: QuickChatOverlayPhase::QcSending,
+        workspace_id: ws,
+        workspace_explicit: true,
+        active_request_id: crid,
+        pending_prep: Some(prep),
+        mic_status: QuickChatMicStatus::QcMicOff,
+        voice_level: 0.0,
+        workspace_picker_open: false,
+      })
+      let fx : Array[Effect] = []
+      if preview != "" && all_ready {
+        fx.push(Effect::QuickChat(QuickChatFx::PrepareMessage(ws, crid, preview_wire)))
+      }
+      fx.push(Effect::QuickChat(QuickChatFx::FinishMic(cur.session_id, ws, crid)))
+      fx
+    }
+  }
+}
+
+fn AppModel::submit_quick_chat_payload(
+  self : AppModel,
+  cur : QuickChatState,
+  files : Array[QuickChatAttachment],
+) -> Array[Effect] {
+  let none : Array[Effect] = []
+  match cur.phase {
+    QuickChatOverlayPhase::QcClosed | QuickChatOverlayPhase::QcLeaving(_) | QuickChatOverlayPhase::QcSending => none
+    _ => {
+      if cur.pending_prep.is_some() {
+        return none
+      }
+      let trimmed = cur.text.trim().to_string()
+      let has_files = files.length() > 0
+      let all_ready = qc_all_ready(files)
+      let ready_pairs = if all_ready { qc_ready_pairs(files) } else { [] }
+      // Refuse to silently reroute an explicitly chosen workspace that vanished from the workspace list.
+      if self.quick_chat_target_lost() {
+        self.quick_chat.state.set(QuickChatState::{
+          ..cur,
+          phase: QuickChatOverlayPhase::QcEditing,
+          mic_status: QuickChatMicStatus::QcMicOff,
+          voice_level: 0.0,
+          error_banner: "quick_chat_task_workspace_lost",
+          kept_draft: if trimmed != "" { trimmed } else { cur.kept_draft },
+          workspace_picker_open: false,
+        })
+        return [Effect::QuickChat(QuickChatFx::StopMic)]
+      }
+      // While listening / mic active, go through the real prepare -> finish-with-deadline -> send/fail chain
+      // (`QuickChatSubmission.swift:14-29`) without clearing staged attachments until Core takes ownership.
+      if cur.phase == QuickChatOverlayPhase::QcListening || cur.mic_status.is_active() {
+        if trimmed == "" && !has_files && !cur.mic_status.is_active() {
+          return none
+        }
+        return self.prepare_quick_chat_send(cur, files)
+      }
+      if trimmed == "" && !has_files {
+        return none
+      }
+      let wire_text = if !all_ready {
+        trimmed
+      } else if ready_pairs.length() > 0 {
+        compose_with_attachments(trimmed, ready_pairs)
+      } else {
+        trimmed
+      }
+      if quick_chat_text_bytes(wire_text) > QUICK_CHAT_TEXT_MAX_BYTES {
+        self.quick_chat.state.set(QuickChatState::{
+          ..cur,
+          phase: QuickChatOverlayPhase::QcEditing,
+          error_banner: "quick_chat_task_too_long",
+          kept_draft: trimmed,
+        })
+        return none
+      }
+      let ws = self.quick_chat_workspace()
+      if ws != "" && self.quick_chat_has_failed_staged(ws) {
+        return none
+      }
+      if ws == "" {
+        self.quick_chat.state.set(QuickChatState::{
+          ..cur,
+          phase: QuickChatOverlayPhase::QcEditing,
+          error_banner: "quick_chat_send_failed",
+          kept_draft: trimmed,
+        })
+        return none
+      }
+      let reuse = if all_ready { reusable_failed_request_id(cur, ws, trimmed, ready_pairs) } else { "" }
+      let crid = if reuse != "" { reuse } else { self.next_quick_chat_request_id() }
+      let send_epoch = self.quick_chat.draft_epoch
+      self.quick_chat.unsent_draft_epoch = 0
+      self.quick_chat.sent_records.set(crid, QuickChatSentRecord::{
+        workspace_id: ws,
+        workspace_explicit: true,
+        text: trimmed,
+        ready_files: ready_pairs,
+        had_uploads: !all_ready,
+        send_epoch,
+      })
+      self.quick_chat.state.set(QuickChatState::{
+        ..cur,
+        phase: QuickChatOverlayPhase::QcLeaving(true),
+        workspace_id: ws,
+        workspace_explicit: true,
+        active_request_id: crid,
+        pending_prep: None,
+        mic_status: QuickChatMicStatus::QcMicOff,
+        voice_level: 0.0,
+        error_banner: "",
+        kept_draft: "",
+        kept_draft_files: [],
+        kept_draft_workspace_id: "",
+        kept_draft_workspace_explicit: false,
+        kept_draft_is_failed_retry: false,
+        kept_draft_retry_request_id: "",
+        kept_draft_superseded_request_id: "",
+        kept_draft_superseded_workspace_id: "",
+        restored_from_id: "",
+        restored_epoch: 0,
+        failed_request_id: "",
+        failed_workspace_id: "",
+        failed_workspace_explicit: false,
+        failed_text: "",
+        failed_files: [],
+        workspace_picker_open: false,
+      })
+      let out : Array[Effect] = [Effect::QuickChat(QuickChatFx::StopMic)]
+      if cur.kept_draft_superseded_request_id != "" && cur.kept_draft_superseded_request_id != crid {
+        out.push(Effect::QuickChat(QuickChatFx::DismissFailedInHome(cur.kept_draft_superseded_workspace_id, cur.kept_draft_superseded_request_id)))
+      }
+      if !all_ready {
+        out.push(Effect::QuickChat(QuickChatFx::SendMessageAfterUploads(ws, crid, trimmed, files)))
+        out.push(Effect::QuickChat(QuickChatFx::ClearStaged(ws, qc_upload_keys(files))))
+        out.push(Effect::QuickChat(QuickChatFx::DismissOverlay(true)))
+        out
+      } else {
+        out.push(Effect::QuickChat(QuickChatFx::PrepareMessage(ws, crid, wire_text)))
+        out.push(Effect::QuickChat(QuickChatFx::SendMessage(ws, crid, wire_text)))
+        if files.length() > 0 {
+          out.push(Effect::QuickChat(QuickChatFx::ClearStaged(ws, qc_upload_keys(files))))
+        }
+        out.push(Effect::QuickChat(QuickChatFx::DismissOverlay(true)))
+        out
+      }
+    }
+  }
+}

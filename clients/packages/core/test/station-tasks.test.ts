@@ -156,6 +156,7 @@ describe("the Tasks a workspace's stations host", () => {
       createdAt: 1,
       // In a Task's words: at work.
       status: "active",
+      archiveAvailability: { allowed: false, reason: "not_finished" },
       unsupported: ["comma"],
       host: {
         station: "a".repeat(64),
@@ -184,6 +185,23 @@ describe("the Tasks a workspace's stations host", () => {
       id: `station:${"a".repeat(64)}:7`,
       status: "completed",
       statusBucket: "done",
+      archiveAvailability: { allowed: true, reason: null },
+    });
+
+    // A cancelled station-hosted Task can also be archived.
+    t.answer(() =>
+      json(200, {
+        tasks: [row("7", { last_activity_at: at(50), status: "cancelled" })],
+      })
+    );
+    t.host.api
+      .open(events)!
+      .event({ type: "station_tasks_invalidated", group_id: "g" });
+    await t.time.pass(100);
+    expect(items()[0]).toMatchObject({
+      id: `station:${"a".repeat(64)}:7`,
+      status: "cancelled",
+      archiveAvailability: { allowed: true, reason: null },
     });
   });
 

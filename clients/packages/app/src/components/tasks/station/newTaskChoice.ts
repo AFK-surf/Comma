@@ -13,21 +13,27 @@ const MAX_RUN_ENTRIES = 32;
 export interface NewTaskChoice {
   machine?: string;
   cloudModel?: string;
+  cloudEffort?: string;
   sandboxRun?: string;
+  sandboxEffort?: string;
   repo?: string;
   base?: string;
   stillfailRuns?: Record<string, string>;
   stationRuns?: Record<string, string>;
+  stationEfforts?: Record<string, string>;
 }
 
 export interface NewTaskChoicePatch {
   machine?: string | undefined;
   cloudModel?: string | undefined;
+  cloudEffort?: string | null | undefined;
   sandboxRun?: string | undefined;
+  sandboxEffort?: string | null | undefined;
   repo?: string | undefined;
   base?: string | null | undefined;
   stillfailRuns?: Record<string, string> | undefined;
   stationRuns?: Record<string, string> | undefined;
+  stationEfforts?: Record<string, string | null> | undefined;
 }
 
 function asNonEmptyString(value: unknown): string | undefined {
@@ -47,29 +53,38 @@ function parseChoice(raw: unknown): NewTaskChoice | undefined {
   const obj = raw as Record<string, unknown>;
   const machine = asNonEmptyString(obj.machine);
   const cloudModel = asNonEmptyString(obj.cloudModel);
+  const cloudEffort = asNonEmptyString(obj.cloudEffort);
   const sandboxRun = asNonEmptyString(obj.sandboxRun);
+  const sandboxEffort = asNonEmptyString(obj.sandboxEffort);
   const repo = asNonEmptyString(obj.repo);
   const base = asNonEmptyString(obj.base);
   const stillfailRuns = parseRunMap(obj.stillfailRuns);
   const stationRuns = parseRunMap(obj.stationRuns);
+  const stationEfforts = parseRunMap(obj.stationEfforts);
   if (
     !machine &&
     !cloudModel &&
+    !cloudEffort &&
     !sandboxRun &&
+    !sandboxEffort &&
     !repo &&
     !base &&
     !stillfailRuns &&
-    !stationRuns
+    !stationRuns &&
+    !stationEfforts
   )
     return undefined;
   return {
     ...(machine ? { machine } : {}),
     ...(cloudModel ? { cloudModel } : {}),
+    ...(cloudEffort ? { cloudEffort } : {}),
     ...(sandboxRun ? { sandboxRun } : {}),
+    ...(sandboxEffort ? { sandboxEffort } : {}),
     ...(repo ? { repo } : {}),
     ...(base ? { base } : {}),
     ...(stillfailRuns ? { stillfailRuns } : {}),
     ...(stationRuns ? { stationRuns } : {}),
+    ...(stationEfforts ? { stationEfforts } : {}),
   };
 }
 
@@ -95,14 +110,14 @@ function readAllChoices(): Record<string, NewTaskChoice> {
 
 function mergeRunMap(
   current: Record<string, string> | undefined,
-  patch: Record<string, string> | undefined
+  patch: Record<string, string | null> | undefined
 ): Record<string, string> | undefined {
   if (!patch) return current;
   const merged = new Map<string, string>(Object.entries(current ?? {}));
   for (const [key, value] of Object.entries(patch)) {
-    if (!key || !value) continue;
+    if (!key) continue;
     merged.delete(key);
-    merged.set(key, value);
+    if (value) merged.set(key, value);
   }
   const entries = Array.from(merged.entries()).slice(-MAX_RUN_ENTRIES);
   return entries.length > 0 ? Object.fromEntries(entries) : undefined;
@@ -123,20 +138,30 @@ export function updateNewTaskChoice(
   const prev = all[workspace] ?? {};
   const machine = patch.machine ?? prev.machine;
   const cloudModel = patch.cloudModel ?? prev.cloudModel;
+  const cloudEffort =
+    patch.cloudEffort === null ? undefined : (patch.cloudEffort ?? prev.cloudEffort);
   const sandboxRun = patch.sandboxRun ?? prev.sandboxRun;
+  const sandboxEffort =
+    patch.sandboxEffort === null
+      ? undefined
+      : (patch.sandboxEffort ?? prev.sandboxEffort);
   const repo = patch.repo ?? prev.repo;
   const base = patch.base === null ? undefined : (patch.base ?? prev.base);
   const stillfailRuns = mergeRunMap(prev.stillfailRuns, patch.stillfailRuns);
   const stationRuns = mergeRunMap(prev.stationRuns, patch.stationRuns);
+  const stationEfforts = mergeRunMap(prev.stationEfforts, patch.stationEfforts);
 
   const next: NewTaskChoice = {
     ...(machine ? { machine } : {}),
     ...(cloudModel ? { cloudModel } : {}),
+    ...(cloudEffort ? { cloudEffort } : {}),
     ...(sandboxRun ? { sandboxRun } : {}),
+    ...(sandboxEffort ? { sandboxEffort } : {}),
     ...(repo ? { repo } : {}),
     ...(base ? { base } : {}),
     ...(stillfailRuns ? { stillfailRuns } : {}),
     ...(stationRuns ? { stationRuns } : {}),
+    ...(stationEfforts ? { stationEfforts } : {}),
   };
 
   delete all[workspace];

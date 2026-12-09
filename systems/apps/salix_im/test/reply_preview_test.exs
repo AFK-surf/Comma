@@ -112,6 +112,17 @@ defmodule SalixIM.ReplyPreviewTest do
 
     assert %{"text" => truncated} = ReplyPreview.build_preview(long_msg, "user_chat")
     assert String.length(truncated) == 180
+
+    named_user_msg = %{
+      "message_id" => Ids.new_message_id(),
+      "actor_type" => "user",
+      "user_id" => "usr1_alice",
+      "user_name" => "Alice",
+      "content" => [%{"type" => "text", "text" => "Please compare the two budgets."}]
+    }
+
+    assert %{"author_name" => "Alice", "user_id" => "usr1_alice"} =
+             ReplyPreview.build_preview(named_user_msg, "agent_task")
   end
 
   test "build_preview/2 skips hidden system, context, milestone, and station question messages" do
@@ -154,6 +165,23 @@ defmodule SalixIM.ReplyPreviewTest do
           %{
             "type" => "text",
             "text" => "A user accepted this Task from review and marked it Done."
+          }
+        ]
+      },
+      %{
+        "message_id" => Ids.new_message_id(),
+        "actor_type" => "system",
+        "role_label" => "runtime",
+        "metadata" => %{
+          "message_type" => "child_task_report",
+          "child_task_conversation_id" => "cnv1_demo_child",
+          "child_task_status" => "ready_for_review"
+        },
+        "content" => [
+          %{
+            "type" => "text",
+            "text" =>
+              "The child Task you created (\"Render chart\", conversation_id cnv1_demo_child) is now ready_for_review."
           }
         ]
       },

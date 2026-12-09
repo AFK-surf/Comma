@@ -198,9 +198,14 @@ defmodule CommaWeb.ProactiveWatch do
               {:ok, :duplicate}
 
             # An implicit watch respects the owner's proactive switch and automatic
-            # handoff budget cleanly without faulting the Loop.
+            # handoff/notification budgets cleanly without faulting the Loop.
             {:error, reason}
-            when implicit? and reason in [:proactive_disabled, :proactive_budget_exhausted] ->
+            when implicit? and
+                   reason in [
+                     :proactive_disabled,
+                     :proactive_budget_exhausted,
+                     :proactive_notification_budget_exhausted
+                   ] ->
               {:ok, :duplicate}
 
             # A concurrent change moved the matter; read it again once.

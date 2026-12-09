@@ -737,14 +737,14 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
       {status, _decision} when status in ["sending", "pending"] ->
         if deadline(record) > now,
           do: transition(provider, connect, record, group, operator, decision, locale),
-          else: {:ok, decided(locale, record, group, "expired")}
+          else: expire_cards(provider, connect, record, group, operator, locale)
 
       # An approval that stopped half way is finished by the next approve,
       # while the request has not expired.
       {"approving", "approve"} ->
         if deadline(record) > now,
           do: approve(provider, connect, record, group, locale),
-          else: {:ok, decided(locale, record, group, "expired")}
+          else: expire_cards(provider, connect, record, group, operator, locale)
 
       {"approving", "reject"} ->
         {:ok, toast("info", label(locale, :failed))}
@@ -861,6 +861,12 @@ defmodule SalixIM.LarkSuiteWhitelistRequests do
         nil -> {:error, {:moved, %{}}}
         current -> fun.(current)
       end)
+
+  defp expire_cards(provider, connect, record, group, operator, locale) do
+    response = decided(locale, record, group, "expired")
+    update_other_cards(provider, connect, record, operator, response)
+    {:ok, response}
+  end
 
   # Best effort: the other leads' cards say what was decided.
   defp update_other_cards(provider, connect, record, operator, %{"card" => %{"data" => card}}) do

@@ -1,0 +1,396 @@
+// The Mac apps plugin of Comma on a Mac (packages/app plugins/MacApps.tsx `useMacApps`, over the Electron app's
+// modules/mac-apps): a switch for each of this Mac's apps, kept on this Mac by the host (`<data dir>/mac-apps/
+// switches.json`, every app off until turned on), what macOS allows each, and this Mac's recent calls of them. Only a
+// host on macOS that found MacAppsHost says a snapshot that is not `unavailable`: everywhere else (Windows, Linux, the
+// browser, the phone) the plugin is shown nowhere.
+//
+// - The host's snapshots can come out of order (a read, a switch's answer): only a newer one wins (`revision`).
+// - A switch turned on asks macOS for what the app needs; it stays off when none of the app's tools could run, and the
+//   page says macOS did not allow it (MacApps.tsx `refusedNow`). One switch is asked at a time per app.
+// - The plugin is installed in the workspace for this Mac's device: the connector runtime's (Electron's
+//   connector-runtime) device id names it. This app runs no connector, so it has no device: Install says so
+//   (`plugins_mac_no_device`), as useMacApps does while there is none, and so does a switch changed while installed
+//   (useMacApps re-installs then, for Salix to find the Mac's tools again). Uninstall is the workspace's own.
+
+///|
+/// The apps, in their order (native-bridge `macAppIds`).
+pub let mac_app_ids : Array[String] = ["calendar", "reminders", "contacts", "messages", "mail", "notes", "music", "maps", "system", "vision"]
+
+///|
+/// The plugin's id (MacApps.tsx `MAC_APPS_PLUGIN_ID`).
+pub let mac_apps_plugin_id : String = "mac-apps"
+
+///|
+/// How many recent calls the page shows (MacApps.tsx `RECENT_ACTIVITY`).
+pub let mac_recent_activity : Int = 10
+
+///|
+/// A tool of an app, as MacAppsHost lists it.
+#derive(Eq, Debug)
+pub struct MacAppTool {
+  pub name : String
+  pub title : String
+  pub read_only : Bool
+  pub destructive : Bool
+}
+
+///|
+/// A permission an app needs: its name (`calendars`, `automation:com.apple.Notes`…), its state (granted,
+/// not_determined, denied, restricted, not_granted, unknown, unavailable), whether turning the app on asks for it, and
+/// the tools that need it (none: every tool).
+#derive(Eq, Debug)
+pub struct MacAppRequirement {
+  pub requirement : String
+  pub state : String
+  pub on_enable : Bool
+  pub tools : Array[String]
+}
+
+///|
+/// An app: its switch on this Mac, its tools and what macOS allows it.
+#derive(Eq, Debug)
+pub struct MacAppState {
+  pub id : String
+  pub enabled : Bool
+  pub tools : Array[MacAppTool]
+  pub requirements : Array[MacAppRequirement]
+}
+
+///|
+/// A call of an app's tool on this Mac: when (ISO, and in ms), the app, the tool and its outcome (ok,
+/// permission_required, plugin_off, or another failure's code).
+#derive(Eq, Debug)
+pub struct MacAppActivity {
+  pub at : String
+  pub at_ms : Int64
+  pub app : String
+  pub tool : String
+  pub outcome : String
+}
+
+///|
+/// What the host says of the Mac apps (MacAppsSnapshot): `unavailable` (not a Mac, or no MacAppsHost), `ready`, or
+/// `error` (the server could not be read: the switches alone, `message` why).
+#derive(Eq, Debug)
+pub struct MacAppsSnapshot {
+  pub revision : Int
+  pub status : String
+  pub message : String
+  pub apps : Array[MacAppState]
+  pub activity : Array[MacAppActivity]
+}
+
+///|
+/// The Mac apps as the pages read them.
+pub struct MacAppsModel {
+  // The host's last snapshot (None: none said).
+  pub snapshot : signals::Signal[Option[MacAppsSnapshot]]
+  // Each app's own icon as this Mac draws it (key, PNG), `mac` the plugin's; None while they are read.
+  pub icons : signals::Signal[Option[Array[(String, Bytes)]]]
+  // The apps whose switch is being asked.
+  pub pending : signals::Signal[Array[String]]
+  // Active in-flight toggle operations `(app, op_id)`, cleared on SignedOut / MacReset so late receipts are ignored.
+  pending_ops : Array[(String, Int)]
+  mut next_op : Int
+  // The apps macOS did not allow when turned on: they stayed off.
+  pub not_allowed : signals::Signal[Array[String]]
+  // The plugin in the workspace's catalog (kept off its lists) and what it is at (installing, uninstalling, idle).
+  pub row : signals::Signal[Option[(Plugin, String)]]
+}
+
+///|
+pub fn MacAppsModel::new() -> MacAppsModel {
+  MacAppsModel::{ snapshot: signals::signal(None), icons: signals::signal(None), pending: signals::signal([]), pending_ops: [], next_op: 0, not_allowed: signals::signal([]), row: signals::signal(None) }
+}
+
+///|
+/// Clear workspace-scoped (and on sign-out, session-scoped) Mac apps state.
+pub fn MacAppsModel::forget(self : MacAppsModel, signed_out : Bool) -> Unit {
+  self.row.set(None)
+  if signed_out {
+    self.not_allowed.set([])
+    self.pending_ops.clear()
+    self.pending.set([])
+  }
+}
+
+///|
+/// What changes the Mac apps: the host's answers, and the page's asks.
+#derive(Eq, Debug)
+pub enum MacAppsAct {
+  // A snapshot read (its revision decides whether it is newer).
+  MacSnapshot(MacAppsSnapshot)
+  MacIcons(Array[(String, Bytes)])
+  // A switch's answer: the app, whether it was turned on, whether it is on now, the snapshot after it, and its op id.
+  MacToggled(String, Bool, Bool, MacAppsSnapshot, Int)
+  // A switch the host could not ask: it is free again, as it was (app, op id).
+  MacToggleFailed(String, Int)
+  // The plugin's row in the catalog and what it is at.
+  MacRow(Option[(Plugin, String)])
+  // The page: a switch, System Settings for a permission, the snapshot read again, the plugin added or taken out.
+  MacSetEnabled(String, Bool)
+  MacOpenSettings(String)
+  MacRefresh
+  MacInstall
+  MacUninstall
+  // App reset finished removing local desktop files: forget refused/pending state.
+  MacReset
+}
+
+///|
+/// What the Mac apps ask of the host.
+#derive(Eq, Debug)
+pub enum MacAppsFx {
+  MacReadState
+  MacSwitch(String, Bool, Int)
+  MacOpenPrivacySettings(String)
+}
+
+///|
+/// Comma on a Mac that serves the Mac apps (MacApps.tsx `available`).
+pub fn MacAppsModel::available(self : MacAppsModel) -> Bool {
+  match self.snapshot.get() {
+    Some(s) => s.status != "unavailable"
+    None => false
+  }
+}
+
+///|
+/// Its row where the Mac serves the apps (PluginsRoute.tsx `macPlugin && macAppsRow`).
+pub fn MacAppsModel::shown_row(self : MacAppsModel) -> Option[(Plugin, String)] {
+  if self.available() { self.row.get() } else { None }
+}
+
+///|
+/// The plugin is installed in the workspace.
+pub fn MacAppsModel::installed(self : MacAppsModel) -> Bool {
+  match self.row.get() {
+    Some((p, _)) => p.status == PluginStatus::Connected
+    None => false
+  }
+}
+
+///|
+/// The apps the page lists: the snapshot's, else each off with nothing known (MacAppsDetail's `apps`).
+pub fn mac_apps_listed(s : Option[MacAppsSnapshot]) -> Array[MacAppState] {
+  match s {
+    Some(x) if x.apps.length() > 0 => x.apps
+    _ => {
+      let out : Array[MacAppState] = []
+      for id in mac_app_ids {
+        out.push(MacAppState::{ id, enabled: false, tools: [], requirements: [] })
+      }
+      out
+    }
+  }
+}
+
+///|
+/// The recent calls the page lists: none while the plugin is not installed, else the newest ten.
+pub fn mac_activity_listed(s : Option[MacAppsSnapshot], installed : Bool) -> Array[MacAppActivity] {
+  let out : Array[MacAppActivity] = []
+  match s {
+    Some(x) if installed => {
+      for i, a in x.activity {
+        if i >= mac_recent_activity {
+          break
+        }
+        out.push(a)
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// A call's tool as its app titles it, else its name.
+pub fn mac_tool_title(apps : Array[MacAppState], tool : String) -> String {
+  for a in apps {
+    for t in a.tools {
+      if t.name == tool {
+        return t.title
+      }
+    }
+  }
+  tool
+}
+
+///|
+/// A call's outcome's message key (MacApps.tsx `outcomeLabel`).
+pub fn mac_outcome_key(outcome : String) -> String {
+  match outcome {
+    "ok" => "plugins_mac_outcome_ok"
+    "permission_required" => "plugins_mac_outcome_permission"
+    "plugin_off" => "plugins_mac_outcome_off"
+    _ => "plugins_mac_outcome_failed"
+  }
+}
+
+// (an Automation target that is not running cannot be asked about: it was allowed when turned on)
+fn mac_allowed(state : String) -> Bool {
+  state == "granted" || state == "unknown"
+}
+
+fn mac_refused(state : String) -> Bool {
+  state == "denied" || state == "restricted"
+}
+
+///|
+/// What still keeps an app from working (MacApps.tsx `AccessNotice`): whether it blocks the app (Denied) or only some
+/// tools (Some tools need access), and the permission System Settings is opened at; None when it works. A permission
+/// asked when turned on and needed by every tool blocks it when refused; an app macOS just did not allow names what it
+/// asked for, whatever it reports now.
+pub fn mac_access_notice(app : MacAppState, not_allowed : Array[String]) -> Option[(Bool, String)] {
+  for r in app.requirements {
+    if r.on_enable && ((r.tools.length() == 0 && mac_refused(r.state)) || (!app.enabled && not_allowed.contains(app.id) && r.state != "granted")) {
+      return Some((true, r.requirement))
+    }
+  }
+  if app.enabled {
+    for r in app.requirements {
+      if !mac_allowed(r.state) {
+        return Some((false, r.requirement))
+      }
+    }
+  }
+  None
+}
+
+///|
+/// A moment as the recent calls show it (MacApps.tsx `timeFormat`: two-digit hour and minute on this machine's
+/// clock): "09:46 AM", in Chinese "09:46".
+pub fn mac_activity_time(ms : Int64, zh : Bool) -> String {
+  let local = local_ms(ms)
+  let minutes = (local - day_of(local) * 86400000L) / 60000L
+  let h24 = (minutes / 60L).to_int()
+  let mm = (minutes % 60L).to_int()
+  let two = fn(n : Int) { if n < 10 { "0\{n}" } else { "\{n}" } }
+  if zh {
+    two(h24) + ":" + two(mm)
+  } else {
+    let h12 = if h24 % 12 == 0 { 12 } else { h24 % 12 }
+    two(h12) + ":" + two(mm) + " " + (if h24 < 12 { "AM" } else { "PM" })
+  }
+}
+
+fn without(xs : Array[String], x : String) -> Array[String] {
+  let out : Array[String] = []
+  for y in xs {
+    if y != x {
+      out.push(y)
+    }
+  }
+  out
+}
+
+// (replays, answers and reads can arrive out of order: only a newer snapshot wins)
+fn MacAppsModel::accept(self : MacAppsModel, next : MacAppsSnapshot) -> Unit {
+  match signals::untracked(fn() { self.snapshot.get() }) {
+    Some(cur) if cur.revision > next.revision => ()
+    _ => self.snapshot.set(Some(next))
+  }
+}
+
+// (Install: the workspace's plugin for this Mac's device; this app has none, so it says so)
+fn AppModel::mac_install(self : AppModel) -> Array[Effect] {
+  self.say("", said="plugins_mac_no_device", tone=NoticeTone::NoticeFailed)
+  []
+}
+
+fn mac_take_op(ops : Array[(String, Int)], app : String, op : Int) -> Bool {
+  // (op <= 0 matches any pending op of `app`, for tests constructing receipts without tracking op ids)
+  let mut found = false
+  let kept : Array[(String, Int)] = []
+  for pair in ops {
+    if !found && pair.0 == app && (op <= 0 || pair.1 == op) {
+      found = true
+    } else {
+      kept.push(pair)
+    }
+  }
+  if found {
+    ops.clear()
+    ops.extend(kept)
+  }
+  found
+}
+
+fn mac_pending_ids(ops : Array[(String, Int)]) -> Array[String] {
+  let out : Array[String] = []
+  for pair in ops {
+    out.push(pair.0)
+  }
+  out
+}
+
+///|
+/// A change of the Mac apps.
+pub fn AppModel::mac_apps(self : AppModel, a : MacAppsAct) -> Array[Effect] {
+  let mac = self.mac
+  let none : Array[Effect] = []
+  match a {
+    MacAppsAct::MacSnapshot(s) => {
+      mac.accept(s)
+      none
+    }
+    MacAppsAct::MacIcons(xs) => {
+      mac.icons.set(Some(xs))
+      none
+    }
+    MacAppsAct::MacRow(r) => {
+      if signals::untracked(fn() { mac.row.get() }) != r {
+        mac.row.set(r)
+      }
+      none
+    }
+    MacAppsAct::MacSetEnabled(app, on) => {
+      let pending = signals::untracked(fn() { mac.pending.get() })
+      if pending.contains(app) || !mac_app_ids.contains(app) {
+        return none
+      }
+      mac.next_op = mac.next_op + 1
+      let op = mac.next_op
+      mac.pending_ops.push((app, op))
+      mac.pending.set(mac_pending_ids(mac.pending_ops))
+      [Effect::MacApps(MacAppsFx::MacSwitch(app, on, op))]
+    }
+    MacAppsAct::MacToggled(app, asked, enabled, s, op) => {
+      mac.accept(s)
+      // (a late receipt from before SignedOut / MacReset or superseded by a newer session's toggle must not restore
+      // old not_allowed, show a stale toast, or clear a newer session's pending state)
+      if !mac_take_op(mac.pending_ops, app, op) {
+        return none
+      }
+      // (the switch stays off when macOS did not allow the app: said, also when macOS never showed its prompt)
+      let refused_now = asked && !enabled
+      let na = without(signals::untracked(fn() { mac.not_allowed.get() }), app)
+      if refused_now {
+        na.push(app)
+      }
+      mac.not_allowed.set(na)
+      mac.pending.set(mac_pending_ids(mac.pending_ops))
+      if refused_now {
+        self.say("", said="plugins_mac_not_allowed", said_args=[("name", "msg:plugins_mac_app_" + app)], tone=NoticeTone::NoticeFailed)
+      }
+      if signals::untracked(fn() { mac.installed() }) { self.mac_install() } else { none }
+    }
+    MacAppsAct::MacToggleFailed(app, op) => {
+      if mac_take_op(mac.pending_ops, app, op) {
+        mac.pending.set(mac_pending_ids(mac.pending_ops))
+      }
+      none
+    }
+    MacAppsAct::MacOpenSettings(req) => [Effect::MacApps(MacAppsFx::MacOpenPrivacySettings(req))]
+    MacAppsAct::MacRefresh => [Effect::MacApps(MacAppsFx::MacReadState)]
+    MacAppsAct::MacInstall => self.mac_install()
+    // (the switches are this Mac's, for every workspace connected on it: an uninstall leaves them)
+    MacAppsAct::MacUninstall => [Effect::SetPlugin(mac_apps_plugin_id, false)]
+    MacAppsAct::MacReset => {
+      mac.not_allowed.set([])
+      mac.pending_ops.clear()
+      mac.pending.set([])
+      none
+    }
+  }
+}

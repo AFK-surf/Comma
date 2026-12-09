@@ -1,0 +1,81 @@
+// Remote Agent Browser in `comma_core` (`agent_browser.pion`): discovery, tabs read, navigate + tabs re-read,
+// busy disconnected vs busy live takeover refusal, and close refreshing session browser.
+
+fn ab_binding_json(status : String, control : String, updated_at : String) -> String {
+  "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"" + status + "\",\"control\":\"" + control + "\",\"busy\":false,\"shared_storage\":true,\"storage_error\":null,\"updated_at\":\"" + updated_at + "\"}"
+}
+
+test "core: agent browser opens tabs, navigates while controlling and re-reads tabs" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::WatchSessionBrowser("w_1", "c_1", "p_1"))
+  debug_assert(
+    h.respond("GET", "/v1/comma/workspaces/w_1/browsers?conversation_id=c_1&participant_id=p_1", 200, "{\"browsers\":[" + ab_binding_json("ready", "agent", "2026-12-09T10:00:00Z") + "]}"),
+    "session browser discovered",
+  )
+  debug_assert(h.core.session_browser() is Some(_), "ready binding stored")
+
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1"))
+  debug_assert(
+    h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"agent\",\"busy\":false,\"updated_at\":\"2026-12-09T10:00:00Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Blank\",\"url\":\"about:blank\"}]}"),
+    "tabs read succeeded",
+  )
+  match h.core.browser_view() {
+    Some(v1) => debug_assert(v1.tab == "t1" && v1.tabs.length() == 1, "first tab selected")
+    None => debug_assert(false, "browser view open")
+  }
+
+  // Take control
+  h.cmd(CoreCmd::BrowserViewCommand("take_control"))
+  debug_assert(
+    h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 200, ab_binding_json("ready", "human", "2026-12-09T10:00:01Z")),
+    "take_control succeeded",
+  )
+  match h.core.browser_view() {
+    Some(vc) => debug_assert(vc.controlling, "viewer now controlling")
+    None => debug_assert(false, "browser view controlling")
+  }
+
+  // Navigate to https://example.com -> sends navigate, then re-reads tabs
+  h.cmd(CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Navigate("https://example.com")))
+  debug_assert(
+    h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 200, ab_binding_json("ready", "human", "2026-12-09T10:00:02Z")),
+    "navigate command answered",
+  )
+  debug_assert(
+    h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 200, "{\"agent_id\":\"ag_1\",\"session_id\":\"s_1\",\"status\":\"ready\",\"control\":\"human\",\"busy\":false,\"updated_at\":\"2026-12-09T10:00:02Z\",\"tabs\":[{\"tab_id\":\"t1\",\"title\":\"Example\",\"url\":\"https://example.com\"}]}"),
+    "tabs re-read after navigate",
+  )
+  match h.core.browser_view() {
+    Some(v2) => debug_assert(v2.tabs.length() == 1 && v2.tabs[0].url == "https://example.com", "tab URL updated after navigate")
+    None => debug_assert(false, "browser view after navigate")
+  }
+}
+
+test "core: agent browser distinguishes busy disconnected tabs read from busy live takeover refusal and closes cleanly" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::WatchSessionBrowser("w_1", "c_1", "p_1"))
+  let _ = h.respond("GET", "/v1/comma/workspaces/w_1/browsers?conversation_id=c_1&participant_id=p_1", 200, "{\"browsers\":[" + ab_binding_json("ready", "agent", "2026-12-09T10:00:00Z") + "]}")
+
+  // Busy on tabs read -> disconnected + error = busy
+  h.cmd(CoreCmd::OpenBrowserView("w_1", "ag_1", "s_1", "v_1"))
+  debug_assert(
+    h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 409, "{\"error\":\"browser_outcome_pending\"}"),
+    "tabs read returned browser_outcome_pending",
+  )
+  match h.core.browser_view() {
+    Some(v_busy) => debug_assert(v_busy.status == "disconnected" && v_busy.error == Some("busy"), "disconnected busy state recorded")
+    None => debug_assert(false, "browser view busy")
+  }
+
+  // Close command clears busy browser and triggers session browser refresh
+  h.cmd(CoreCmd::BrowserViewCommand("close"))
+  debug_assert(
+    h.respond("POST", "/v1/comma/workspaces/w_1/browsers/ag_1/s_1", 200, ab_binding_json("closed", "disconnected", "2026-12-09T10:00:05Z")),
+    "close command answered",
+  )
+  debug_assert(
+    h.respond("GET", "/v1/comma/workspaces/w_1/browsers?conversation_id=c_1&participant_id=p_1", 200, "{\"browsers\":[]}"),
+    "session browser refreshed after close",
+  )
+  debug_assert(h.core.session_browser() is None, "closed browser removed from session discovery")
+}

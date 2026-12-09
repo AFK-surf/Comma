@@ -35,6 +35,7 @@ pub fn input_node(
   invalid~ : () -> Bool = fn() { false },
   disabled~ : () -> Bool = fn() { false },
   edited~ : (String) -> Unit = fn(_s : String) { () },
+  max_length? : Int,
   submitted? : (String) -> Unit,
   secret~ : Bool = false,
   flat~ : Bool = false,
@@ -122,6 +123,7 @@ pub fn input_node(
         max_lines=if lines > 1 { lines * 4 } else { 1 },
         enter_sends=lines == 1,
         secret=secret,
+        max_length=match max_length { Some(n) => n; None => 0 },
         edited=fn(s : String) { if !disabled() { edited(s) } },
         submitted=fn(s : String) {
           if disabled() {

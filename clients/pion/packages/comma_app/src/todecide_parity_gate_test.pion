@@ -77,6 +77,7 @@ fn td_feed(items : Array[comma_app_state::RoutineItem]) -> comma_app_state::Rout
     ..comma_app_state::routines_none,
     workspace: "w",
     state: "fresh",
+    has_snapshot: true,
     cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items }],
   }
 }
@@ -450,5 +451,84 @@ test "to decide: the seam folds the deck and its handle brings it back, kept on 
   }
   td_press(t, expand)
   debug_assert(td_shows(t, "To decide") && !m.pref_on(comma_app_state::home_desk_collapsed_pref, false), "back")
+  t.dispose()
+}
+
+test "review R3: a workspace must send only its own briefing card draft even when item IDs repeat" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let t = td_page(m)
+  let a = comma_app_state::RoutineItem::{ ..td_brief_row(), id: "item-1" }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([a])))
+  t.run_shown(400.0)
+  let label = msg("home_review_brief_draft_label")
+  t.click(view::Role::TextField, label~)
+  t.key(ui::key_code_text_end)
+  t.type_text(" A-private.")
+  t.run_shown(200.0)
+  debug_assert(td_field(t, label) == Some("We ship Friday. A-private."), "edited A")
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  t.run_shown(16.0)
+  let b = comma_app_state::RoutineItem::{ ..a, title: "B agenda", detail: comma_app_state::RoutineDetail::{ ..a.detail, link_href: "https://example.com/team-b/2", brief: Some(comma_app_state::RoutineBrief::{ delivery_mode: "send", understanding: "B discussion", options: [comma_app_state::RoutineBriefOption::{ label: "Tuesday", draft: "Team B meets Tuesday.", effect: "reply" }] }) } }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..td_feed([b]), workspace: "B" }))
+  t.run_shown(400.0)
+  debug_assert(td_shows(t, "B discussion"), "B card mounted")
+  let shown = td_field(t, label).unwrap_or("")
+  td_press(t, msg("home_review_brief_reply_in_channel", args=[("channel", "#launch")]))
+  let mut sent = ""
+  for e in fx {
+    match e {
+      comma_app_state::Effect::SendMessage(thread, words) => if thread == "home" { sent = words }
+      _ => ()
+    }
+  }
+  debug_assert(sent.contains("B agenda"), "B card action ran")
+  debug_assert(shown == "Team B meets Tuesday." && sent.contains("Team B meets Tuesday.") && !sent.contains("A-private"), "B editor=[" + shown + "] B SendMessage=[" + sent + "]")
+  t.dispose()
+}
+
+test "to decide: right-clicking a card or its source button offers Open in External Browser, Open in Comma, and Copy link" {
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let fx = effects_of(m)
+  let t = td_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(td_feed([td_brief_row()])))
+  t.run_shown(400.0)
+  // Right-click on the source button (#launch) -> Open in External Browser
+  let (sx, sy) = td_at(t, "#launch")
+  t.right_click(sx, sy)
+  t.run_shown(200.0)
+  let open_ext = msg("chat_open_in_external_browser")
+  let open_comma = msg("chat_open_in_comma")
+  let copy_link = msg("chat_copy_link")
+  debug_assert(td_shows(t, open_ext) && td_shows(t, open_comma) && td_shows(t, copy_link), "link context menu items: " + td_words(t).join(" | "))
+  t.tap_text(open_ext)
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::OpenUrl(TD_SLACK_URL))), "opened in external browser")
+  // Right-click on the card surface -> Copy link
+  ui::clipboard_set("")
+  let (ux, uy) = td_at(t, "Kai wants a ship date for the launch.")
+  t.right_click(ux, uy)
+  t.run_shown(200.0)
+  debug_assert(td_shows(t, copy_link), "surface right-click opens link menu")
+  t.tap_text(copy_link)
+  t.run_shown(200.0)
+  debug_assert(t.clipboard() == TD_SLACK_URL, "copied link: " + t.clipboard())
+  // Right-click on the card surface -> Open in Comma
+  t.right_click(ux, uy)
+  t.run_shown(200.0)
+  t.tap_text(open_comma)
+  t.run_shown(200.0)
+  debug_assert(m.ui.browser_tabs.get().length() > 0, "opened in Comma browser tab")
+  // Right-click on the editable draft field does not open the link context menu
+  let draft_label = msg("home_review_brief_draft_label")
+  match t.query(view::Role::TextField, label=draft_label) {
+    Some(n) => {
+      let (dx, dy, dw, dh) = n.rect
+      t.right_click(dx + dw / 2.0, dy + dh / 2.0)
+      t.run_shown(200.0)
+      debug_assert(!td_shows(t, open_ext), "draft editor does not open card link menu")
+    }
+    None => debug_assert(false, "no draft field")
+  }
   t.dispose()
 }

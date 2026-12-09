@@ -46,7 +46,10 @@ defmodule SalixIM.StationTaskWatch do
       Message of milestones alone (`SalixIM.ConversationMilestone`) answers
       nothing.
     * A Task is watched only while it is `active` and its Worker is a
-      station's (`SalixIM.TaskConversationInput.station_worker?/1`). The port's
+      station's (`SalixIM.TaskConversationInput.station_worker?/1`). Leaving
+      `active` stamps `run_ended_seq` on the Task record; a reopened round
+      ignores Messages and obligations at or below `run_ended_seq`, and clamps
+      any remaining wait start to `run_started_at`. The port's
       `standing/2` confirms at every check; `:not_station` ends the watch
       (telling the Router first when a delegation is unanswered, below), and
       a standing that cannot be read is asked again, never taken for a stage.
@@ -212,6 +215,8 @@ defmodule SalixIM.StationTaskWatch do
             # (`SalixIM.ChildTaskReport`): its stalls go to the parent Task's
             # Worker, and its silent Router is never asked for a status.
             report_to_parent?: false,
+            run_started_at: nil,
+            run_ended_seq: nil,
             # Where the Task runs (`:cloud_vm` or `:device`): from the Task
             # record's `runs_on`, or, for a Task from before it was kept
             # there, from the last standing read or Worker reply. What a
@@ -381,16 +386,17 @@ defmodule SalixIM.StationTaskWatch do
           worker_participant_id: primary["participant_id"],
           worker_participant_ids: worker_pids,
           worker_obligations:
-            active_worker_obligations(
-              get_in(conversation, ["metadata", "worker_obligations"]),
-              worker_pids
-            ),
+            get_in(conversation, ["metadata", "worker_obligations"])
+            |> TaskConversationInput.run_obligations(conversation["run_ended_seq"])
+            |> active_worker_obligations(worker_pids),
           delegator_agent_id: conversation["created_by_agent_id"],
           loop_router_agent_id:
             if(SalixIM.TaskLoop.loop_runs?(conversation),
               do: conversation["created_by_agent_id"]
             ),
           report_to_parent?: SalixIM.ChildTaskReport.reports_to_parent?(conversation),
+          run_started_at: conversation["run_started_at"],
+          run_ended_seq: conversation["run_ended_seq"],
           place:
             device_place(get_in(conversation, ["runs_on", "device_id"]), state) || state.place
       }
@@ -457,6 +463,8 @@ defmodule SalixIM.StationTaskWatch do
         delegator_agent_id: nil,
         loop_router_agent_id: nil,
         report_to_parent?: false,
+        run_started_at: nil,
+        run_ended_seq: nil,
         place: nil,
         pending: nil
     }
@@ -687,6 +695,15 @@ defmodule SalixIM.StationTaskWatch do
   # Evaluates EVERY delegation in the window against its frozen obligated worker(s)
   # so a newer delegation to another slot never masks an unanswered obligation.
   def decide(messages, state) when is_list(messages) do
+    run_ended_seq = Map.get(state, :run_ended_seq)
+
+    clamp_start =
+      if is_integer(run_ended_seq) and run_ended_seq > 0,
+        do: Map.get(state, :run_started_at),
+        else: nil
+
+    messages = TaskConversationInput.run_messages(messages, run_ended_seq)
+
     delegations =
       messages
       |> Enum.filter(&delegation?(&1, state))
@@ -694,6 +711,7 @@ defmodule SalixIM.StationTaskWatch do
 
     persisted_unanswered =
       (Map.get(state, :worker_obligations) || %{})
+      |> TaskConversationInput.run_obligations(run_ended_seq)
       |> active_worker_obligations(state_worker_pids(state))
       |> Enum.reject(fn {pid, %{"seq" => ob_seq}} ->
         Enum.any?(messages, fn m ->
@@ -707,14 +725,22 @@ defmodule SalixIM.StationTaskWatch do
         :none
 
       {[], {_pid, %{"seq" => ob_seq, "at" => ob_at, "message_id" => ob_mid}}} ->
-        {:unanswered, ob_seq, timestamp_ms(ob_at) || now(), ob_mid}
+        at =
+          (timestamp_ms(ob_at) || now())
+          |> TaskConversationInput.clamp_wait_start(clamp_start)
+
+        {:unanswered, ob_seq, at, ob_mid}
 
       {[latest | _], _} ->
         case Enum.find(delegations, &(not delegation_answered?(messages, &1, state))) do
           nil ->
             case persisted_unanswered do
               {_pid, %{"seq" => ob_seq, "at" => ob_at, "message_id" => ob_mid}} ->
-                {:unanswered, ob_seq, timestamp_ms(ob_at) || now(), ob_mid}
+                at =
+                  (timestamp_ms(ob_at) || now())
+                  |> TaskConversationInput.clamp_wait_start(clamp_start)
+
+                {:unanswered, ob_seq, at, ob_mid}
 
               nil ->
                 epoch = seq(latest)
@@ -726,7 +752,11 @@ defmodule SalixIM.StationTaskWatch do
 
           unanswered ->
             epoch = seq(unanswered)
-            at = timestamp_ms(unanswered["created_at"]) || now()
+
+            at =
+              (timestamp_ms(unanswered["created_at"]) || now())
+              |> TaskConversationInput.clamp_wait_start(clamp_start)
+
             {:unanswered, epoch, at, unanswered["message_id"]}
         end
     end
@@ -822,6 +852,7 @@ defmodule SalixIM.StationTaskWatch do
   defp delegation?(message, state) do
     worker_pids = state_worker_pids(state)
     wake_reason = get_in(message, ["metadata", "wake_reason"])
+    wake_targets = get_in(message, ["metadata", "wake_targets"])
 
     addressed? =
       cond do
@@ -831,6 +862,9 @@ defmodule SalixIM.StationTaskWatch do
         wake_reason == "all_sessions" ->
           primary_pid = state.worker_participant_id
           primary_pid == nil or ConversationMessage.addressed_to?(primary_pid, message)
+
+        is_list(wake_targets) ->
+          Enum.any?(wake_targets, &(&1 in worker_pids))
 
         true ->
           Enum.any?(worker_pids, &ConversationMessage.addressed_to?(&1, message))
@@ -1508,6 +1542,8 @@ defmodule SalixIM.StationTaskWatch do
       )
 
   defp review_from(state, messages) do
+    messages = TaskConversationInput.run_messages(messages, Map.get(state, :run_ended_seq))
+
     case pending_result(messages, state) do
       {result_seq, _epoch, at} -> begin_review(state, result_seq, at)
       nil -> end_review(state)
@@ -1575,6 +1611,7 @@ defmodule SalixIM.StationTaskWatch do
          true <- TaskWorkerWatch.router_decides_status?(conversation),
          false <- SalixIM.TaskLoop.loop_runs?(conversation),
          {:ok, messages} <- read_messages(state),
+         messages = TaskConversationInput.run_messages(messages, conversation["run_ended_seq"]),
          {result_seq, epoch, _at} when result_seq == review.result_seq <-
            pending_result(messages, state) do
       result_msg = Enum.find(messages, &(seq(&1) == result_seq))
@@ -1730,14 +1767,18 @@ defmodule SalixIM.StationTaskWatch do
                   "membership_revision" => membership_revision
                 }
               } = conv_meta
-          }}
+          } = conversation}
          when declared_seq == pr.declared_seq and membership_revision == pr.membership_revision <-
            ConversationActor.get_conversation(state.owner),
          {:ok, messages} <- read_messages(state) do
+      run_ended_seq = conversation["run_ended_seq"]
+      messages = TaskConversationInput.run_messages(messages, run_ended_seq)
       worker_pids = state_worker_pids(state)
 
       persisted_obligation =
-        active_worker_obligations(conv_meta["worker_obligations"], worker_pids)
+        conv_meta["worker_obligations"]
+        |> TaskConversationInput.run_obligations(run_ended_seq)
+        |> active_worker_obligations(worker_pids)
         |> Enum.reduce(:none, fn {pid, %{"seq" => ob_seq}}, acc ->
           replied? =
             Enum.any?(messages, fn m ->

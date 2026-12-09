@@ -15,7 +15,8 @@ defmodule CommaWeb.TaskRequestEndpoints do
     * `GET /v1/comma/workspaces/:ws/task-requests?status=pending|all&cursor=` returns
       `{data, next_cursor}`. `GET …/task-requests/:id` reads a received request.
     * `POST …/task-requests/:id/accept` `{title?, content?, runs_on?, model?}`
-      creates the Task; `POST …/task-requests/:id/decline` `{reason?}`.
+      creates the Task; `POST …/task-requests/:id/decline` `{reason?}`;
+      `POST …/task-requests/:id/archive` archives an ended incoming request.
 
   The sender:
 
@@ -27,7 +28,9 @@ defmodule CommaWeb.TaskRequestEndpoints do
     * `GET /v1/comma/task-request-targets`: where the caller may send;
       `POST …/task-request-targets/:grant_id/requests` `{content, title?,
       client_request_id}` sends one.
-    * `GET /v1/comma/sent-task-requests[/:id]`, `POST …/:id/withdraw`.
+    * `GET /v1/comma/sent-task-requests[/:id]`, `PATCH …/:id` (`complete` /
+      `cancel` / `archive` / `unarchive`), `POST …/:id/withdraw`,
+      `DELETE …/:id` (hide).
 
   A chat app's user linking their Comma account (`Comma.ProviderUserLinks`):
 
@@ -101,10 +104,15 @@ defmodule CommaWeb.TaskRequestEndpoints do
 
   def list_incoming(conn, workspace_id) do
     run(conn, 200, fn user, session ->
-      TaskRequests.list_incoming(user, session, workspace_id,
-        status: conn.query_params["status"],
-        cursor: conn.query_params["cursor"]
-      )
+      with {:ok, page} <-
+             TaskRequests.list_incoming(user, session, workspace_id,
+               status: conn.query_params["status"],
+               cursor: conn.query_params["cursor"],
+               archive: conn.query_params["archive"]
+             ) do
+        _ = CommaWeb.TaskRequestReceipts.backfill_missing(page.data)
+        {:ok, page}
+      end
     end)
   end
 
@@ -117,6 +125,9 @@ defmodule CommaWeb.TaskRequestEndpoints do
   def decline(conn, workspace_id, request_id),
     do:
       run(conn, 200, &TaskRequests.decline_request(&1, &2, workspace_id, request_id, body(conn)))
+
+  def archive_incoming(conn, workspace_id, request_id),
+    do: run(conn, 200, &TaskRequests.archive_incoming(&1, &2, workspace_id, request_id))
 
   @doc "The owner publishes the reply draft of a request from their organization's chat."
   def publish_cft_reply(conn, workspace_id, request_id),
@@ -210,8 +221,14 @@ defmodule CommaWeb.TaskRequestEndpoints do
 
   def sent(conn) do
     run(conn, 200, fn user, session ->
-      with {:ok, requests} <- TaskRequests.list_sent(user, session, workspace_opts(conn)) do
-        _ = CommaWeb.TaskRequestReceipts.backfill_missing(requests)
+      opts =
+        workspace_opts(conn) ++
+          if(is_binary(conn.query_params["archive"]),
+            do: [archive: conn.query_params["archive"]],
+            else: []
+          )
+
+      with {:ok, requests} <- TaskRequests.list_sent(user, session, opts) do
         {:ok, %{"data" => requests}}
       end
     end)
@@ -219,12 +236,22 @@ defmodule CommaWeb.TaskRequestEndpoints do
 
   def get_sent(conn, request_id) do
     run(conn, 200, fn user, session ->
-      with {:ok, request} <-
-             TaskRequests.get_sent(user, session, request_id, workspace_opts(conn)) do
-        _ = CommaWeb.TaskRequestReceipts.backfill_missing([request])
-        {:ok, request}
-      end
+      TaskRequests.get_sent(user, session, request_id, workspace_opts(conn))
     end)
+  end
+
+  def update_sent(conn, request_id) do
+    run(
+      conn,
+      200,
+      &TaskRequests.update_sent_status(
+        &1,
+        &2,
+        request_id,
+        body(conn)["action"],
+        workspace_opts(conn)
+      )
+    )
   end
 
   def withdraw(conn, request_id),
@@ -325,7 +352,9 @@ defmodule CommaWeb.TaskRequestEndpoints do
               :task_request_closed,
               :task_request_expired,
               :task_request_grant_limit,
-              :task_request_pending
+              :task_request_pending,
+              :task_request_has_task,
+              :task_request_active
             ],
        do: json(conn, 409, %{error: Atom.to_string(reason)})
 

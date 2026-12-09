@@ -344,21 +344,21 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
     end
   end
 
-  for {label, origin, args} <- [
+  for {label, origin, args, expect_exhausted?} <- [
         {"a Worker Task input",
          %{
            "provider" => "internal",
            "conversation_kind" => "agent_task",
            "source_actor_type" => "agent"
-         }, %{"outcome" => "done", "no_reply" => true}},
+         }, %{"outcome" => "done", "no_reply" => true}, true},
         {"a Worker report to its Router",
          %{
            "provider" => "internal",
            "conversation_kind" => "user_chat",
            "source_actor_type" => "agent"
-         }, %{"outcome" => "done", "no_reply" => true}},
+         }, %{"outcome" => "done", "no_reply" => true}, true},
         {"a Loop wake that ends blocked", %{"provider" => "loop", "loop_id" => "lop1_bg"},
-         %{"outcome" => "blocked", "reason" => "source unavailable", "no_reply" => true}}
+         %{"outcome" => "blocked", "reason" => "source unavailable", "no_reply" => true}, false}
       ] do
     test "#{label} keeps its repair on a silent end_turn after a failed tool call", %{
       agent_id: agent_id
@@ -378,8 +378,49 @@ defmodule SalixAgent.ExplicitTurnOutcomeTest do
         {:explicit_turn_llm_response, end_turn("finish-repair-cleanup")}
       )
 
-      assert SalixAgent.InternalSession.visible_reply_repair_exhausted?(await_settled!(agent_id))
+      settled = await_settled!(agent_id)
+
+      if unquote(expect_exhausted?) do
+        assert SalixAgent.InternalSession.visible_reply_repair_exhausted?(settled)
+      else
+        refute SalixAgent.InternalSession.visible_reply_repair_exhausted?(settled)
+        activity = SalixAgent.InternalAgentRuntime.project_session_activity(agent_id, settled)
+        assert activity["state"] == "stopped"
+        refute Map.has_key?(activity, "issue")
+      end
     end
+  end
+
+  test "a pure background internal system wakeup that exhausts repair aborts quietly without chat issue",
+       %{agent_id: agent_id} do
+    origin = %{
+      "provider" => "internal",
+      "conversation_id" => "cnv_home_bg",
+      "source_actor_type" => "system",
+      "proactive_handoff" => true,
+      "proactive_handoff_kind" => "close_advice"
+    }
+
+    silent_after_failed_tool!(agent_id, origin, %{
+      "outcome" => "blocked",
+      "reason" => "missing tool",
+      "no_reply" => true
+    })
+
+    {cleanup_llm_pid, messages, _tools} = await_request!()
+    assert inspect(messages) =~ "repair_required"
+
+    SystemsRuntime.Proc.send(
+      cleanup_llm_pid,
+      {:explicit_turn_llm_response, end_turn("finish-bg-exhausted")}
+    )
+
+    settled = await_settled!(agent_id)
+    refute SalixAgent.InternalSession.visible_reply_repair_exhausted?(settled)
+
+    activity = SalixAgent.InternalAgentRuntime.project_session_activity(agent_id, settled)
+    assert activity["state"] == "stopped"
+    refute Map.has_key?(activity, "issue")
   end
 
   @doc false

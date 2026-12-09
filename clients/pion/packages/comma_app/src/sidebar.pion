@@ -425,9 +425,10 @@ pub fn browser_hosted() -> Bool {
 ///|
 /// Whether this host can import another browser's sign-ins.
 pub fn browser_imports() -> Bool {
-  match browser_port.v {
-    Some(p) => p.imports
-    None => false
+  let _ = browser_import_port_rev.get()
+  match (browser_port.v, browser_import_port()) {
+    (Some(p), Some(_)) => p.imports
+    _ => false
   }
 }
 
@@ -446,8 +447,9 @@ fn browser_page(slot : view::View, m : comma_app_state::AppModel, at : Int, url 
   let _ = comma_ui::button_node(slot, fn() { msg("common_open") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(url))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("ArrowUpRightIcon"))
 }
 
-// (nothing open (ChatSidebar.tsx ChatSidebarEmptyState): the globe, `gap-md`, its words and New browser tab)
-fn sidebar_empty(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+// (nothing open (ChatSidebar.tsx ChatSidebarEmptyState): the globe, `gap-md`, its words and New browser tab,
+// plus Import sign-ins when the host can import another browser's cookies)
+fn sidebar_empty(parent : view::View, m : comma_app_state::AppModel, on_import : () -> Unit) -> Unit {
   let _ = parent.box(fn(e : view::View) -> Unit {
     let _ = e.fill().lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
     let _ = comma_ui::icon_node(e, ic("GlobeIcon"), comma_tokens::space_3xl, fn() { comma_ui::colors().text_tertiary })
@@ -456,7 +458,13 @@ fn sidebar_empty(parent : view::View, m : comma_app_state::AppModel) -> Unit {
       let _ = words_node(c, fn() { msg("chat_sidebar_empty_title") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium)
       let _ = words_node(c, fn() { msg("chat_sidebar_empty_description") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary })
     })
-    let _ = comma_ui::button_node(e, fn() { msg("chat_sidebar_new_browser_tab") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(""))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+    let _ = e.box(fn(acts : view::View) -> Unit {
+      let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+      let _ = comma_ui::button_node(acts, fn() { msg("chat_sidebar_new_browser_tab") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab(""))) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs)
+      acts.show(browser_imports, at_once=true, fn(slot : view::View) -> Unit {
+        let _ = comma_ui::button_node(slot, fn() { msg("browser_import_sign_ins") }, on_import, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Xs, leading=ic("SignInKeyIcon"))
+      })
+    })
   })
 }
 
@@ -482,7 +490,7 @@ fn browser_tool_button(parent : view::View, icon : () -> comma_icons::Icon, labe
 // toolbar (`h-10 gap-xl border-b-[0.5px] border-primary px-lg py-sm`: back, forward, reload or stop `gap-xs`; the
 // address; More actions), the load's 2px bar on the toolbar's rule while it loads, the control strip while an Agent
 // works in the page, then the host's web view; a Task's `terminal` has neither: it is no page to browse from)
-fn browser_tab(page : view::View, m : comma_app_state::AppModel, at : Int, cur_url : () -> String, terminal~ : Bool = false) -> Unit {
+fn browser_tab(page : view::View, m : comma_app_state::AppModel, at : Int, cur_url : () -> String, on_import : () -> Unit, terminal~ : Bool = false) -> Unit {
   let now = fn() -> Option[BrowserNow] {
     match browser_port.v {
       Some(p) => (p.now)(at)
@@ -544,7 +552,7 @@ fn browser_tab(page : view::View, m : comma_app_state::AppModel, at : Int, cur_u
       )
       let _ = t.grow(view::Live::Is(1.0))
     })
-    browser_more(bar, m, at, cur_url)
+    browser_more(bar, m, at, cur_url, on_import)
     // (`.comma-right-sidebar-browser-progress`: 2px over the toolbar's rule, brand at 18% under how far the load has
     // come in brand)
     let _ = bar.box(fn(rule : view::View) -> Unit {
@@ -564,6 +572,9 @@ fn browser_tab(page : view::View, m : comma_app_state::AppModel, at : Int, cur_u
     })
   })
   browser_control_strip(page, m, at)
+  if !terminal {
+    browser_import_offer_node(page, m, on_import)
+  }
   // (a new tab's blank page, else the host's web view: the same one as the page goes from address to address)
   page.switch_by(fn() { cur_url() == "" }, fn(slot : view::View, blank : Bool) -> Unit {
     let _ = slot.fill().says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("chat_browser_panel")))))
@@ -659,6 +670,31 @@ pub fn host_of(url : String) -> String {
 pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
   let m = f.model
   set_chat_layer(f.layer)
+  let import_open = signals::signal(false)
+  let import_target_tab : signals::Ref[Option[Int]] = signals::ref_new(None)
+  let open_import_for = fn(tab : Option[Int]) {
+    import_target_tab.v = tab
+    comma_ui::cause(fn() { import_open.set(true) })
+  }
+  browser_import_dialog_node(
+    f.layer,
+    m,
+    import_open,
+    target_tab=fn() { import_target_tab.v },
+    on_imported=fn(r : BrowserImportResult) {
+      dismiss_browser_import_offer(m)
+      if r.imported > 0 {
+        match import_target_tab.v {
+          Some(tab_id) =>
+            match browser_port.v {
+              Some(port) => (port.go)(tab_id, BrowserGo::GoReload)
+              None => ()
+            }
+          None => ()
+        }
+      }
+    },
+  )
   // (what it shows stays as it closes or the route goes to a conversation whose own is closed: ChatSidebar.tsx's
   // `renderedSidebar`)
   let shown : signals::Signal[comma_app_state::SidebarView] = signals::signal(signals::untracked(fn() { m.sidebar_view() }))
@@ -714,7 +750,7 @@ pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
         comma_app_state::SidebarPanel::PanelContext => context_tab(p, m, host)
         comma_app_state::SidebarPanel::PanelFiles => files_tab(p, f, host)
         comma_app_state::SidebarPanel::PanelWorkers => workers_tab(p, m, host)
-        comma_app_state::SidebarPanel::PanelEmpty => sidebar_empty(p, m)
+        comma_app_state::SidebarPanel::PanelEmpty => sidebar_empty(p, m, fn() { open_import_for(None) })
         comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideFile(key)) => preview_tab_panel(p, m, key, f.layer)
         comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideHistory(h)) => session_history_panel(p, m, h)
         comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SidePage(page)) =>
@@ -726,7 +762,7 @@ pub fn chat_sidebar_node(parent : view::View, f : Frame) -> Unit {
               }
             }
             ""
-          }, terminal=signals::untracked(fn() { m.terminal_of(page.id) }) != "")
+          }, fn() { open_import_for(Some(page.id)) }, terminal=signals::untracked(fn() { m.terminal_of(page.id) }) != "")
         comma_app_state::SidebarPanel::PanelItem(comma_app_state::SidebarItem::SideMore(t)) =>
           side_tab_panel(p, f, t, fn() {
             for i in shown.get().items {
@@ -1631,7 +1667,7 @@ fn browser_more_row(parent : view::View, icon : comma_icons::Icon, label : () ->
 // site-permission-menu-window.ts): the page handed to the system's browser, its picture sent to the Agent with the next
 // message, and what its site may use: the microphone and the camera each asked, allowed or blocked for its origin as
 // the host keeps it, read from the host each time it opens, kept as it is chosen, and Reset back to asking)
-fn browser_more(bar : view::View, m : comma_app_state::AppModel, at : Int, url : () -> String) -> Unit {
+fn browser_more(bar : view::View, m : comma_app_state::AppModel, at : Int, url : () -> String, on_import : () -> Unit) -> Unit {
   let open = signals::signal(false)
   let rev = signals::signal(0)
   let anchor = browser_tool_button(bar, fn() { ic("MoreHorizontalIcon") }, fn() { msg("browser_more_actions") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, disabled=fn() { url() == "" })
@@ -1642,6 +1678,12 @@ fn browser_more(bar : view::View, m : comma_app_state::AppModel, at : Int, url :
   let close = fn() { comma_ui::cause(fn() { open.set(false) }) }
   comma_ui::popup_node(layer, anchor, open, fn(p : view::View) {
     let _ = p.gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
+    p.show(browser_imports, at_once=true, fn(slot : view::View) -> Unit {
+      browser_more_row(slot, ic("SignInKeyIcon"), fn() { msg("browser_import_sign_ins") }, fn() {
+        close()
+        on_import()
+      })
+    })
     browser_more_row(p, ic("ArrowUpRightIcon"), fn() { msg("chat_open_in_default_browser") }, fn() {
       close()
       m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenExternal(signals::untracked(url))))
@@ -1701,7 +1743,7 @@ fn browser_more(bar : view::View, m : comma_app_state::AppModel, at : Int, url :
         })
       })
     })
-  }, label=msg("browser_more_actions"))
+  }, label=msg("browser_more_actions"), ground_first=true)
 }
 
 // (one of Ask, Allow, Block for what `named` names: three in one `rounded-sm bg-tertiary p-xxs` box, each `rounded-xs

@@ -20,12 +20,12 @@ import {
   useContext,
 } from "react";
 import { toast } from "@comma/ui/components/toast";
-import { getWorkspaceCapabilities } from "@comma/core/contract";
 import type { CommaConversation, CommaSkill } from "@comma/core/api-schemas";
 import { useCall, useTopic } from "@comma/core-client";
 import { useNavigate } from "@tanstack/react-router";
 import { openTaskTarget } from "./tasks/openTaskTarget";
 import { HomeFirstPrinciples } from "./home/HomeFirstPrinciples";
+import { useUpcomingMeetings } from "./meetings/useUpcomingMeetings";
 import { useFloatingLayoutEnabled } from "./home/floatingLayoutPreference";
 import {
   buildHomeReviewItems,
@@ -984,11 +984,13 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
         }
       : null
   ).value;
+  const isTeamWorkspace =
+    useWorkspaceCapabilityInScope("orgSettings", { workspaceId }) === true;
   // Reuses the shell's live `tasks` projection so Home's left daily to-do
   // list (and Team Decision Desk) stays in real-time sync when Router creates
   // or updates Tasks.
   const { result: workspaceTasksResult, tasks: rawWorkspaceTasks } = useWorkspaceTasks({
-    enabled: surfaceActive && (!embeddedRouterChat || !personalRecommendations),
+    enabled: surfaceActive && (!embeddedRouterChat || isTeamWorkspace),
   });
   const briefingActive =
     surfaceActive &&
@@ -997,9 +999,6 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
     !onboardingAhead;
   const workspacesValue = useWorkspaces(briefingActive);
   const workspaceReady = workspacesValue?.status === "ready";
-  const isTeamWorkspace = !getWorkspaceCapabilities(
-    workspacesValue?.workspaces.find((w) => w.id === workspaceId) ?? {}
-  ).has("personalRecommendations");
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const creditNoticeWorkspaceRef = useRef<string | null>(null);
@@ -1080,8 +1079,8 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
 
   // Personal workspaces show external briefing recommendations on the right
   // deck (while needs-review Tasks sit in Router's dock bar and left reminders).
-  // Team workspaces have no personal briefing, so their needs-review Team Tasks
-  // surface directly on the Decision Desk for one-click approval or discussion.
+  // Team workspaces show both briefing recommendations and needs-review Team
+  // Tasks on the Decision Desk for one-click approval or discussion.
   const items = useMemo(
     () =>
       buildHomeReviewItems({
@@ -1098,12 +1097,12 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
           taskSourceLabel: messages.home_review_task_source(),
         },
         sources: shown?.envelope?.settings.sources ?? [],
-        tasks: personalRecommendations ? EMPTY_TASKS : homeTasks,
+        tasks: isTeamWorkspace ? homeTasks : EMPTY_TASKS,
       }),
     [
       homeTasks,
+      isTeamWorkspace,
       messages,
-      personalRecommendations,
       renderableCards,
       shown?.envelope?.settings.sources,
     ]
@@ -1198,10 +1197,15 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
         });
         return true;
       } catch {
+        toast.error(messages.recommendations_title(), {
+          id: `routine-dismiss-failed:${workspaceId}`,
+          description: messages.recommendations_dismiss_failed(),
+          testId: "routine-problem-toast",
+        });
         return false;
       }
     },
-    [call, workspaceId]
+    [call, messages, workspaceId]
   );
 
   // Manual briefing refresh: a refusal by the hourly budget is said in a toast.
@@ -1237,6 +1241,10 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
     () => ({ discovering: briefingDiscovering, envelope: briefingEnvelope }),
     [briefingDiscovering, briefingEnvelope]
   );
+  const upcomingMeetings = useUpcomingMeetings({
+    enabled: personalRecommendations && Boolean(workspaceId),
+    workspaceId: workspaceId ?? undefined,
+  });
 
   const renderRouterChat = useCallback(() => <HomeDeskRouterChatOutlet />, []);
 
@@ -1256,7 +1264,11 @@ const HomeFirstPrinciplesHost = memo(function HomeFirstPrinciplesHost({
             // Before the workspace is known the briefing is not read yet:
             // the deck waits blank instead of saying it is cleared.
             briefing,
+            calendarConnected: upcomingMeetings.calendarConnected,
             onConnectApps,
+            upcomingMeetings: upcomingMeetings.meetings,
+            upcomingMeetingsError: upcomingMeetings.error,
+            upcomingMeetingsLoading: upcomingMeetings.loading,
             ...(workspaceId
               ? { isRefreshingBriefing, onRefreshBriefing, refreshBriefingDisabled }
               : {}),

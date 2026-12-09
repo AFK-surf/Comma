@@ -166,7 +166,7 @@ test "Inbox e2e: the workspace's requests and the ones sent are read as the Inbo
   debug_assert(sent(r, "OpenTask") + sent(r, "OpenInboxItem") == opened, "a request is no conversation")
   // Accepted in Comma's cloud on the built-in model: the server gets the placement, the Task it became opens.
   let refreshed = sent(r, "RefreshTasks")
-  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-demo-1", comma_app_state::RequestPlace::RequestCloud("")))))
+  r.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::AcceptTaskRequestOn("rq-demo-1", comma_app_state::RequestPlace::RequestCloud("", "")))))
   let accept = "/v1/comma/workspaces/ws_demo/task-requests/rq-demo-1/accept"
   let mut body = ""
   for s in r.app.host.sent {

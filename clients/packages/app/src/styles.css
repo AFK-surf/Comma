@@ -37,6 +37,7 @@
 @import "./styles/home-desk.css";
 @import "./styles/router-floating.css";
 @import "./styles/notifications-popover.css";
+@import "./styles/upcoming-meeting-reminder.css";
 
 @source "./";
 @source "../../../apps/web/src";

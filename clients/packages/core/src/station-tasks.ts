@@ -64,6 +64,27 @@ export function taskStatusOf(status: string, asking: boolean | null = null): str
   }
 }
 
+const ARCHIVABLE_STATUSES = new Set([
+  "ready_for_review",
+  "escalated",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+/**
+ * Whether a station-hosted Task may be archived from its shown status, matching Salix's `TaskArchive.availability`:
+ * finished, cancelled, or waiting on its person may be archived; one still running (`active`) may not.
+ */
+export function stationTaskArchiveAvailability(status: string): {
+  allowed: boolean;
+  reason: string | null;
+} {
+  if (status === "archived") return { allowed: false, reason: "already_archived" };
+  if (ARCHIVABLE_STATUSES.has(status)) return { allowed: true, reason: null };
+  return { allowed: false, reason: "not_finished" };
+}
+
 /**
  * What a station-hosted Task cannot take from here, as its list item and its page say (`ProductInboxItem.unsupported`,
  * `ConversationProjection.unsupported`): it runs on stations alone (its own, or another computer's), not inside
@@ -250,31 +271,35 @@ export class StationTasks {
     if (!known) return [];
     return this.#tasks(account, workspace)
       .filter((task) => task.status !== "archived")
-      .map((task) => ({
-        id: task.id,
-        source: "station.chat",
-        groupId: known.group_id,
-        workspaceId: workspace,
-        workspaceName: known.name,
-        // A station's Task has no Salix conversation: its id stands in, and the core opens it on its station.
-        conversationId: task.id,
-        kind: "agent_task",
-        labels: task.labels,
-        title: task.title ?? "",
-        ...this.shownStatus(task),
-        updatedAt: task.lastActivityAt ?? task.createdAt ?? 0,
-        ...(task.createdAt ? { createdAt: task.createdAt } : {}),
-        // The version its status is set at, as a Salix Task's: its station takes any.
-        archiveVersion: task.lastActivityAt ?? task.createdAt ?? 1,
-        unsupported: HOSTED_UNSUPPORTED,
-        host: {
-          station: task.station,
-          thread: task.thread,
-          machine: task.machine,
-          model: task.model,
-          runtime: task.runtime,
-        },
-      }));
+      .map((task) => {
+        const shown = this.shownStatus(task);
+        return {
+          id: task.id,
+          source: "station.chat",
+          groupId: known.group_id,
+          workspaceId: workspace,
+          workspaceName: known.name,
+          // A station's Task has no Salix conversation: its id stands in, and the core opens it on its station.
+          conversationId: task.id,
+          kind: "agent_task",
+          labels: task.labels,
+          title: task.title ?? "",
+          ...shown,
+          updatedAt: task.lastActivityAt ?? task.createdAt ?? 0,
+          ...(task.createdAt ? { createdAt: task.createdAt } : {}),
+          // The version its status is set at, as a Salix Task's: its station takes any.
+          archiveVersion: task.lastActivityAt ?? task.createdAt ?? 1,
+          archiveAvailability: stationTaskArchiveAvailability(shown.status),
+          unsupported: HOSTED_UNSUPPORTED,
+          host: {
+            station: task.station,
+            thread: task.thread,
+            machine: task.machine,
+            model: task.model,
+            runtime: task.runtime,
+          },
+        };
+      });
   }
 
   #keep(topic: Topic): Effect.Effect<void> {

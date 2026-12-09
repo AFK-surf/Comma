@@ -37,6 +37,7 @@ defmodule SalixAgent.ModelChoice do
 
   @catalog_keys ~w(kind model reasoning_effort allow_paid profile_id)
   @runtime_keys ~w(kind provider model reasoning_effort)
+  @platform_model_keys ~w(kind tier model reasoning_effort)
   @station_only_providers ~w(agy grok devin hermes kiro dsh pi cursor copilot)
   @runtime_providers ~w(codex claude agy grok devin hermes kiro dsh pi cursor copilot)
   # The thinking levels station-local runtimes accept.
@@ -54,6 +55,12 @@ defmodule SalixAgent.ModelChoice do
   "cursor" | "copilot", "model" => id}` with an optional `reasoning_effort`. A
   platform request is `%{"kind" => "platform", "tier" => tier}` for an Agent
   tier.
+
+  With `platform_models: true`, a platform request may also name a specific
+  catalog model served by platform API keys (`%{"kind" => "platform", "tier" =>
+  tier, "model" => id}` with optional `reasoning_effort`). Only CFT org-owned
+  paths pass this option; member write paths leave it off so members cannot
+  bind Agents to arbitrary platform-funded models.
 
   With `served: true`, a catalog choice that pins no Profile is stored only
   when an enabled Profile of the Tenant can serve it as asked
@@ -126,6 +133,33 @@ defmodule SalixAgent.ModelChoice do
       else: {:error, :invalid_model_configuration}
   end
 
+  def choose(
+        %{"kind" => "platform", "tier" => tier, "model" => model_id} = choice,
+        _tenant_id,
+        opts
+      )
+      when is_binary(tier) and is_binary(model_id) do
+    effort = choice["reasoning_effort"]
+
+    with true <- Keyword.get(opts, :platform_models, false) == true,
+         true <- tier in PlatformModels.agent_tiers(),
+         true <- Enum.all?(Map.keys(choice), &(&1 in @platform_model_keys)),
+         true <- optional_text?(effort),
+         {:ok, model} <- SalixAgent.Models.get(model_id),
+         true <- is_nil(effort) or effort in (model["efforts"] || []),
+         {:ok, _key, _request, _protocol} <- SalixAgent.AccountPool.platform_key(model_id) do
+      {:ok,
+       compact(%{
+         "kind" => "platform",
+         "tier" => tier,
+         "model" => model_id,
+         "reasoning_effort" => effort
+       })}
+    else
+      _invalid -> {:error, :invalid_model_configuration}
+    end
+  end
+
   def choose(_choice, _tenant_id, _opts), do: {:error, :invalid_model_configuration}
 
   @doc "Whether `value` is a catalog choice with the platform Router mark."
@@ -182,10 +216,11 @@ defmodule SalixAgent.ModelChoice do
   def record(%{"kind" => "runtime"} = value, tenant_id),
     do: runtime_record(value["provider"], value["model"], value["reasoning_effort"], tenant_id)
 
-  # A model the platform route table returned for the `worker` tier.
+  # A platform-served catalog model for an Agent tier (chosen by the org or
+  # returned by the platform route table for the `worker` tier).
   def record(%{"kind" => "platform", "model" => model} = value, _tenant_id) do
-    if PlatformModels.routed_model?(value),
-      do: PlatformModels.routed_record(model, value["reasoning_effort"]),
+    if PlatformModels.platform_model_choice?(value),
+      do: PlatformModels.routed_record(model, value["reasoning_effort"], value["tier"]),
       else: {:error, :invalid_model_configuration}
   end
 

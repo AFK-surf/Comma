@@ -1,0 +1,749 @@
+// Importing another Chromium browser's sign-ins into the Chat Sidebar's browser (BrowserImportDialog.tsx,
+// useBrowserSettingsCategory.tsx, SitePermissionMenuApp.tsx, ChatSidebar.tsx):
+//
+// - `BrowserImportPort` is the host boundary (installed by comma_desktop's browser_import_host.pion): listing the
+//   machine's Chromium profiles off-thread, importing the selected profiles' cookies into the current workspace's
+//   browser partition (`ui::browser_set_cookies`), and cancelling any in-flight work.
+// - `browser_import_dialog_node` is the modal dialog (selection list with per-profile checkboxes & permission badges ->
+//   pending state -> per-profile outcome summary, or honest keychain/permission/failure message), cancelling and
+//   closing on Escape/Cancel, workspace switch or sign-out.
+// - `browser_import_offer_node` is the compact one-line offer banner above the browser sidebar web view, shown when
+//   supported profiles exist until the person imports once or dismisses it (`browserImportOfferDismissed`).
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "pixels"
+import "signals"
+import "ui"
+import "ui_svg"
+import "view"
+
+///|
+/// One Chromium browser profile discovered on this machine (BrowserImportProfile in native-bridge).
+/// `status` is `"ready"` or `"permission-required"`.
+#derive(Eq, Debug)
+pub struct BrowserImportProfile {
+  pub source : String
+  pub app_name : String
+  pub profile_directory : String
+  pub profile_name : String
+  pub user_name : String
+  pub icon_png : Bytes
+  pub status : String
+}
+
+///|
+/// A reference to one browser profile selected for import (`BrowserImportProfileRef`).
+#derive(Eq, Debug)
+pub struct BrowserImportProfileRef {
+  pub source : String
+  pub profile_directory : String
+}
+
+///|
+/// Per-profile import result row shown after an import finishes (`ProfileOutcome` in BrowserImportDialog.tsx).
+#derive(Eq, Debug)
+pub struct BrowserImportProfileOutcome {
+  pub read : Bool
+  pub source : String
+  pub profile_directory : String
+  pub imported_sites : Int
+  pub kept_sites : Int
+  pub unchanged_sites : Int
+  pub status : String
+}
+
+///|
+/// Aggregate outcome of an import run (`BrowserCookieImportResult` in browser-import.ts).
+/// `status` is one of `"imported"`, `"keychain-denied"`, `"permission-required"`, `"not-found"`, `"busy"`, `"failed"`,
+/// or `"unavailable"`.
+#derive(Eq, Debug)
+pub struct BrowserImportResult {
+  pub status : String
+  pub imported : Int
+  pub imported_sites : Int
+  pub kept_sites : Int
+  pub unchanged_sites : Int
+  pub unchanged : Int
+  pub skipped_existing : Int
+  pub skipped_expired : Int
+  pub skipped_unsupported : Int
+  pub failed : Int
+  pub profiles : Array[BrowserImportProfileOutcome]
+  pub unread : Array[BrowserImportProfileOutcome]
+  pub truncated : Bool
+}
+
+///|
+/// Construct a non-imported failure/status result (e.g. `"keychain-denied"`, `"permission-required"`, `"busy"`, `"cancelled"`).
+pub fn browser_import_status_result(status : String) -> BrowserImportResult {
+  BrowserImportResult::{
+    status,
+    imported: 0,
+    imported_sites: 0,
+    kept_sites: 0,
+    unchanged_sites: 0,
+    unchanged: 0,
+    skipped_existing: 0,
+    skipped_expired: 0,
+    skipped_unsupported: 0,
+    failed: 0,
+    profiles: [],
+    unread: [],
+    truncated: false,
+  }
+}
+
+///|
+/// Host port for real Chromium profile discovery and cookie import (installed by comma_desktop).
+/// `import_cookies` takes the selected profile refs, an optional originating sidebar browser tab id (so sidebar
+/// imports target that tab's actual partition even after toggling per-Task isolation), and the completion callback.
+pub struct BrowserImportPort {
+  pub list_profiles : ((Result[Array[BrowserImportProfile], String]) -> Unit) -> Unit
+  pub import_cookies : (Array[BrowserImportProfileRef], Option[Int], (BrowserImportResult) -> Unit) -> Unit
+  pub cancel : () -> Unit
+}
+
+let browser_import_port_ref : signals::Ref[Option[BrowserImportPort]] = signals::ref_new(None)
+
+// Monotonic revision bumped whenever a host installs/clears the import port, so reactive UI re-checks availability.
+let browser_import_port_rev : signals::Signal[Int] = signals::signal(0)
+
+// Device preference key matching `comma.browser-import-offer-dismissed`.
+pub let browser_import_offer_dismissed_pref : String = "browserImportOfferDismissed"
+
+///|
+/// Install or clear the host's browser cookie importer.
+pub fn set_browser_import(port : Option[BrowserImportPort]) -> Unit {
+  browser_import_port_ref.v = port
+  browser_import_port_rev.set(signals::untracked(fn() { browser_import_port_rev.get() }) + 1)
+}
+
+///|
+/// The host's browser cookie importer, if installed.
+pub fn browser_import_port() -> Option[BrowserImportPort] {
+  browser_import_port_ref.v
+}
+
+///|
+/// Unique stable key for a profile (`source:profile_directory`), matching BrowserImportDialog.tsx `profileKey`.
+pub fn browser_import_profile_key(source : String, profile_directory : String) -> String {
+  source + ":" + profile_directory
+}
+
+// Group digits with commas for display counts (`formatNumber`).
+fn browser_import_format_count(n : Int) -> String {
+  let raw = n.to_string()
+  let len = raw.length()
+  if len <= 3 {
+    return raw
+  }
+  let sb = StringBuilder::new()
+  let mut i = 0
+  if raw.code_unit_at(0) == 0x2D {
+    sb.write_string("-")
+    i = 1
+  }
+  let digits = len - i
+  let first = digits % 3
+  let mut pos = i
+  if first > 0 {
+    sb.write_string(raw.slice(pos, pos + first))
+    pos = pos + first
+    if pos < len {
+      sb.write_string(",")
+    }
+  }
+  while pos < len {
+    sb.write_string(raw.slice(pos, pos + 3))
+    pos = pos + 3
+    if pos < len {
+      sb.write_string(",")
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Pluralized i18n message with `{count}` and `{formattedCount}`.
+pub fn browser_import_plural(name : String, count : Int) -> String {
+  match comma_i18n::key_named(name) {
+    Some(k) => comma_i18n::plural(locale(), k, count, [("count", count.to_string()), ("formattedCount", browser_import_format_count(count))])
+    None => name
+  }
+}
+
+///|
+/// Summary message for an import result (1:1 with BrowserImportDialog.tsx `resultMessage`, plus explicit truncation
+/// and unsupported-encryption reporting).
+pub fn browser_import_result_message(result : BrowserImportResult) -> String {
+  let base = match result.status {
+    "imported" => {
+      let outcome = if result.imported_sites > 0 {
+        browser_import_plural("settings_browser_import_result_sites", result.imported_sites)
+      } else if result.failed > 0 {
+        msg("settings_browser_import_failed")
+      } else if result.unchanged > 0 && result.kept_sites == 0 {
+        msg("settings_browser_import_result_unchanged")
+      } else {
+        msg("settings_browser_import_result_none")
+      }
+      if result.kept_sites == 0 {
+        outcome
+      } else {
+        let sep = if locale() == comma_i18n::Locale::ZhCn { "" } else { " " }
+        outcome + sep + browser_import_plural("settings_browser_import_result_kept", result.kept_sites)
+      }
+    }
+    "keychain-denied" => msg("settings_browser_import_keychain_denied")
+    "permission-required" => msg("settings_browser_import_permission")
+    "not-found" => msg("settings_browser_import_not_found")
+    "busy" => msg("settings_browser_import_busy")
+    "unsupported-encryption" => en_zh("This browser uses an encryption format Comma cannot read yet.", "该浏览器使用了 Comma 暂不支持读取的加密格式。")
+    _ => msg("settings_browser_import_failed")
+  }
+  if result.truncated {
+    let sep = if locale() == comma_i18n::Locale::ZhCn { "" } else { " " }
+    base + sep + en_zh("Some cookies were skipped because the database exceeded the safety limit.", "部分 Cookie 因超出单次安全上限而未导入。")
+  } else {
+    base
+  }
+}
+
+///|
+/// Short per-profile outcome badge `(tone, label)` (1:1 with BrowserImportDialog.tsx `outcomeStatus`).
+/// `tone` is `"success"`, `"warning"`, or `"neutral"`.
+pub fn browser_import_outcome_status(outcome : BrowserImportProfileOutcome) -> (String, String) {
+  if !outcome.read {
+    let label = match outcome.status {
+      "keychain-denied" => msg("browser_import_row_keychain")
+      "permission-required" => msg("browser_import_needs_permission")
+      "not-found" => msg("browser_import_row_not_found")
+      "unsupported-encryption" => en_zh("Unsupported encryption", "加密暂不支持")
+      _ => msg("browser_import_row_failed")
+    }
+    return ("warning", label)
+  }
+  if outcome.imported_sites > 0 {
+    return ("success", browser_import_plural("browser_import_row_sites", outcome.imported_sites))
+  }
+  let label = if outcome.unchanged_sites > 0 && outcome.kept_sites == 0 {
+    msg("browser_import_row_unchanged")
+  } else {
+    msg("browser_import_row_none")
+  }
+  ("neutral", label)
+}
+
+///|
+/// Persist dismissal of the browser sidebar import offer banner.
+pub fn dismiss_browser_import_offer(m : comma_app_state::AppModel) -> Unit {
+  if signals::untracked(fn() { m.pref(browser_import_offer_dismissed_pref, "") }) != "1" {
+    m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(browser_import_offer_dismissed_pref, "1"))))
+  }
+}
+
+///|
+/// Built-in vector brand icon SVG for each supported Chromium browser source (used when the host does not supply
+/// a native OS app bundle PNG, such as on Windows/Linux or custom installs).
+pub fn browser_source_svg(source : String) -> String {
+  match source {
+    "chrome" =>
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\" fill=\"none\"><circle cx=\"16\" cy=\"16\" r=\"14\" fill=\"#34A853\"/><path d=\"M16 2A14 14 0 0 1 28.12 9H16a7 7 0 0 0-6.06 3.5L3.88 9A14 14 0 0 1 16 2Z\" fill=\"#EA4335\"/><path d=\"M28.12 9A14 14 0 0 1 16 30l6.06-10.5A7 7 0 0 0 16 9h12.12Z\" fill=\"#FBBC05\"/><circle cx=\"16\" cy=\"16\" r=\"6.2\" fill=\"#FFFFFF\"/><circle cx=\"16\" cy=\"16\" r=\"4.6\" fill=\"#4285F4\"/></svg>"
+    "arc" =>
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\" fill=\"none\"><rect x=\"2\" y=\"2\" width=\"28\" height=\"28\" rx=\"8\" fill=\"#4F46E5\"/><path d=\"M16 8c4.4 0 8 3.6 8 8v7h-3.4v-7a4.6 4.6 0 0 0-9.2 0v7H8v-7c0-4.4 3.6-8 8-8Z\" fill=\"#FFFFFF\"/><circle cx=\"16\" cy=\"19.5\" r=\"2.5\" fill=\"#38BDF8\"/></svg>"
+    "brave" =>
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\" fill=\"none\"><path d=\"M16 2.5 27 6.8l-1.9 13.8L16 29.5 6.9 20.6 5 6.8 16 2.5Z\" fill=\"#FB542B\"/><path d=\"M16 7.5 22.2 10l-1.1 8.5L16 23.8l-5.1-5.3L9.8 10 16 7.5Z\" fill=\"#FFFFFF\"/><path d=\"M16 11.2 19 13l-.7 4.8L16 20.2l-2.3-2.4L13 13l3-1.8Z\" fill=\"#FB542B\"/></svg>"
+    "edge" =>
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\" fill=\"none\"><circle cx=\"16\" cy=\"16\" r=\"14\" fill=\"#0078D4\"/><path d=\"M29.4 12.2C27.8 6.4 22.4 2 16 2 8.8 2 3 7.5 2.1 14.5c2.2-2.6 5.6-4.2 9.4-4.2 5.4 0 9.8 3.6 10.6 8.3 2.5-1.1 5.1-3.1 7.3-6.4Z\" fill=\"#0CC6A0\"/><circle cx=\"15.2\" cy=\"18.2\" r=\"5.2\" fill=\"#FFFFFF\"/></svg>"
+    "dia" =>
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\" fill=\"none\"><rect x=\"2\" y=\"2\" width=\"28\" height=\"28\" rx=\"8\" fill=\"#0F172A\"/><path d=\"M16 6.5 25.5 16 16 25.5 6.5 16 16 6.5Z\" fill=\"#38BDF8\"/><path d=\"M16 11.2 20.8 16 16 20.8 11.2 16 16 11.2Z\" fill=\"#FFFFFF\"/></svg>"
+    "comet" =>
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\" fill=\"none\"><circle cx=\"16\" cy=\"16\" r=\"14\" fill=\"#312E81\"/><path d=\"M8.5 22.5c3.2-6.5 9-11.2 15.5-12.5-1.5 6.2-5.8 11.5-11.8 14.2l-3.7-1.7Z\" fill=\"#F59E0B\"/><circle cx=\"20.5\" cy=\"11.5\" r=\"3.2\" fill=\"#FFFFFF\"/></svg>"
+    _ => ""
+  }
+}
+
+// Render a profile's browser icon (`size-8` in dialog, `size-4` in the offer strip): native OS PNG when valid, else
+// crisp built-in vector brand SVG for the browser source, else GlobeIcon fallback.
+fn browser_profile_icon_node(parent : view::View, source : String, icon_png : Bytes, side : Double) -> Unit {
+  let valid_png = if icon_png.length() > 0 {
+    match pixels::decode_png(icon_png) {
+      Some((w, h, _)) => w > 0 && h > 0
+      None => false
+    }
+  } else {
+    false
+  }
+  if valid_png {
+    let key = "browser-import-icon:" + source + ":" + icon_png.length().to_string()
+    ui::add_image(key, icon_png)
+    let _ = parent.box(fn(pic : view::View) -> Unit {
+      let _ = pic
+      .width(view::Live::Is(Some(side)))
+      .height(view::Live::Is(Some(side)))
+      .shrink(view::Live::Is(0.0))
+      .image(view::Live::Is(Some((key, "", 0))))
+      .image_contains(view::Live::Is(true))
+    })
+  } else {
+    let svg = browser_source_svg(source)
+    if svg != "" {
+      let b = ui_svg::svg_node(parent, view::Live::Is(svg), size=side)
+      let _ = b.shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    } else {
+      let pad = if side >= comma_ui::tw(8.0) { comma_ui::tw(1.0) } else { 0.0 }
+      let _ = parent.box(fn(slot : view::View) -> Unit {
+        let _ = slot
+        .width(view::Live::Is(Some(side)))
+        .height(view::Live::Is(Some(side)))
+        .shrink(view::Live::Is(0.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        let _ = comma_ui::icon_node(slot, ic("GlobeIcon"), side - pad * 2.0, fn() { comma_ui::colors().fg_quaternary })
+      })
+    }
+  }
+}
+
+fn find_profile_by_key(profiles : Array[BrowserImportProfile], source : String, dir : String) -> Option[BrowserImportProfile] {
+  for p in profiles {
+    if p.source == source && p.profile_directory == dir {
+      return Some(p)
+    }
+  }
+  None
+}
+
+fn selected_profile_refs(profiles : Option[Array[BrowserImportProfile]], selected : Array[String]) -> Array[BrowserImportProfileRef] {
+  let out : Array[BrowserImportProfileRef] = []
+  match profiles {
+    Some(list) => {
+      for p in list {
+        let key = browser_import_profile_key(p.source, p.profile_directory)
+        if p.status == "ready" && selected.contains(key) {
+          out.push(BrowserImportProfileRef::{ source: p.source, profile_directory: p.profile_directory })
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+///|
+/// The "Import sign-ins" modal dialog (1:1 with BrowserImportDialog.tsx), rendered in `layer` while `open` is true.
+/// Lists detected browser profiles, lets the user toggle ready profiles, runs real cookie import through
+/// `browser_import_port()`, and renders per-profile outcomes or honest failure/keychain/permission guidance.
+/// Cancels and closes cleanly on Escape/Cancel, workspace switch, or sign-out.
+pub fn browser_import_dialog_node(
+  layer : comma_ui::Layer,
+  m : comma_app_state::AppModel,
+  open : signals::Signal[Bool],
+  on_imported~ : (BrowserImportResult) -> Unit = fn(_r : BrowserImportResult) { () },
+  preview_result~ : Option[BrowserImportResult] = None,
+  target_tab~ : () -> Option[Int] = fn() { None },
+) -> Unit {
+  let profiles : signals::Signal[Option[Array[BrowserImportProfile]]] = signals::signal(None)
+  let selected : signals::Signal[Array[String]] = signals::signal([])
+  let message : signals::Signal[String] = signals::signal("")
+  let outcomes : signals::Signal[Array[BrowserImportProfileOutcome]] = signals::signal([])
+  let pending : signals::Signal[Bool] = signals::signal(false)
+  let done : signals::Signal[Bool] = signals::signal(false)
+  let req_gen : signals::Ref[Int] = signals::ref_new(0)
+
+  let cancel_and_reset = fn() {
+    req_gen.v = req_gen.v + 1
+    pending.set(false)
+    match browser_import_port_ref.v {
+      Some(port) => (port.cancel)()
+      None => ()
+    }
+  }
+
+  let close_dialog = fn() {
+    cancel_and_reset()
+    comma_ui::cause(fn() { open.set(false) })
+  }
+
+  let start_discovery = fn() {
+    req_gen.v = req_gen.v + 1
+    let gen = req_gen.v
+    profiles.set(None)
+    selected.set([])
+    message.set("")
+    outcomes.set([])
+    pending.set(false)
+    done.set(false)
+    match browser_import_port_ref.v {
+      Some(port) =>
+        (port.list_profiles)(fn(res : Result[Array[BrowserImportProfile], String]) {
+          if req_gen.v != gen || !signals::untracked(fn() { open.get() }) {
+            return
+          }
+          match res {
+            Ok(found) => {
+              let init_sel : Array[String] = []
+              for p in found {
+                if p.status == "ready" {
+                  init_sel.push(browser_import_profile_key(p.source, p.profile_directory))
+                }
+              }
+              profiles.set(Some(found))
+              selected.set(init_sel)
+              match preview_result {
+                Some(res) => {
+                  message.set(browser_import_result_message(res))
+                  if res.status == "imported" {
+                    let rows : Array[BrowserImportProfileOutcome] = []
+                    for p in res.profiles {
+                      rows.push(p)
+                    }
+                    for u in res.unread {
+                      rows.push(u)
+                    }
+                    outcomes.set(rows)
+                    done.set(true)
+                  }
+                }
+                None =>
+                  if found.length() == 0 {
+                    message.set(msg("settings_browser_import_none"))
+                  }
+              }
+            }
+            Err(_) => {
+              profiles.set(Some([]))
+              message.set(msg("settings_browser_import_failed"))
+            }
+          }
+        })
+      None => {
+        profiles.set(Some([]))
+        message.set(msg("settings_browser_import_failed"))
+      }
+    }
+  }
+
+  let run_import = fn() {
+    if signals::untracked(fn() { pending.get() }) {
+      return
+    }
+    let chosen = selected_profile_refs(
+      signals::untracked(fn() { profiles.get() }),
+      signals::untracked(fn() { selected.get() }),
+    )
+    if chosen.length() == 0 {
+      return
+    }
+    let port = match browser_import_port_ref.v {
+      Some(p) => p
+      None => {
+        message.set(msg("settings_browser_import_failed"))
+        return
+      }
+    }
+    req_gen.v = req_gen.v + 1
+    let gen = req_gen.v
+    pending.set(true)
+    message.set("")
+    let tab_for_import = target_tab()
+    (port.import_cookies)(chosen, tab_for_import, fn(result : BrowserImportResult) {
+      if req_gen.v != gen || !signals::untracked(fn() { open.get() }) {
+        return
+      }
+      pending.set(false)
+      if result.status == "cancelled" {
+        close_dialog()
+        return
+      }
+      message.set(browser_import_result_message(result))
+      if result.status == "imported" {
+        let rows : Array[BrowserImportProfileOutcome] = []
+        for p in result.profiles {
+          rows.push(p)
+        }
+        for u in result.unread {
+          rows.push(u)
+        }
+        outcomes.set(rows)
+        done.set(true)
+        on_imported(result)
+      }
+    })
+  }
+
+  // Track open transitions and workspace/session/partition changes on a hidden watcher node in `layer`.
+  let _ = layer.node().box(fn(watch : view::View) -> Unit {
+    let _ = watch.width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+    watch.reacts(fn() { open.get() }, fn(is_open : Bool) {
+      if is_open {
+        start_discovery()
+      } else {
+        cancel_and_reset()
+      }
+    })
+    watch.reacts(fn() { (m.ui.workspace_id.get(), m.session_gate.get(), m.account.get().email, m.browser_partition()) }, fn(_k : (String, comma_app_state::SessionGate, String, String)) {
+      if signals::untracked(fn() { open.get() }) || signals::untracked(fn() { pending.get() }) {
+        close_dialog()
+      }
+    }, at_start=false)
+  })
+
+  comma_ui::dialog_node(
+    layer,
+    open,
+    fn() { msg("browser_import_sign_ins") },
+    description=fn() {
+      let cur = message.get()
+      if cur != "" { cur } else { msg("browser_import_dialog_description") }
+    },
+    body=fn(b : view::View) {
+      b.switch_by(fn() {
+        if done.get() && outcomes.get().length() > 0 {
+          2
+        } else if !done.get() {
+          match profiles.get() {
+            None => 0
+            Some(list) => if list.length() > 0 { 1 } else { 3 }
+          }
+        } else {
+          3
+        }
+      }, fn(slot : view::View, phase : Int) -> Unit {
+        if phase == 0 {
+          // Loading detected profiles.
+          let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+          let _ = words_node(slot, fn() { msg("common_loading") }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+        } else if phase == 1 {
+          // Profile selection list (BrowserImportDialog.tsx `flex flex-col gap-1.5`).
+          let list = signals::untracked(fn() { profiles.get() }).unwrap_or([])
+          let _ = slot.gap(view::Live::Is(comma_ui::tw(1.5))).says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("browser_import_profile")))))
+          for candidate in list {
+            let prof = candidate
+            let key = browser_import_profile_key(prof.source, prof.profile_directory)
+            let ready = prof.status == "ready"
+            let checked = fn() { selected.get().contains(key) }
+            let row_disabled = fn() { pending.get() || !ready }
+            let subtitle = if ready {
+              if prof.user_name != "" { prof.profile_name + " · " + prof.user_name } else { prof.profile_name }
+            } else {
+              msg("browser_import_needs_permission")
+            }
+            let a11y_label = fn() { prof.app_name + " — " + subtitle }
+            let _ = headless::toggle(
+              slot,
+              headless::ToggleKind::Checkbox,
+              a11y_label,
+              checked,
+              fn(next_on : Bool) {
+                let cur = signals::untracked(fn() { selected.get() })
+                let next : Array[String] = []
+                for k in cur {
+                  if k != key {
+                    next.push(k)
+                  }
+                }
+                if next_on {
+                  next.push(key)
+                }
+                comma_ui::cause(fn() {
+                  selected.set(next)
+                })
+                if signals::untracked(fn() { message.get() }) != "" {
+                  message.set("")
+                }
+              },
+              disabled=row_disabled,
+              fn(r : view::View, _t : headless::Toggle) -> Unit {
+                let hand = comma_ui::eased_by(r, fn() { comma_ui::lit(r, fn() { !row_disabled() }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+                let _ = r
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(comma_ui::tw(3.0)))
+                .radius(view::Live::Is(comma_tokens::radius_lg))
+                .padding(view::Live::Is((comma_ui::tw(3.0), comma_ui::tw(2.5), comma_ui::tw(3.0), comma_ui::tw(2.5))))
+                .cursor(view::Live::By(fn() { comma_ui::interactive_cursor(disabled=row_disabled) }))
+                .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary, hand.shown(r)) }))
+                .edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }))
+                .alpha(view::Live::By(fn() { if row_disabled() { 0.6 } else { 1.0 } }))
+                let _ = r.box(fn(cb : view::View) -> Unit {
+                  comma_ui::check_look(cb, checked, fn() { false }, row_disabled, comma_ui::ControlSize::ControlSm)
+                  let _ = cb.radius(view::Live::Is(comma_tokens::radius_xs)).ring(view::Live::By(fn() { if r.focus_shown() { (comma_ui::focus_ring_width(), 0.0, comma_ui::focus_ink_brand()) } else { (0.0, 0.0, 0L) } }))
+                })
+                browser_profile_icon_node(r, prof.source, prof.icon_png, comma_ui::tw(8.0))
+                let _ = r.box(fn(col : view::View) -> Unit {
+                  let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+                  let _ = words_node(col, fn() { prof.app_name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+                  let _ = words_node(col, fn() { subtitle }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+                })
+              },
+            )
+          }
+        } else if phase == 2 {
+          // Done state: per-profile outcome rows (BrowserImportDialog.tsx `ul flex flex-col gap-1.5`).
+          let rows = signals::untracked(fn() { outcomes.get() })
+          let all_profs = signals::untracked(fn() { profiles.get() }).unwrap_or([])
+          let _ = slot.gap(view::Live::Is(comma_ui::tw(1.5))).says(view::Live::Is(Some(view::said(view::Role::List, label=msg("browser_import_profile")))))
+          for item in rows {
+            let outcome = item
+            let matched = find_profile_by_key(all_profs, outcome.source, outcome.profile_directory)
+            let app_label = match matched { Some(p) => p.app_name; None => outcome.source }
+            let prof_label = match matched { Some(p) => p.profile_name; None => outcome.profile_directory }
+            let icon_bytes = match matched { Some(p) => p.icon_png; None => Bytes::new(0) }
+            let (tone, badge_text) = browser_import_outcome_status(outcome)
+            let _ = slot.box(fn(li : view::View) -> Unit {
+              let _ = li
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(comma_ui::tw(3.0)))
+              .radius(view::Live::Is(comma_tokens::radius_lg))
+              .padding(view::Live::Is((comma_ui::tw(3.0), comma_ui::tw(2.5), comma_ui::tw(3.0), comma_ui::tw(2.5))))
+              .edge(view::Live::By(fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }))
+              .says(view::Live::Is(Some(view::said(view::Role::ListItem, label=app_label + " " + prof_label + " " + badge_text))))
+              browser_profile_icon_node(li, outcome.source, icon_bytes, comma_ui::tw(8.0))
+              let _ = li.box(fn(col : view::View) -> Unit {
+                let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+                let _ = words_node(col, fn() { app_label }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+                let _ = words_node(col, fn() { prof_label }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+              })
+              let _ = li.box(fn(st : view::View) -> Unit {
+                let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_ui::tw(1.0))).shrink(view::Live::Is(0.0))
+                if tone == "success" {
+                  let _ = comma_ui::icon_node(st, ic("CircleCheckFilledIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_success_primary })
+                  let _ = words_node(st, fn() { badge_text }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+                } else if tone == "warning" {
+                  let _ = comma_ui::icon_node(st, ic("CircleInfoIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_warning_secondary })
+                  let _ = words_node(st, fn() { badge_text }, comma_tokens::type_small, fn() { comma_ui::colors().fg_warning_secondary }, max_lines=1)
+                } else {
+                  let _ = words_node(st, fn() { badge_text }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+                }
+              })
+            })
+          }
+        }
+      })
+    },
+    actions=fn(f : view::View) {
+      f.switch_by(fn() { done.get() }, fn(slot : view::View, is_done : Bool) -> Unit {
+        let _ = slot.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+        if is_done {
+          let _ = comma_ui::dialog_action_node(slot, fn() { msg("browser_import_done") }, close_dialog, hierarchy=comma_ui::Hierarchy::Primary)
+        } else {
+          let _ = comma_ui::dialog_action_node(
+            slot,
+            fn() { msg("settings_profile_cancel") },
+            close_dialog,
+            hierarchy=comma_ui::Hierarchy::SecondaryGray,
+          )
+          let _ = comma_ui::dialog_action_node(
+            slot,
+            fn() { msg("browser_import_confirm") },
+            run_import,
+            hierarchy=comma_ui::Hierarchy::Primary,
+            disabled=fn() {
+              pending.get() || selected_profile_refs(profiles.get(), selected.get()).length() == 0
+            },
+          )
+        }
+      })
+    },
+  )
+}
+
+///|
+/// Compact one-line offer banner above the browser sidebar web view (1:1 with BrowserImportOffer in
+/// BrowserImportDialog.tsx): shown when supported profiles exist until imported once or dismissed.
+pub fn browser_import_offer_node(parent : view::View, m : comma_app_state::AppModel, on_import : () -> Unit) -> Unit {
+  let found_icons : signals::Signal[Option[Array[(String, Bytes)]]] = signals::signal(None)
+  let probed_rev : signals::Ref[Int] = signals::ref_new(-1)
+  let dismissed = fn() { m.pref(browser_import_offer_dismissed_pref, "") == "1" }
+  let should_probe = fn() {
+    let _ = browser_import_port_rev.get()
+    browser_imports() && !dismissed()
+  }
+  parent.reacts(should_probe, fn(ok : Bool) {
+    if !ok {
+      found_icons.set(None)
+      return
+    }
+    let cur_rev = signals::untracked(fn() { browser_import_port_rev.get() })
+    if probed_rev.v == cur_rev {
+      return
+    }
+    probed_rev.v = cur_rev
+    match browser_import_port_ref.v {
+      Some(port) =>
+        (port.list_profiles)(fn(res : Result[Array[BrowserImportProfile], String]) {
+          if signals::untracked(dismissed) {
+            return
+          }
+          match res {
+            Ok(list) if list.length() > 0 => {
+              let icons : Array[(String, Bytes)] = []
+              let seen : Array[String] = []
+              for p in list {
+                if !seen.contains(p.source) && icons.length() < 3 {
+                  seen.push(p.source)
+                  icons.push((p.source, p.icon_png))
+                }
+              }
+              found_icons.set(Some(icons))
+            }
+            _ => ()
+          }
+        })
+      None => ()
+    }
+  })
+
+  parent.show(fn() { !dismissed() && found_icons.get() is Some(_) }, at_once=true, fn(strip : view::View) -> Unit {
+    let _ = strip
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_ui::tw(2.0)))
+    .shrink(view::Live::Is(0.0))
+    // `py-1.5 pr-1.5 pl-3`
+    .padding(view::Live::Is((comma_ui::tw(3.0), comma_ui::tw(1.5), comma_ui::tw(1.5), comma_ui::tw(1.5))))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("browser_import_offer")))))
+    let icons = signals::untracked(fn() { found_icons.get() }).unwrap_or([])
+    if icons.length() > 0 {
+      let _ = strip.box(fn(ic_row : view::View) -> Unit {
+        let _ = ic_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_ui::tw(0.5))).shrink(view::Live::Is(0.0))
+        for pair in icons {
+          browser_profile_icon_node(ic_row, pair.0, pair.1, comma_tokens::space_xl)
+        }
+      })
+    }
+    let _ = strip.box(fn(w : view::View) -> Unit {
+      let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(w, fn() { msg("browser_import_offer") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
+    })
+    let _ = comma_ui::button_node(
+      strip,
+      fn() { msg("browser_import_offer_action") },
+      on_import,
+      hierarchy=comma_ui::Hierarchy::SecondaryGray,
+      size=comma_ui::Size::Xs,
+    )
+    let _ = plain_button(strip, fn() { msg("browser_import_offer_dismiss") }, fn() { dismiss_browser_import_offer(m) }, fn(b : view::View) {
+      let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, comma_tokens::ms_state_change, comma_tokens::ease_smooth_out)
+      let _ = b
+      .width(view::Live::Is(Some(comma_ui::tw(6.0))))
+      .height(view::Live::Is(Some(comma_ui::tw(6.0))))
+      .shrink(view::Live::Is(0.0))
+      .radius(view::Live::Is(comma_tokens::radius_sm))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().sidebar_bg_item, hand.shown(b)) }))
+      let _ = comma_ui::icon_node(b, ic("XIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_tertiary })
+    })
+    let _ = strip.box(fn(rule : view::View) -> Unit {
+      let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+    })
+  })
+}

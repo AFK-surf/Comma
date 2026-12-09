@@ -577,6 +577,17 @@
    "data": {
     "id": 21,
     "subscribe": {
+     "topic": "upcomingMeetings",
+     "prefer": "ws-smoke"
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "out",
+   "data": {
+    "id": 22,
+    "subscribe": {
      "topic": "router",
      "workspace": "ws-smoke",
      "read": "0"
@@ -587,7 +598,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 22,
+    "id": 23,
     "call": "tasks.focus",
     "params": {
      "workspace": "ws-smoke"
@@ -686,7 +697,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 23,
+    "id": 24,
     "call": "profile.update",
     "params": {
      "locale": "en"
@@ -725,7 +736,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 22,
+    "id": 23,
     "ok": null
    }
   },
@@ -785,7 +796,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 24,
+    "id": 25,
     "subscribe": {
      "topic": "chatView",
      "workspace": "ws-smoke",
@@ -854,6 +865,21 @@
    "dir": "in",
    "data": {
     "id": 21,
+    "value": {
+     "workspace": null,
+     "groupId": null,
+     "calendarConnected": false,
+     "meetings": [],
+     "dismissedKeys": [],
+     "error": false
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 22,
     "value": null
    }
   },
@@ -881,7 +907,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 23,
+    "id": 24,
     "ok": {
      "avatar_id": null,
      "email": "smoke@comma.local",
@@ -950,7 +976,34 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 21,
+    "delta": [
+     {
+      "path": [
+       "error"
+      ],
+      "set": true
+     },
+     {
+      "path": [
+       "groupId"
+      ],
+      "set": "grp-smoke"
+     },
+     {
+      "path": [
+       "workspace"
+      ],
+      "set": "ws-smoke"
+     }
+    ]
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 25,
     "value": {
      "session": {
       "sessionId": "e2e-session:smoke@comma.local",
@@ -994,7 +1047,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 25,
     "delta": [
      {
       "path": [
@@ -1036,7 +1089,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 25,
     "delta": [
      {
       "path": [
@@ -1079,7 +1132,7 @@
    "at": 112,
    "dir": "out",
    "data": {
-    "id": 25,
+    "id": 26,
     "subscribe": {
      "topic": "taskLabels",
      "group": "grp-smoke",
@@ -1092,7 +1145,7 @@
    "at": 112,
    "dir": "out",
    "data": {
-    "id": 26,
+    "id": 27,
     "subscribe": {
      "topic": "tasks",
      "workspace": "ws-smoke",
@@ -1104,7 +1157,7 @@
    "at": 112,
    "dir": "out",
    "data": {
-    "id": 27,
+    "id": 28,
     "subscribe": {
      "topic": "marks",
      "kind": "chatTaskDismissed"
@@ -1115,7 +1168,7 @@
    "at": 112,
    "dir": "out",
    "data": {
-    "id": 28,
+    "id": 29,
     "subscribe": {
      "topic": "creditWarning",
      "workspace": "ws-smoke"
@@ -1126,7 +1179,7 @@
    "at": 112,
    "dir": "out",
    "data": {
-    "id": 29,
+    "id": 30,
     "subscribe": {
      "topic": "mentionTasks",
      "group": "grp-smoke"
@@ -1137,7 +1190,7 @@
    "at": 112,
    "dir": "out",
    "data": {
-    "id": 30,
+    "id": 31,
     "subscribe": {
      "topic": "recommendations",
      "workspace": "ws-smoke",
@@ -1149,7 +1202,7 @@
    "at": 112,
    "dir": "out",
    "data": {
-    "id": 31,
+    "id": 32,
     "subscribe": {
      "topic": "plugins",
      "workspace": "ws-smoke"
@@ -1160,7 +1213,7 @@
    "at": 112,
    "dir": "out",
    "data": {
-    "id": 32,
+    "id": 33,
     "subscribe": {
      "topic": "agentRequests",
      "group": "grp-smoke",
@@ -1172,7 +1225,7 @@
    "at": 112,
    "dir": "out",
    "data": {
-    "id": 33,
+    "id": 34,
     "subscribe": {
      "topic": "sessionBrowser",
      "workspace": "ws-smoke",
@@ -1185,7 +1238,7 @@
    "at": 112,
    "dir": "out",
    "data": {
-    "id": 34,
+    "id": 35,
     "subscribe": {
      "topic": "skills",
      "workspace": "ws-smoke"
@@ -1200,7 +1253,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 25,
+    "id": 26,
     "value": {
      "catalog": null,
      "error": false,
@@ -1212,7 +1265,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 26,
+    "id": 27,
     "value": {
      "activeWorkspaceId": "ws-smoke",
      "workspaces": [
@@ -1233,18 +1286,10 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 27,
+    "id": 28,
     "value": {
      "marks": {}
     }
-   }
-  },
-  {
-   "at": 112,
-   "dir": "in",
-   "data": {
-    "id": 28,
-    "value": null
    }
   },
   {
@@ -1260,6 +1305,14 @@
    "dir": "in",
    "data": {
     "id": 30,
+    "value": null
+   }
+  },
+  {
+   "at": 112,
+   "dir": "in",
+   "data": {
+    "id": 31,
     "value": {
      "workspace": "ws-smoke",
      "envelope": {
@@ -1288,7 +1341,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "value": {
      "status": "loading"
     }
@@ -1298,7 +1351,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 33,
     "value": {
      "requests": [],
      "loading": true,
@@ -1310,7 +1363,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 33,
+    "id": 34,
     "value": null
    }
   },
@@ -1318,7 +1371,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 34,
+    "id": 35,
     "value": {
      "status": "loading",
      "skills": []
@@ -1333,7 +1386,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 25,
+    "id": 26,
     "delta": [
      {
       "path": [
@@ -1354,7 +1407,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 29,
+    "id": 30,
     "value": []
    }
   },
@@ -1362,7 +1415,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -1396,7 +1449,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 33,
     "delta": [
      {
       "path": [
@@ -1417,7 +1470,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 33,
+    "id": 34,
     "value": {
      "browser": null
     }
@@ -1427,7 +1480,7 @@
    "at": 112,
    "dir": "in",
    "data": {
-    "id": 34,
+    "id": 35,
     "delta": [
      {
       "path": [
@@ -1555,7 +1608,7 @@
    "at": 3050,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 25,
     "delta": [
      {
       "path": [
@@ -1574,7 +1627,7 @@
    "at": 3050,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 25,
     "delta": [
      {
       "path": [
@@ -1716,7 +1769,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 25,
     "delta": [
      {
       "path": [
@@ -1735,7 +1788,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 25,
     "delta": [
      {
       "path": [
@@ -1866,7 +1919,7 @@
    "at": 6050,
    "dir": "out",
    "data": {
-    "id": 35,
+    "id": 36,
     "call": "taskLabels.refresh",
     "params": {
      "group": "grp-smoke"
@@ -1877,7 +1930,7 @@
    "at": 6050,
    "dir": "out",
    "data": {
-    "id": 36,
+    "id": 37,
     "subscribe": {
      "topic": "taskSummaries",
      "group": "grp-smoke",
@@ -1889,7 +1942,7 @@
    "at": 6050,
    "dir": "out",
    "data": {
-    "id": 37,
+    "id": 38,
     "subscribe": {
      "topic": "chatSuggestions",
      "group": "grp-smoke",
@@ -1903,7 +1956,7 @@
    "at": 6050,
    "dir": "out",
    "data": {
-    "id": 38,
+    "id": 39,
     "call": "tasks.refresh",
     "params": {
      "conversations": [
@@ -1917,7 +1970,7 @@
    "at": 6050,
    "dir": "out",
    "data": {
-    "id": 39,
+    "id": 40,
     "subscribe": {
      "topic": "taskLabels",
      "group": "grp-smoke",
@@ -1930,7 +1983,7 @@
    "at": 6050,
    "dir": "out",
    "data": {
-    "id": 40,
+    "id": 41,
     "subscribe": {
      "topic": "taskWorkers",
      "group": "grp-smoke",
@@ -1946,7 +1999,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 25,
+    "id": 26,
     "delta": [
      {
       "path": [
@@ -1961,7 +2014,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "value": {
      "summaries": [],
      "pending": true
@@ -1972,7 +2025,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 38,
     "value": null
    }
   },
@@ -1980,7 +2033,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 39,
+    "id": 40,
     "value": {
      "catalog": null,
      "error": true,
@@ -1992,7 +2045,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 40,
+    "id": 41,
     "value": {}
    }
   },
@@ -2004,7 +2057,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 35,
+    "id": 36,
     "error": {
      "code": "unhandled GET /v1/comma/groups/grp-smoke/task-labels",
      "message": "unhandled GET /v1/comma/groups/grp-smoke/task-labels",
@@ -2023,7 +2076,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 25,
+    "id": 26,
     "delta": [
      {
       "path": [
@@ -2032,29 +2085,6 @@
       "set": false
      }
     ]
-   }
-  },
-  {
-   "at": 6050,
-   "dir": "in",
-   "data": {
-    "id": 39,
-    "delta": [
-     {
-      "path": [
-       "loading"
-      ],
-      "set": false
-     }
-    ]
-   }
-  },
-  {
-   "at": 6050,
-   "dir": "in",
-   "data": {
-    "id": 37,
-    "value": []
    }
   },
   {
@@ -2062,6 +2092,29 @@
    "dir": "in",
    "data": {
     "id": 40,
+    "delta": [
+     {
+      "path": [
+       "loading"
+      ],
+      "set": false
+     }
+    ]
+   }
+  },
+  {
+   "at": 6050,
+   "dir": "in",
+   "data": {
+    "id": 38,
+    "value": []
+   }
+  },
+  {
+   "at": 6050,
+   "dir": "in",
+   "data": {
+    "id": 41,
     "delta": [
      {
       "path": [
@@ -2076,7 +2129,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "delta": [
      {
       "path": [
@@ -2118,7 +2171,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 38,
+    "id": 39,
     "ok": null
    }
   },
@@ -2224,7 +2277,7 @@
    "at": 6100,
    "dir": "in",
    "data": {
-    "id": 26,
+    "id": 27,
     "delta": [
      {
       "path": [
@@ -2273,7 +2326,7 @@
    "at": 6100,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "delta": [
      {
       "path": [
@@ -2311,7 +2364,7 @@
    "at": 6480,
    "dir": "out",
    "data": {
-    "id": 41,
+    "id": 42,
     "call": "notifications.readRouter",
     "params": {
      "group": "grp-smoke",
@@ -2327,7 +2380,7 @@
    "at": 6480,
    "dir": "in",
    "data": {
-    "id": 41,
+    "id": 42,
     "ok": {
      "conversationId": "cnv_public_chat_smoke",
      "unreadCount": 0,
@@ -2344,7 +2397,7 @@
    "at": 6496,
    "dir": "out",
    "data": {
-    "id": 42,
+    "id": 43,
     "subscribe": {
      "topic": "taskSummaries",
      "group": "grp-smoke",
@@ -2357,7 +2410,7 @@
    "at": 6496,
    "dir": "out",
    "data": {
-    "id": 43,
+    "id": 44,
     "subscribe": {
      "topic": "chatView",
      "workspace": "ws-smoke",
@@ -2375,7 +2428,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 42,
+    "id": 43,
     "value": {
      "summaries": [
       {
@@ -2401,7 +2454,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 25,
     "delta": [
      {
       "path": [
@@ -2416,7 +2469,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 43,
+    "id": 44,
     "value": {
      "session": {
       "sessionId": "e2e-session:smoke@comma.local",
@@ -2460,7 +2513,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 25,
     "delta": [
      {
       "path": [
@@ -2475,7 +2528,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 43,
+    "id": 44,
     "delta": [
      {
       "path": [
@@ -2520,7 +2573,7 @@
    "at": 6496,
    "dir": "out",
    "data": {
-    "id": 44,
+    "id": 45,
     "call": "taskFiles.list",
     "params": {
      "group": "grp-smoke",
@@ -2532,7 +2585,7 @@
    "at": 6496,
    "dir": "out",
    "data": {
-    "id": 45,
+    "id": 46,
     "call": "marks.mark",
     "params": {
      "kind": "taskReviewSeen",
@@ -2549,7 +2602,7 @@
    "at": 6496,
    "dir": "out",
    "data": {
-    "id": 46,
+    "id": 47,
     "subscribe": {
      "topic": "agentRequests",
      "group": "grp-smoke",
@@ -2565,7 +2618,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 45,
+    "id": 46,
     "ok": null
    }
   },
@@ -2577,7 +2630,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 25,
     "delta": [
      {
       "path": [
@@ -2592,7 +2645,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 43,
+    "id": 44,
     "delta": [
      {
       "path": [
@@ -2623,7 +2676,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 46,
+    "id": 47,
     "value": {
      "requests": [],
      "loading": true,
@@ -2639,7 +2692,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 44,
+    "id": 45,
     "ok": {
      "status": "ready",
      "files": [],
@@ -2651,7 +2704,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 25,
     "delta": [
      {
       "path": [
@@ -2666,7 +2719,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 43,
+    "id": 44,
     "delta": [
      {
       "path": [
@@ -2681,7 +2734,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 46,
+    "id": 47,
     "delta": [
      {
       "path": [
@@ -2706,7 +2759,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 24,
+    "id": 25,
     "delta": [
      {
       "path": [
@@ -2721,7 +2774,7 @@
    "at": 6496,
    "dir": "in",
    "data": {
-    "id": 43,
+    "id": 44,
     "delta": [
      {
       "path": [

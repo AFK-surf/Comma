@@ -1,0 +1,1610 @@
+// End-to-end regression tests for real Chromium browser cookie import (browser_import.pion, browser_import_host.pion):
+// - RFC 6070 PBKDF2-HMAC-SHA1 vectors, AES-128-CBC v10 (DB v23/v24 + SHA-256 host binding), Windows AES-256-GCM + DPAPI
+// - Cross-platform 6-browser discovery, active_time sorting, stale profile filtering, path-traversal + symlink guards,
+//   POSIX permission-required detection, and exclusive temp-directory collision rejection
+// - Live UNCHECKPOINTED WAL SQLite DB (writer handle held open!) -> SQLite Online Backup snapshot -> decrypt ->
+//   timestamp/expiry/partitioned/sameSite/RFC6265 -> per-cookie parsed JSON assertions -> guaranteed temp dir cleanup
+// - P1 #2: confirmed workspace identity/kind fail-closed (missing summary, delayed summary, unresolved startup, conflict)
+// - P1 #5: clear_browser_logins invalidates in-flight imports (including first-time task partition) with zero writes
+// - P2 #2/#3/#4/#5: Linux Secret Service scoping, Windows v20 APPB vs empty DB, coalesced discovery broadcast,
+//   originating sidebar tab partition binding after toggling browserIsolated, truncation reporting & per-item outcomes
+// - P2 #6: 2x light & dark offscreen PNGs rendering REAL production vector browser icons (when SHOTS_DIR is set)
+
+import "base64"
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_i18n"
+import "comma_net"
+import "comma_protocol"
+import "comma_store"
+import "comma_ui"
+import "film"
+import "hostapi"
+import "json"
+import "signals"
+import "ui"
+import "view"
+
+let bi_test_password : String = "chrome-safe-storage-password"
+let bi_test_now_ms : Int64 = 1791244800000L // 2026-10-06T00:00:00Z
+
+fn bi_chromium_us(unix_ms : Int64) -> Int64 {
+  (unix_ms + CHROMIUM_WINDOWS_TO_UNIX_SECS * 1000L) * 1000L
+}
+
+fn bi_mkdir_all(path : String) -> Unit {
+  let norm = normalize_slashes(path)
+  let mut i = 1
+  while i < norm.length() {
+    if norm.code_unit_at(i) == 0x2F {
+      let prefix = norm.slice(0, i)
+      if !prefix.ends_with(":") {
+        let _ = native_mkdir_private(prefix)
+      }
+    }
+    i = i + 1
+  }
+  let _ = native_mkdir_private(norm)
+}
+
+fn bi_make_temp_root(tag : String) -> String {
+  let root = join_path(comma_store::temp_dir(), "comma-bi-test-" + tag + "-" + hex_u64(comma_net::os_random_i64()))
+  bi_mkdir_all(root)
+  root
+}
+
+fn bi_make_env(
+  os : DesktopOs,
+  data_root : String,
+  temp_dir : String,
+  read_keychain~ : (String, String) -> KeychainRead = fn(_s, _a) { KeychainRead::KeyFound(bi_test_password) },
+  read_linux_secret~ : (String) -> KeychainRead = fn(_a) { KeychainRead::KeyMissing },
+  dpapi_unprotect~ : (Bytes) -> Option[Bytes] = fn(_b) { None },
+  max_rows_per_profile~ : Int = default_max_rows_per_profile,
+  max_total_cookies~ : Int = default_max_total_cookies,
+  max_tracked_sites~ : Int = default_max_tracked_sites,
+) -> BrowserImportEnv {
+  BrowserImportEnv::{
+    os,
+    data_root,
+    temp_dir,
+    now_ms: fn() { bi_test_now_ms },
+    read_keychain,
+    read_linux_secret,
+    dpapi_unprotect,
+    read_app_icon: fn(_b) { Bytes::new(0) },
+    max_rows_per_profile,
+    max_total_cookies,
+    max_tracked_sites,
+  }
+}
+
+fn bi_insert_cookie(
+  db_path : String,
+  host_key : String,
+  name : String,
+  value : String,
+  encrypted : Bytes,
+  path~ : String = "/",
+  partition~ : String = "",
+  expires_ms~ : Option[Int64] = None,
+  last_access_ms~ : Int64 = bi_test_now_ms - 60000L,
+  secure~ : Bool = false,
+  http_only~ : Bool = false,
+  samesite~ : Int64 = -1L,
+) -> Unit {
+  let (has_exp, is_pers, exp_us) = match expires_ms {
+    Some(ms) => (1L, 1L, bi_chromium_us(ms))
+    None => (0L, 0L, 0L)
+  }
+  let acc_us = bi_chromium_us(last_access_ms)
+  let enc_n = encrypted.length()
+  let buf = if enc_n > 0 {
+    let p = ptr_alloc(enc_n.to_int64())
+    for i in 0..<enc_n {
+      ptr_write_u8(p, i.to_int64(), encrypted[i].to_int())
+    }
+    p
+  } else {
+    ptr_alloc(1L)
+  }
+  let rc = comma_browser_sqlite_insert_test_cookie(
+    db_path.as_cstr(),
+    host_key.as_cstr(),
+    partition.as_cstr(),
+    name.as_cstr(),
+    value.as_cstr(),
+    buf,
+    enc_n.to_int64(),
+    path.as_cstr(),
+    exp_us,
+    acc_us,
+    if secure { 1L } else { 0L },
+    if http_only { 1L } else { 0L },
+    has_exp,
+    is_pers,
+    samesite,
+  )
+  let _ = db_path.length()
+  let _ = host_key.length()
+  let _ = partition.length()
+  let _ = name.length()
+  let _ = value.length()
+  let _ = path.length()
+  ptr_free(buf)
+  debug_assert(rc == 0, "sqlite insert test cookie failed: " + rc.to_string())
+}
+
+fn bi_insert_live(
+  handle : Ptr,
+  host_key : String,
+  name : String,
+  value : String,
+  encrypted : Bytes,
+  path~ : String = "/",
+  partition~ : String = "",
+  expires_ms~ : Option[Int64] = None,
+  last_access_ms~ : Int64 = bi_test_now_ms - 60000L,
+  secure~ : Bool = false,
+  http_only~ : Bool = false,
+  samesite~ : Int64 = -1L,
+) -> Unit {
+  let (has_exp, is_pers, exp_us) = match expires_ms {
+    Some(ms) => (1L, 1L, bi_chromium_us(ms))
+    None => (0L, 0L, 0L)
+  }
+  let acc_us = bi_chromium_us(last_access_ms)
+  let enc_n = encrypted.length()
+  let buf = if enc_n > 0 {
+    let p = ptr_alloc(enc_n.to_int64())
+    for i in 0..<enc_n {
+      ptr_write_u8(p, i.to_int64(), encrypted[i].to_int())
+    }
+    p
+  } else {
+    ptr_alloc(1L)
+  }
+  let rc = comma_browser_sqlite_insert_live_cookie(
+    handle,
+    host_key.as_cstr(),
+    partition.as_cstr(),
+    name.as_cstr(),
+    value.as_cstr(),
+    buf,
+    enc_n.to_int64(),
+    path.as_cstr(),
+    exp_us,
+    acc_us,
+    if secure { 1L } else { 0L },
+    if http_only { 1L } else { 0L },
+    has_exp,
+    is_pers,
+    samesite,
+  )
+  let _ = host_key.length()
+  let _ = partition.length()
+  let _ = name.length()
+  let _ = value.length()
+  let _ = path.length()
+  ptr_free(buf)
+  debug_assert(rc == 0, "sqlite live insert failed: " + rc.to_string())
+}
+
+fn bi_parent_dir(path : String) -> String {
+  let norm = normalize_slashes(path)
+  let mut slash = -1
+  for i in 0..<norm.length() {
+    if norm.code_unit_at(i) == 0x2F {
+      slash = i
+    }
+  }
+  if slash > 0 { norm.slice(0, slash) } else { "" }
+}
+
+fn bi_init_db(db_path : String, version~ : Int = 24, wal~ : Bool = true) -> Unit {
+  let parent = bi_parent_dir(db_path)
+  if parent != "" {
+    bi_mkdir_all(parent)
+  }
+  let rc = comma_browser_sqlite_init_test_db(db_path.as_cstr(), version, if wal { 1 } else { 0 })
+  let _ = db_path.length()
+  debug_assert(rc == 0, "sqlite init test db failed: " + rc.to_string())
+}
+
+fn bi_write_text(path : String, text : String) -> Unit {
+  let parent = bi_parent_dir(path)
+  if parent != "" {
+    bi_mkdir_all(parent)
+  }
+  debug_assert(native_write_private(path, text.to_bytes()), "write test file failed: " + path)
+}
+
+fn bi_cleanup_db_files(db_path : String) -> Unit {
+  native_unlink(db_path)
+  native_unlink(db_path + "-wal")
+  native_unlink(db_path + "-shm")
+  native_unlink(db_path + "-journal")
+}
+
+// Wrap `default_commit_batch` to record `(partition, batch)` while still exercising the REAL
+// `ui::browser_set_cookies_async(..., persistent=true, skip_existing=true)` native host path!
+fn bi_spy_commit_batch() -> (
+  Array[(String, Array[ui::BrowserCookie])],
+  (String, Array[ui::BrowserCookie], (CookieBatchCommitResult) -> Unit) -> Unit,
+) {
+  let calls : Array[(String, Array[ui::BrowserCookie])] = []
+  let commit = fn(
+    partition : String,
+    batch : Array[ui::BrowserCookie],
+    on_done : (CookieBatchCommitResult) -> Unit,
+  ) {
+    calls.push((partition, batch.copy()))
+    default_commit_batch(partition, batch, on_done)
+  }
+  (calls, commit)
+}
+
+fn bi_find_cookie(arr : Array[ui::BrowserCookie], name : String) -> Option[ui::BrowserCookie] {
+  for c in arr {
+    if c.name == name {
+      return Some(c)
+    }
+  }
+  None
+}
+
+fn bi_get_stored_cookies(t : ui::Tester, partition : String) -> hostapi::BrowserCookieListResult {
+  let got : Array[Option[hostapi::BrowserCookieListResult]] = [None]
+  let req_id = ui::browser_get_cookies(partition, fn(r) { got[0] = Some(r) }, persistent=true)
+  debug_assert(req_id > 0, "browser_get_cookies returned positive req_id")
+  t.draw()
+  match got[0] {
+    Some(r) => r
+    None => abort("expected browser_get_cookies callback for " + partition)
+  }
+}
+
+test "browser import crypto: RFC 6070 PBKDF2-HMAC-SHA1, AES-128-CBC v10 (v23/v24), Windows AES-256-GCM + DPAPI & Secret Service errors" {
+  // RFC 6070 Test Vector 1: P="password", S="salt", c=1, dkLen=20.
+  let v1 = pbkdf2_hmac_sha1("password".to_bytes(), "salt".to_bytes(), 1, 20)
+  debug_assert(base64::hex_encode(v1) == "0c60c80f961f0e71f3a9b524af6012062fe037a6", "RFC 6070 vector 1")
+  // RFC 6070 Test Vector 2: P="password", S="salt", c=2, dkLen=20.
+  let v2 = pbkdf2_hmac_sha1("password".to_bytes(), "salt".to_bytes(), 2, 20)
+  debug_assert(base64::hex_encode(v2) == "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957", "RFC 6070 vector 2")
+
+  // macOS AES-128-CBC v10 DB v23 (no hash prefix) & DB v24 (32-byte SHA-256 host_key prefix verified & stripped).
+  let mac_key = chromium_cookie_key(bi_test_password, iterations=1003)
+  debug_assert(mac_key.length() == 16, "macOS key is 16 bytes")
+  let ct_v23 = encrypt_chromium_cbc_cookie("session-v23-token", mac_key, ".example.com", 23)
+  debug_assert(decrypt_chromium_cbc_cookie(ct_v23, mac_key, ".example.com", 23) == Some("session-v23-token"), "v23 CBC round-trip")
+  let ct_v24 = encrypt_chromium_cbc_cookie("session-v24-secret", mac_key, ".github.com", 24)
+  debug_assert(decrypt_chromium_cbc_cookie(ct_v24, mac_key, ".github.com", 24) == Some("session-v24-secret"), "v24 CBC round-trip")
+  debug_assert(decrypt_chromium_cbc_cookie(ct_v24, mac_key, ".evil.com", 24) is None, "v24 rejects wrong host_key SHA-256")
+  let wrong_key = chromium_cookie_key("wrong-password", iterations=1003)
+  debug_assert(decrypt_chromium_cbc_cookie(ct_v24, wrong_key, ".github.com", 24) is None, "wrong key rejected")
+
+  // Windows AES-256-GCM v10/v11 + DB v24 host hash + Local State DPAPI unwrapping & APPB rejection.
+  let win_master = Bytes::new(32)
+  for i in 0..<32 { win_master[i] = (i + 7).to_byte() }
+  let nonce = Bytes::new(12)
+  for i in 0..<12 { nonce[i] = (0xA0 + i).to_byte() }
+  let ct_gcm = encrypt_chromium_gcm_cookie("win-gcm-cookie-val", win_master, nonce, "app.example.org", 24, prefix="v10")
+  debug_assert(decrypt_chromium_gcm_cookie(ct_gcm, win_master, "app.example.org", 24) == Some("win-gcm-cookie-val"), "Windows GCM v24 round-trip")
+  debug_assert(decrypt_chromium_gcm_cookie(ct_gcm, win_master, "other.example.org", 24) is None, "Windows GCM rejects wrong host_key")
+  let tampered = bytes_slice(ct_gcm, 0, ct_gcm.length())
+  tampered[tampered.length() - 1] = ((tampered[tampered.length() - 1].to_int()) ^ 1).to_byte()
+  debug_assert(decrypt_chromium_gcm_cookie(tampered, win_master, "app.example.org", 24) is None, "GCM auth tag rejects tamper")
+
+  let dpapi_blob = Bytes::new(5 + 32)
+  dpapi_blob[0] = 0x44.to_byte(); dpapi_blob[1] = 0x50.to_byte(); dpapi_blob[2] = 0x41.to_byte(); dpapi_blob[3] = 0x50.to_byte(); dpapi_blob[4] = 0x49.to_byte()
+  for i in 0..<32 { dpapi_blob[5 + i] = win_master[i] }
+  let ls_ok = "{\"os_crypt\":{\"encrypted_key\":\"" + base64::encode(dpapi_blob) + "\"}}"
+  let unsealed = decrypt_windows_master_key(ls_ok, fn(b : Bytes) { Some(b) })
+  debug_assert(unsealed == Some(win_master), "Local State DPAPI master key decoded")
+  let appb_blob = Bytes::new(5 + 32)
+  appb_blob[0] = 0x41.to_byte(); appb_blob[1] = 0x50.to_byte(); appb_blob[2] = 0x50.to_byte(); appb_blob[3] = 0x42.to_byte(); appb_blob[4] = 0x01.to_byte()
+  let ls_appb = "{\"os_crypt\":{\"encrypted_key\":\"" + base64::encode(appb_blob) + "\"}}"
+  debug_assert(decrypt_windows_master_key(ls_appb, fn(b : Bytes) { Some(b) }) is None, "APPB fails closed cleanly")
+
+  // macOS Keychain & Linux Secret Service error classification.
+  debug_assert(classify_macos_keychain_error("SecKeychainSearchCopyNext: User interaction is not allowed.") == KeychainRead::KeyDenied, "macOS denied")
+  debug_assert(classify_macos_keychain_error("security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.") == KeychainRead::KeyMissing, "macOS missing")
+  debug_assert(classify_linux_secret_error("secret-tool: prompt was dismissed by user") == KeychainRead::KeyDenied, "Linux dismissed -> KeyDenied")
+  debug_assert(classify_linux_secret_error("org.freedesktop.Secret.Error.IsLocked: collection locked") == KeychainRead::KeyDenied, "Linux locked -> KeyDenied")
+  debug_assert(classify_linux_secret_error("No such secret item") == KeychainRead::KeyMissing, "Linux missing -> KeyMissing")
+  debug_assert(classify_linux_secret_error("dbus transport error") == KeychainRead::KeyFailed, "Linux transport -> KeyFailed")
+}
+
+test "browser import discovery: 6 Chromium browsers, active_time sort, stale filter, traversal + symlink rejection & exclusive temp dir" {
+  let root = bi_make_temp_root("disc")
+  let temp_iso = join_path(root, "tmp")
+  bi_mkdir_all(temp_iso)
+
+  // P2 #1: verify exclusive mkdir rejects an already-existing directory!
+  let existing_dir = join_path(temp_iso, "already-here")
+  debug_assert(native_mkdir_exclusive(existing_dir) == 0, "first exclusive mkdir succeeds")
+  debug_assert(native_mkdir_exclusive(existing_dir) == -3, "second exclusive mkdir rejects EEXIST")
+  debug_assert(native_rmdir_ok(existing_dir), "cleanup existing_dir")
+
+  // Populate Chrome (2 profiles + 1 stale without Cookies + 1 path traversal entry + 1 symlink trap), Arc, Brave, Edge, Dia, Comet.
+  let chrome_root = join_path(root, "Google/Chrome")
+  bi_write_text(
+    join_path(chrome_root, "Local State"),
+    "{\"profile\":{\"info_cache\":{" +
+      "\"Default\":{\"name\":\"Person 1\",\"user_name\":\"lin@example.com\",\"active_time\":100}," +
+      "\"Profile 1\":{\"name\":\"Work\",\"user_name\":\"work@example.com\",\"active_time\":500}," +
+      "\"Profile 2\":{\"name\":\"Stale\",\"active_time\":900}," +
+      "\"../escape\":{\"name\":\"Evil\",\"active_time\":999}," +
+      "\"SymlinkProf\":{\"name\":\"Symlink\",\"active_time\":998}" +
+    "}}}",
+  )
+  bi_init_db(join_path(chrome_root, "Default/Cookies"), version=24)
+  bi_init_db(join_path(chrome_root, "Profile 1/Cookies"), version=24)
+
+  // P2 #1: outside DB pointed to by symlink inside SymlinkProf/Cookies must be rejected!
+  let outside_db = join_path(root, "outside-secret-cookies")
+  bi_init_db(outside_db, version=24)
+  bi_mkdir_all(join_path(chrome_root, "SymlinkProf"))
+  let sym_path = join_path(chrome_root, "SymlinkProf/Cookies")
+  let sym_rc = comma_browser_symlink_test(outside_db.as_cstr(), sym_path.as_cstr())
+  let _ = outside_db.length()
+  let _ = sym_path.length()
+
+  let specs : Array[(String, String, Int)] = [
+    ("Arc/User Data", "Arc", 400),
+    ("BraveSoftware/Brave-Browser", "Brave", 300),
+    ("Microsoft Edge", "Edge", 250),
+    ("Dia/User Data", "Dia", 200),
+    ("Comet", "Comet", 150),
+  ]
+  for s in specs {
+    let bdir = join_path(root, s.0)
+    bi_write_text(join_path(bdir, "Local State"), "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"" + s.1 + "\",\"active_time\":" + s.2.to_string() + "}}}}")
+    bi_init_db(join_path(bdir, "Default/Cookies"), version=24)
+  }
+
+  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let found = list_browser_import_profiles(env)
+  debug_assert(found.length() == 7, "all 6 browsers (7 real profiles) discovered; stale/traversal/symlink filtered: " + found.length().to_string())
+  debug_assert(found[0].source == "chrome" && found[0].profile_directory == "Profile 1" && found[0].user_name == "work@example.com", "most recently active first")
+  debug_assert(found[1].source == "arc" && found[2].source == "brave" && found[3].source == "edge" && found[4].source == "dia" && found[5].source == "comet" && found[6].source == "chrome", "sorted desc by active_time")
+
+  if sym_rc == 0 {
+    // Also prove prepare_browser_cookie_import refuses the symlinked profile directly.
+    let sym_prep = prepare_browser_cookie_import(env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "SymlinkProf" }])
+    debug_assert(sym_prep.status != "imported" && sym_prep.cookies.length() == 0, "symlinked Cookies DB rejected on import")
+  }
+
+  // Verify POSIX permission-required detection on an unreadable Cookies DB (when not running as root).
+  let edge_db = join_path(root, "Microsoft Edge/Default/Cookies")
+  let chmod_rc = comma_browser_chmod_path(edge_db.as_cstr(), 0)
+  let _ = edge_db.length()
+  if chmod_rc == 0 && native_probe_file_under(join_path(root, "Microsoft Edge"), "Default/Cookies") == 2 {
+    let found2 = list_browser_import_profiles(env)
+    let last = found2[found2.length() - 1]
+    debug_assert(last.source == "edge" && last.status == "permission-required", "permission-required listed last")
+    let _ = comma_browser_chmod_path(edge_db.as_cstr(), 384)
+  }
+
+  // Cleanup fixtures.
+  bi_cleanup_db_files(join_path(chrome_root, "Default/Cookies"))
+  bi_cleanup_db_files(join_path(chrome_root, "Profile 1/Cookies"))
+  bi_cleanup_db_files(outside_db)
+  native_unlink(sym_path)
+  for s in specs {
+    bi_cleanup_db_files(join_path(root, s.0 + "/Default/Cookies"))
+  }
+}
+
+test "browser import E2E: LIVE uncheckpointed WAL Online Backup -> per-cookie parsed JSON assertions -> cleanup" {
+  let root = bi_make_temp_root("live-wal")
+  let temp_iso = join_path(root, "iso")
+  bi_mkdir_all(temp_iso)
+  let chrome_root = join_path(root, "Google/Chrome")
+  bi_write_text(
+    join_path(chrome_root, "Local State"),
+    "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Person 1\",\"user_name\":\"lin@example.com\",\"active_time\":100}}}}",
+  )
+  let db_path = join_path(chrome_root, "Default/Cookies")
+  bi_mkdir_all(join_path(chrome_root, "Default"))
+
+  // P1 #6: open LIVE WAL connection with autocheckpoint=0 and KEEP IT OPEN while importing!
+  let h_wal = comma_browser_sqlite_open_live_wal(db_path.as_cstr(), 24)
+  let _ = db_path.length()
+  debug_assert(!ptr_is_null(h_wal), "opened live uncheckpointed WAL DB")
+
+  let key = chromium_cookie_key(bi_test_password, iterations=1003)
+  let future_ms = bi_test_now_ms + 86400L * 1000L
+  let past_ms = bi_test_now_ms - 60000L
+  bi_insert_live(h_wal, ".github.com", "user_session", "", encrypt_chromium_cbc_cookie("gh-live-wal-secret", key, ".github.com", 24), expires_ms=Some(future_ms), secure=true, http_only=true, samesite=0L)
+  bi_insert_live(h_wal, "example.com", "insecure_none", "", encrypt_chromium_cbc_cookie("val2", key, "example.com", 24), secure=false, samesite=0L)
+  bi_insert_live(h_wal, "expired.example", "old", "", encrypt_chromium_cbc_cookie("stale", key, "expired.example", 24), expires_ms=Some(past_ms))
+  bi_insert_live(h_wal, "part.example", "chips", "", encrypt_chromium_cbc_cookie("chip-val", key, "part.example", 24), partition="https://top.example")
+
+  // Verify the -wal file actually exists on disk (confirming uncommitted-to-main-file live WAL state!).
+  debug_assert(native_probe_file_under(chrome_root, "Default/Cookies-wal") == 0, "live -wal file exists while writer handle is open")
+
+  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let rig = browser_rig()
+  // Confirm personal/standard workspace identity before importing (P1 #2).
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+  ], "ws-personal")))
+  let (calls, commit_spy) = bi_spy_commit_batch()
+  let worker : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd : BrowserImportCmd, emit : (BrowserImportEv) -> Unit) {
+    browser_import_step(env, cmd, emit)
+  })
+  let _host = install_browser_import(rig.b, worker, commit_batch=commit_spy)
+  let port = match comma_app::browser_import_port() {
+    Some(p) => p
+    None => abort("browser_import_port missing")
+  }
+
+  let got_res : Array[comma_app::BrowserImportResult] = []
+  (port.import_cookies)([comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Default" }], None, fn(r) { got_res.push(r) })
+  // True async completion (P1 #3): import_cb must NOT fire until the native cookie store delivers its completion event!
+  debug_assert(got_res.length() == 0, "waiting for async native cookie store completion before notifying caller")
+  rig.t.frame(ms=16.0)
+
+  // Close live WAL writer ONLY AFTER snapshot + import completed!
+  comma_browser_sqlite_close_live_wal(h_wal)
+
+  debug_assert(got_res.length() == 1, "import completed after async receipt")
+  let res = got_res[0]
+  debug_assert(res.status == "imported" && res.imported == 2 && res.imported_sites == 2 && res.skipped_expired == 1 && res.skipped_unsupported == 1 && !res.truncated, "live WAL import counts exact: " + res.imported.to_string())
+  debug_assert(calls.length() == 1 && calls[0].0 == "comma-browser", "injected into confirmed personal partition")
+
+  // Assert each cookie's fields belong to the SAME cookie object AND verify persistence via `ui::browser_get_cookies`!
+  let batch = calls[0].1
+  debug_assert(batch.length() == 2, "exactly 2 cookies in batch")
+  match bi_find_cookie(batch, "user_session") {
+    Some(c) => {
+      debug_assert(c.value == "gh-live-wal-secret", "user_session value exact")
+      debug_assert(c.domain == ".github.com", "user_session domain exact")
+      debug_assert(c.path == "/", "user_session path exact")
+      debug_assert(c.secure && c.http_only, "user_session flags exact")
+      debug_assert(c.same_site == "none", "secure SameSite=0 maps to none")
+      debug_assert(c.expires_unix_sec > 1791244800.0 && c.expires_unix_sec <= 1791331201.0, "expires converted to Unix seconds")
+    }
+    None => debug_assert(false, "user_session missing from batch")
+  }
+  match bi_find_cookie(batch, "insecure_none") {
+    Some(c) => {
+      debug_assert(c.value == "val2" && c.domain == "example.com", "insecure_none fields belong together")
+      debug_assert(!c.secure && c.same_site == "lax", "insecure SameSite=0 downgraded to lax")
+    }
+    None => debug_assert(false, "insecure_none missing from batch")
+  }
+  let stored = bi_get_stored_cookies(rig.t, "comma-browser")
+  debug_assert(stored.ok && stored.cookies.length() == 2, "both cookies persisted in target native store: " + stored.cookies.length().to_string())
+
+  // Verify temp_iso is 100% empty (guaranteed temp dir cleanup).
+  debug_assert(comma_browser_rmdir(temp_iso.as_cstr()) == 0, "private temp dir cleaned up completely")
+  let _ = temp_iso.length()
+
+  active_import_hosts.clear()
+  comma_app::set_browser_import(None)
+  rig.done()
+  bi_cleanup_db_files(db_path)
+}
+
+test "browser import P1 #2 & P1 #5 & P2 #3 & P2 #4: workspace fail-closed, clear_browser_logins invalidation, coalesced discovery & tab partition binding" {
+  let root = bi_make_temp_root("host-guards")
+  let temp_iso = join_path(root, "iso")
+  bi_mkdir_all(temp_iso)
+  let chrome_root = join_path(root, "Google/Chrome")
+  bi_write_text(join_path(chrome_root, "Local State"), "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Person 1\"}}}}")
+  let db = join_path(chrome_root, "Default/Cookies")
+  bi_init_db(db, version=24)
+  let key = chromium_cookie_key(bi_test_password, iterations=1003)
+  bi_insert_cookie(db, "acme.example", "sid", "", encrypt_chromium_cbc_cookie("team-token", key, "acme.example", 24))
+
+  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let rig = browser_rig()
+  let (calls, commit_spy) = bi_spy_commit_batch()
+  let worker_list_runs : Array[Int] = [0]
+  let pending_ev : Array[BrowserImportEv] = []
+  let delayed_worker : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd : BrowserImportCmd, _emit : (BrowserImportEv) -> Unit) {
+    match cmd {
+      BrowserImportCmd::ListProfiles(_) => worker_list_runs[0] = worker_list_runs[0] + 1
+      _ => ()
+    }
+    browser_import_step(env, cmd, fn(ev) { pending_ev.push(ev) })
+  })
+  let host = install_browser_import(rig.b, delayed_worker, commit_batch=commit_spy)
+  let port = match comma_app::browser_import_port() { Some(p) => p; None => abort("port") }
+  let refs = [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Default" }]
+
+  // 1. P2 #3: Coalesced discovery broadcasts to ALL concurrent subscribers with a single worker probe!
+  let sub1 : Array[Int] = []
+  let sub2 : Array[Int] = []
+  (port.list_profiles)(fn(r) { match r { Ok(xs) => sub1.push(xs.length()); Err(_) => () } })
+  (port.list_profiles)(fn(r) { match r { Ok(xs) => sub2.push(xs.length()); Err(_) => () } })
+  debug_assert(worker_list_runs[0] == 1 && pending_ev.length() == 1, "concurrent list_profiles coalesced into 1 worker call")
+  host.receive(pending_ev[0])
+  debug_assert(sub1 == [1] && sub2 == [1], "both discovery subscribers notified")
+  pending_ev.clear()
+
+  // 2. P1 #2: Startup before WorkspacesLoaded (workspace unresolved) -> FAIL CLOSED, zero writes!
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([], "")))
+  let res_unres : Array[comma_app::BrowserImportResult] = []
+  (port.import_cookies)(refs, None, fn(r) { res_unres.push(r) })
+  debug_assert(res_unres.length() == 1 && res_unres[0].status == "failed" && pending_ev.length() == 0 && calls.length() == 0, "unresolved workspace refuses import")
+
+  // 3. P1 #2: Team workspace known in WorkspacesLoaded while settings summary is MISSING (`settings_feed.team == false`)!
+  // Must target `comma-browser-ws-w_team_a`, NEVER personal `comma-browser`!
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "w_team_a", name: "Team A", kind: "team", org_name: "Acme", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "w_personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+  ], "w_team_a")))
+  debug_assert(!rig.b.model.settings_feed.get().team, "settings summary is genuinely missing (team=false)")
+  let res_team : Array[comma_app::BrowserImportResult] = []
+  (port.import_cookies)(refs, None, fn(r) { res_team.push(r) })
+  debug_assert(pending_ev.length() == 1, "team import dispatched")
+  host.receive(pending_ev[0])
+  rig.t.draw()
+  debug_assert(res_team.length() == 1 && res_team[0].status == "imported" && calls.length() == 1 && calls[0].0 == "comma-browser-ws-w_team_a", "Team workspace with missing settings summary targets team partition: " + calls[0].0)
+  pending_ev.clear()
+  calls.clear()
+
+  // 4. P1 #2: Delayed settings summary arrives (`team: true`) -> still targets `comma-browser-ws-w_team_a`!
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
+  let res_delayed : Array[comma_app::BrowserImportResult] = []
+  (port.import_cookies)(refs, None, fn(r) { res_delayed.push(r) })
+  host.receive(pending_ev[0])
+  rig.t.draw()
+  debug_assert(res_delayed.length() == 1 && res_delayed[0].status == "imported" && calls.length() == 1 && calls[0].0 == "comma-browser-ws-w_team_a", "delayed summary keeps exact team partition")
+  pending_ev.clear()
+  calls.clear()
+
+  // 5. P1 #2: Contradictory state (personal workspace kind while settings_feed still says team=true) -> FAIL CLOSED!
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "w_team_a", name: "Team A", kind: "team", org_name: "Acme", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "w_personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+  ], "w_personal")))
+  let res_conflict : Array[comma_app::BrowserImportResult] = []
+  (port.import_cookies)(refs, None, fn(r) { res_conflict.push(r) })
+  debug_assert(res_conflict.length() == 1 && res_conflict[0].status == "failed" && pending_ev.length() == 0 && calls.length() == 0, "contradictory kind vs settings_feed.team fails closed")
+
+  // Clear contradictory settings_feed back to personal (team=false).
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::settings_feed_empty)))
+
+  // 6. P1 #5: Clear logins while an import for a FIRST-TIME task partition is in flight -> cancels with terminal status & ZERO writes!
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("browserIsolated", "true"))))
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-first"))))
+  let res_cleared : Array[comma_app::BrowserImportResult] = []
+  (port.import_cookies)(refs, None, fn(r) { res_cleared.push(r) })
+  debug_assert(pending_ev.length() == 1, "first-time task partition import in flight")
+  let _ = clear_browser_logins(rig.b)
+  debug_assert(res_cleared.length() == 1 && res_cleared[0].status == "cancelled", "clear_browser_logins immediately delivers terminal cancelled status")
+  debug_assert(rig.t.browser_drops().contains("comma-browser.task-t-first"), "first-time task partition also dropped")
+  // Late worker completion MUST NOT write back any cookies!
+  host.receive(pending_ev[0])
+  debug_assert(calls.length() == 0, "cleared partition receives zero writes from late worker completion")
+  pending_ev.clear()
+
+  // 7. P2 #4: Sidebar import binds to the originating open tab's ACTUAL partition even after toggling browserIsolated!
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("browserIsolated", "false"))))
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-9"))))
+  let open_tab_id = rig.open("https://example.com/")
+  debug_assert(browser_view_partition(open_tab_id) == Some("comma-browser"), "tab opened before isolation keeps comma-browser")
+  // Now turn on per-Task isolation: model says `comma-browser.task-t-9`, while `open_tab_id` still lives in `comma-browser`!
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("browserIsolated", "true"))))
+  let res_tab : Array[comma_app::BrowserImportResult] = []
+  (port.import_cookies)(refs, Some(open_tab_id), fn(r) { res_tab.push(r) })
+  host.receive(pending_ev[0])
+  rig.t.draw()
+  debug_assert(res_tab.length() == 1 && res_tab[0].status == "imported" && calls.length() == 1 && calls[0].0 == "comma-browser", "sidebar import targets originating tab's actual partition: " + calls[0].0)
+  pending_ev.clear()
+  calls.clear()
+
+  // Meanwhile Settings import (`target_tab = None`) targets the current model partition `comma-browser.task-t-9`!
+  let res_settings : Array[comma_app::BrowserImportResult] = []
+  (port.import_cookies)(refs, None, fn(r) { res_settings.push(r) })
+  host.receive(pending_ev[0])
+  rig.t.draw()
+  debug_assert(res_settings.length() == 1 && calls.length() == 1 && calls[0].0 == "comma-browser.task-t-9", "settings import targets current task partition: " + calls[0].0)
+
+  debug_assert(comma_browser_rmdir(temp_iso.as_cstr()) == 0, "temp_iso clean")
+  let _ = temp_iso.length()
+  active_import_hosts.clear()
+  comma_app::set_browser_import(None)
+  rig.done()
+  bi_cleanup_db_files(db)
+}
+
+test "browser import multi-profile, Windows v20 APPB vs empty DB, Linux v10+v11, truncation & per-item commit outcomes" {
+  let root = bi_make_temp_root("multi")
+  let temp_iso = join_path(root, "iso")
+  bi_mkdir_all(temp_iso)
+
+  // Two Chrome profiles (sharing one keychain read) + Arc (keychain-denied).
+  let chrome_root = join_path(root, "Google/Chrome")
+  bi_write_text(chrome_root + "/Local State", "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"P1\"},\"Profile 1\":{\"name\":\"P2\"}}}}")
+  let db1 = join_path(chrome_root, "Default/Cookies")
+  let db2 = join_path(chrome_root, "Profile 1/Cookies")
+  bi_init_db(db1, version=24)
+  bi_init_db(db2, version=24)
+  let key = chromium_cookie_key(bi_test_password, iterations=1003)
+  bi_insert_cookie(db1, "shared.example.com", "sid", "", encrypt_chromium_cbc_cookie("from-p1", key, "shared.example.com", 24), last_access_ms=bi_test_now_ms - 50000L)
+  bi_insert_cookie(db2, "shared.example.com", "sid", "", encrypt_chromium_cbc_cookie("from-p2-newer", key, "shared.example.com", 24), last_access_ms=bi_test_now_ms - 1000L)
+  bi_insert_cookie(db1, "only-p1.example", "tok", "", encrypt_chromium_cbc_cookie("p1-tok", key, "only-p1.example", 24))
+
+  let arc_root = join_path(root, "Arc/User Data")
+  bi_write_text(arc_root + "/Local State", "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Arc\"}}}}")
+  let db_arc = join_path(arc_root, "Default/Cookies")
+  bi_init_db(db_arc, version=24)
+
+  let kc_calls : Array[String] = []
+  let mac_env = bi_make_env(
+    DesktopOs::MacOS,
+    root,
+    temp_iso,
+    read_keychain=fn(svc : String, _acc : String) {
+      kc_calls.push(svc)
+      if svc.contains("Arc") { KeychainRead::KeyDenied } else { KeychainRead::KeyFound(bi_test_password) }
+    },
+  )
+  let prep = prepare_browser_cookie_import(
+    mac_env,
+    [
+      comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Default" },
+      comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Profile 1" },
+      comma_app::BrowserImportProfileRef::{ source: "arc", profile_directory: "Default" },
+    ],
+  )
+  debug_assert(kc_calls.length() == 2, "keychain called once per browser (Chrome once for 2 profiles, Arc once): " + kc_calls.length().to_string())
+  debug_assert(prep.status == "imported" && prep.profiles.length() == 2 && prep.unread.length() == 1 && prep.unread[0].status == "keychain-denied", "multi-profile partial success + Arc denied")
+  debug_assert(prep.cookies.length() == 2, "2 winning cookies across 2 sites")
+  let mut shared_val = ""
+  for pc in prep.cookies {
+    if pc.cookie.domain == "shared.example.com" { shared_val = pc.cookie.value }
+  }
+  debug_assert(shared_val == "from-p2-newer", "more recently used profile owns site")
+
+  // P2 #5: Per-item commit accounting (written vs skipped_existing vs failed) via BrowserImportCommitter!
+  let committed = commit_prepared_browser_import(prep, fn(batch : Array[ui::BrowserCookie]) {
+    let items : Array[CookieItemOutcome] = []
+    for c in batch {
+      if c.domain == "shared.example.com" {
+        items.push(CookieItemOutcome::ItemSkippedExisting)
+      } else {
+        items.push(CookieItemOutcome::ItemWritten)
+      }
+    }
+    CookieBatchCommitResult::{ ok: true, error: "", items }
+  })
+  debug_assert(committed.imported == 1 && committed.imported_sites == 1 && committed.skipped_existing == 1 && committed.kept_sites == 1 && committed.failed == 0, "per-item written & skipped_existing site accounting exact")
+
+  // P2 #5: Explicit truncation flag when DB exceeds max_rows_per_profile!
+  let db_trunc = join_path(chrome_root, "TruncProf/Cookies")
+  bi_init_db(db_trunc, version=24)
+  for k in 0..<5 {
+    let host = "site" + k.to_string() + ".example"
+    bi_insert_cookie(db_trunc, host, "c", "", encrypt_chromium_cbc_cookie("v" + k.to_string(), key, host, 24))
+  }
+  let trunc_env = bi_make_env(DesktopOs::MacOS, root, temp_iso, max_rows_per_profile=2)
+  let trunc_prep = prepare_browser_cookie_import(trunc_env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "TruncProf" }])
+  debug_assert(trunc_prep.status == "imported" && trunc_prep.truncated == true && trunc_prep.cookies.length() == 2, "row limit reports truncated=true explicitly")
+
+  // Corrupt SQLite DB -> fails honestly and cleans up temp dir.
+  let bad_db = join_path(chrome_root, "Corrupt/Cookies")
+  bi_write_text(bad_db, "not a sqlite database at all")
+  let corrupt_prep = prepare_browser_cookie_import(mac_env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Corrupt" }])
+  debug_assert(corrupt_prep.status == "failed" && corrupt_prep.cookies.length() == 0, "corrupt SQLite returns failed")
+
+  // P2 #2: Windows DPAPI + AES-256-GCM E2E, plus v20 APPB unsupported-encryption vs empty DB distinction!
+  let win_root = join_path(root, "win-local")
+  let master = Bytes::new(32)
+  for i in 0..<32 { master[i] = (0x20 + i).to_byte() }
+  let nonce = Bytes::new(12)
+  for i in 0..<12 { nonce[i] = (0x50 + i).to_byte() }
+  let dpapi_cipher = if desktop_os() == DesktopOs::Windows {
+    match native_dpapi_protect(master) {
+      Some(b) => b
+      None => abort("Windows CryptProtectData failed")
+    }
+  } else {
+    master
+  }
+  let dpapi_wrapped = Bytes::new(5 + dpapi_cipher.length())
+  dpapi_wrapped[0] = 0x44.to_byte(); dpapi_wrapped[1] = 0x50.to_byte(); dpapi_wrapped[2] = 0x41.to_byte(); dpapi_wrapped[3] = 0x50.to_byte(); dpapi_wrapped[4] = 0x49.to_byte()
+  for i in 0..<dpapi_cipher.length() { dpapi_wrapped[5 + i] = dpapi_cipher[i] }
+  let edge_root = join_path(win_root, "Microsoft/Edge/User Data")
+  bi_write_text(join_path(edge_root, "Local State"), "{\"os_crypt\":{\"encrypted_key\":\"" + base64::encode(dpapi_wrapped) + "\"},\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Edge\"},\"AppBound\":{\"name\":\"APPB\"},\"Empty\":{\"name\":\"Empty\"}}}}")
+  let edge_db = join_path(edge_root, "Default/Network/Cookies")
+  bi_init_db(edge_db, version=24)
+  bi_insert_cookie(edge_db, "edge.example.com", "e_sid", "", encrypt_chromium_gcm_cookie("win-secret", master, nonce, "edge.example.com", 24, prefix="v10"), secure=true, samesite=2L)
+  // Profile where legacy DPAPI key exists in Local State, yet all rows use unsupported `v20` App-Bound Encryption!
+  let appb_db = join_path(edge_root, "AppBound/Network/Cookies")
+  bi_init_db(appb_db, version=24)
+  let v20_ct = Bytes::new(35)
+  v20_ct[0] = 0x76.to_byte(); v20_ct[1] = 0x32.to_byte(); v20_ct[2] = 0x30.to_byte() // "v20"
+  bi_insert_cookie(appb_db, "bank.example", "b_sid", "", v20_ct)
+  // Truly empty profile DB (0 rows).
+  let empty_db = join_path(edge_root, "Empty/Network/Cookies")
+  bi_init_db(empty_db, version=24)
+
+  let win_env = bi_make_env(
+    DesktopOs::Windows,
+    win_root,
+    temp_iso,
+    dpapi_unprotect=if desktop_os() == DesktopOs::Windows { native_dpapi_unprotect } else { fn(b : Bytes) { Some(b) } },
+  )
+  let win_prep = prepare_browser_cookie_import(win_env, [comma_app::BrowserImportProfileRef::{ source: "edge", profile_directory: "Default" }])
+  debug_assert(win_prep.status == "imported" && win_prep.cookies.length() == 1 && win_prep.cookies[0].cookie.value == "win-secret" && win_prep.cookies[0].cookie.same_site == "strict", "Windows DPAPI + AES-256-GCM E2E")
+  let appb_prep = prepare_browser_cookie_import(win_env, [comma_app::BrowserImportProfileRef::{ source: "edge", profile_directory: "AppBound" }])
+  debug_assert(appb_prep.status == "unsupported-encryption" && appb_prep.unread.length() == 1 && appb_prep.unread[0].status == "unsupported-encryption", "Windows v20 APPB reported as unsupported-encryption (not imported 0)")
+  let empty_prep = prepare_browser_cookie_import(win_env, [comma_app::BrowserImportProfileRef::{ source: "edge", profile_directory: "Empty" }])
+  debug_assert(empty_prep.status == "imported" && empty_prep.cookies.length() == 0, "truly empty DB still reports imported 0")
+
+  // Linux peanuts (v10, 1 iter) + Secret Service (v11, 1 iter) E2E.
+  let linux_root = join_path(root, "linux-cfg")
+  let l_chrome = join_path(linux_root, "google-chrome")
+  bi_write_text(join_path(l_chrome, "Local State"), "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Linux\"}}}}")
+  let l_db = join_path(l_chrome, "Default/Cookies")
+  bi_init_db(l_db, version=24)
+  let k_peanuts = chromium_cookie_key("peanuts", iterations=1)
+  let k_secret = chromium_cookie_key("gnome-keyring-pw", iterations=1)
+  bi_insert_cookie(l_db, "linux10.example", "c10", "", encrypt_chromium_cbc_cookie("from-peanuts", k_peanuts, "linux10.example", 24, prefix="v10"))
+  bi_insert_cookie(l_db, "linux11.example", "c11", "", encrypt_chromium_cbc_cookie("from-keyring", k_secret, "linux11.example", 24, prefix="v11"))
+  let linux_env = bi_make_env(DesktopOs::Linux, linux_root, temp_iso, read_linux_secret=fn(_a) { KeychainRead::KeyFound("gnome-keyring-pw") })
+  let linux_prep = prepare_browser_cookie_import(linux_env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Default" }])
+  debug_assert(linux_prep.status == "imported" && linux_prep.cookies.length() == 2, "Linux v10 peanuts + v11 Secret Service E2E")
+
+  debug_assert(comma_browser_rmdir(temp_iso.as_cstr()) == 0, "temp_iso empty after all tests")
+  let _ = temp_iso.length()
+
+  bi_cleanup_db_files(db1)
+  bi_cleanup_db_files(db2)
+  bi_cleanup_db_files(db_arc)
+  bi_cleanup_db_files(db_trunc)
+  bi_cleanup_db_files(edge_db)
+  bi_cleanup_db_files(appb_db)
+  bi_cleanup_db_files(empty_db)
+  bi_cleanup_db_files(l_db)
+  native_unlink(bad_db)
+}
+
+test "browser import P1 #1/#3/#4: native skip_existing protects existing account across restarts, post-delete re-import, async receipt & partial/full failure without replay" {
+  // 1. Unit-test `map_cookie_set_result` fail-closed mapping (mixed, store failure, truncated items).
+  let mixed_raw = hostapi::BrowserCookieSetResult::{
+    id: 7,
+    ok: true,
+    error: "",
+    written: 1,
+    skipped: 1,
+    failed: 1,
+    items: [
+      hostapi::BrowserCookieItemResult::{ index: 0, name: "a", domain: "a.example", path: "/", status: hostapi::BrowserCookieItemStatus::Written, error: "" },
+      hostapi::BrowserCookieItemResult::{ index: 1, name: "b", domain: "b.example", path: "/", status: hostapi::BrowserCookieItemStatus::Skipped, error: "" },
+      hostapi::BrowserCookieItemResult::{ index: 2, name: "c", domain: "c.example", path: "/", status: hostapi::BrowserCookieItemStatus::Failed, error: "bad" },
+    ],
+  }
+  let mixed_mapped = map_cookie_set_result(3, mixed_raw)
+  debug_assert(
+    mixed_mapped.ok && mixed_mapped.items == [CookieItemOutcome::ItemWritten, CookieItemOutcome::ItemSkippedExisting, CookieItemOutcome::ItemFailed],
+    "mixed per-item receipt mapped faithfully",
+  )
+
+  let store_err = map_cookie_set_result(
+    2,
+    hostapi::BrowserCookieSetResult::{ id: 8, ok: false, error: "store unavailable", written: 0, skipped: 0, failed: 2, items: [] },
+  )
+  debug_assert(!store_err.ok && store_err.items == [CookieItemOutcome::ItemFailed, CookieItemOutcome::ItemFailed], "ok=false with empty items fails closed")
+
+  let trunc_err = map_cookie_set_result(
+    3,
+    hostapi::BrowserCookieSetResult::{
+      id: 9,
+      ok: true,
+      error: "",
+      written: 1,
+      skipped: 0,
+      failed: 0,
+      items: [
+        hostapi::BrowserCookieItemResult::{ index: 0, name: "a", domain: "a.example", path: "/", status: hostapi::BrowserCookieItemStatus::Written, error: "" },
+      ],
+    },
+  )
+  debug_assert(
+    !trunc_err.ok && trunc_err.items == [CookieItemOutcome::ItemWritten, CookieItemOutcome::ItemFailed, CookieItemOutcome::ItemFailed],
+    "truncated receipt marks missing indices Failed (never Written)",
+  )
+
+  // 2. Real Tester + FakeHost persistent native cookie store (ZERO mock committer — uses production `default_commit_batch`!):
+  let root = bi_make_temp_root("p1-134")
+  let temp_iso = join_path(root, "iso")
+  bi_mkdir_all(temp_iso)
+  let chrome_root = join_path(root, "Google/Chrome")
+  bi_write_text(chrome_root + "/Local State", "{\"profile\":{\"info_cache\":{\"Default\":{\"name\":\"Person 1\"}}}}")
+  let db = join_path(chrome_root, "Default/Cookies")
+  bi_init_db(db, version=24)
+  let key = chromium_cookie_key(bi_test_password, iterations=1003)
+  // Chrome has a DIFFERENT account cookie for `.github.com` plus a brand-new site `linear.example`.
+  bi_insert_cookie(db, ".github.com", "user_session", "", encrypt_chromium_cbc_cookie("chrome-other-account", key, ".github.com", 24), secure=true, http_only=true)
+  bi_insert_cookie(db, "linear.example", "lin_sid", "", encrypt_chromium_cbc_cookie("linear-chrome-token", key, "linear.example", 24), secure=true, http_only=true)
+
+  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let rig = browser_rig()
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-p1", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+  ], "ws-p1")))
+
+  // Pre-seed Comma's persistent native cookie store with an EXISTING different GitHub account!
+  let seed_done : Array[Option[hostapi::BrowserCookieSetResult]] = [None]
+  let existing_gh = ui::BrowserCookie::new("user_session", "comma-existing-account", ".github.com", path="/", secure=true, http_only=true, same_site="lax")
+  let seed_id = ui::browser_set_cookies_async("comma-browser", [existing_gh], fn(r) { seed_done[0] = Some(r) }, persistent=true, skip_existing=false)
+  debug_assert(seed_id > 0, "seed set_cookies_async dispatched")
+  rig.t.draw()
+  match seed_done[0] {
+    Some(r) => debug_assert(r.ok && r.written == 1, "existing account seeded into persistent store")
+    None => debug_assert(false, "expected seed receipt")
+  }
+
+  let refs = [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Default" }]
+
+  // 2a. First import with default `default_commit_batch` -> existing `.github.com` PROTECTED (Skipped), `linear.example` Written!
+  // Use a manual-receive worker so we prove `import_cb` does NOT fire synchronously inside `host1.receive(ImportReady)`
+  // — it genuinely waits for `ui::browser_set_cookies_async`'s async `on_done` delivery on `rig.t.draw()`!
+  let pending1 : Array[BrowserImportEv] = []
+  let worker1 : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd, _emit) {
+    browser_import_step(env, cmd, fn(ev) { pending1.push(ev) })
+  })
+  let host1 = install_browser_import(rig.b, worker1)
+  let port1 = match comma_app::browser_import_port() { Some(p) => p; None => abort("port1") }
+  let res1 : Array[comma_app::BrowserImportResult] = []
+  (port1.import_cookies)(refs, None, fn(r) { res1.push(r) })
+  debug_assert(pending1.length() == 1, "worker prepared import 1")
+  host1.receive(pending1[0])
+  pending1.clear()
+  debug_assert(res1.length() == 0, "P1 #3: callback waits for real async native cookie store completion after ImportReady")
+  rig.t.draw()
+  debug_assert(res1.length() == 1, "import 1 finished after async delivery")
+  debug_assert(
+    res1[0].status == "imported" && res1[0].imported == 1 && res1[0].imported_sites == 1 && res1[0].skipped_existing == 1 && res1[0].kept_sites == 1 && res1[0].failed == 0,
+    "P1 #1: existing different account skipped (kept_sites=1) while new site imported (imported_sites=1)",
+  )
+  let stored1 = bi_get_stored_cookies(rig.t, "comma-browser")
+  debug_assert(stored1.ok && stored1.cookies.length() == 2, "persistent store holds both existing and newly imported cookies")
+
+  // 2b. Simulate app restart: destroy BrowserImportHost completely and create a fresh one (zero in-process memory)!
+  active_import_hosts.clear()
+  comma_app::set_browser_import(None)
+  let pending2 : Array[BrowserImportEv] = []
+  let worker2 : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd, _emit) {
+    browser_import_step(env, cmd, fn(ev) { pending2.push(ev) })
+  })
+  let host2 = install_browser_import(rig.b, worker2)
+  let port2 = match comma_app::browser_import_port() { Some(p) => p; None => abort("port2") }
+  let res2 : Array[comma_app::BrowserImportResult] = []
+  (port2.import_cookies)(refs, None, fn(r) { res2.push(r) })
+  host2.receive(pending2[0])
+  pending2.clear()
+  rig.t.draw()
+  debug_assert(res2.length() == 1, "post-restart import finished")
+  debug_assert(
+    res2[0].status == "imported" && res2[0].imported == 0 && res2[0].imported_sites == 0 && res2[0].skipped_existing == 2 && res2[0].kept_sites == 2 && res2[0].failed == 0,
+    "P1 #1/#3: across app restart, target native store still protects both existing cookies (no in-process hash table)",
+  )
+
+  // 2c. Site / user clears cookies from target store -> re-import now imports both cleanly!
+  ui::browser_drop_partition("comma-browser")
+  let stored_empty = bi_get_stored_cookies(rig.t, "comma-browser")
+  debug_assert(stored_empty.ok && stored_empty.cookies.length() == 0, "partition cookies dropped")
+  let res3 : Array[comma_app::BrowserImportResult] = []
+  (port2.import_cookies)(refs, None, fn(r) { res3.push(r) })
+  host2.receive(pending2[0])
+  pending2.clear()
+  rig.t.draw()
+  debug_assert(
+    res3.length() == 1 && res3[0].status == "imported" && res3[0].imported == 2 && res3[0].imported_sites == 2 && res3[0].skipped_existing == 0 && res3[0].kept_sites == 0,
+    "P1 #1: after cookies are deleted from target store, re-import writes both cleanly",
+  )
+
+  // 2d. `hostapi` async hook unavailable (`req_id == 0`) -> fail-closed honestly (`status == "failed"`, `imported == 0`, `failed == 2`)!
+  hostapi::save_browser_cookie_hooks()
+  hostapi::set_browser_cookie_async_hooks(fn(_p, _per) { 0 }, fn(_p, _per, _se, _j) { 0 })
+  let res_unavail : Array[comma_app::BrowserImportResult] = []
+  (port2.import_cookies)(refs, None, fn(r) { res_unavail.push(r) })
+  host2.receive(pending2[0])
+  pending2.clear()
+  debug_assert(
+    res_unavail.length() == 1 && res_unavail[0].status == "failed" && res_unavail[0].imported == 0 && res_unavail[0].failed == 2,
+    "P1 #3/#4: req_id == 0 fails closed with status=failed and failed=2",
+  )
+  hostapi::restore_browser_cookie_hooks()
+
+  // 3. Deferred async partial failure & multi-batch store error WITHOUT replay, plus mid-flight clear cancellation!
+  let db_big = join_path(chrome_root, "BigProf/Cookies")
+  bi_init_db(db_big, version=24)
+  for i in 0..<70 {
+    let host = "s" + i.to_string() + ".example"
+    bi_insert_cookie(db_big, host, "c", "", encrypt_chromium_cbc_cookie("v" + i.to_string(), key, host, 24))
+  }
+  let big_refs = [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "BigProf" }]
+
+  // 3a. Mixed [Written, Skipped, Failed] in 1 batch: never replayed (commit called exactly once)!
+  let db_three = join_path(chrome_root, "ThreeProf/Cookies")
+  bi_init_db(db_three, version=24)
+  bi_insert_cookie(db_three, "w.example", "cw", "", encrypt_chromium_cbc_cookie("vw", key, "w.example", 24))
+  bi_insert_cookie(db_three, "s.example", "cs", "", encrypt_chromium_cbc_cookie("vs", key, "s.example", 24))
+  bi_insert_cookie(db_three, "f.example", "cf", "", encrypt_chromium_cbc_cookie("vf", key, "f.example", 24))
+  let three_refs = [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "ThreeProf" }]
+
+  let deferred_cbs : Array[(CookieBatchCommitResult) -> Unit] = []
+  let batch_calls : Array[Int] = [0]
+  let pending3 : Array[BrowserImportEv] = []
+  let worker3 : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd, _emit) {
+    browser_import_step(env, cmd, fn(ev) { pending3.push(ev) })
+  })
+  let host3 = install_browser_import(rig.b, worker3, commit_batch=fn(_p, _batch, cb) {
+    batch_calls[0] = batch_calls[0] + 1
+    deferred_cbs.push(cb)
+  })
+  let port3 = match comma_app::browser_import_port() { Some(p) => p; None => abort("port3") }
+  let res_partial : Array[comma_app::BrowserImportResult] = []
+  (port3.import_cookies)(three_refs, None, fn(r) { res_partial.push(r) })
+  host3.receive(pending3[0])
+  pending3.clear()
+  debug_assert(batch_calls[0] == 1 && deferred_cbs.length() == 1 && res_partial.length() == 0, "waiting for deferred batch callback")
+  (deferred_cbs[0])(CookieBatchCommitResult::{
+    ok: true,
+    error: "",
+    items: [CookieItemOutcome::ItemWritten, CookieItemOutcome::ItemSkippedExisting, CookieItemOutcome::ItemFailed],
+  })
+  debug_assert(batch_calls[0] == 1, "P1 #4: partial failure NEVER replays written items")
+  debug_assert(
+    res_partial.length() == 1 && res_partial[0].status == "imported" && res_partial[0].imported == 1 && res_partial[0].skipped_existing == 1 && res_partial[0].failed == 1 && res_partial[0].imported_sites == 1 && res_partial[0].kept_sites == 1,
+    "P1 #4: mixed Written/Skipped/Failed accounted item-by-item",
+  )
+
+  // 3b. Store-level failure (`ok=false`, `items=[]`) on batch 1 of 70 cookies: stops immediately (no replay, no batch 2), reports failed=70!
+  deferred_cbs.clear()
+  batch_calls[0] = 0
+  let res_fail_all : Array[comma_app::BrowserImportResult] = []
+  (port3.import_cookies)(big_refs, None, fn(r) { res_fail_all.push(r) })
+  host3.receive(pending3[0])
+  pending3.clear()
+  debug_assert(batch_calls[0] == 1 && deferred_cbs.length() == 1, "batch 1 of 70 dispatched")
+  (deferred_cbs[0])(CookieBatchCommitResult::{ ok: false, error: "cookie store closed", items: [] })
+  debug_assert(batch_calls[0] == 1, "store-level failure does not replay batch 1 or dispatch batch 2")
+  debug_assert(
+    res_fail_all.length() == 1 && res_fail_all[0].status == "failed" && res_fail_all[0].imported == 0 && res_fail_all[0].failed == 70,
+    "store-level failure reports status=failed and failed=70",
+  )
+
+  // 3c. Clear browser logins while batch 1 of 70 is awaiting async callback -> immediate cancel, late callback never dispatches batch 2!
+  deferred_cbs.clear()
+  batch_calls[0] = 0
+  let res_mid_cancel : Array[comma_app::BrowserImportResult] = []
+  (port3.import_cookies)(big_refs, None, fn(r) { res_mid_cancel.push(r) })
+  host3.receive(pending3[0])
+  pending3.clear()
+  debug_assert(batch_calls[0] == 1 && deferred_cbs.length() == 1 && res_mid_cancel.length() == 0, "batch 1 in flight")
+  let _ = clear_browser_logins(rig.b)
+  debug_assert(res_mid_cancel.length() == 1 && res_mid_cancel[0].status == "cancelled", "mid-batch clear immediately cancels caller")
+  let late_ok : Array[CookieItemOutcome] = []
+  for _ in 0..<64 { late_ok.push(CookieItemOutcome::ItemWritten) }
+  (deferred_cbs[0])(CookieBatchCommitResult::{ ok: true, error: "", items: late_ok })
+  debug_assert(batch_calls[0] == 1 && res_mid_cancel.length() == 1, "late batch 1 receipt ignored and batch 2 never dispatched")
+
+  debug_assert(comma_browser_rmdir(temp_iso.as_cstr()) == 0, "temp_iso clean after P1 #1/#3/#4 tests")
+  let _ = temp_iso.length()
+  active_import_hosts.clear()
+  comma_app::set_browser_import(None)
+  rig.done()
+  bi_cleanup_db_files(db)
+  bi_cleanup_db_files(db_big)
+  bi_cleanup_db_files(db_three)
+}
+
+test "browser import R3: pre-write task partition registration (4-step cancel->clear), pre-filter site ownership, POSIX stderr secret-tool, and invalid originating tab fail-closed" {
+  let root = bi_make_temp_root("r3-reg")
+  let temp_iso = join_path(root, "iso")
+  bi_mkdir_all(temp_iso)
+  let chrome_root = join_path(root, "Google/Chrome")
+  bi_write_text(
+    chrome_root + "/Local State",
+    "{\"profile\":{\"info_cache\":{\"Recent\":{\"name\":\"Recent\"},\"Old\":{\"name\":\"Old\"},\"Big70\":{\"name\":\"Big70\"}}}}",
+  )
+  let key = chromium_cookie_key(bi_test_password, iterations=1003)
+
+  // 1. P1 #3: Site ownership determined across ALL non-partitioned rows BEFORE expiry filtering!
+  // Profile `Recent` used `acct.example` more recently (`now - 10s`), but its cookie there is EXPIRED.
+  // Profile `Old` used `acct.example` earlier (`now - 1000s`), and still has a VALID stale cookie.
+  // In BOTH `[Recent, Old]` and `[Old, Recent]` request orderings, `acct.example` MUST NOT be imported from `Old`!
+  let db_recent = join_path(chrome_root, "Recent/Cookies")
+  let db_old = join_path(chrome_root, "Old/Cookies")
+  bi_init_db(db_recent, version=24)
+  bi_init_db(db_old, version=24)
+  bi_insert_cookie(
+    db_recent,
+    "acct.example",
+    "sid",
+    "",
+    encrypt_chromium_cbc_cookie("acct-a-expired", key, "acct.example", 24),
+    expires_ms=Some(bi_test_now_ms - 5000L),
+    last_access_ms=bi_test_now_ms - 10000L,
+  )
+  bi_insert_cookie(
+    db_recent,
+    "live.example",
+    "sid",
+    "",
+    encrypt_chromium_cbc_cookie("acct-a-live", key, "live.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 10000L,
+  )
+  bi_insert_cookie(
+    db_old,
+    "acct.example",
+    "sid",
+    "",
+    encrypt_chromium_cbc_cookie("acct-b-stale", key, "acct.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 1000000L,
+  )
+  bi_insert_cookie(
+    db_old,
+    "live.example",
+    "sid",
+    "",
+    encrypt_chromium_cbc_cookie("acct-b-old", key, "live.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 1000000L,
+  )
+  bi_insert_cookie(
+    db_old,
+    "only-old.example",
+    "tok",
+    "",
+    encrypt_chromium_cbc_cookie("acct-b-only", key, "only-old.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 1000000L,
+  )
+  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let ref_recent = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Recent" }
+  let ref_old = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Old" }
+  for order in [[ref_recent, ref_old], [ref_old, ref_recent]] {
+    let prep = prepare_browser_cookie_import(env, order)
+    debug_assert(prep.status == "imported" && prep.cookies.length() == 2, "P1 #3: stale Old account on acct.example must NOT be imported (count=" + prep.cookies.length().to_string() + ")")
+    let mut saw_acct = false
+    let mut live_val = ""
+    let mut only_old_val = ""
+    for item in prep.cookies {
+      if item.site == "acct.example" { saw_acct = true }
+      if item.site == "live.example" { live_val = item.cookie.value }
+      if item.site == "only-old.example" { only_old_val = item.cookie.value }
+    }
+    debug_assert(!saw_acct, "P1 #3: expired Recent owner blocks Old stale account in both orderings")
+    debug_assert(live_val == "acct-a-live", "P1 #3: Recent live account wins live.example")
+    debug_assert(only_old_val == "acct-b-only", "P1 #3: Old keeps sites only Old visited")
+  }
+
+  // 2. P2 #5: Global cookie cap truncates cleanly without retaining empty site entries.
+  let db_70 = join_path(chrome_root, "Big70/Cookies")
+  bi_init_db(db_70, version=24)
+  for i in 0..<70 {
+    let host = "cap" + i.to_string() + ".example"
+    bi_insert_cookie(db_70, host, "c", "", encrypt_chromium_cbc_cookie("v" + i.to_string(), key, host, 24))
+  }
+  let cap_env = bi_make_env(DesktopOs::MacOS, root, temp_iso, max_total_cookies=2)
+  let cap_prep = prepare_browser_cookie_import(cap_env, [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Big70" }])
+  debug_assert(cap_prep.status == "imported" && cap_prep.truncated && cap_prep.cookies.length() == 2, "P2 #5: global cookie cap enforces exact count and sets truncated=true")
+
+  // 3. P1 #1 (4-step regression): first-time task partition with 0 open WebViews -> batch 1 writes 64 real cookies
+  //    -> user cancels before batch 2 -> user clicks Clear Browser Logins -> reopen same task -> 0 cookies remain!
+  let rig = browser_rig()
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-r3", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-team-r3", name: "Team R3", kind: "team", org_name: "Acme", icon_hash: "" },
+  ], "ws-r3")))
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("browserIsolated", "true"))))
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-r3-partial"))))
+  let task_part = "comma-browser.task-t-r3-partial"
+  debug_assert(!partitions_kept(rig.b).contains(task_part), "brand-new task partition not yet registered before import")
+
+  let batch_no : Array[Int] = [0]
+  let held_batch2 : Array[(CookieBatchCommitResult) -> Unit] = []
+  let pending_r3 : Array[BrowserImportEv] = []
+  let worker_r3 : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd, _emit) {
+    browser_import_step(env, cmd, fn(ev) { pending_r3.push(ev) })
+  })
+  // Batch 1 executes the REAL `default_commit_batch` -> `ui::browser_set_cookies_async`; batch 2 pauses so we can cancel mid-import!
+  let host_r3 = install_browser_import(rig.b, worker_r3, commit_batch=fn(part, batch, cb) {
+    batch_no[0] = batch_no[0] + 1
+    if batch_no[0] == 1 {
+      default_commit_batch(part, batch, cb)
+    } else {
+      held_batch2.push(cb)
+    }
+  })
+  let port_r3 = match comma_app::browser_import_port() { Some(p) => p; None => abort("port_r3") }
+  let big_refs = [comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "Big70" }]
+  let res_partial : Array[comma_app::BrowserImportResult] = []
+  (port_r3.import_cookies)(big_refs, None, fn(r) { res_partial.push(r) })
+  host_r3.receive(pending_r3[0])
+  pending_r3.clear()
+  // Partition is tracked as touched BEFORE batch 1 finishes (not yet evicted-promoting into `browserPartitions`),
+  // then promoted into `browserPartitions` as soon as batch 1 confirms writes!
+  debug_assert(!partitions_kept(rig.b).contains(task_part), "R4 P2 #1: pre-write partition does not prematurely mutate browserPartitions")
+  // Step 1: let batch 1 land into the real persistent native store; batch 2 starts and is held in flight.
+  rig.t.draw()
+  debug_assert(partitions_kept(rig.b).contains(task_part), "R4 P2 #1: first-time task partition promoted into browserPartitions once batch 1 confirms writes")
+  debug_assert(batch_no[0] == 2 && held_batch2.length() == 1, "batch 1 committed and batch 2 in flight")
+  debug_assert(bi_get_stored_cookies(rig.t, task_part).cookies.length() == 64, "batch 1 wrote 64 persistent cookies to first-time task partition")
+  // Step 2: user cancels (Escape) -> active import cleared (`busy = false`, `import_partition = ""`).
+  (port_r3.cancel)()
+  debug_assert(res_partial.length() == 1 && res_partial[0].status == "cancelled", "cancel delivers terminal cancelled status")
+  // Step 3: later, user clears browser logins while NO import is active.
+  let _ = clear_browser_logins(rig.b)
+  // Step 4: reopen the same task -> partition was dropped and persistent store is completely empty!
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-r3-partial"))))
+  debug_assert(rig.t.browser_drops().contains(task_part), "P1 #1: clear_browser_logins dropped the cancelled first-time task partition")
+  debug_assert(bi_get_stored_cookies(rig.t, task_part).cookies.length() == 0, "P1 #1: reopened task has 0 residual cookies after cancel + clear")
+
+  // 4. P2 #4: Originating tab resolution distinguishes Settings (`None`), live blank tab (`url == ""`),
+  //    disappeared/non-existent tab (FAIL CLOSED), mismatched workspace tab (FAIL CLOSED), and mid-flight tab close!
+  let (tab_calls, tab_spy) = bi_spy_commit_batch()
+  let pending_tab : Array[BrowserImportEv] = []
+  let worker_tab : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd, _emit) {
+    browser_import_step(env, cmd, fn(ev) { pending_tab.push(ev) })
+  })
+  let host_tab = install_browser_import(rig.b, worker_tab, commit_batch=tab_spy)
+  let port_tab = match comma_app::browser_import_port() { Some(p) => p; None => abort("port_tab") }
+  let live_refs = [ref_recent]
+
+  // 4a. Disappeared/non-existent tab id -> FAIL CLOSED (never falls back to model partition).
+  let res_missing_tab : Array[comma_app::BrowserImportResult] = []
+  (port_tab.import_cookies)(live_refs, Some(99999), fn(r) { res_missing_tab.push(r) })
+  debug_assert(res_missing_tab.length() == 1 && res_missing_tab[0].status == "failed" && pending_tab.length() == 0 && tab_calls.length() == 0, "P2 #4: disappeared tab fails closed without fallback")
+
+  // 4b. Live blank new tab (`url == ""`, no native view yet) -> ALLOWED using confirmed model partition.
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("browserIsolated", "false"))))
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::OpenBrowserTab("")))
+  let blank_tab_id = rig.b.model.ui.browser_at.get()
+  debug_assert(browser_view_partition(blank_tab_id) is None, "blank new tab has no native view yet")
+  let res_blank : Array[comma_app::BrowserImportResult] = []
+  (port_tab.import_cookies)(live_refs, Some(blank_tab_id), fn(r) { res_blank.push(r) })
+  host_tab.receive(pending_tab[0])
+  pending_tab.clear()
+  rig.t.draw()
+  debug_assert(res_blank.length() == 1 && res_blank[0].status == "imported" && tab_calls.length() == 1 && tab_calls[0].0 == "comma-browser", "P2 #4: live blank tab imports into confirmed model partition")
+  tab_calls.clear()
+
+  // 4c. Tab opened under Team workspace (`comma-browser-ws-ws-team-r3`), then workspace switched to Personal:
+  //     importing for that mismatched tab id MUST FAIL CLOSED (never fall back to Personal `comma-browser`!).
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-r3", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-team-r3", name: "Team R3", kind: "team", org_name: "Acme", icon_hash: "" },
+  ], "ws-team-r3")))
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{ ..comma_app_state::settings_feed_empty, team: true })))
+  let team_tab_id = rig.open("https://team.example/")
+  debug_assert(browser_view_partition(team_tab_id) == Some("comma-browser-ws-ws-team-r3"), "team tab mounted under team partition")
+  // Switch workspace to Personal without closing `team_tab_id`:
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-r3", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-team-r3", name: "Team R3", kind: "team", org_name: "Acme", icon_hash: "" },
+  ], "ws-r3")))
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::settings_feed_empty)))
+  let res_mismatch : Array[comma_app::BrowserImportResult] = []
+  (port_tab.import_cookies)(live_refs, Some(team_tab_id), fn(r) { res_mismatch.push(r) })
+  debug_assert(res_mismatch.length() == 1 && res_mismatch[0].status == "failed" && pending_tab.length() == 0 && tab_calls.length() == 0, "P2 #4: mismatched workspace tab fails closed without falling back to personal")
+
+  // 4d. Originating tab closed while worker is in flight -> cancels cleanly with 0 writes (no fallback)!
+  let live_tab_id = rig.open("https://closeme.example/")
+  let res_closed_mid : Array[comma_app::BrowserImportResult] = []
+  (port_tab.import_cookies)(live_refs, Some(live_tab_id), fn(r) { res_closed_mid.push(r) })
+  debug_assert(pending_tab.length() == 1, "import started for live_tab_id")
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::CloseBrowserTab(live_tab_id)))
+  rig.t.frame(ms=16.0)
+  host_tab.receive(pending_tab[0])
+  pending_tab.clear()
+  debug_assert(res_closed_mid.length() == 1 && res_closed_mid[0].status == "cancelled" && tab_calls.length() == 0, "P2 #4: closing originating tab mid-flight cancels without falling back")
+
+  // 5. P2 #2: Real POSIX process adapter (`read_linux_secret_with_tool` -> `comma_browser_exec_capture_posix`)
+  //    captures stderr diagnostics, returns `KeyDenied` on user refusal, and NEVER invokes the tool a second time!
+  if desktop_os() != DesktopOs::Windows {
+    let bin_dir = join_path(root, "fake-bin")
+    bi_mkdir_all(bin_dir)
+    let denied_cnt = join_path(bin_dir, "denied.count")
+    let denied_sh = join_path(bin_dir, "secret-tool-denied.sh")
+    bi_write_text(
+      denied_sh,
+      "#!/bin/sh\necho x >> '" + denied_cnt + "'\necho 'secret-tool: prompt was dismissed by user' >&2\nexit 1\n",
+    )
+    let _ = comma_browser_chmod_path(denied_sh.as_cstr(), 448) // 0700
+    let _ = denied_sh.length()
+    let denied_res = read_linux_secret_with_tool(denied_sh, "chrome")
+    debug_assert(denied_res == KeychainRead::KeyDenied, "P2 #2: stderr refusal preserved as KeyDenied through real POSIX exec adapter")
+    let (d_err, denied_bytes) = native_read_file_under(bin_dir, "denied.count")
+    debug_assert(d_err == 0 && denied_bytes.to_string() == "x\n", "P2 #2: denied lookup MUST NOT trigger a second secret-tool invocation (got: " + denied_bytes.to_string() + ")")
+
+    let fb_cnt = join_path(bin_dir, "fb.count")
+    let fb_sh = join_path(bin_dir, "secret-tool-fallback.sh")
+    bi_write_text(
+      fb_sh,
+      "#!/bin/sh\necho x >> '" + fb_cnt + "'\nfor a in \"$@\"; do if [ \"$a\" = 'xdg:schema' ]; then exit 1; fi; done\nprintf 'real-keyring-pw\\n'\nexit 0\n",
+    )
+    let _ = comma_browser_chmod_path(fb_sh.as_cstr(), 448)
+    let _ = fb_sh.length()
+    let fb_res = read_linux_secret_with_tool(fb_sh, "chrome")
+    debug_assert(fb_res == KeychainRead::KeyFound("real-keyring-pw"), "P2 #2: missing v2 schema falls back to application-scoped lookup")
+    let (f_err, fb_bytes) = native_read_file_under(bin_dir, "fb.count")
+    debug_assert(f_err == 0 && fb_bytes.to_string() == "x\nx\n", "P2 #2: fallback invokes secret-tool twice when v2 schema is missing (got: " + fb_bytes.to_string() + ")")
+    native_unlink(denied_cnt)
+    native_unlink(denied_sh)
+    native_unlink(fb_cnt)
+    native_unlink(fb_sh)
+  }
+
+  debug_assert(comma_browser_rmdir(temp_iso.as_cstr()) == 0, "temp_iso clean after R3 tests")
+  let _ = temp_iso.length()
+  active_import_hosts.clear()
+  comma_app::set_browser_import(None)
+  rig.done()
+  bi_cleanup_db_files(db_recent)
+  bi_cleanup_db_files(db_old)
+  bi_cleanup_db_files(db_70)
+}
+
+test "browser import R4: whole-profile decrypt failure & truncation ownership, 64-partition no-evict & LRU, POSIX pipe CLOEXEC" {
+  let root = bi_make_temp_root("r4")
+  let temp_iso = join_path(root, "iso")
+  bi_mkdir_all(temp_iso)
+  let chrome_root = join_path(root, "Google/Chrome")
+  bi_mkdir_all(join_path(chrome_root, "AllFail"))
+  bi_mkdir_all(join_path(chrome_root, "OldValid"))
+  bi_mkdir_all(join_path(chrome_root, "TruncRecent"))
+  bi_mkdir_all(join_path(chrome_root, "TruncOld"))
+  bi_write_text(
+    join_path(chrome_root, "Local State"),
+    "{\"profile\":{\"info_cache\":{\"AllFail\":{\"name\":\"AllFail\"},\"OldValid\":{\"name\":\"OldValid\"},\"TruncRecent\":{\"name\":\"TruncRecent\"},\"TruncOld\":{\"name\":\"TruncOld\"}}}}",
+  )
+
+  let key = chromium_cookie_key(bi_test_password, iterations=1003)
+  let wrong_key = chromium_cookie_key("completely-different-wrong-key", iterations=1003)
+
+  // 1a. P1: Whole-profile decryption failure (0 usable rows -> reported as `unsupported-encryption` in `unread`)
+  //     MUST STILL own `acct.example` from its read `last_access_utc` and block `OldValid` in BOTH orderings!
+  let db_allfail = join_path(chrome_root, "AllFail/Cookies")
+  let db_oldvalid = join_path(chrome_root, "OldValid/Cookies")
+  bi_init_db(db_allfail, version=24)
+  bi_init_db(db_oldvalid, version=24)
+  bi_insert_cookie(
+    db_allfail,
+    "acct.example",
+    "sid",
+    "",
+    encrypt_chromium_cbc_cookie("recent-undecryptable", wrong_key, "acct.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 10000L,
+  )
+  bi_insert_cookie(
+    db_oldvalid,
+    "acct.example",
+    "sid",
+    "",
+    encrypt_chromium_cbc_cookie("old-stale-account", key, "acct.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 1000000L,
+  )
+  bi_insert_cookie(
+    db_oldvalid,
+    "old-only.example",
+    "tok",
+    "",
+    encrypt_chromium_cbc_cookie("old-only-session", key, "old-only.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 1000000L,
+  )
+
+  let env = bi_make_env(DesktopOs::MacOS, root, temp_iso)
+  let ref_allfail = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "AllFail" }
+  let ref_oldvalid = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "OldValid" }
+  for order in [[ref_allfail, ref_oldvalid], [ref_oldvalid, ref_allfail]] {
+    let prep = prepare_browser_cookie_import(env, order)
+    debug_assert(prep.status == "imported", "R4 P1: import succeeds for readable OldValid profile")
+    debug_assert(
+      prep.unread.length() == 1 && prep.unread[0].profile_directory == "AllFail" && prep.unread[0].status == "unsupported-encryption",
+      "R4 P1: whole-profile decrypt failure is independently reported as unsupported-encryption",
+    )
+    debug_assert(prep.cookies.length() == 1, "R4 P1: only old-only.example survives (count=" + prep.cookies.length().to_string() + ")")
+    debug_assert(prep.cookies[0].site == "old-only.example" && prep.cookies[0].cookie.value == "old-only-session", "R4 P1: stale OldValid acct.example has ZERO writes in both request orderings")
+  }
+  // Single failing profile alone still returns status="unsupported-encryption" with 0 cookies.
+  let solo_fail = prepare_browser_cookie_import(env, [ref_allfail])
+  debug_assert(solo_fail.status == "unsupported-encryption" && solo_fail.cookies.length() == 0, "R4 P1: solo all-fail profile still reports unsupported-encryption")
+
+  // 1b. P1: Site-access truncation (`max_tracked_sites=2`): TruncRecent has 3 sites at `now - 10s` so the 3rd site
+  //     (`acct.example`) is dropped from `prof_site_max`; TruncOld has stale `acct.example` at `now - 1000s` plus
+  //     `super-fresh.example` at `now - 1s` (strictly newer than TruncRecent's dropped timestamp).
+  //     In BOTH request orderings, stale `acct.example` MUST have ZERO writes (fail-closed on uncertain ownership)!
+  let db_tr_recent = join_path(chrome_root, "TruncRecent/Cookies")
+  let db_tr_old = join_path(chrome_root, "TruncOld/Cookies")
+  bi_init_db(db_tr_recent, version=24)
+  bi_init_db(db_tr_old, version=24)
+  bi_insert_cookie(
+    db_tr_recent,
+    "s1.example",
+    "sid",
+    "",
+    encrypt_chromium_cbc_cookie("r-s1", key, "s1.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 10000L,
+  )
+  bi_insert_cookie(
+    db_tr_recent,
+    "s2.example",
+    "sid",
+    "",
+    encrypt_chromium_cbc_cookie("r-s2", key, "s2.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 10000L,
+  )
+  bi_insert_cookie(
+    db_tr_recent,
+    "acct.example",
+    "sid",
+    "",
+    encrypt_chromium_cbc_cookie("r-acct-dropped", key, "acct.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 10000L,
+  )
+  bi_insert_cookie(
+    db_tr_old,
+    "acct.example",
+    "sid",
+    "",
+    encrypt_chromium_cbc_cookie("old-stale-acct", key, "acct.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 1000000L,
+  )
+  bi_insert_cookie(
+    db_tr_old,
+    "super-fresh.example",
+    "sid",
+    "",
+    encrypt_chromium_cbc_cookie("old-super-fresh", key, "super-fresh.example", 24),
+    expires_ms=Some(bi_test_now_ms + 86400000L),
+    last_access_ms=bi_test_now_ms - 1000L,
+  )
+  let trunc_env = bi_make_env(DesktopOs::MacOS, root, temp_iso, max_tracked_sites=2)
+  let ref_tr_recent = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "TruncRecent" }
+  let ref_tr_old = comma_app::BrowserImportProfileRef::{ source: "chrome", profile_directory: "TruncOld" }
+  for order in [[ref_tr_recent, ref_tr_old], [ref_tr_old, ref_tr_recent]] {
+    let prep = prepare_browser_cookie_import(trunc_env, order)
+    debug_assert(prep.status == "imported" && prep.truncated, "R4 P1 trunc: reports truncated=true")
+    let mut saw_stale_acct = false
+    for item in prep.cookies {
+      if item.site == "acct.example" {
+        saw_stale_acct = true
+      }
+    }
+    debug_assert(!saw_stale_acct, "R4 P1 trunc: stale Old acct.example MUST have zero writes when Recent site timestamps truncated")
+  }
+
+  // 2. P2 #1: 64 partitions full -> failed batch 1 on 65th partition MUST NOT evict oldest partition `p0`,
+  //    pre-batch-1 cancel still cleans up touched partition, and confirmed write to existing `p0` updates LRU!
+  let rig = browser_rig()
+  rig.b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-r4", name: "Personal", kind: "standard", org_name: "", icon_hash: "" },
+  ], "ws-r4")))
+  rig.b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("browserIsolated", "true"))))
+
+  let full_parts : Array[String] = []
+  for i in 0..<comma_app_state::browser_partitions_most {
+    full_parts.push("comma-browser.task-p" + i.to_string())
+  }
+  let p0 = full_parts[0]
+  partitions_keep(rig.b, full_parts)
+  debug_assert(partitions_kept(rig.b).length() == 64 && partitions_kept(rig.b)[0] == p0, "64 partitions seeded with p0 oldest")
+
+  // Write a real persistent login cookie into oldest partition `p0` so we verify its login state survives.
+  let _ = ui::browser_set_cookies_async(
+    p0,
+    [ui::BrowserCookie::new("session", "p0-live-login", "p0.example", path="/", secure=true, http_only=true, expires_unix_sec=0.0, same_site="lax")],
+    fn(_r) { () },
+    persistent=true,
+    skip_existing=true,
+  )
+  rig.t.draw()
+  debug_assert(bi_get_stored_cookies(rig.t, p0).cookies.length() == 1, "p0 has an active persistent login cookie")
+
+  // 2a. Batch 1 fails completely on brand-new 65th task partition `t-r4-fail` -> p0 MUST NOT be evicted!
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-r4-fail"))))
+  let pending_fail : Array[BrowserImportEv] = []
+  let worker_fail : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd, _emit) {
+    browser_import_step(env, cmd, fn(ev) { pending_fail.push(ev) })
+  })
+  let host_fail = install_browser_import(rig.b, worker_fail, commit_batch=fn(_part, batch, cb) {
+    let items : Array[CookieItemOutcome] = []
+    for _ in 0..<batch.length() {
+      items.push(CookieItemOutcome::ItemFailed)
+    }
+    cb(CookieBatchCommitResult::{ ok: false, error: "simulated batch-1 failure", items })
+  })
+  let port_fail = match comma_app::browser_import_port() { Some(p) => p; None => abort("port_fail") }
+  let res_fail : Array[comma_app::BrowserImportResult] = []
+  (port_fail.import_cookies)([ref_oldvalid], None, fn(r) { res_fail.push(r) })
+  host_fail.receive(pending_fail[0])
+  pending_fail.clear()
+  debug_assert(res_fail.length() == 1 && res_fail[0].imported == 0 && res_fail[0].failed > 0, "batch-1 failure reported")
+  let kept_after_fail = partitions_kept(rig.b)
+  debug_assert(kept_after_fail.length() == 64 && kept_after_fail[0] == p0, "R4 P2 #1: failed batch 1 MUST NOT evict oldest partition p0")
+  debug_assert(!rig.t.browser_drops().contains(p0), "R4 P2 #1: browser_drop_partition NOT called for p0 on batch-1 failure")
+  debug_assert(bi_get_stored_cookies(rig.t, p0).cookies.length() == 1, "R4 P2 #1: oldest partition p0 login cookie remains intact")
+
+  // 2b. Pre-batch-1 cancel cleanability: touch a new task partition, cancel BEFORE batch 1 returns, then clear -> dropped!
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-r4-precancel"))))
+  let held_pre : Array[(CookieBatchCommitResult) -> Unit] = []
+  let pending_pre : Array[BrowserImportEv] = []
+  let worker_pre : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd, _emit) {
+    browser_import_step(env, cmd, fn(ev) { pending_pre.push(ev) })
+  })
+  let host_pre = install_browser_import(rig.b, worker_pre, commit_batch=fn(_part, _batch, cb) {
+    held_pre.push(cb)
+  })
+  let port_pre = match comma_app::browser_import_port() { Some(p) => p; None => abort("port_pre") }
+  let res_pre : Array[comma_app::BrowserImportResult] = []
+  (port_pre.import_cookies)([ref_oldvalid], None, fn(r) { res_pre.push(r) })
+  host_pre.receive(pending_pre[0])
+  pending_pre.clear()
+  debug_assert(held_pre.length() == 1 && partitions_kept(rig.b)[0] == p0, "batch 1 held without evicting p0")
+  (port_pre.cancel)()
+  debug_assert(res_pre.length() == 1 && res_pre[0].status == "cancelled", "pre-batch-1 cancel delivered")
+  let _ = clear_browser_logins(rig.b)
+  debug_assert(rig.t.browser_drops().contains("comma-browser.task-t-r4-precancel"), "R4 P2 #1: clear_browser_logins still drops pre-batch-1 touched partition")
+
+  // 2c. Confirmed write into ALREADY-REGISTERED oldest partition `p0` updates LRU order (moves `p0` to MRU tail, 0 evictions)!
+  partitions_keep(rig.b, full_parts)
+  let drops_before_lru = rig.t.browser_drops().length()
+  rig.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("p0"))))
+  let pending_lru : Array[BrowserImportEv] = []
+  let worker_lru : ui::Worker[BrowserImportCmd, BrowserImportEv] = ui::Worker::inline(fn(cmd, _emit) {
+    browser_import_step(env, cmd, fn(ev) { pending_lru.push(ev) })
+  })
+  let host_lru = install_browser_import(rig.b, worker_lru)
+  let port_lru = match comma_app::browser_import_port() { Some(p) => p; None => abort("port_lru") }
+  let res_lru : Array[comma_app::BrowserImportResult] = []
+  (port_lru.import_cookies)([ref_oldvalid], None, fn(r) { res_lru.push(r) })
+  host_lru.receive(pending_lru[0])
+  pending_lru.clear()
+  rig.t.draw()
+  debug_assert(res_lru.length() == 1 && res_lru[0].status == "imported" && res_lru[0].imported > 0, "import into existing p0 succeeded")
+  let kept_after_lru = partitions_kept(rig.b)
+  debug_assert(
+    kept_after_lru.length() == 64 && kept_after_lru[kept_after_lru.length() - 1] == p0 && rig.t.browser_drops().length() == drops_before_lru,
+    "R4 P2 #1: confirmed write into existing partition p0 promotes it to MRU tail with 0 evictions",
+  )
+
+  // 3. P2 #2: POSIX pipe write-end CLOEXEC prevents unrelated live child processes from inheriting pipe write ends.
+  if desktop_os() != DesktopOs::Windows {
+    let cloexec_rc = comma_browser_test_pipe_cloexec_unrelated_child()
+    debug_assert(cloexec_rc == 0, "R4 P2 #2: POSIX pipe CLOEXEC unrelated-child test failed (rc=" + cloexec_rc.to_string() + ")")
+  }
+
+  debug_assert(comma_browser_rmdir(temp_iso.as_cstr()) == 0, "temp_iso clean after R4 tests")
+  let _ = temp_iso.length()
+  active_import_hosts.clear()
+  comma_app::set_browser_import(None)
+  rig.done()
+  bi_cleanup_db_files(db_allfail)
+  bi_cleanup_db_files(db_oldvalid)
+  bi_cleanup_db_files(db_tr_recent)
+  bi_cleanup_db_files(db_tr_old)
+}
+
+test "browser import shots: render 2x light and dark offscreen PNGs with real production vector icons when SHOTS_DIR is set" {
+  let out_dir = ui::env("COMMA_BROWSER_IMPORT_SHOTS_DIR")
+  if out_dir == "" {
+    return
+  }
+  bi_mkdir_all(out_dir)
+  // P2 #6: Pass empty icon_png so 2x shots render the REAL production built-in vector browser brand icons!
+  let profiles = [
+    comma_app::BrowserImportProfile::{
+      source: "chrome",
+      app_name: "Google Chrome",
+      profile_directory: "Default",
+      profile_name: "Person 1",
+      user_name: "lin@example.com",
+      icon_png: Bytes::new(0),
+      status: "ready",
+    },
+    comma_app::BrowserImportProfile::{
+      source: "arc",
+      app_name: "Arc",
+      profile_directory: "Default",
+      profile_name: "Work",
+      user_name: "work@example.com",
+      icon_png: Bytes::new(0),
+      status: "ready",
+    },
+    comma_app::BrowserImportProfile::{
+      source: "brave",
+      app_name: "Brave",
+      profile_directory: "Default",
+      profile_name: "Brave",
+      user_name: "",
+      icon_png: Bytes::new(0),
+      status: "permission-required",
+    },
+  ]
+  let done_result = comma_app::BrowserImportResult::{
+    status: "imported",
+    imported: 14,
+    imported_sites: 6,
+    kept_sites: 2,
+    unchanged_sites: 0,
+    unchanged: 0,
+    skipped_existing: 3,
+    skipped_expired: 4,
+    skipped_unsupported: 1,
+    failed: 0,
+    profiles: [
+      comma_app::BrowserImportProfileOutcome::{
+        read: true,
+        source: "chrome",
+        profile_directory: "Default",
+        imported_sites: 6,
+        kept_sites: 2,
+        unchanged_sites: 0,
+        status: "imported",
+      },
+    ],
+    unread: [
+      comma_app::BrowserImportProfileOutcome::{
+        read: false,
+        source: "arc",
+        profile_directory: "Default",
+        imported_sites: 0,
+        kept_sites: 0,
+        unchanged_sites: 0,
+        status: "keychain-denied",
+      },
+    ],
+    truncated: false,
+  }
+
+  let render_shot = fn(dark : Bool, preview : Option[comma_app::BrowserImportResult], name : String) -> Unit {
+    comma_ui::set_dark(Some(dark))
+    comma_app::set_locale(comma_i18n::Locale::En)
+    let m = comma_app_state::AppModel::new(w=1280.0, h=820.0)
+    m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Browser))
+    comma_app::set_browser_import(Some(comma_app::BrowserImportPort::{
+      list_profiles: fn(cb) { cb(Ok(profiles)) },
+      import_cookies: fn(_refs, _tab, cb) { cb(done_result) },
+      cancel: fn() { () },
+    }))
+    let out_path = join_path(out_dir, name + ".png")
+    let ok = film::picture(
+      fn(root : view::View) {
+        let open = signals::signal(false)
+        let layer = comma_ui::Layer::new()
+        let _ = root.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+        comma_app::app_root(root, m)
+        comma_ui::layer_node(root, layer)
+        comma_app::browser_import_dialog_node(layer, m, open, preview_result=preview)
+        open.set(true)
+      },
+      path=out_path,
+      w=1280.0,
+      h=820.0,
+      scale=2.0,
+      dark=dark,
+      at=1500.0,
+      theme=comma_ui::ui_theme,
+    )
+    debug_assert(ok, "film::picture failed for " + out_path)
+  }
+
+  render_shot(false, None, "browser-import-list-light-2x")
+  render_shot(true, None, "browser-import-list-dark-2x")
+  render_shot(false, Some(done_result), "browser-import-done-light-2x")
+  render_shot(true, Some(done_result), "browser-import-done-dark-2x")
+  comma_ui::set_dark(Some(false))
+  comma_app::set_browser_import(None)
+}

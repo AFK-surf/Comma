@@ -20,14 +20,16 @@ defmodule Salix.Bindings.AgentManagement do
   # Router chose when the org allows it. The Worker stores the choice itself.
   def internal_worker(scope, model, create) do
     with {:ok, choice} <- org_choice(scope, model),
-         {:ok, attrs} <- worker_attrs(choice, scope.tenant_id),
+         {:ok, attrs} <- worker_attrs(choice, scope.tenant_id, is_nil(model)),
          do: create.(attrs)
   end
 
-  defp worker_attrs(nil, _tenant_id), do: {:ok, %{}}
+  defp worker_attrs(nil, _tenant_id, _org_default?), do: {:ok, %{}}
 
-  defp worker_attrs(choice, tenant_id) do
-    with {:ok, model} <- SalixAgent.ModelChoice.choose(choice, tenant_id),
+  defp worker_attrs(choice, tenant_id, org_default?) do
+    opts = if org_default?, do: [platform_models: true], else: []
+
+    with {:ok, model} <- SalixAgent.ModelChoice.choose(choice, tenant_id, opts),
          do: {:ok, %{"model" => model}}
   end
 

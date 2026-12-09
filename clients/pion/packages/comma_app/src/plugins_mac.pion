@@ -1,0 +1,251 @@
+// The Mac apps plugin in Plugins (packages/app plugins/MacApps.tsx, PluginsRoute.tsx's `macPlugin`): shown only where
+// the host serves the Mac apps (comma_app_state mac_apps.pion `available`: Comma on a Mac with MacAppsHost); there it
+// is an installed tile, or the first category, Mac, with its one row. Its page (MacAppsDetail over PluginDetail): back,
+// the header with its actions, Description, Apps (each app with its own macOS icon, and, once installed, what keeps it
+// from working with the way to System Settings, and its switch, waiting while it is asked), then this Mac's Recent
+// activity (installed only, the newest ten: the tool's title, its time and outcome). Its icons are this Mac's (PNG,
+// `mem:mac-app/<key>`), the design system's where this Mac has none, nothing while they are read.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (MacApps.tsx `fallbackIcons`: shown where this Mac drew no icon)
+fn mac_fallback_icon(key : String) -> String {
+  match key {
+    "calendar" => "CalendarIcon"
+    "reminders" => "ListChecksIcon"
+    "contacts" => "PeopleCircleIcon"
+    "messages" => "ChatBubbleIcon"
+    "mail" => "InboxIcon"
+    "notes" => "FileTextIcon"
+    "music" => "AudioIcon"
+    "maps" => "PinIcon"
+    "system" => "SettingsSliderHorizontalIcon"
+    "vision" => "EyeIcon"
+    _ => "MacbookIcon"
+  }
+}
+
+///|
+/// The image key of this Mac's icon `key` (an app's id, or `mac`).
+pub fn mac_icon_key(key : String) -> String {
+  "mem:mac-app/" + key
+}
+
+///|
+/// The artwork of `key` as plugin_artwork draws it (MacApps.tsx `artwork`): nothing while the icons are read, this
+/// Mac's icon, else the design system's.
+pub fn mac_icon(m : comma_app_state::AppModel, key : String) -> String {
+  match m.mac.icons.get() {
+    None => mac_icon_none
+    Some(xs) => {
+      for x in xs {
+        if x.0 == key {
+          return mac_icon_image + mac_icon_key(key)
+        }
+      }
+      mac_fallback_icon(key)
+    }
+  }
+}
+
+// (plugin_artwork's icon names for nothing, and for an image registered under the key after it)
+let mac_icon_none : String = "none:"
+
+let mac_icon_image : String = "image:"
+
+// (this Mac's icons as images, under their keys, as they come)
+fn mac_icons_registered(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  parent.reacts(fn() { m.mac.icons.get() }, fn(icons : Option[Array[(String, Bytes)]]) -> Unit {
+    match icons {
+      Some(xs) => {
+        for x in xs {
+          ui::add_image(mac_icon_key(x.0), x.1)
+        }
+      }
+      None => ()
+    }
+  })
+}
+
+// (an artwork plugin_artwork draws itself: nothing, or an image at the glyph's size. True: drawn)
+fn mac_glyph(a : view::View, icon : String, glyph : Double) -> Bool {
+  if icon == mac_icon_none {
+    return true
+  }
+  if icon.starts_with(mac_icon_image) {
+    let key = icon.slice(mac_icon_image.length(), icon.length()).to_string()
+    let _ = a.box(fn(img : view::View) -> Unit {
+      let _ = img.width(view::Live::Is(Some(glyph))).height(view::Live::Is(Some(glyph))).shrink(view::Live::Is(0.0)).image(view::Live::Is(Some((key, "", 0)))).image_contains(view::Live::Is(true)).image_fades(view::Live::Is(false))
+    })
+    return true
+  }
+  false
+}
+
+///|
+/// The Mac apps plugin as the catalog lists it (MacApps.tsx `macAppsPlugin`), where this Mac serves the apps and the
+/// workspace's catalog has it.
+pub fn mac_plugin(m : comma_app_state::AppModel) -> Option[comma_app_state::Plugin] {
+  match m.mac.shown_row() {
+    Some((p, _)) =>
+      Some(comma_app_state::Plugin::{
+        id: comma_app_state::mac_apps_plugin_id,
+        name: msg("plugins_mac_name"),
+        summary: msg("plugins_mac_summary"),
+        description: msg("plugins_mac_description"),
+        icon: mac_icon(m, "mac"),
+        kind: comma_app_state::PluginKind::Account,
+        category: "plugins_mac",
+        status: p.status,
+        tools: [],
+        mcp_ids: [],
+        skills: [],
+        stations: false,
+        tool_groups: false,
+        locked: false,
+        credential: "",
+      })
+    None => None
+  }
+}
+
+// (an app's sm artwork (PluginArtwork sm: `size-6`, its icon 14), following the icons as they are read)
+fn mac_artwork(parent : view::View, m : comma_app_state::AppModel, key : String) -> Unit {
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.shrink(view::Live::Is(0.0))
+    slot.switch_by(fn() { mac_icon(m, key) }, fn(v : view::View, icon : String) -> Unit {
+      let _ = plugin_artwork(v, icon, comma_tokens::space_3xl, comma_ui::tw(3.5))
+    })
+  })
+}
+
+fn mac_do(m : comma_app_state::AppModel, a : comma_app_state::MacAppsAct) -> Unit {
+  m.act(comma_app_state::AppAction::MacApps(a))
+}
+
+// (AccessNotice: `flex shrink-0 items-center gap-sm text-sm`, Denied or Some tools need access `whitespace-nowrap
+// text-fg-warning-primary`, then Open System Settings, tertiary-gray sm `h-7 px-md`)
+fn mac_access_notice_node(parent : view::View, m : comma_app_state::AppModel, notice : Option[(Bool, String)]) -> Unit {
+  match notice {
+    Some((blocking, requirement)) => {
+      let _ = parent.box(fn(n : view::View) -> Unit {
+        let _ = n.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0))
+        let _ = words_node(n, fn() { if blocking { msg("plugins_mac_denied") } else { msg("plugins_mac_partial") } }, comma_tokens::type_small, fn() { comma_ui::colors().fg_warning_primary }, max_lines=1)
+        let b = comma_ui::button_node(n, fn() { msg("plugins_mac_open_settings") }, fn() { mac_do(m, comma_app_state::MacAppsAct::MacOpenSettings(requirement)) }, hierarchy=comma_ui::Hierarchy::TertiaryGray, size=comma_ui::Size::Sm)
+        let _ = b.height(view::Live::Is(Some(comma_ui::tw(7.0)))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+      })
+    }
+    None => ()
+  }
+}
+
+// (an app's row: its artwork and name; installed, `flex shrink-0 items-center gap-md`: what keeps it from working, then
+// its Toggle sm, disabled while asked)
+fn mac_app_row(parent : view::View, m : comma_app_state::AppModel, it : signals::Signal[comma_app_state::MacAppState], installed : Bool, busy : signals::Keyed[String]) -> Unit {
+  let id = signals::untracked(fn() { it.get().id })
+  let name = msg("plugins_mac_app_" + id)
+  resource_row(parent, fn(r : view::View) { mac_artwork(r, m, id) }, name, trailing=fn(r : view::View) {
+    if !installed {
+      return
+    }
+    let _ = r.box(fn(t : view::View) -> Unit {
+      let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+      t.switch_by(fn() { comma_app_state::mac_access_notice(it.get(), m.mac.not_allowed.get()) }, fn(v : view::View, notice : Option[(Bool, String)]) -> Unit {
+        mac_access_notice_node(v, m, notice)
+      })
+      let _ = comma_ui::toggle_node(t, fn() { it.get().enabled }, fn(_on : Bool) { mac_do(m, comma_app_state::MacAppsAct::MacSetEnabled(id, !signals::untracked(fn() { it.get().enabled }))) }, fn() { msg("plugins_mac_toggle_named", args=[("name", name)]) }, disabled=fn() { busy.has(id) })
+    })
+  })
+}
+
+// (a recent call: its app's artwork, its tool's title, then `shrink-0 text-sm text-quaternary tabular-nums` its time
+// and outcome)
+fn mac_activity_row(parent : view::View, m : comma_app_state::AppModel, apps : Array[comma_app_state::MacAppState], a : comma_app_state::MacAppActivity) -> Unit {
+  let app = a.app
+  resource_row(parent, fn(r : view::View) { mac_artwork(r, m, app) }, comma_app_state::mac_tool_title(apps, a.tool), trailing=fn(r : view::View) {
+    let _ = r.box(fn(w : view::View) -> Unit {
+      let _ = w.shrink(view::Live::Is(0.0))
+      let look = view::WordsLook::{ ..comma_ui::words_in(comma_tokens::type_small, max_lines=1), tabular: Some(true) }
+      let _ = w.words(view::Live::By(fn() { comma_app_state::mac_activity_time(a.at_ms, locale() == comma_i18n::Locale::ZhCn) + " · " + msg(comma_app_state::mac_outcome_key(a.outcome)) }), look~).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+    })
+  })
+}
+
+///|
+/// The Mac apps plugin's page (MacAppsDetail) in `parent`.
+pub fn mac_detail(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  catalog_column(parent, comma_tokens::space_2xl, msg("plugins_title"), fn(col : view::View) {
+    mac_icons_registered(col, m)
+    // (the switches being asked, by app: a change of one tells its own toggle)
+    let busy : signals::Keyed[String] = signals::keyed()
+    col.reacts(fn() { m.mac.pending.get() }, fn(ids : Array[String]) -> Unit { busy.set(ids) })
+    col.switch_by(fn() { (mac_plugin(m), m.mac.shown_row()) }, fn(body : view::View, state : (Option[comma_app_state::Plugin], Option[(comma_app_state::Plugin, String)])) -> Unit {
+      let (found, row) = state
+      let _ = body.gap(view::Live::Is(comma_tokens::space_2xl))
+      let p = match found { Some(x) => x; None => return }
+      let activity = match row { Some((_, a)) => a; None => "idle" }
+      let installed = p.status == comma_app_state::PluginStatus::Connected
+      back_row(body, fn() { m.act(comma_app_state::AppAction::OpenPlugin(None)) })
+      // (PluginDetailHeader: `gap-lg rounded-xl p-md`, the artwork, name and summary, then its actions)
+      let _ = body.box(fn(h : view::View) -> Unit {
+        let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+        let _ = plugin_artwork(h, p.icon, comma_ui::tw(11.0), comma_tokens::space_3xl)
+        let _ = h.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+          let _ = words_node(w, fn() { p.name }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, max_lines=1)
+          let _ = words_node(w, fn() { p.summary }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, max_lines=1)
+        })
+        // (installed: Uninstall and Try in Chat (primary), `gap-md`; else Add to Comma (primary))
+        let _ = h.box(fn(acts : view::View) -> Unit {
+          let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+          let name = p.name
+          if !installed {
+            let _ = plugin_row_button(acts, msg("plugins_add_to_comma"), comma_ui::Hierarchy::Primary, fn() { mac_do(m, comma_app_state::MacAppsAct::MacInstall) }, pending=fn() { activity == "installing" }, aria=msg("plugins_add_to_comma_named", args=[("name", name)]))
+          } else {
+            let _ = plugin_row_button(acts, msg("plugins_uninstall"), comma_ui::Hierarchy::TertiaryGray, fn() { mac_do(m, comma_app_state::MacAppsAct::MacUninstall) }, pending=fn() { activity == "uninstalling" }, aria=msg("plugins_uninstall_named", args=[("name", name)]))
+            let _ = plugin_row_button(acts, msg("plugins_try_in_chat"), comma_ui::Hierarchy::Primary, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TryPluginInChat(msg("plugins_try_in_chat_prompt", args=[("name", name)])))) }, aria=msg("plugins_try_in_chat_named", args=[("name", name)]))
+          }
+        })
+      })
+      detail_section(body, msg("plugins_description"), fn(sec : view::View) {
+        let _ = sec.box(fn(d : view::View) -> Unit {
+          let _ = d.padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0)))
+          let _ = words_node(d, fn() { p.description }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+        })
+      })
+      // (each app kept by its id: a switch's answer moves its own toggle, the page stays)
+      detail_section(body, msg("plugins_mac_apps"), fn(sec : view::View) {
+        sec.show(fn() { match m.mac.snapshot.get() { Some(s) => s.status == "error"; None => false } }, fn(o : view::View) -> Unit {
+          detail_output(o, msg("plugins_mac_load_failed"))
+        })
+        let _ = sec.box(fn(l : view::View) -> Unit {
+          let _ = l.gap(view::Live::Is(comma_tokens::space_xs))
+          l.each(fn() { comma_app_state::mac_apps_listed(m.mac.snapshot.get()) }, fn(a : comma_app_state::MacAppState) { a.id }, fn(slot : view::View, it : signals::Signal[comma_app_state::MacAppState]) -> Unit {
+            mac_app_row(slot, m, it, installed, busy)
+          })
+        })
+      })
+      let activity = fn() { comma_app_state::mac_activity_listed(m.mac.snapshot.get(), installed) }
+      body.show(fn() { activity().length() > 0 }, fn(wrap : view::View) -> Unit {
+        detail_section(wrap, msg("plugins_mac_activity"), fn(sec : view::View) {
+          let _ = sec.box(fn(l : view::View) -> Unit {
+            let _ = l.gap(view::Live::Is(comma_tokens::space_xs))
+            l.switch_by(activity, fn(v : view::View, rows : Array[comma_app_state::MacAppActivity]) -> Unit {
+              let _ = v.gap(view::Live::Is(comma_tokens::space_xs))
+              let apps = comma_app_state::mac_apps_listed(signals::untracked(fn() { m.mac.snapshot.get() }))
+              for a in rows {
+                mac_activity_row(v, m, apps, a)
+              }
+            })
+          })
+        })
+      })
+    })
+  })
+}

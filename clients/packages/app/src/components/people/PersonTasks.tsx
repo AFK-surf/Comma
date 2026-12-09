@@ -16,7 +16,9 @@ import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import { Button, ButtonGroup } from "@comma/ui/components/Button";
 import { Dialog } from "@comma/ui/components/dialog";
 import {
+  ArchiveIcon,
   ChevronTriangleDownSmallIcon,
+  CircleCheckIcon,
   CircleXIcon,
   InviteIcon,
   MoreHorizontalIcon,
@@ -38,17 +40,21 @@ import {
   useOptionalChatSidebarActions,
 } from "../chat-sidebar/ChatSidebarContext";
 import { formatCompactRelative } from "../inbox/InboxGroup";
-import { sentStatusLabel } from "../inbox/TaskRequestInbox";
+import {
+  sentSenderStatus,
+  sentStatusBucket,
+  sentStatusLabel,
+} from "../inbox/TaskRequestInbox";
 import { openTaskTarget } from "../tasks/openTaskTarget";
 import { taskSequenceEntry, type TaskSequenceEntry } from "../tasks/taskSequence";
-import { useWorkspaceTasks } from "../tasks/useWorkspaceTasks";
+import { useWorkspaceTasks, type TaskViewModel } from "../tasks/useWorkspaceTasks";
 import { AvatarStack, type Face } from "./AvatarStack";
 
 /** How a Task concerns the person: done together, or handed to one Comma by the other. */
 type Kind = "together" | "request";
 
 type RowAction = {
-  kind: "delete" | "withdraw" | "decline";
+  kind: "archive" | "complete" | "cancel" | "withdraw" | "decline" | "delete";
   label: string;
   run: () => void;
 };
@@ -68,8 +74,8 @@ type Row = {
   badge: ReactNode;
   /** Said instead of the time when the row ended without a Task (declined, expired). */
   word?: string | undefined;
-  /** Action offered in the row's menu (delete a decided sent request, withdraw a waiting one, or decline). */
-  action?: RowAction | undefined;
+  /** Actions offered in the row's context menu and trailing hover menu button. */
+  actions?: readonly RowAction[] | undefined;
   /** The Task conversation this row opens, when it opens one (used for next/previous task stepping). */
   taskEntry?: TaskSequenceEntry | undefined;
   /** Non-task navigation fallback (pending invites, sent/unaccepted requests). */
@@ -89,6 +95,12 @@ const faces = (people: (Known | null)[]): Face[] =>
 
 /** The latest first. */
 const byTime = (a: Row, b: Row) => b.at - a.at;
+
+const archiveHostedTask = (task: TaskViewModel) => {
+  const action = task.archiveAction;
+  if (!action || action.disabledReason) return;
+  void action.run().catch(() => undefined);
+};
 
 /**
  * Everything the account has to do with one person, on their page: the Tasks together it hosts with them, those they
@@ -111,6 +123,9 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
   const workspace = requests?.workspace ?? own;
   const [filter, setFilter] = useState<Kind | "all">("all");
   const [folds, setFolds] = useState<Record<string, boolean>>({});
+  const [optimisticallyArchived, setOptimisticallyArchived] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
   const name = person.name || person.email || "";
   const auth = useContext(CommaAuthContext);
   const requestFailed = (failure: unknown) => {
@@ -157,9 +172,33 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
     };
   };
 
-  const statusOf = (taskId: string) => {
-    const task = tasksById.get(taskId);
-    return task ? { bucket: task.statusBucket, at: task.updatedAt } : undefined;
+  const archiveReceivedTask = (task: TaskViewModel) => {
+    const action = task.archiveAction;
+    if (!action || action.disabledReason) return;
+    const id = task.conversationId;
+    setOptimisticallyArchived((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+    void action.run().catch(() => {
+      setOptimisticallyArchived((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    });
+  };
+
+  const updateSent = (requestId: string, action: "complete" | "cancel" | "archive") => {
+    void call("taskRequests.updateSent", {
+      request: requestId,
+      action,
+      ...(own ? { workspace: own } : {}),
+    }).then(() => {
+      if (action === "archive") toast.success(m.tasks_archive_success());
+    }, requestFailed);
   };
 
   const rows: Row[] = [
@@ -189,6 +228,17 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
               total={task.togetherCount}
             />
           ),
+          ...(task.archiveAction && !task.archiveAction.disabledReason
+            ? {
+                actions: [
+                  {
+                    kind: "archive" as const,
+                    label: m.tasks_archive(),
+                    run: () => archiveHostedTask(task),
+                  },
+                ],
+              }
+            : {}),
           taskEntry: taskSequenceEntry({
             conversationId: task.conversationId,
             groupId: task.groupId,
@@ -256,17 +306,67 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
       ),
     // What they asked of the account's Comma.
     ...(requests?.received ?? [])
-      .filter((request: TaskRequestIncoming) => request.sender?.id === person.id)
+      .filter((request: TaskRequestIncoming) => {
+        if (request.sender?.id !== person.id) return false;
+        if (request.recipient_archived_at != null) return false;
+        if (request.status === "accepted" && request.task) {
+          if (
+            optimisticallyArchived.has(request.task.id) ||
+            (!tasksById.has(request.task.id) && request.task_status === "archived")
+          ) {
+            return false;
+          }
+        }
+        return true;
+      })
       .map((request): Row => {
-        const task = request.task ? statusOf(request.task.id) : undefined;
+        const task = request.task ? tasksById.get(request.task.id) : undefined;
         const ended = ["declined", "withdrawn", "expired"].includes(request.status);
+        const actions: RowAction[] = [];
+        if (request.status === "pending" && workspace) {
+          actions.push({
+            kind: "decline",
+            label: m.task_requests_decline(),
+            run: () =>
+              void call("taskRequests.decline", {
+                workspace,
+                request: request.id,
+              }).catch(requestFailed),
+          });
+        } else if (
+          request.status === "accepted" &&
+          task?.archiveAction &&
+          !task.archiveAction.disabledReason
+        ) {
+          actions.push({
+            kind: "archive",
+            label: m.tasks_archive(),
+            run: () => archiveReceivedTask(task),
+          });
+        } else if (ended && workspace) {
+          actions.push({
+            kind: "archive",
+            label: m.task_requests_archive(),
+            run: () =>
+              void call("taskRequests.archiveIncoming", {
+                workspace,
+                request: request.id,
+              }).then(() => toast.success(m.tasks_archive_success()), requestFailed),
+          });
+        }
         return {
           key: `from:${request.id}`,
           kind: "request",
           title: request.title,
-          bucket: task?.bucket ?? (ended ? "cancelled" : undefined),
+          bucket:
+            task?.statusBucket ??
+            (request.task_status
+              ? taskStatusBucket(request.task_status)
+              : ended
+                ? "cancelled"
+                : undefined),
           waiting: request.status === "pending",
-          at: task?.at ?? (request.created_at ?? 0) * 1000,
+          at: task?.updatedAt ?? (request.created_at ?? 0) * 1000,
           badge: (
             <AvatarStack
               people={faces([known(person.id)])}
@@ -282,18 +382,7 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
                 : request.status === "withdrawn"
                   ? m.task_requests_status_withdrawn()
                   : undefined,
-          action:
-            request.status === "pending" && workspace
-              ? {
-                  kind: "decline",
-                  label: m.task_requests_decline(),
-                  run: () =>
-                    void call("taskRequests.decline", {
-                      workspace,
-                      request: request.id,
-                    }).catch(requestFailed),
-                }
-              : undefined,
+          ...(actions.length > 0 ? { actions } : {}),
           ...(request.task?.group_id && own
             ? {
                 taskEntry: taskSequenceEntry({
@@ -315,20 +404,70 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
     ...(requests?.sent ?? [])
       .filter(
         (sent: TaskRequestSent) =>
-          sent.workspace?.owner?.id === person.id && sent.status !== "withdrawn"
+          sent.workspace?.owner?.id === person.id &&
+          sent.status !== "withdrawn" &&
+          sentSenderStatus(sent) !== "archived"
       )
-      .map(
-        (sent): Row => ({
+      .map((sent): Row => {
+        const senderState = sentSenderStatus(sent);
+        const actions: RowAction[] = [];
+        if (senderState === "pending") {
+          actions.push({
+            kind: "withdraw",
+            label: m.task_requests_withdraw(),
+            run: () =>
+              void call("taskRequests.withdraw", {
+                request: sent.id,
+                ...(own ? { workspace: own } : {}),
+              }).catch(requestFailed),
+          });
+        } else {
+          if (
+            sent.status === "accepted" &&
+            (senderState === "accepted" ||
+              senderState === "replied" ||
+              senderState === "cancelled")
+          ) {
+            actions.push({
+              kind: "complete",
+              label: m.task_requests_mark_done(),
+              run: () => updateSent(sent.id, "complete"),
+            });
+          }
+          if (
+            sent.status === "accepted" &&
+            (senderState === "accepted" ||
+              senderState === "replied" ||
+              senderState === "completed")
+          ) {
+            actions.push({
+              kind: "cancel",
+              label: m.task_requests_cancel(),
+              run: () => updateSent(sent.id, "cancel"),
+            });
+          }
+          actions.push({
+            kind: "archive",
+            label: m.task_requests_archive(),
+            run: () => updateSent(sent.id, "archive"),
+          });
+          actions.push({
+            kind: "delete",
+            label: m.task_requests_delete(),
+            run: () =>
+              void call("taskRequests.hide", {
+                request: sent.id,
+                ...(own ? { workspace: own } : {}),
+              }).catch(requestFailed),
+          });
+        }
+        return {
           key: `to:${sent.id}`,
           kind: "request",
           title: sent.title,
-          bucket: sent.task_status
-            ? taskStatusBucket(sent.task_status)
-            : ["declined", "expired"].includes(sent.status)
-              ? "cancelled"
-              : undefined,
+          bucket: sentStatusBucket(sent),
           waiting: false,
-          asked: sent.status === "pending",
+          asked: senderState === "pending",
           at: (sent.task_updated_at ?? sent.decided_at ?? sent.created_at ?? 0) * 1000,
           badge: (
             <AvatarStack
@@ -340,36 +479,17 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
           word:
             sent.status === "declined" ||
             sent.status === "expired" ||
-            sent.status === "pending"
+            senderState === "pending"
               ? sentStatusLabel(sent, m, locale)
               : undefined,
-          action:
-            sent.status === "pending"
-              ? {
-                  kind: "withdraw",
-                  label: m.task_requests_withdraw(),
-                  run: () =>
-                    void call("taskRequests.withdraw", {
-                      request: sent.id,
-                      ...(own ? { workspace: own } : {}),
-                    }).catch(requestFailed),
-                }
-              : {
-                  kind: "delete",
-                  label: m.task_requests_delete(),
-                  run: () =>
-                    void call("taskRequests.hide", {
-                      request: sent.id,
-                      ...(own ? { workspace: own } : {}),
-                    }).catch(requestFailed),
-                },
+          ...(actions.length > 0 ? { actions } : {}),
           open: () =>
             void navigate({
               params: { requestId: sent.id },
               to: "/inbox/request/$requestId",
             }),
-        })
-      ),
+        };
+      }),
   ];
 
   if (rows.length === 0) return null;
@@ -523,6 +643,12 @@ export function PersonTasks({ person }: { person: TaskRequestContact }) {
 
 const actionIcon = (kind: RowAction["kind"]) => {
   switch (kind) {
+    case "archive":
+      return <ArchiveIcon />;
+    case "complete":
+      return <CircleCheckIcon />;
+    case "cancel":
+      return <CircleXIcon />;
     case "delete":
       return <TrashCanIcon />;
     case "withdraw":
@@ -533,8 +659,8 @@ const actionIcon = (kind: RowAction["kind"]) => {
 };
 
 /**
- * One row of a person's Tasks: opens the Task or request, and for actionable requests offers delete/withdraw/decline
- * via both right-click context menu and a quiet hover/focus menu button in the tail slot.
+ * One row of a person's Tasks: opens the Task or request, and for actionable rows offers archive/complete/cancel/
+ * withdraw/decline/delete via both right-click context menu and a quiet hover/focus menu button in the tail slot.
  */
 function PersonTaskRow({
   locale,
@@ -548,26 +674,32 @@ function PersonTaskRow({
   const m = useCommaMessages();
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const action = row.action;
-  const triggerAction = () => {
-    if (!action) return;
-    if (action.kind === "delete") {
+  const actions = row.actions;
+  const hasActions = Boolean(actions && actions.length > 0);
+  const deleteAction = actions?.find((action) => action.kind === "delete");
+  const triggerAction = (key: string | number) => {
+    const picked = actions?.find((action) => action.kind === String(key));
+    if (!picked) return;
+    if (picked.kind === "delete") {
       setConfirmingDelete(true);
       return;
     }
-    action.run();
+    picked.run();
   };
-  const menuItem = action ? (
-    <MenuItem
-      contentClassName="h-8"
-      gutter="none"
-      icon={actionIcon(action.kind)}
-      id={action.kind}
-      tone={action.kind === "delete" ? "destructive" : "default"}
-    >
-      {action.label}
-    </MenuItem>
-  ) : null;
+  const menuItems = hasActions
+    ? actions!.map((action) => (
+        <MenuItem
+          contentClassName="h-8"
+          gutter="none"
+          icon={actionIcon(action.kind)}
+          id={action.kind}
+          key={action.kind}
+          tone={action.kind === "delete" ? "destructive" : "default"}
+        >
+          {action.label}
+        </MenuItem>
+      ))
+    : null;
 
   const item = (
     <TaskListItem
@@ -576,13 +708,13 @@ function PersonTaskRow({
       className={cx(
         // The faces' cut-out ring follows the row's own fill, so no light halo shows on a filled row.
         "[--comma-face-ring:var(--color-main-panel-bg)] hover:[--comma-face-ring:var(--color-sidebar-bg-item)] data-[context-menu-open=true]:[--comma-face-ring:var(--color-sidebar-bg-item)] data-[selected=true]:[--comma-face-ring:var(--color-sidebar-bg-item)]",
-        action && "min-w-0 flex-1"
+        hasActions && "min-w-0 flex-1"
       )}
-      {...(action && menuItem
+      {...(hasActions && menuItems
         ? {
             contextMenu: {
               "aria-label": m.inbox_item_actions(),
-              children: menuItem,
+              children: menuItems,
               className: "bg-popup-secondary px-sm py-sm shadow-2xl",
               onAction: triggerAction,
             },
@@ -610,7 +742,7 @@ function PersonTaskRow({
         <span
           className={cx(
             "flex w-18 justify-end",
-            action &&
+            hasActions &&
               "transition-opacity group-hover/person-task:opacity-0 group-focus-within/person-task:opacity-0 group-data-[menu-open=true]/person-task:opacity-0"
           )}
         >
@@ -630,7 +762,7 @@ function PersonTaskRow({
     />
   );
 
-  if (!action || !menuItem) return item;
+  if (!hasActions || !menuItems) return item;
 
   return (
     <div
@@ -661,12 +793,12 @@ function PersonTaskRow({
               className="min-w-44 bg-popup-secondary px-sm py-sm shadow-2xl"
               onAction={triggerAction}
             >
-              {menuItem}
+              {menuItems}
             </Menu>
           </MenuPopover>
         </MenuTrigger>
       </div>
-      {confirmingDelete ? (
+      {confirmingDelete && deleteAction ? (
         <Dialog
           actions={[
             {
@@ -679,7 +811,7 @@ function PersonTaskRow({
               label: m.task_requests_delete(),
               onPress: () => {
                 setConfirmingDelete(false);
-                action.run();
+                deleteAction.run();
               },
             },
           ]}

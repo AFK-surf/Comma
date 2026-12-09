@@ -314,6 +314,12 @@ describe("chat follow-up placeholder", () => {
       }),
     },
     {
+      name: "a station turn that failed",
+      newest: message("msg_turn_failed", "assistant", "⚠️ This turn failed: boom", {
+        messageType: "task_turn_failed",
+      }),
+    },
+    {
       name: "a system notice",
       newest: message("msg_switched", "assistant", "Switched to another model.", {
         actorType: "system",

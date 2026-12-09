@@ -78,6 +78,20 @@ impl KvStore for FailingStore {
     if self.fail_prefix { Err("readonly") } else { Ok(()) }
   }
 
+  fn batch(self : FailingStore, writes : Array[StoreWrite]) -> Result[Unit, String] {
+    for w in writes {
+      let r = match w {
+        StoreWrite::Put(k, v) | StoreWrite::PutIfExists(k, v) => self.put(k, v)
+        StoreWrite::Delete(k) => self.delete(k)
+        StoreWrite::DeletePrefix(p) => self.delete_prefix(p)
+      }
+      if r.is_err() {
+        return r
+      }
+    }
+    Ok(())
+  }
+
   fn entries(self : FailingStore) -> Array[(String, String)] {
     []
   }
@@ -93,6 +107,52 @@ test "store: apply_writes counts failures and continues remaining writes" {
   ])
   debug_assert(fs.calls == 4, "all writes attempted")
   debug_assert(failed == 3, "exact failure count: \{failed}")
+}
+
+test "store: batch commits atomically and PutIfExists never resurrects absent keys" {
+  let check_batch = fn(s : dyn KvStore) {
+    debug_assert(s.put("acct:u_1:home_sends:ws_1", "[[\"cr_1\",\"a\"],[\"cr_2\",\"b\"]]").is_ok(), "seed")
+    debug_assert(
+      s.batch([
+        StoreWrite::Put("acct:u_1:sends:r_1", "[[\"cr_1\",\"a\"]]"),
+        StoreWrite::Put("acct:u_1:draft:home:ws_1", "returned words"),
+        StoreWrite::Delete("acct:u_1:home_sends:ws_1"),
+      ]).is_ok(),
+      "atomic migration batch commits",
+    )
+    debug_assert(s.get("acct:u_1:home_sends:ws_1").is_none(), "source removed")
+    debug_assert(s.get("acct:u_1:sends:r_1") == Some("[[\"cr_1\",\"a\"]]"), "dest sends written")
+    debug_assert(s.get("acct:u_1:draft:home:ws_1") == Some("returned words"), "dest home draft written")
+    // PutIfExists on an already-deleted key is a no-op and never resurrects it.
+    debug_assert(s.batch([StoreWrite::PutIfExists("acct:u_1:home_sends:ws_1", "[[\"cr_2\",\"b\"]]")]).is_ok(), "put_if_exists on absent key")
+    debug_assert(s.get("acct:u_1:home_sends:ws_1").is_none(), "absent key never resurrected")
+    // PutIfExists on an existing key updates it in place.
+    debug_assert(s.batch([StoreWrite::PutIfExists("acct:u_1:draft:home:ws_1", "updated words")]).is_ok(), "put_if_exists on existing key")
+    debug_assert(s.get("acct:u_1:draft:home:ws_1") == Some("updated words"), "existing key updated in place")
+    // Same-batch Put followed by PutIfExists evaluates sequentially both in memory and across reopen.
+    debug_assert(s.batch([StoreWrite::Put("seq_k", "first"), StoreWrite::PutIfExists("seq_k", "second")]).is_ok(), "sequential same-batch put + put_if_exists")
+    debug_assert(s.get("seq_k") == Some("second"), "hot read sees second")
+  }
+  check_batch(MemoryStore::new())
+  let path = temp_dir() + "/comma_store_batch_" + clock_monotonic_us().to_string() + ".sqlite"
+  match SqliteStore::open(path) {
+    Ok(s) => {
+      check_batch(s)
+      s.close()
+      match SqliteStore::open(path) {
+        Ok(s2) => {
+          debug_assert(s2.get("acct:u_1:home_sends:ws_1").is_none(), "reopened source absent")
+          debug_assert(s2.get("acct:u_1:sends:r_1") == Some("[[\"cr_1\",\"a\"]]"), "reopened sends present")
+          debug_assert(s2.get("acct:u_1:draft:home:ws_1") == Some("updated words"), "reopened draft present")
+          debug_assert(s2.get("seq_k") == Some("second"), "reopened same-batch PutIfExists sees second")
+          s2.close()
+        }
+        Err(e) => debug_assert(false, e)
+      }
+      cleanup_sqlite(path)
+    }
+    Err(e) => debug_assert(false, e)
+  }
 }
 
 test "store: empty values, large values, LIKE wildcards and UTF-8 prefixes in SQLite and Memory" {

@@ -23,6 +23,8 @@ import { madeSchema } from "./station-api.ts";
 
 const name = lazySchema(() => z.string().max(4_096));
 
+const effortList = lazySchema(() => z.array(name).max(16));
+
 /** The profiles a new Task can run on (`GET /overview`'s `profiles`), with their models. */
 const profilesSchema = lazySchema(() =>
   z.object({
@@ -36,6 +38,11 @@ const profilesSchema = lazySchema(() =>
           runtimes: z.array(name).max(16).optional(),
           model: name.nullish(),
           models: z.array(name).max(200).nullish(),
+          check: z
+            .object({
+              modelEfforts: z.record(name, z.record(name, effortList)).nullish(),
+            })
+            .nullish(),
         })
       )
       .max(200)
@@ -222,23 +229,34 @@ export function stationTaskCalls(
         const was = account
           ? stationTasks.task(account, at.workspace, id)?.status
           : undefined;
-        stationTasks.keepStatus(
-          at.station,
-          String(at.thread),
-          archived ? "archived" : "in_progress"
-        );
+        const beforeRev = account
+          ? account.stationTaskRev(at.station, String(at.thread))
+          : null;
+        const optimistic = archived ? "archived" : "in_progress";
+        stationTasks.keepStatus(at.station, String(at.thread), optimistic);
         return reached(
           stations.ask(
             at.workspace,
             at.station,
             archived ? "POST" : "DELETE",
-            route`/threads/${String(at.thread)}/archive`
+            route`/threads/${String(at.thread)}/archive`,
+            archived ? { requireFinished: true } : undefined
           ),
           at.station
         ).pipe(
-          Effect.tapError(() =>
+          Effect.tapError((error) =>
             Effect.sync(() => {
-              if (was !== undefined)
+              if (ctx.session.current() !== account) return;
+              const current = account
+                ? stationTasks.task(account, at.workspace, id)?.status
+                : undefined;
+              const currentRev = account
+                ? account.stationTaskRev(at.station, String(at.thread))
+                : null;
+              if (current !== optimistic || currentRev !== beforeRev) return;
+              if (archived && error.status === 409)
+                stationTasks.keepStatus(at.station, String(at.thread), "in_progress");
+              else if (was !== undefined)
                 stationTasks.keepStatus(at.station, String(at.thread), was);
             })
           ),
@@ -263,16 +281,20 @@ export function stationTaskCalls(
                 new CoreError("bad_response", "The station answered unexpectedly.")
               );
             return Effect.succeed(
-              read.data.profiles.map(
-                (profile): StationProfile => ({
+              read.data.profiles.map((profile): StationProfile => {
+                const modelEfforts = profile.check?.modelEfforts;
+                return {
                   id: profile.id,
                   name: profile.name || profile.id,
                   runtimes:
                     profile.runtimes ?? (profile.runtime ? [profile.runtime] : []),
                   model: profile.model ?? null,
                   models: profile.models ?? [],
-                })
-              )
+                  ...(modelEfforts && Object.keys(modelEfforts).length > 0
+                    ? { modelEfforts }
+                    : {}),
+                };
+              })
             );
           })
         );

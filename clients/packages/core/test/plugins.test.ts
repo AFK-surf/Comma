@@ -2296,6 +2296,160 @@ describe("oauth_code_paste plugins (Google Colab)", () => {
       },
     ]);
     expect(sources().sources?.[0]?.accountLabels).toEqual(["lin@example.com"]);
+  });
+
+  it("decodes multi-account personal sources, forwards add/repair modes, and removes one account", async () => {
+    const t = setup();
+    const google = plugin("google", { installed: true });
+    const reauthPath = `${catalogPath}/google/reauthorize`;
+    const sourcesPath = `${catalogPath}/google/personal-sources`;
+    const removePath = `${catalogPath}/google/personal-sources/accounts/ca_personal`;
+    let accounts = [
+      { id: "ca_work", label: "work@example.com", state: "ready" as const },
+      { id: "ca_personal", label: "personal@example.com", state: "ready" as const },
+    ];
+    const reauthBodies: unknown[] = [];
+    const removePaths: string[] = [];
+    t.api.on("GET", catalogPath, { data: [google] });
+    t.api.on("GET", sourcesPath, () =>
+      json(200, {
+        pluginId: "google",
+        sources: [
+          {
+            connectionId: "gmail-composio",
+            toolkit: "gmail",
+            kind: "composio",
+            state: "ready",
+            selectedAccountId: accounts[0]?.id ?? null,
+            accountLabels: accounts.map((a) => a.label),
+            accounts,
+            candidates: [],
+          },
+        ],
+      })
+    );
+    t.api.on("POST", reauthPath, (request) => {
+      reauthBodies.push(request.body);
+      return json(200, {
+        plugin: google,
+        authorization: {
+          state: "reauth-multi",
+          authorizationUrl: "https://connect.composio.dev/gmail",
+        },
+      });
+    });
+    t.api.on("DELETE", removePath, (request) => {
+      removePaths.push(request.path);
+      accounts = accounts.filter((a) => a.id !== "ca_personal");
+      return json(200, {
+        removed: true,
+        toolkit: "gmail",
+        accountId: "ca_personal",
+        remoteDeleted: true,
+      });
+    });
+
+    t.core.observeSession(signedIn());
+    const sources = t.watch<PluginSourcesValue>({
+      topic: "pluginSources",
+      workspace: WS,
+      plugin: "google",
+    });
+    await t.time.pass(100);
+    expect(sources().sources?.[0]?.accounts).toEqual([
+      { id: "ca_work", label: "work@example.com", state: "ready" },
+      { id: "ca_personal", label: "personal@example.com", state: "ready" },
+    ]);
+
+    await t.client.call("plugin.reauthorize", {
+      workspace: WS,
+      plugin: "google",
+      connection: "gmail-composio",
+      mode: "add",
+    });
+    await t.client.call("plugin.reauthorize", {
+      workspace: WS,
+      plugin: "google",
+      connection: "gmail-composio",
+      mode: "repair",
+      accountId: "ca_personal",
+    });
+    expect(reauthBodies).toContainEqual({
+      connection_id: "gmail-composio",
+      mode: "add",
+    });
+    expect(reauthBodies).toContainEqual({
+      connection_id: "gmail-composio",
+      mode: "repair",
+      account_id: "ca_personal",
+    });
+
+    await t.client.call("plugin.sources.remove", {
+      workspace: WS,
+      plugin: "google",
+      toolkit: "gmail",
+      account: "ca_personal",
+    });
+    await t.time.pass(100);
+    expect(removePaths).toEqual([`${removePath}?toolkit=gmail`]);
+    expect(sources().sources?.[0]?.accounts).toEqual([
+      { id: "ca_work", label: "work@example.com", state: "ready" },
+    ]);
+  });
+
+  it("handles legacy reauthorize notice claim and abandoned attempt", async () => {
+    const t = setup();
+    const google = plugin("google", { installed: true });
+    const reauthPath = `${catalogPath}/google/reauthorize`;
+    const sourcesPath = `${catalogPath}/google/personal-sources`;
+    let phase: "pending" | "reauthorized" | "abandoned" = "pending";
+    t.api.on("GET", catalogPath, { data: [google] });
+    t.api.on("GET", sourcesPath, () =>
+      json(200, {
+        pluginId: "google",
+        sources: [
+          {
+            connectionId: "gmail-composio",
+            toolkit: "gmail",
+            kind: "composio",
+            state: "ready",
+            selectedAccountId: "ca_new",
+            accountLabels: ["lin@example.com"],
+            candidates: [],
+          },
+        ],
+      })
+    );
+    t.api.on("POST", reauthPath, (request) => {
+      const body = request.body as { verify_only?: boolean };
+      if (!body.verify_only) {
+        return json(200, {
+          plugin: google,
+          authorization: {
+            state: "reauth-1",
+            authorizationUrl: "https://connect.composio.dev/gmail",
+          },
+        });
+      }
+      if (phase === "reauthorized") {
+        return json(200, { plugin: google, authorization: null, reauthorized: true });
+      }
+      if (phase === "abandoned") {
+        return json(200, { plugin: google, authorization: null });
+      }
+      return json(200, { plugin: google, authorization: { state: "reauth-1" } });
+    });
+    t.core.observeSession(signedIn());
+    const notices = t.watch<{ notices: PluginNotice[] }>({ topic: "pluginNotices" });
+    await t.time.pass(100);
+    await t.client.call("plugin.reauthorize", {
+      workspace: WS,
+      plugin: "google",
+      connection: "gmail-composio",
+    });
+    phase = "reauthorized";
+    await t.client.call("plugin.authorization.check", {});
+    await t.time.pass(100);
 
     // Claim the notice, then verify an abandoned attempt (reauthorized omitted) does not emit one.
     await t.client.call("plugin.notice.claim", { id: notices().notices[0]!.id });

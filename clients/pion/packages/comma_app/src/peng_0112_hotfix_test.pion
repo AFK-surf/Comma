@@ -287,6 +287,7 @@ test "to decide: a long source is cut short with its arrow inside the card; Orig
       ..comma_app_state::routines_none,
       workspace: "w",
       state: "fresh",
+      has_snapshot: true,
       cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items: [hf_long_brief()] }],
     }))
     t.run_shown(500.0)

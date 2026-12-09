@@ -60,6 +60,14 @@ enum Pending {
   Work(Int, WorkReq)
   // Onboarding Router assistant rename (onboarding_guest.pion).
   Rename(Int, RenameReq)
+  // A followed Worker's latest Session history page (worker_steps.pion): (generation, follow).
+  Steps(Int, Int)
+  // Settings › Devices (settings_devices.pion): (generation, request).
+  Devs(Int, DevReq)
+  // A desktop meeting's Task lane and its archive jobs (meeting_tasks.pion, meeting_outputs.pion).
+  Meeting(Int, MeetingReq)
+  // Desktop Voice Call key mint/delete (voice_call.pion): (generation, request).
+  VoiceCall(Int, VoiceCallReq)
 }
 
 enum VaultPending {
@@ -104,6 +112,21 @@ enum Timer {
   SignInPoll(Int, Int, String)
   // Chat credit warning periodic poll (`useCreditWarning.ts`, 60s): (lease_gen, workspace_id).
   CreditWarningPoll(Int, String)
+  // A followed Worker's stream (worker_steps.pion): its reconnect (follow), its connection's end (follow, stream), the
+  // end of the hold of its step in progress (follow).
+  StepsReconnect(Int)
+  StepsConnection(Int, Int)
+  StepHold(Int)
+  // A followed Task's participant feed read again (worker_steps.pion): (feed).
+  StepsFeed(Int)
+  // Settings › Devices' first page read again (every 15 s while shown), and the next runtime's readiness expiring
+  // (settings_devices.pion): (lease_gen, visit).
+  DevicesPoll(Int, Int)
+  DevicesExpiry(Int, Int)
+  // The meeting lane's retries and its archive jobs' waits (meeting_tasks.pion, meeting_outputs.pion).
+  Meeting(MeetingTimer)
+  // Desktop Voice Call timers (voice_call.pion).
+  VoiceCall(VoiceCallTimer)
 }
 
 enum AttemptKind {
@@ -134,6 +157,7 @@ pub struct PendingSend {
   pub text : String
   pub status : SendStatus
   pub created_at : Int64
+  pub message_type : Option[String]
 }
 
 pub struct ChatState {
@@ -196,6 +220,7 @@ pub struct TasksState {
   mut paged : Bool
   mut first_ids : Array[String]
   participants : Map[String, Array[comma_protocol::TaskParticipantEntry]]
+  bound_workers : Map[String, String]
 }
 
 pub struct Settings {
@@ -282,6 +307,8 @@ pub struct Core {
   mut ver_mini : Int
   // Settings' areas and People (workspace_extra.pion).
   mut extra : ExtraState
+  // Settings › Devices (settings_devices.pion).
+  mut sdev : SettingsDevicesState
   // Follow-up suggestions (suggestions.pion), Home's Routines (recommendations.pion), the devices a new Task can run
   // on (task_places.pion).
   mut sug : SugState
@@ -299,6 +326,8 @@ pub struct Core {
   mut feed : TaskFeedState
   // A Task's details and the sidebar's tabs (task_work.pion).
   mut work : TaskWorkState
+  // The Workers of running Tasks followed for their cards (worker_steps.pion).
+  mut steps : WorkerStepsState
   // Each listed workspace's kind and organization, and the workspace worked in lost (workspace_lost.pion).
   mut ws_meta : Map[String, (String, String, String)]
   mut lost_ws : Option[LostWorkspaceInfo]
@@ -312,6 +341,10 @@ pub struct Core {
   mut guest_handoff_uncertain : Bool
   mut web_cookie_auth_in_flight : Int
   mut web_cookie_reconcile_in_flight : Bool
+  // Desktop meetings' Tasks (meeting_tasks.pion).
+  meeting : MeetingLane
+  // Desktop voice call (`comma.voice.v1`, voice_call.pion).
+  voice_call : VoiceCallState
 }
 
 pub fn default_settings() -> Settings {
@@ -342,6 +375,7 @@ fn new_tasks_state() -> TasksState {
     paged: false,
     first_ids: [],
     participants: Map::new(),
+    bound_workers: Map::new(),
   }
 }
 
@@ -416,6 +450,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     mini: new_mini_apps(),
     ver_mini: 0,
     extra: new_extra_state(),
+    sdev: new_settings_devices(),
     sug: new_sug_state(),
     rec: new_rec_state(),
     devices: new_devices_state(),
@@ -425,6 +460,7 @@ pub fn Core::new(info : HostInfo) -> Core {
     team: new_team_state(),
     feed: new_task_feed(),
     work: new_task_work(),
+    steps: new_worker_steps(),
     ws_meta: Map::new(),
     lost_ws: None,
     rename: RenameCoreState::new(),
@@ -435,6 +471,8 @@ pub fn Core::new(info : HostInfo) -> Core {
     guest_handoff_uncertain: false,
     web_cookie_auth_in_flight: 0,
     web_cookie_reconcile_in_flight: false,
+    meeting: new_meeting_lane(),
+    voice_call: new_voice_call_state(info.client_kind == comma_protocol::ClientKind::Electron),
   }
   core.snapshot = comma_protocol::SessionSnapshot::{ ..core.snapshot, authority_instance_id: core.random_id("auth") }
   core
@@ -662,6 +700,9 @@ pub fn Core::step(self : Core, now : Int64, input : Input) -> Array[Effect] {
     Input::VaultRead(id, r) => self.on_vault_read(id, r)
     Input::VaultChanged(id, a) => self.on_vault_changed(id, a)
     Input::GoogleGranted(id, r) => self.on_google(id, r)
+    Input::VoiceCallOpened(id) => self.on_voice_call_opened(id)
+    Input::VoiceCallMessage(id, text) => self.on_voice_call_message(id, text)
+    Input::VoiceCallClosed(id, code, reason) => self.on_voice_call_closed(id, code, reason)
   }
   // (the shown suggestions follow their conversation's tail and busy state, whatever moved it)
   self.observe_suggestions()
@@ -681,9 +722,12 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::SignInWithGoogle => self.sign_in_with_google()
     CoreCmd::VerifyGoogleLink(code) => self.verify_code(code, true)
     CoreCmd::CancelSignIn => self.cancel_sign_in()
-    CoreCmd::SignOut => self.sign_out()
+    CoreCmd::SignOut => {
+      self.voice_call_hang_up()
+      self.sign_out()
+    }
     CoreCmd::RetrySession => self.retry_session()
-    CoreCmd::RenameRouter(name) => self.rename_router(name)
+    CoreCmd::RenameRouter(req_id, name) => self.rename_router(req_id, name)
     CoreCmd::CheckGuestAvailability => self.check_guest_availability()
     CoreCmd::StartGuestSession => self.start_guest_session()
     CoreCmd::BeginGuestSignUp => self.begin_guest_sign_up()
@@ -694,6 +738,7 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::SetComposer(conv, text) => self.set_composer(conv, text)
     CoreCmd::Send(conv) => self.send(conv)
     CoreCmd::RetrySend(conv, crid) => self.retry_send(conv, crid)
+    CoreCmd::RebindSendAttachment(conv, crid, att_id, name, key) => self.rebind_send_attachment(conv, crid, att_id, name, key)
     CoreCmd::DiscardSend(conv, crid) => self.discard_send(conv, crid)
     CoreCmd::StopReply(conv) => self.stop_reply(conv)
     CoreCmd::SetTaskFilter(b) => {
@@ -711,11 +756,15 @@ fn Core::on_cmd(self : Core, cmd : CoreCmd) -> Unit {
     CoreCmd::Extra(x) => self.on_extra_cmd(x)
     CoreCmd::Connector(x) => self.on_conn_cmd(x)
     CoreCmd::ChatMore(x) => self.on_chatx_cmd(x)
+    CoreCmd::FollowWorkers(asks) => self.follow_workers(asks.to_array())
+    CoreCmd::WatchActiveTaskWorker(conv) => self.watch_active_task_worker(conv)
     CoreCmd::Team(x) => self.on_team_cmd(x)
     CoreCmd::TaskFeed(x) => self.on_task_feed_cmd(x)
     CoreCmd::TaskWork(x) => self.on_task_work_cmd(x)
     CoreCmd::ReadWorkspaceKeepalive(ws) => self.read_workspace_keepalive(ws)
     CoreCmd::ReleaseWorkspaceKeepalive(ws) => self.release_workspace_keepalive(ws)
+    CoreCmd::Meeting(m) => self.on_meeting_cmd(m)
+    CoreCmd::VoiceCall(x) => self.on_voice_call_cmd(x)
     _ => self.on_live_cmd(cmd)
   }
 }
@@ -753,6 +802,11 @@ fn Core::on_timer(self : Core, id : Int) -> Unit {
     Timer::GuestPowStep(epoch, round, pow, next_nonce) => self.on_guest_pow_step(epoch, round, pow, next_nonce)
     Timer::SignInPoll(epoch, gen, id) => self.on_sign_in_poll(epoch, gen, id)
     Timer::CreditWarningPoll(gen, ws) => self.on_credit_warning_poll(gen, ws)
+    Timer::StepsReconnect(_) | Timer::StepsConnection(_, _) | Timer::StepHold(_) | Timer::StepsFeed(_) => self.on_steps_timer(t)
+    Timer::DevicesPoll(gen, visit) => self.on_devices_poll(gen, visit)
+    Timer::DevicesExpiry(gen, visit) => self.on_devices_expiry(gen, visit)
+    Timer::Meeting(t) => self.on_meeting_timer(t)
+    Timer::VoiceCall(t) => self.on_voice_call_timer(t)
   }
 }
 
@@ -814,6 +868,10 @@ fn Core::on_http_result(self : Core, id : Int, r : HttpResult, timed_out : Bool)
     Pending::Feed(gen, req) => self.on_feed_http(gen, req, r, timed_out)
     Pending::Work(gen, req) => self.on_work_http(gen, req, r, timed_out)
     Pending::Rename(gen, req) => self.on_rename_http(gen, req, r, timed_out)
+    Pending::Steps(gen, follow) => self.on_steps_http(gen, follow, r, timed_out)
+    Pending::Devs(gen, req) => self.on_devs_http(gen, req, r, timed_out)
+    Pending::Meeting(gen, req) => self.on_meeting_http(gen, req, r, timed_out)
+    Pending::VoiceCall(gen, req) => self.on_voice_call_http(gen, req, r, timed_out)
   }
 }
 
@@ -955,6 +1013,7 @@ fn Core::on_start(self : Core, entries : Array[(String, String)]) -> Unit {
   }
   self.config = comma_protocol::config_with_api_override(self.info.channel, self.settings.dev_api)
   self.extra_start(entries)
+  self.meeting_start(entries)
   self.restore_cache(entries)
   self.start_session()
 }

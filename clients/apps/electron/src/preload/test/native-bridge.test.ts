@@ -3,6 +3,7 @@ import {
   createNativePeerAsyncCall,
   defaultCommaClientSettings,
   generatedNativeMainBindingsById,
+  messageNotificationsEvent,
   nativeCorePortChannel,
   nativePeerPortChannel,
   nativeCapabilityRegistry,
@@ -29,6 +30,57 @@ const TEST_CHAT_LEASE = {
 } as const;
 
 describe("createNativeBridgePreload", () => {
+  it("buffers messageNotifications clicks arriving before the renderer subscribes and replays the latest once", () => {
+    const { emitIpcMessage, on } = createIpcListenerHarness();
+    const bridge = createNativeBridgePreload({
+      invoke: vi.fn(),
+      off: vi.fn(),
+      on,
+    });
+
+    const firstClick = {
+      target: {
+        conversationId: "conv_1",
+        groupId: "grp_1",
+        workspaceId: "ws_1",
+      },
+      type: "clicked" as const,
+    };
+    const secondClick = {
+      target: {
+        conversationId: "conv_2",
+        groupId: "grp_2",
+        workspaceId: "ws_2",
+      },
+      type: "clicked" as const,
+    };
+
+    // Clicks arrive after preload ran but before renderer mounts or subscribes.
+    emitIpcMessage(messageNotificationsEvent.channel, { payload: firstClick });
+    emitIpcMessage(messageNotificationsEvent.channel, { payload: secondClick });
+
+    const firstListener = vi.fn();
+    const unsubscribeFirst = bridge.messageNotifications.onEvent(firstListener);
+    expect(firstListener).toHaveBeenCalledTimes(1);
+    expect(firstListener).toHaveBeenCalledWith(secondClick);
+
+    // Drained once: a later subscriber does not see the already-consumed click.
+    const secondListener = vi.fn();
+    const unsubscribeSecond = bridge.messageNotifications.onEvent(secondListener);
+    expect(secondListener).not.toHaveBeenCalled();
+
+    // Live events deliver directly to active subscribers.
+    const liveClick = { requestId: "trq_9", type: "task-request-clicked" as const };
+    emitIpcMessage(messageNotificationsEvent.channel, { payload: liveClick });
+    expect(firstListener).toHaveBeenCalledTimes(2);
+    expect(firstListener).toHaveBeenLastCalledWith(liveClick);
+    expect(secondListener).toHaveBeenCalledTimes(1);
+    expect(secondListener).toHaveBeenLastCalledWith(liveClick);
+
+    unsubscribeFirst();
+    unsubscribeSecond();
+  });
+
   it("passes a dropped disk file to Main without reading its bytes in the renderer", async () => {
     const source = new File(["source"], "report.pdf");
     const arrayBuffer = vi.spyOn(source, "arrayBuffer");
@@ -206,7 +258,11 @@ describe("createNativeBridgePreload", () => {
       unsubscribe();
 
       expect(on).toHaveBeenCalledWith(event.channel, expect.any(Function));
-      expect(off).toHaveBeenCalledWith(event.channel, expect.any(Function));
+      // Preload keeps a persistent listener on messageNotifications to buffer
+      // clicks arriving before the renderer subscribes.
+      if (event.channel !== messageNotificationsEvent.channel) {
+        expect(off).toHaveBeenCalledWith(event.channel, expect.any(Function));
+      }
     }
 
     expect(bridge.surfaces.list).toBe(bridge.surfaces.state);

@@ -96,6 +96,7 @@ defmodule BridgeForTeams.TestSupport.CanonicalAgentClient do
       defdelegate page_group_agents(tenant, group, opts), to: BridgeForTeams.Salix.Erpc
       defdelegate get_agent(id, tenant), to: BridgeForTeams.Salix.Erpc
       defdelegate model_catalog(), to: BridgeForTeams.Salix.Erpc
+      defdelegate platform_catalog_models(), to: BridgeForTeams.Salix.Erpc
       defdelegate servable_models(tenant), to: BridgeForTeams.Salix.Erpc
       defdelegate choose_model(choice, tenant), to: BridgeForTeams.Salix.Erpc
       defdelegate public_model(choice, tenant), to: BridgeForTeams.Salix.Erpc
@@ -117,6 +118,7 @@ defmodule BridgeForTeams.TestSupport.CanonicalAgentClient do
                      page_group_agents: 3,
                      get_agent: 2,
                      model_catalog: 0,
+                     platform_catalog_models: 0,
                      servable_models: 1,
                      choose_model: 2,
                      public_model: 2,

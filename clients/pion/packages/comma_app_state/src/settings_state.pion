@@ -60,6 +60,12 @@ pub struct BillingView {
   sub_expires_ms : Int64
   pack_expiries : Array[String]
   org : String
+  unlimited : Bool
+  plan_usage_used_percent : Int
+  plan_usage_other_credits : Int64
+  plan_usage_ends_ms : Int64
+  plan_usage_ends_kind : String
+  read_ms : Int64
 }
 
 ///|
@@ -81,6 +87,12 @@ pub let billing_view_none : BillingView = BillingView::{
   sub_expires_ms: 0L,
   pack_expiries: [],
   org: "",
+  unlimited: false,
+  plan_usage_used_percent: -1,
+  plan_usage_other_credits: 0L,
+  plan_usage_ends_ms: 0L,
+  plan_usage_ends_kind: "",
+  read_ms: 0L,
 }
 
 ///|
@@ -280,6 +292,7 @@ pub struct ProfileRow {
   status : String
   key_hint : String
   plan : String
+  observed_at : String
   windows : Array[QuotaRow]
 }
 
@@ -313,11 +326,11 @@ pub struct ModelsView {
 
 ///|
 /// A profile with nothing of its own yet (for building one field by field).
-pub let profile_row_empty : ProfileRow = ProfileRow::{ id: "", name: "", source: "", provider: "", models: [], subscription: false, disabled: false, status: "active", key_hint: "", plan: "", windows: [] }
+pub let profile_row_empty : ProfileRow = ProfileRow::{ id: "", name: "", source: "", provider: "", models: [], subscription: false, disabled: false, status: "active", key_hint: "", plan: "", observed_at: "", windows: [] }
 
 ///|
 /// Model & API with nothing read: Comma's built-in for both Agents, Tasks in Salix, no profiles, not listed yet.
-pub let models_view_empty : ModelsView = ModelsView::{ router: ("", "", "", false), task: ("", "", "", false), place: "salix", sandboxes: false, reply_style: "default", profiles: [], models: [], listed: false }
+pub let models_view_empty : ModelsView = ModelsView::{ router: ("", "", "", false), task: ("", "", "", false), place: "salix", sandboxes: false, reply_style: "chat", profiles: [], models: [], listed: false }
 
 ///|
 /// One person of People: the grant they hold from this workspace and whether it auto-accepts, the grant of theirs the
@@ -345,6 +358,7 @@ pub struct IncomingRequestRow {
   pub title : String
   pub content : String
   pub status : String
+  pub task_status : String
   pub created_ms : Int64
   // Why the owner declined it ("" none), and where a Comma for Teams request came from (None: a person's).
   pub decline_reason : String
@@ -387,6 +401,7 @@ pub struct SentRequestRow {
   pub title : String
   pub content : String
   pub status : String
+  pub sender_status : String
   pub decline_reason : String
   pub task_status : String
   pub reply : String
@@ -399,7 +414,8 @@ pub struct SentRequestRow {
 #derive(Eq, Debug)
 pub enum RequestPlace {
   RequestDefault
-  RequestCloud(String)
+  RequestCloudImplicit
+  RequestCloud(String, String)
 }
 
 ///|
@@ -459,6 +475,16 @@ pub struct SubscriptionSignInView {
 }
 
 ///|
+/// Per-profile completion record for `CheckProfile` / profile mutations, isolated by profile `id`.
+#derive(Eq, Debug)
+pub struct ProfileResultRow {
+  pub id : String
+  pub seq : Int
+  pub ok : Bool
+  pub err : String
+}
+
+///|
 /// What the host read for Settings and People (None: not read yet; a `*_failed` the server's code, "" none).
 #derive(Eq, Debug)
 pub struct SettingsFeed {
@@ -482,6 +508,8 @@ pub struct SettingsFeed {
   billing : Option[BillingView]
   plans : Array[BillingPlanRow]
   billing_failed : String
+  billing_loading : Bool
+  profiles_loading : Bool
   redeemed : Bool
   quote : Option[PlanQuote]
   // The app's channel (production, staging, development): where Comma for Teams is bought.
@@ -533,9 +561,11 @@ pub struct SettingsFeed {
   own_auto : Option[Bool]
   cft_links : Option[Array[(String, String)]]
   team : Bool
-  // The changes in flight by key, and the one that failed last (key, code).
+  // The changes in flight by key, in-flight quota checks by profile id, the one that failed last (key, code), and per-profile quota completion outcomes.
   busy : Array[String]
+  quota_busy : Array[String]
   failed : Option[(String, String)]
+  quota_results : Array[ProfileResultRow]
 }
 
 ///|
@@ -555,6 +585,8 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   billing: None,
   plans: [],
   billing_failed: "",
+  billing_loading: false,
+  profiles_loading: false,
   redeemed: false,
   quote: None,
   channel: "production",
@@ -600,7 +632,9 @@ pub let settings_feed_empty : SettingsFeed = SettingsFeed::{
   cft_links: None,
   team: false,
   busy: [],
+  quota_busy: [],
   failed: None,
+  quota_results: [],
 }
 
 ///|
@@ -695,7 +729,9 @@ pub enum SettingsCmd {
   MoreTaskRequests
   ReplyCftRequest(String, CftAnswer)
   WithdrawSentRequest(String)
+  UpdateSentRequest(String, String)
   HideSentRequest(String)
+  ArchiveIncomingRequest(String)
   // A sound played by the host (`notification` or `request`: notificationSound.ts), and the system's settings of the
   // app's notifications opened (Settings › Notifications).
   PlaySound(String)
@@ -732,6 +768,18 @@ pub enum SettingsCmd {
   ReadTeamMcp
   RefreshTeam
   RefreshTeamPlugins
+  // Settings › Devices (devices_state.pion): the list read again (the window back in front), its next page, a
+  // computer's runtimes checked again, its access (`off` | `read` | `full`), its new name, its removal, and the last
+  // refusal of a rename or removal put away (its dialog opened again).
+  RefreshDevices
+  MoreDevices
+  CheckDevice(String)
+  SetDeviceAccess(String, String)
+  // Offline local computer access (`""` = Full, `"local_file_read"` = Read): routed to local Connector setScope, 0 remote PUT.
+  SetLocalConnectorScope(String)
+  RenameDevice(String, String)
+  RemoveDevice(String)
+  ClearDeviceError
 }
 
 ///|
@@ -828,6 +876,9 @@ pub enum SettingsDialog {
   VoiceDeleteKey(String, String)
   // People: a request to a person (their grant, their name).
   RequestTo(String, String)
+  // Settings › Devices: a computer renamed, or removed after its confirmation (its id).
+  RenameDevice(String)
+  RemoveDevice(String)
   // Settings › Keyboard shortcuts: a shortcut's keys being recorded (`app:<slug>`, `open_comma`, `quick_chat`), and
   // the keys last pressed for it refused (`conflict`: another command has them).
   Recording(String)
@@ -853,8 +904,13 @@ pub enum SettingsAction {
   Do(SettingsCmd)
   // A picture picked for the avatar (its name and bytes): cropped if it is one the server takes, else refused.
   AvatarPicked(String, Bytes)
-  // The window came back in front (useUsageBillingCategory.tsx's `focus`): Usage & billing reads the balance again.
+  // The window came back in front (useUsageBillingCategory.tsx's `focus`): Usage & billing reads the balance again,
+  // Devices its computers (useDeviceSettingsCategory.tsx's `focus`).
   Refocused
+  // Settings › Devices as the core read it (whole).
+  DevicesLoaded(DevicesFeed)
+  // Result of an offline local computer Connector setScope call: (device_id, access ("read"|"full"|""), error ("" ok)).
+  LocalDeviceAccessResult(String, String, String)
 }
 
 ///|
@@ -1089,8 +1145,20 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
       self.settings_query.set(q)
       none
     }
+    SettingsAction::DevicesLoaded(fed) => {
+      self.devices_loaded(fed)
+      none
+    }
+    SettingsAction::LocalDeviceAccessResult(id, access, err) => {
+      self.devices_local_access_result(id, access, err)
+      none
+    }
     SettingsAction::Dialog(d) => {
       let prev = signals::untracked(fn() { self.settings_dialog.get() })
+      match self.devices_dialog(prev, d) {
+        Some(fx) => return fx
+        None => ()
+      }
       self.settings_dialog.set(d)
       // (EmailChangeDialog and AccountDeletionDialog are made as they open: each starts from its first step)
       match d {
@@ -1122,12 +1190,16 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
         none
       }
     SettingsAction::Refocused =>
-      if signals::untracked(fn() { self.settings.get() }) == Some(SettingsTab::UsageBilling) {
-        [Effect::Settings(SettingsCmd::RefreshBilling)]
-      } else {
-        none
+      match signals::untracked(fn() { self.settings.get() }) {
+        Some(SettingsTab::UsageBilling) => [Effect::Settings(SettingsCmd::RefreshBilling)]
+        Some(SettingsTab::Devices) => [Effect::Settings(SettingsCmd::RefreshDevices)]
+        _ => none
       }
     SettingsAction::Do(c) => {
+      match self.devices_do(c) {
+        Some(fx) => return fx
+        None => ()
+      }
       let f = signals::untracked(fn() { self.settings_feed.get() })
       // (what the React pages show at once)
       match c {
@@ -1209,6 +1281,14 @@ fn AppModel::apply_settings(self : AppModel, a : SettingsAction) -> Array[Effect
         // (a dialog that sent what it asked closes; AddProfile waits for server settlement so errors stay visible)
         SettingsCmd::SaveName(_) | SettingsCmd::CreateLabel(_, _, _) | SettingsCmd::UpdateLabel(_, _, _, _) | SettingsCmd::SendRequest(_, _, _) =>
           self.settings_dialog.set(SettingsDialog::NoDialog)
+        SettingsCmd::ArchiveTask(id) =>
+          match f.failed {
+            Some((k, _)) =>
+              if k == "archive:" + id {
+                self.settings_feed.set(SettingsFeed::{ ..f, failed: None })
+              }
+            None => ()
+          }
         SettingsCmd::ClearEnrollment =>
           if f.enrollment.is_some() || f.enrollment_failed {
             self.settings_feed.set(SettingsFeed::{ ..f, enrollment: None, enrollment_failed: false })
@@ -1743,10 +1823,10 @@ pub fn accel_of(k : KeyPress) -> String {
 pub fn accel_caps(accel : String, platform : Platform) -> Array[String] {
   let mac = platform == Platform::MacOS
   let modifier = fn(m : String) -> String {
-    if m == "Ctrl" || m == "control" { if mac { "⌃" } else { "Ctrl" } }
-    else if m == "Alt" || m == "alt" { if mac { "⌥" } else { "Alt" } }
+    if m == "Ctrl" || m == "control" || m == "ctrl" { if mac { "⌃" } else { "Ctrl" } }
+    else if m == "Alt" || m == "alt" || m == "option" || m == "Option" { if mac { "⌥" } else { "Alt" } }
     else if m == "Shift" || m == "shift" { if mac { "⇧" } else { "Shift" } }
-    else if m == "Cmd" || m == "CmdOrCtrl" || m == "meta" { if mac { "⌘" } else if m == "CmdOrCtrl" { "Ctrl" } else if platform == Platform::Windows { "Win" } else { "Super" } }
+    else if m == "Cmd" || m == "CmdOrCtrl" || m == "meta" || m == "cmd" { if mac { "⌘" } else if m == "CmdOrCtrl" { "Ctrl" } else if platform == Platform::Windows { "Win" } else { "Super" } }
     else { m }
   }
   if accel.starts_with("tap:") {

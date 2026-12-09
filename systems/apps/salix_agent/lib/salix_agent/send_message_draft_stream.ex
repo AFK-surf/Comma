@@ -68,15 +68,19 @@ defmodule SalixAgent.SendMessageDraftStream do
         %{terminal_decision_outcome: outcome, visible_reply_phase: :clean} = ctx
       )
       when is_map(binding) and outcome in ["done", "blocked"] do
-    scope = ctx[:visible_reply_scope]
-    args = %{"tool" => @target, "params" => params}
-
-    with true <- is_map(scope),
-         {:ok, text} <- source_text(args, scope),
-         :ok <- SalixAgent.VisibleReply.authorize(ctx.agent_id, scope) do
-      SalixAgent.VisibleReply.publish_delta(ctx.agent_id, ctx.session_id, scope, text, nil)
+    if is_map(ctx[:proactive_implicit_notify]) do
+      :ok
     else
-      _ -> :ok
+      scope = ctx[:visible_reply_scope]
+      args = %{"tool" => @target, "params" => params}
+
+      with true <- is_map(scope),
+           {:ok, text} <- source_text(args, scope),
+           :ok <- SalixAgent.VisibleReply.authorize(ctx.agent_id, scope) do
+        SalixAgent.VisibleReply.publish_delta(ctx.agent_id, ctx.session_id, scope, text, nil)
+      else
+        _ -> :ok
+      end
     end
   end
 

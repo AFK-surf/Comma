@@ -20,13 +20,14 @@ describe("Workspace capabilities", () => {
     }
   });
 
-  it("keeps organization features and a dedicated browser partition in team workspaces", () => {
+  it("keeps organization features, briefing recommendations, and a dedicated browser partition in team workspaces", () => {
     expect([...getWorkspaceCapabilities({ kind: "team" })].toSorted()).toEqual([
       "cftSwarmRequests",
       "isolatedBrowser",
       "orgPeople",
       "orgPlugins",
       "orgSettings",
+      "personalRecommendations",
     ]);
   });
 

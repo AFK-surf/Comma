@@ -32,6 +32,14 @@ defmodule Comma.MemberSourceItems do
   # inbox, so mail the member archived or answered still withdraws at once.
   @off_window_retry_failures 3
   @off_window_retry_s 48 * 60 * 60
+  # A budget-deferred item from a rolling-window or truncated source keeps a
+  # bounded recovery horizon after leaving the latest page, while non-truncated
+  # mailbox reads still withdraw archived or replied mail immediately.
+  @off_window_deferred_s 24 * 60 * 60
+  @off_window_due_overdue_ms 24 * 60 * 60 * 1_000
+  @wakeup_horizon_ms 24 * 60 * 60 * 1_000
+  @prep_min_lead_ms 5 * 60 * 1_000
+  @due_wakeup_reserve 4
   # A matter that waits for a closed budget is judged again at its `next_at`,
   # at most this many times. Its own due time (`due_at`) wakes it apart from
   # that bound: each judgment sets the next one, at most twice per due time.
@@ -244,6 +252,110 @@ defmodule Comma.MemberSourceItems do
     |> Repo.all()
   end
 
+  @doc """
+  At most `limit` current timed calendar event items belonging to currently
+  collected, non-failed sources of `profile_id` restricted to `toolkits`,
+  filtered in SQL to the active `[now_ms, now_ms + horizon_ms]` window and
+  ordered chronologically by event start time before applying `LIMIT`.
+  """
+  def current_calendar_items(profile_id, toolkits, now_ms, horizon_ms, limit)
+      when is_binary(profile_id) and is_list(toolkits) and is_integer(now_ms) and
+             is_integer(horizon_ms) and horizon_ms > 0 and is_integer(limit) and limit > 0 do
+    if toolkits == [] do
+      []
+    else
+      now_dt = DateTime.from_unix!(now_ms, :millisecond)
+      horizon_dt = DateTime.from_unix!(now_ms + horizon_ms, :millisecond)
+
+      from(i in MemberSourceItem,
+        join: s in MemberSourceState,
+        on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+        where:
+          i.profile_id == ^profile_id and
+            i.toolkit in ^toolkits and
+            not is_nil(s.collected_at) and
+            (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+            fragment("? = ANY(?)", i.item_key, s.current_keys) and
+            fragment(
+              """
+              COALESCE(? ->> 'status', '') != 'cancelled'
+              AND COALESCE(? ->> 'isCancelled', 'false') != 'true'
+              AND COALESCE(? ->> 'responseStatus', '') != 'declined'
+              AND COALESCE(? ->> 'allDay', 'false') != 'true'
+              AND COALESCE(? ->> 'isAllDay', 'false') != 'true'
+              AND (
+                BTRIM(COALESCE(? ->> 'meetingUrl', '')) != ''
+                OR (jsonb_typeof(? -> 'attendeeCount') = 'number' AND (? ->> 'attendeeCount')::numeric > 0)
+                OR (jsonb_typeof(? -> 'attendees') = 'array' AND jsonb_array_length(? -> 'attendees') > 0)
+                OR COALESCE(? ->> 'location', '') ~* 'http(s|)://'
+                OR COALESCE(? ->> 'description', '') ~* 'http(s|)://'
+                OR COALESCE(? ->> 'bodyPreview', '') ~* 'http(s|)://'
+                OR COALESCE(? ->> 'text', '') ~* 'http(s|)://'
+              )
+              AND
+              (CASE
+                WHEN (CASE WHEN jsonb_typeof(? -> 'start') = 'object' THEN ? -> 'start' ->> 'dateTime' ELSE ? ->> 'start' END) ~ '^\\d{4}-\\d{2}-\\d{2}T'
+                THEN (CASE WHEN jsonb_typeof(? -> 'start') = 'object' THEN ? -> 'start' ->> 'dateTime' ELSE ? ->> 'start' END)::timestamptz
+              END) <= ?
+              AND
+              (CASE
+                WHEN (CASE WHEN jsonb_typeof(? -> 'end') = 'object' THEN ? -> 'end' ->> 'dateTime' ELSE ? ->> 'end' END) ~ '^\\d{4}-\\d{2}-\\d{2}T'
+                THEN (CASE WHEN jsonb_typeof(? -> 'end') = 'object' THEN ? -> 'end' ->> 'dateTime' ELSE ? ->> 'end' END)::timestamptz
+              END) > ?
+              """,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.context,
+              i.context,
+              i.context,
+              i.context,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              ^horizon_dt,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              ^now_dt
+            ),
+        order_by: [
+          asc:
+            fragment(
+              """
+              (CASE
+                WHEN (CASE WHEN jsonb_typeof(? -> 'start') = 'object' THEN ? -> 'start' ->> 'dateTime' ELSE ? ->> 'start' END) ~ '^\\d{4}-\\d{2}-\\d{2}T'
+                THEN (CASE WHEN jsonb_typeof(? -> 'start') = 'object' THEN ? -> 'start' ->> 'dateTime' ELSE ? ->> 'start' END)::timestamptz
+              END)
+              """,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts,
+              i.facts
+            ),
+          asc: i.id
+        ],
+        limit: ^limit
+      )
+      |> Repo.all()
+    end
+  end
+
   # A partial read keeps its warning with a successful collection time. Only an
   # attempt newer than the last success failed as a whole.
   defp failed_latest?(%MemberSourceState{failure: nil}), do: false
@@ -344,6 +456,37 @@ defmodule Comma.MemberSourceItems do
     )
     |> Repo.all()
   end
+
+  @doc "Distinct Composio trigger IDs recorded on one member's pooled source state."
+  def source_trigger_ids(workspace_id, user_id, source_id)
+      when is_binary(workspace_id) and is_binary(user_id) and is_binary(source_id) do
+    from(s in MemberSourceState,
+      join: p in RecommendationProfile,
+      on: p.id == s.profile_id,
+      where:
+        p.workspace_id == ^workspace_id and p.user_id == ^user_id and
+          s.source_id == ^source_id and not is_nil(s.trigger_id),
+      distinct: true,
+      select: s.trigger_id
+    )
+    |> Repo.all()
+  end
+
+  def source_trigger_ids(_workspace_id, _user_id, _source_id), do: []
+
+  @doc "Whether any pooled source state in `workspace_id` still references `trigger_id`."
+  def trigger_referenced?(workspace_id, trigger_id)
+      when is_binary(workspace_id) and is_binary(trigger_id) and trigger_id != "" do
+    Repo.exists?(
+      from(s in MemberSourceState,
+        join: p in RecommendationProfile,
+        on: p.id == s.profile_id,
+        where: p.workspace_id == ^workspace_id and s.trigger_id == ^trigger_id
+      )
+    )
+  end
+
+  def trigger_referenced?(_workspace_id, _trigger_id), do: false
 
   defp record_source(profile_id, source_id, items, baseline, truncated?, now) do
     items = items |> Enum.map(&bounded/1) |> Enum.uniq_by(& &1.item_key)
@@ -531,8 +674,14 @@ defmodule Comma.MemberSourceItems do
        when toolkit in ~w(googlecalendar outlook) do
     content
     |> Map.update(:facts, %{}, fn
-      %{} = facts -> Map.drop(facts, ~w(attendeeCount attendeesSummary))
-      other -> other
+      %{} = facts ->
+        Map.drop(
+          facts,
+          ~w(attendeeCount attendeesSummary meetingUrl meetingPlatform organizerSelf)
+        )
+
+      other ->
+        other
     end)
     |> Map.update(:context, nil, fn
       %{} = ctx -> Map.drop(ctx, ~w(attendeeCount))
@@ -579,13 +728,13 @@ defmodule Comma.MemberSourceItems do
 
   # An arrived or changed item without an outcome waits for consumers while
   # its source's latest successful collection still returns it and no later
-  # attempt failed as a whole. A retryable item from a rolling-window source or
-  # a truncated read keeps a bounded recovery window after its key leaves the
-  # latest page; mail the member answered in a non-truncated mailbox read
-  # stops waiting at once. A judged item waits again from its budget `next_at`
-  # or its `due_at`.
+  # attempt failed as a whole. A retryable, budget-deferred, or due-woken item
+  # from a rolling-window source or a truncated read keeps a bounded recovery
+  # window after its key leaves the latest page; mail the member answered in a
+  # non-truncated mailbox read stops waiting at once.
   defp pending_items(profile_id) do
     now = SystemsClock.system_time(:millisecond)
+    due_overdue_floor = now - @off_window_due_overdue_ms
 
     from(i in MemberSourceItem,
       join: s in MemberSourceState,
@@ -605,52 +754,211 @@ defmodule Comma.MemberSourceItems do
                (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting", "quiet"] and
                   fragment("(?->>'due_at')::bigint", i.attention) <= ^now)) and
               fragment("? = ANY(?)", i.item_key, s.current_keys)) or
-             (fragment("?->>'outcome'", i.attention) == "retry" and
-                fragment("coalesce((?->>'attempts')::int, 0)", i.attention) < ^@judge_attempts and
-                fragment("coalesce((?->>'failures')::int, 0)", i.attention) <
-                  ^@off_window_retry_failures and
-                fragment(
-                  "? >= ? - make_interval(secs => ?)",
-                  i.changed_at,
-                  s.collected_at,
-                  ^@off_window_retry_s
-                ) and
-                (i.toolkit not in ["gmail", "outlook"] or
-                   fragment("coalesce(?->>'truncated', '') = 'true'", s.bound))))
+             ((i.toolkit not in ["gmail", "outlook"] or
+                 fragment("coalesce(?->>'truncated', '') = 'true'", s.bound)) and
+                ((fragment("?->>'outcome'", i.attention) == "retry" and
+                    fragment("coalesce((?->>'attempts')::int, 0)", i.attention) < ^@judge_attempts and
+                    fragment("coalesce((?->>'failures')::int, 0)", i.attention) <
+                      ^@off_window_retry_failures and
+                    fragment(
+                      "? >= ? - make_interval(secs => ?)",
+                      i.changed_at,
+                      s.collected_at,
+                      ^@off_window_retry_s
+                    )) or
+                   (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting"] and
+                      fragment("(?->>'next_at')::bigint", i.attention) <= ^now and
+                      fragment("coalesce((?->>'rechecks')::int, 0)", i.attention) < ^@rechecks and
+                      fragment(
+                        "? >= ? - make_interval(secs => ?)",
+                        i.changed_at,
+                        s.collected_at,
+                        ^@off_window_deferred_s
+                      )) or
+                   (fragment("?->>'outcome'", i.attention) in ["deferred", "waiting", "quiet"] and
+                      fragment("(?->>'due_at')::bigint", i.attention) <= ^now and
+                      fragment("(?->>'due_at')::bigint", i.attention) >= ^due_overdue_floor))))
     )
+  end
+
+  @doc """
+  Earliest upcoming wakeup time (Unix ms) in `(now_ms, now_ms + 24h]` for
+  `profile_id` across budget-deferred `next_at`, item `due_at`, and deferred
+  `meeting_prep` (`prep_deferred_until` while still >= 5 minutes before meeting
+  start), or `nil` when nothing needs a timed wakeup.
+  """
+  def next_wakeup_at(profile_id, now_ms \\ SystemsClock.system_time(:millisecond))
+      when is_binary(profile_id) and is_integer(now_ms) do
+    horizon_ms = now_ms + @wakeup_horizon_ms
+
+    from(i in MemberSourceItem,
+      join: s in MemberSourceState,
+      on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+      where:
+        i.profile_id == ^profile_id and
+          not is_nil(i.attention) and
+          not is_nil(s.collected_at) and
+          (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+          (fragment("(?->>'next_at') IS NOT NULL", i.attention) or
+             fragment("(?->>'due_at') IS NOT NULL", i.attention) or
+             fragment("(?->>'prep_deferred_until') IS NOT NULL", i.attention)),
+      select: %{
+        baseline: i.baseline,
+        toolkit: i.toolkit,
+        attention: i.attention,
+        changed_at: i.changed_at,
+        in_current: fragment("? = ANY(?)", i.item_key, s.current_keys),
+        truncated: fragment("coalesce(?->>'truncated', '') = 'true'", s.bound)
+      }
+    )
+    |> Repo.all()
+    |> Enum.flat_map(&row_wakeup_candidates(&1, now_ms, horizon_ms))
+    |> Enum.min(fn -> nil end)
+  end
+
+  defp row_wakeup_candidates(row, now_ms, horizon_ms) do
+    att = row.attention || %{}
+    rolling_eligible? = row.toolkit not in ["gmail", "outlook"] or row.truncated == true
+    outcome = att["outcome"]
+
+    next_at =
+      case att["next_at"] do
+        at when is_integer(at) and at > now_ms and at <= horizon_ms ->
+          rechecks = if is_integer(att["rechecks"]), do: att["rechecks"], else: 0
+
+          within_off_window? =
+            rolling_eligible? and
+              at - DateTime.to_unix(row.changed_at, :millisecond) <=
+                @off_window_deferred_s * 1_000
+
+          if not row.baseline and outcome in ["deferred", "waiting"] and rechecks < @rechecks and
+               (row.in_current or within_off_window?),
+             do: [at],
+             else: []
+
+        _ ->
+          []
+      end
+
+    due_at =
+      case att["due_at"] do
+        at when is_integer(at) and at > now_ms and at <= horizon_ms ->
+          if not row.baseline and outcome in ["deferred", "waiting", "quiet"] and
+               (row.in_current or rolling_eligible?),
+             do: [at],
+             else: []
+
+        _ ->
+          []
+      end
+
+    prep_at =
+      case {att["prep_deferred_until"], att["prep_deferred_start_ms"]} do
+        {at, start_ms}
+        when is_integer(at) and is_integer(start_ms) and at > now_ms and at <= horizon_ms ->
+          if row.in_current and row.toolkit in ["googlecalendar", "outlook"] and
+               att["prep_start_ms"] != start_ms and at <= start_ms - @prep_min_lead_ms,
+             do: [at],
+             else: []
+
+        _ ->
+          []
+      end
+
+    next_at ++ due_at ++ prep_at
   end
 
   @doc "Whether the profile has items no consumer outcome covers yet."
   def pending?(profile_id), do: Repo.exists?(pending_items(profile_id))
 
-  @doc "Up to `limit` arrived or changed items without an outcome, prioritized by relationship tier and taken from sources in turn."
-  def pending(profile_id, limit) do
-    # Items retried after an unusable judgment come after new arrivals; within
-    # each arrival class, direct human/actionable relationships come ahead of
-    # watched channels and bulk background noise so CI or Drive bursts cannot
-    # starve fresh DMs, mentions, or direct mail.
-    from(i in pending_items(profile_id),
-      order_by: [
-        asc: not is_nil(fragment("?->>'outcome'", i.attention)),
-        asc:
-          fragment(
-            "CASE WHEN ? = ANY(?) THEN 0 WHEN ? = ANY(?) THEN 2 ELSE 1 END",
-            i.relationship,
-            ^@high_priority_relationships,
-            i.relationship,
-            ^@low_priority_relationships
-          ),
-        asc: i.changed_at,
-        asc: i.id
-      ],
-      limit: ^(limit * 3)
+  @doc """
+  Whether the profile has any current non-baseline item that has not yet been
+  screened (or changed since its last screening).
+  """
+  def unscreened_pending?(profile_id) when is_binary(profile_id) do
+    from(i in MemberSourceItem,
+      join: s in MemberSourceState,
+      on: s.profile_id == i.profile_id and s.source_id == i.source_id,
+      where:
+        i.profile_id == ^profile_id and
+          not i.baseline and
+          not is_nil(s.collected_at) and
+          (is_nil(s.failure) or s.attempted_at <= s.collected_at) and
+          (is_nil(i.attention) or fragment("?->>'outcome' IS NULL", i.attention)) and
+          fragment("? = ANY(?)", i.item_key, s.current_keys),
+      limit: 1
     )
-    |> Repo.all()
+    |> Repo.exists?()
+  end
+
+  @doc "Up to `limit` arrived or changed items without an outcome, reserving bounded slots for due wakeups and prioritizing by relationship tier across sources."
+  def pending(profile_id, limit) when is_integer(limit) and limit > 0 do
+    wakeup_reserve = min(@due_wakeup_reserve, max(div(limit, 4), 1))
+
+    wakeups =
+      from(i in pending_items(profile_id),
+        where: fragment("?->>'outcome'", i.attention) in ["deferred", "waiting", "quiet"],
+        order_by: [
+          asc:
+            fragment(
+              "CASE WHEN ? = ANY(?) THEN 0 WHEN ? = ANY(?) THEN 2 ELSE 1 END",
+              i.relationship,
+              ^@high_priority_relationships,
+              i.relationship,
+              ^@low_priority_relationships
+            ),
+          asc:
+            fragment(
+              "LEAST(COALESCE((?->>'due_at')::bigint, 9223372036854775807), COALESCE((?->>'next_at')::bigint, 9223372036854775807))",
+              i.attention,
+              i.attention
+            ),
+          asc: i.changed_at,
+          asc: i.id
+        ],
+        limit: ^(limit * 2)
+      )
+      |> Repo.all()
+      |> fair_order_items()
+
+    others =
+      from(i in pending_items(profile_id),
+        where:
+          is_nil(i.attention) or
+            fragment("?->>'outcome' IS NULL", i.attention) or
+            fragment("?->>'outcome'", i.attention) == "retry",
+        order_by: [
+          asc: not is_nil(fragment("?->>'outcome'", i.attention)),
+          asc:
+            fragment(
+              "CASE WHEN ? = ANY(?) THEN 0 WHEN ? = ANY(?) THEN 2 ELSE 1 END",
+              i.relationship,
+              ^@high_priority_relationships,
+              i.relationship,
+              ^@low_priority_relationships
+            ),
+          asc: i.changed_at,
+          asc: i.id
+        ],
+        limit: ^(limit * 3)
+      )
+      |> Repo.all()
+      |> fair_order_items()
+
+    {fresh, retries} = Enum.split_with(others, &(retried_rank(&1) == 0))
+    {reserved_wakeups, overflow_wakeups} = Enum.split(wakeups, wakeup_reserve)
+
+    (reserved_wakeups ++ fresh ++ overflow_wakeups ++ retries)
+    |> Enum.take(limit)
+  end
+
+  defp fair_order_items(items) do
+    items
     |> Enum.group_by(fn item ->
       {retried_rank(item), relationship_priority(item.relationship), item.source_id}
     end)
-    |> Enum.flat_map(fn {{retried, tier, _source_id}, items} ->
-      items
+    |> Enum.flat_map(fn {{retried, tier, _source_id}, group} ->
+      group
       |> Enum.with_index()
       |> Enum.map(fn {item, index} ->
         {{retried, tier, index, DateTime.to_unix(item.changed_at, :microsecond)}, item}
@@ -658,10 +966,9 @@ defmodule Comma.MemberSourceItems do
     end)
     |> Enum.sort_by(&elem(&1, 0))
     |> Enum.map(&elem(&1, 1))
-    |> Enum.take(limit)
   end
 
-  defp retried_rank(%{attention: %{"outcome" => outcome}}) when not is_nil(outcome), do: 1
+  defp retried_rank(%{attention: %{"outcome" => "retry"}}), do: 1
   defp retried_rank(_item), do: 0
 
   @doc false

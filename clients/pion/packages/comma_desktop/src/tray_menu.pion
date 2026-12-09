@@ -1,0 +1,534 @@
+// Custom-drawn desktop tray popover host (`MBPanel` on macOS, borderless clear floating panel on Windows/Linux):
+// - Smart cross-platform edge positioning (`tray_popup_frame`) from `hostapi::TrayActivate`'s icon rect + work area;
+// - Warm non-activating panel lifecycle (`ui::window_open_here`, `window_set_frame`, `window_set_visible`,
+//   `ui::window_focus_no_activate`) with blur dismissal and re-click toggle debounce;
+// - 60 s open-refresh throttle and queued manual refresh (`status-tray-usage.ts` parity).
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Window kind identity for the tray popover (`comma_host::window_kind("tray", ...)`).
+pub let TRAY_MENU_WHAT : String = "tray:menu"
+
+///|
+/// Gap between the tray icon edge and the visible popover card (logical points).
+pub let TRAY_EDGE_GAP : Double = 4.0
+
+///|
+/// Minimum margin between the visible popover card and any screen work-area edge (logical points).
+pub let TRAY_SCREEN_MARGIN : Double = 8.0
+
+///|
+/// Re-click debounce window after `window_blur` (ms): clicking the tray icon while the panel is open blurs the panel
+/// milliseconds before `tray_activate` arrives, so this prevents immediate reopen.
+pub let TRAY_RECLICK_DEBOUNCE_MS : Int64 = 250L
+
+///|
+/// Minimum interval between automatic usage refreshes triggered by opening the tray menu (`status-tray-usage.ts`).
+pub let TRAY_USAGE_OPEN_REFRESH_MS : Int64 = 60_000L
+
+// Maximum wait before clearing a stuck refresh indicator (15 s).
+let TRAY_USAGE_REFRESH_TIMEOUT_MS : Int64 = 15_000L
+
+fn clamp_d(v : Double, lo : Double, hi : Double) -> Double {
+  if hi < lo {
+    lo
+  } else if v < lo {
+    lo
+  } else if v > hi {
+    hi
+  } else {
+    v
+  }
+}
+
+///|
+/// Computes the floating panel's `(x, y, w, h)` in unified top-left logical coordinates from `ev` (`TrayActivate`),
+/// adapting to macOS top menu bar, Windows bottom/top/left/right taskbar, Linux SNI anchor points, and multi-DPI
+/// work areas while keeping the visible card clamped inside `[work_x, work_x + work_w] × [work_y, work_y + work_h]`.
+pub fn tray_popup_frame(
+  ev : hostapi::TrayActivate,
+  content_w : Double,
+  content_h : Double,
+  pad~ : Double = comma_app::TRAY_SHADOW_PAD,
+) -> (Double, Double, Double, Double) {
+  let has_work = ev.work_w > 0.0 && ev.work_h > 0.0
+  let eff_h = if has_work {
+    let max_h = ev.work_h - TRAY_SCREEN_MARGIN * 2.0
+    let cap = if max_h < 200.0 { 200.0 } else { max_h }
+    if content_h > cap { cap } else { content_h }
+  } else {
+    content_h
+  }
+  if !has_work {
+    let cx = if ev.x - content_w * 0.5 < 0.0 { 0.0 } else { ev.x - content_w * 0.5 }
+    let cy = if ev.y + ev.h + TRAY_EDGE_GAP < 0.0 { 0.0 } else { ev.y + ev.h + TRAY_EDGE_GAP }
+    return (cx - pad, cy - pad, content_w + pad * 2.0, eff_h + pad * 2.0)
+  }
+  let min_x = ev.work_x + TRAY_SCREEN_MARGIN
+  let max_x = ev.work_x + ev.work_w - content_w - TRAY_SCREEN_MARGIN
+  let min_y = ev.work_y + TRAY_SCREEN_MARGIN
+  let max_y = ev.work_y + ev.work_h - eff_h - TRAY_SCREEN_MARGIN
+  let icon_cx = ev.x + ev.w * 0.5
+  let icon_cy = ev.y + ev.h * 0.5
+  let (raw_x, raw_y) = if ev.y + ev.h <= ev.work_y + 24.0 {
+    // Top bar (macOS menu bar / Windows top taskbar / Linux top panel): open below icon
+    let y0 = ev.y + ev.h + TRAY_EDGE_GAP
+    let y1 = ev.work_y + TRAY_EDGE_GAP
+    (icon_cx - content_w * 0.5, if y0 > y1 { y0 } else { y1 })
+  } else if ev.y >= ev.work_y + ev.work_h - 24.0 {
+    // Bottom bar (Windows default taskbar / Linux bottom panel): open above icon
+    let y0 = ev.y - TRAY_EDGE_GAP - eff_h
+    let y1 = ev.work_y + ev.work_h - TRAY_SCREEN_MARGIN - eff_h
+    (icon_cx - content_w * 0.5, if y0 < y1 { y0 } else { y1 })
+  } else if ev.x + ev.w <= ev.work_x + 24.0 {
+    // Left-docked taskbar: open to the right of icon
+    let x0 = ev.x + ev.w + TRAY_EDGE_GAP
+    let x1 = ev.work_x + TRAY_EDGE_GAP
+    (if x0 > x1 { x0 } else { x1 }, icon_cy - eff_h * 0.5)
+  } else if ev.x >= ev.work_x + ev.work_w - 24.0 {
+    // Right-docked taskbar: open to the left of icon
+    let x0 = ev.x - TRAY_EDGE_GAP - content_w
+    let x1 = ev.work_x + ev.work_w - TRAY_SCREEN_MARGIN - content_w
+    (if x0 < x1 { x0 } else { x1 }, icon_cy - eff_h * 0.5)
+  } else {
+    // Point anchor inside work area (e.g. Linux SNI where w/h == 0)
+    let y = if icon_cy <= ev.work_y + ev.work_h * 0.5 {
+      ev.y + ev.h + TRAY_EDGE_GAP
+    } else {
+      ev.y - TRAY_EDGE_GAP - eff_h
+    }
+    (icon_cx - content_w * 0.5, y)
+  }
+  let card_x = clamp_d(raw_x, min_x, max_x)
+  let card_y = clamp_d(raw_y, min_y, max_y)
+  (card_x - pad, card_y - pad, content_w + pad * 2.0, eff_h + pad * 2.0)
+}
+
+///|
+/// JSON spec passed to `ui::window_open_here` for the borderless clear non-activating tray panel.
+pub fn tray_menu_spec(x : Double, y : Double, w : Double, h : Double) -> String {
+  let n = fn(d : Double) { d.to_string() }
+  "{\"what\":\"" + TRAY_MENU_WHAT + "\",\"role\":\"tray_menu\",\"title\":\"Comma\",\"panel\":true,\"visible\":false,\"clear\":true,\"noActivate\":true,\"minW\":1,\"minH\":1,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+}
+
+///|
+/// Injectable panel operations (live Invar host via `tray_panel_ports()`, or fake ports in unit tests).
+pub struct TrayPanelPorts {
+  pub open : (String) -> Int
+  pub set_frame : (Int, Double, Double, Double, Double) -> Unit
+  pub set_visible : (Int, Bool) -> Unit
+  pub focus_no_activate : (Int) -> Unit
+  pub close : (Int) -> Unit
+  pub is_open : (Int) -> Bool
+}
+
+///|
+/// Live Invar floating panel ports.
+pub fn tray_panel_ports() -> TrayPanelPorts {
+  TrayPanelPorts::{
+    open: fn(spec : String) { ui::window_open_here(spec) },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { hostapi::window_set_frame(wid, x, y, w, h) },
+    set_visible: fn(wid : Int, vis : Bool) { hostapi::window_set_visible(wid, vis) },
+    focus_no_activate: fn(wid : Int) { ui::window_focus_no_activate(wid) },
+    close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
+    is_open: fn(wid : Int) { ui::window_shows(wid) is Some(_) },
+  }
+}
+
+///|
+/// Pure state machine managing tray usage open-refresh throttling (60 s) and queued manual refreshes
+/// (`status-tray-usage.ts` parity).
+pub struct TrayUsageRefresh {
+  pub mut refreshing : Bool
+  pub mut failed : Bool
+  pub mut queued : Bool
+  pub mut last_open_refresh_ms : Int64
+  pub mut started_ms : Int64
+  pub mut baseline_read_ms : Int64
+  pub mut baseline_failed : Option[(String, String)]
+  pub mut baseline_billing_failed : String
+  pub mut baseline_models_failed : String
+  pub mut dispatched_billing : Bool
+  pub mut dispatched_models : Bool
+  pub mut saw_loading : Bool
+  pub mut prof_saw_error : Bool
+  pub pending_profiles : Array[String]
+  pub pending_profile_seqs : Array[(String, Int)]
+}
+
+pub fn TrayUsageRefresh::new() -> TrayUsageRefresh {
+  TrayUsageRefresh::{
+    refreshing: false,
+    failed: false,
+    queued: false,
+    last_open_refresh_ms: -1L,
+    started_ms: 0L,
+    baseline_read_ms: 0L,
+    baseline_failed: None,
+    baseline_billing_failed: "",
+    baseline_models_failed: "",
+    dispatched_billing: false,
+    dispatched_models: false,
+    saw_loading: false,
+    prof_saw_error: false,
+    pending_profiles: [],
+    pending_profile_seqs: [],
+  }
+}
+
+pub fn TrayUsageRefresh::reset(self : TrayUsageRefresh) -> Unit {
+  self.refreshing = false
+  self.failed = false
+  self.queued = false
+  self.last_open_refresh_ms = -1L
+  self.started_ms = 0L
+  self.baseline_read_ms = 0L
+  self.baseline_failed = None
+  self.baseline_billing_failed = ""
+  self.baseline_models_failed = ""
+  self.dispatched_billing = false
+  self.dispatched_models = false
+  self.saw_loading = false
+  self.prof_saw_error = false
+  self.pending_profiles.clear()
+  self.pending_profile_seqs.clear()
+}
+
+fn tray_profile_result_of(results : Array[comma_app_state::ProfileResultRow], id : String) -> Option[comma_app_state::ProfileResultRow] {
+  for r in results {
+    if r.id == id {
+      return Some(r)
+    }
+  }
+  None
+}
+
+fn tray_can_refresh(m : comma_app_state::AppModel) -> Bool {
+  let signed_in = signals::untracked(fn() { m.route.get() }) != comma_app_state::Route::Login
+  if !signed_in {
+    return false
+  }
+  let ws = signals::untracked(fn() { m.ui.workspace_id.get() })
+  let acc_ws = signals::untracked(fn() { m.account.get().workspace })
+  ws != "" || (acc_ws != "" && acc_ws != comma_app_state::fixture_account.workspace)
+}
+
+fn TrayUsageRefresh::begin_read(self : TrayUsageRefresh, now_ms : Int64, m : comma_app_state::AppModel, check_quotas : Bool, dispatch : (comma_core::CoreCmd) -> Unit) -> Unit {
+  let feed = signals::untracked(fn() { m.settings_feed.get() })
+  self.refreshing = true
+  self.failed = false
+  self.dispatched_billing = true
+  self.dispatched_models = false
+  self.saw_loading = false
+  self.prof_saw_error = false
+  self.last_open_refresh_ms = now_ms
+  self.started_ms = now_ms
+  self.baseline_read_ms = match feed.billing { Some(b) => b.read_ms; None => 0L }
+  self.baseline_failed = feed.failed
+  self.baseline_billing_failed = feed.billing_failed
+  self.baseline_models_failed = feed.models_failed
+  self.pending_profiles.clear()
+  self.pending_profile_seqs.clear()
+  dispatch(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::RefreshBilling))
+  if !check_quotas {
+    // 1:1 `status-tray-usage.ts` `opened()`: read billing + profiles list only, NEVER POST .../quota to providers.
+    self.dispatched_models = true
+    dispatch(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("profiles")))
+    return
+  }
+  // 1:1 `status-tray-usage.ts` `refresh()`: POST .../quota ONLY for the actually shown accounts (up to 3 with displayable windows).
+  match feed.models {
+    None => {
+      self.dispatched_models = true
+      dispatch(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::Open("profiles")))
+    }
+    Some(mv) => {
+      for p in comma_app::tray_usage_profiles(mv.profiles) {
+        let base_seq = match tray_profile_result_of(feed.quota_results, p.id) { Some(r) => r.seq; None => 0 }
+        self.pending_profiles.push(p.id)
+        self.pending_profile_seqs.push((p.id, base_seq))
+        dispatch(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::CheckProfile(p.id)))
+      }
+    }
+  }
+}
+
+///|
+/// Triggers an immediate billing + shown-account quota refresh (or queues one follow-up if already running).
+pub fn TrayUsageRefresh::trigger(self : TrayUsageRefresh, now_ms : Int64, m : comma_app_state::AppModel, dispatch : (comma_core::CoreCmd) -> Unit) -> Bool {
+  if !tray_can_refresh(m) {
+    return false
+  }
+  if self.refreshing {
+    self.queued = true
+    return false
+  }
+  self.begin_read(now_ms, m, true, dispatch)
+  true
+}
+
+///|
+/// Triggers a throttled billing + profiles-only read when opening the tray popover (at most once per 60 s;
+/// never calls `POST .../quota` on open).
+pub fn TrayUsageRefresh::on_open(self : TrayUsageRefresh, now_ms : Int64, m : comma_app_state::AppModel, dispatch : (comma_core::CoreCmd) -> Unit) -> Bool {
+  if !tray_can_refresh(m) || self.refreshing {
+    return false
+  }
+  if self.last_open_refresh_ms >= 0L && now_ms - self.last_open_refresh_ms >= 0L && now_ms - self.last_open_refresh_ms < TRAY_USAGE_OPEN_REFRESH_MS {
+    return false
+  }
+  self.begin_read(now_ms, m, false, dispatch)
+  true
+}
+
+///|
+/// Polls completion of an in-flight usage refresh; checks `billing_failed`, `models_failed`, and profile errors in
+/// `feed.failed`; treats 15 s timeout as explicit failure rather than false success; runs one queued manual refresh.
+pub fn TrayUsageRefresh::poll(self : TrayUsageRefresh, now_ms : Int64, m : comma_app_state::AppModel, dispatch : (comma_core::CoreCmd) -> Unit) -> Bool {
+  if !self.refreshing {
+    return false
+  }
+  let feed = signals::untracked(fn() { m.settings_feed.get() })
+  let mut prof_busy = false
+  for id in self.pending_profiles {
+    if feed.quota_busy.contains(id) {
+      prof_busy = true
+    }
+  }
+  // Authoritative per-profile quota completion check: inspect only the accounts dispatched by this tray round
+  // (`pending_profile_seqs`) against `feed.quota_results`, completely immune to concurrent checks and profile mutations.
+  let mut prof_result_err = false
+  let mut prof_result_settled = false
+  let mut prof_all_tracked = self.pending_profile_seqs.length() > 0
+  for entry in self.pending_profile_seqs {
+    let (id, base_seq) = entry
+    match tray_profile_result_of(feed.quota_results, id) {
+      Some(r) if r.seq > base_seq => {
+        prof_result_settled = true
+        if !r.ok {
+          prof_result_err = true
+        }
+      }
+      _ => prof_all_tracked = false
+    }
+  }
+  // Synthetic-feed fallback (for unit tests populating `feed.failed` directly without `comma_core` `quota_results`):
+  // only evaluate once `quota_busy` has drained so concurrent profile mutations (`PATCH`/`DELETE`) never taint an in-flight quota check.
+  if prof_busy || feed.failed != self.baseline_failed {
+    self.baseline_failed = None
+  }
+  let mut prof_fallback_failed = false
+  if !prof_busy && !prof_all_tracked {
+    match feed.failed {
+      Some((k, _)) if self.baseline_failed != feed.failed => {
+        for entry in self.pending_profile_seqs {
+          let (id, base_seq) = entry
+          let has_own = match tray_profile_result_of(feed.quota_results, id) {
+            Some(r) => r.seq > base_seq
+            None => false
+          }
+          if !has_own && k == "account:" + id {
+            prof_fallback_failed = true
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  let wait_billing = self.dispatched_billing && feed.billing_loading
+  let wait_models = self.dispatched_models && feed.profiles_loading
+  if wait_billing || wait_models || prof_busy {
+    self.saw_loading = true
+  }
+  if prof_result_err || prof_fallback_failed {
+    self.prof_saw_error = true
+  }
+  let cur_read_ms = match feed.billing { Some(b) => b.read_ms; None => 0L }
+  let billing_changed = self.dispatched_billing && cur_read_ms > 0L && cur_read_ms != self.baseline_read_ms
+  let elapsed = now_ms - self.started_ms
+  // 1:1 `status-tray-usage.ts:158-177`: only evaluate pass/fail for requests actually dispatched in this round,
+  // and never latch a prior round's leftover error while this round's request is still in flight.
+  let billing_err_settled = self.dispatched_billing && !feed.billing_loading && feed.billing_failed != "" && (self.saw_loading || feed.billing_failed != self.baseline_billing_failed || elapsed >= 250L)
+  let models_err_settled = self.dispatched_models && !feed.profiles_loading && feed.models_failed != "" && (self.saw_loading || feed.models_failed != self.baseline_models_failed || elapsed >= 250L)
+  let done_naturally = !wait_billing && !wait_models && !prof_busy && (billing_changed || prof_result_settled || self.saw_loading || billing_err_settled || models_err_settled || self.prof_saw_error || elapsed >= 250L)
+  let timed_out = !done_naturally && elapsed >= TRAY_USAGE_REFRESH_TIMEOUT_MS
+  if !done_naturally && !timed_out {
+    return false
+  }
+  let billing_err_final = self.dispatched_billing && feed.billing_failed != ""
+  let models_err_final = self.dispatched_models && feed.models_failed != ""
+  self.refreshing = false
+  self.failed = timed_out || billing_err_final || models_err_final || prof_result_err || self.prof_saw_error
+  self.dispatched_billing = false
+  self.dispatched_models = false
+  self.pending_profiles.clear()
+  self.pending_profile_seqs.clear()
+  if self.queued {
+    self.queued = false
+    let _ = self.trigger(now_ms, m, dispatch)
+  }
+  true
+}
+
+///|
+/// Controls the native floating tray popover panel lifecycle and reactive state.
+pub struct TrayMenuHost {
+  ports : TrayPanelPorts
+  pub mut wid : Int
+  pub mut open : Bool
+  pub mut closed_at_ms : Int64
+  pub mut last_anchor : Option[hostapi::TrayActivate]
+  pub mut last_frame : (Double, Double, Double, Double)
+  pub usage : TrayUsageRefresh
+  pub extras_sig : signals::Signal[comma_app::TrayMenuExtras]
+  pub max_height_sig : signals::Signal[Double]
+  pub open_rev_sig : signals::Signal[Int]
+}
+
+pub fn TrayMenuHost::new(ports~ : TrayPanelPorts = tray_panel_ports()) -> TrayMenuHost {
+  let extras_sig = signals::signal(comma_app::tray_menu_extras_default)
+  extras_sig.set_broadcast(true)
+  let max_height_sig = signals::signal(0.0)
+  max_height_sig.set_broadcast(true)
+  let open_rev_sig = signals::signal(0)
+  open_rev_sig.set_broadcast(true)
+  TrayMenuHost::{
+    ports,
+    wid: 0,
+    open: false,
+    closed_at_ms: -1L,
+    last_anchor: None,
+    last_frame: (0.0, 0.0, 0.0, 0.0),
+    usage: TrayUsageRefresh::new(),
+    extras_sig,
+    max_height_sig,
+    open_rev_sig,
+  }
+}
+
+///|
+/// Hides the floating panel (keeping the GPU slot warm for instant subsequent opens).
+pub fn TrayMenuHost::hide(self : TrayMenuHost, now_ms : Int64) -> Unit {
+  if self.open {
+    if self.wid > 0 {
+      (self.ports.set_visible)(self.wid, false)
+    }
+    self.open = false
+    self.closed_at_ms = now_ms
+  }
+}
+
+///|
+/// Handles `hostapi::system_window_blur(json)` for `wid`.
+pub fn TrayMenuHost::on_blur(self : TrayMenuHost, wid : Int, now_ms : Int64) -> Bool {
+  if self.open && self.wid > 0 && wid == self.wid {
+    self.hide(now_ms)
+    true
+  } else {
+    false
+  }
+}
+
+///|
+/// Handles `hostapi::system_tray_activate(json)`: toggles the custom Invar popover open/closed with blur debounce.
+pub fn TrayMenuHost::on_activate(
+  self : TrayMenuHost,
+  ev : hostapi::TrayActivate,
+  now_ms : Int64,
+  m : comma_app_state::AppModel,
+  base_extras : comma_app::TrayMenuExtras,
+  dispatch : (comma_core::CoreCmd) -> Unit,
+) -> Bool {
+  if self.open {
+    self.hide(now_ms)
+    return false
+  }
+  if self.closed_at_ms >= 0L && now_ms - self.closed_at_ms >= 0L && now_ms - self.closed_at_ms < TRAY_RECLICK_DEBOUNCE_MS {
+    return false
+  }
+  let _ = self.usage.on_open(now_ms, m, dispatch)
+  let display_now_ms = if base_extras.now_ms > 0L { base_extras.now_ms } else { now_ms }
+  let extras = comma_app::TrayMenuExtras::{
+    ..base_extras,
+    usage_refreshing: self.usage.refreshing,
+    usage_refresh_failed: self.usage.failed,
+    now_ms: display_now_ms,
+  }
+  self.extras_sig.set(extras)
+  // Bump open_rev on each open so deferred structural row changes (added/removed tasks, arrived subscriptions)
+  // apply cleanly when reopening, while staying strictly frozen while open (`StatusMenuController.swift:101-113`).
+  self.open_rev_sig.set(signals::untracked(fn() { self.open_rev_sig.get() }) + 1)
+  let snap = signals::untracked(fn() { comma_app::tray_menu_snapshot(m, extras) })
+  let est_h = comma_app::tray_menu_estimated_height(snap)
+  let max_card_h = if ev.work_h > 0.0 {
+    let cap = ev.work_h - TRAY_SCREEN_MARGIN * 2.0
+    if cap < 200.0 { 200.0 } else { cap }
+  } else {
+    0.0
+  }
+  self.max_height_sig.set(max_card_h)
+  let frame = tray_popup_frame(ev, comma_app::TRAY_MENU_WIDTH, est_h)
+  let (x, y, w, h) = frame
+  if self.wid <= 0 || !(self.ports.is_open)(self.wid) {
+    self.wid = (self.ports.open)(tray_menu_spec(x, y, w, h))
+  }
+  if self.wid <= 0 {
+    return false
+  }
+  (self.ports.set_frame)(self.wid, x, y, w, h)
+  (self.ports.set_visible)(self.wid, true)
+  (self.ports.focus_no_activate)(self.wid)
+  self.open = true
+  self.last_anchor = Some(ev)
+  self.last_frame = frame
+  true
+}
+
+///|
+/// Keeps usage refresh state and in-place extras (status capsule, keep-awake, recording badge) synchronized while open;
+/// structural row additions/removals and panel height resizes are deferred until the menu closes and reopens.
+pub fn TrayMenuHost::sync(
+  self : TrayMenuHost,
+  now_ms : Int64,
+  m : comma_app_state::AppModel,
+  base_extras : comma_app::TrayMenuExtras,
+  dispatch : (comma_core::CoreCmd) -> Unit,
+) -> Unit {
+  let _ = self.usage.poll(now_ms, m, dispatch)
+  if !self.open {
+    return
+  }
+  let prev = signals::untracked(fn() { self.extras_sig.get() })
+  let raw_display_ms = if base_extras.now_ms > 0L { base_extras.now_ms } else { now_ms }
+  let display_now_ms = if prev.now_ms > 0L && raw_display_ms >= prev.now_ms && raw_display_ms - prev.now_ms < 15_000L {
+    prev.now_ms
+  } else {
+    raw_display_ms
+  }
+  let extras = comma_app::TrayMenuExtras::{
+    ..base_extras,
+    usage_refreshing: self.usage.refreshing,
+    usage_refresh_failed: self.usage.failed,
+    now_ms: display_now_ms,
+  }
+  if prev != extras {
+    self.extras_sig.set(extras)
+  }
+}
+
+///|
+/// Closes and discards the floating panel (e.g. when the menu bar icon preference is turned off).
+pub fn TrayMenuHost::close_panel(self : TrayMenuHost, now_ms : Int64) -> Unit {
+  self.hide(now_ms)
+  if self.wid > 0 {
+    (self.ports.close)(self.wid)
+    self.wid = 0
+  }
+}

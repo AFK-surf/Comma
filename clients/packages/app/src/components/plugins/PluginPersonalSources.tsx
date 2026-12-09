@@ -24,7 +24,13 @@ const toolkitNames: Readonly<Record<string, string>> = {
   gmail: "Gmail",
   googlecalendar: "Google Calendar",
   googledrive: "Google Drive",
+  outlook: "Outlook",
   slack: "Slack",
+};
+
+export type PersonalSourceReauthorizeOptions = {
+  mode?: "add" | "repair";
+  accountId?: string;
 };
 
 /** A 28px row action whose hit area reaches 42px without changing the row. */
@@ -45,7 +51,11 @@ export function PluginPersonalSources({
   plugin: Pick<CommaPlugin, "name" | "brand">;
   personalSources: PersonalSourcesState;
   reauthorizingConnectionId: string | undefined;
-  onReauthorize: (connectionId: string, bindingId?: string) => void;
+  onReauthorize: (
+    connectionId: string,
+    bindingId?: string,
+    options?: PersonalSourceReauthorizeOptions
+  ) => void;
 }) {
   const messages = useCommaMessages();
   const { error, retry } = personalSources;
@@ -186,26 +196,39 @@ function PersonalSourceRow({
   pluginBrand: string | null | undefined;
   personalSources: PersonalSourcesState;
   reauthorizing: boolean;
-  onReauthorize: (connectionId: string, bindingId?: string) => void;
+  onReauthorize: (
+    connectionId: string,
+    bindingId?: string,
+    options?: PersonalSourceReauthorizeOptions
+  ) => void;
 }) {
   const messages = useCommaMessages();
-  const { confirmation, pending, prepare, confirm, cancel } = personalSources;
+  const { confirmation, pending, prepare, confirm, remove, cancel } = personalSources;
+  const isReady = source.state === "ready";
   const needsAuthorization = source.state === "needs_authorization";
   // The grant exists but lacks a scope the plugin needs now, or was revoked.
   const needsReauthorization = source.state === "needs_reauthorization";
   const activeConfirmation =
     confirmation?.toolkit === source.toolkit ? confirmation : undefined;
+  const connectedAccounts =
+    source.kind === "composio" && source.accounts && source.accounts.length > 0
+      ? source.accounts
+      : undefined;
+  const connectedIds = new Set(connectedAccounts?.map((account) => account.id) ?? []);
   const candidates =
     source.kind === "composio"
       ? source.candidates.filter(
-          (candidate) => candidate.id !== source.selectedAccountId
+          (candidate) =>
+            candidate.id !== source.selectedAccountId && !connectedIds.has(candidate.id)
         )
       : [];
-  // Each connected account to choose sits with Reconnect. Beside the account in
-  // use it is a switch. An account ID means nothing to its owner: its ending
-  // appears only to tell accounts apart.
+  // Each connected account to choose sits with Reconnect. Beside already-connected
+  // accounts on multi-account sources it adds rather than switching. An account ID
+  // means nothing to its owner: its ending appears only to tell accounts apart.
   const candidateLabel = (accountId: string) => {
     const suffix = accountId.slice(-4);
+    if (connectedAccounts)
+      return messages.plugins_personal_source_add_existing({ suffix });
     if (source.state === "ready")
       return messages.plugins_personal_source_switch_account({ suffix });
     return candidates.length > 1
@@ -242,39 +265,126 @@ function PersonalSourceRow({
             }
             isDisabled={pending !== undefined}
             key={candidate.id}
-            onPress={() => void prepare(source, candidate.id)}
+            onPress={() =>
+              void prepare(source, candidate.id, connectedAccounts ? "add" : undefined)
+            }
             size="sm"
           >
             {candidateLabel(candidate.id)}
           </Button>
         ))}
-        <Button
-          aria-label={
-            needsAuthorization
-              ? messages.plugins_connect_named({ name })
-              : messages.plugins_reconnect_named({ name })
-          }
-          className={rowActionClassName}
-          hierarchy={
-            needsAuthorization || needsReauthorization
-              ? "secondary-gray"
-              : "tertiary-gray"
-          }
-          iconLeading={
-            reauthorizing ? <LoaderIcon className="animate-spin" /> : undefined
-          }
-          isDisabled={pending !== undefined || reauthorizing}
-          onPress={() => {
-            cancel();
-            onReauthorize(source.connectionId, source.bindingId);
-          }}
-          size="sm"
-        >
-          {needsAuthorization
-            ? messages.plugins_connect()
-            : messages.plugins_reconnect()}
-        </Button>
+        {connectedAccounts ? (
+          <Button
+            aria-label={messages.plugins_add_account_named({ name })}
+            className={rowActionClassName}
+            hierarchy="secondary-gray"
+            iconLeading={
+              reauthorizing ? <LoaderIcon className="animate-spin" /> : undefined
+            }
+            isDisabled={pending !== undefined || reauthorizing}
+            onPress={() => {
+              cancel();
+              onReauthorize(source.connectionId, undefined, { mode: "add" });
+            }}
+            size="sm"
+          >
+            {messages.plugins_add_account()}
+          </Button>
+        ) : (
+          <Button
+            aria-label={
+              needsAuthorization
+                ? messages.plugins_connect_named({ name })
+                : isReady
+                  ? messages.plugins_reauthorize_named({ name })
+                  : messages.plugins_reconnect_named({ name })
+            }
+            className={rowActionClassName}
+            hierarchy={
+              needsAuthorization || needsReauthorization
+                ? "secondary-gray"
+                : "tertiary-gray"
+            }
+            iconLeading={
+              reauthorizing ? <LoaderIcon className="animate-spin" /> : undefined
+            }
+            isDisabled={pending !== undefined || reauthorizing}
+            onPress={() => {
+              cancel();
+              onReauthorize(source.connectionId, source.bindingId);
+            }}
+            size="sm"
+          >
+            {needsAuthorization
+              ? messages.plugins_connect()
+              : isReady
+                ? messages.plugins_reauthorize()
+                : messages.plugins_reconnect()}
+          </Button>
+        )}
       </div>
+      {connectedAccounts ? (
+        <ul className="col-span-2 col-start-2 m-0 mt-xs flex list-none flex-col gap-xs p-0">
+          {connectedAccounts.map((account) => {
+            const label =
+              account.label?.trim() ||
+              messages.plugins_personal_source_account_ending({
+                suffix: account.id.slice(-4),
+              });
+            const accountNeedsReauth = account.state === "needs_reauthorization";
+            const removing =
+              pending?.type === "remove" && pending.accountId === account.id;
+            return (
+              <li
+                className="flex items-center justify-between gap-md rounded-lg bg-secondary px-md py-xs text-sm"
+                key={account.id}
+              >
+                <span className="flex min-w-0 flex-col gap-xxs">
+                  <span className="truncate text-primary">{label}</span>
+                  {accountNeedsReauth ? (
+                    <span className="text-pretty text-xs text-error-primary">
+                      {messages.plugins_personal_source_needs_reauthorization()}
+                    </span>
+                  ) : null}
+                </span>
+                <div className="flex shrink-0 items-center gap-xs">
+                  <Button
+                    aria-label={messages.plugins_reconnect_named({ name: label })}
+                    className={rowActionClassName}
+                    hierarchy={accountNeedsReauth ? "secondary-gray" : "tertiary-gray"}
+                    isDisabled={pending !== undefined || reauthorizing}
+                    onPress={() => {
+                      cancel();
+                      onReauthorize(source.connectionId, undefined, {
+                        mode: "repair",
+                        accountId: account.id,
+                      });
+                    }}
+                    size="sm"
+                  >
+                    {messages.plugins_reconnect()}
+                  </Button>
+                  <Button
+                    aria-label={messages.plugins_remove_account_named({
+                      account: label,
+                    })}
+                    className={rowActionClassName}
+                    hierarchy="tertiary-gray"
+                    iconLeading={
+                      removing ? <LoaderIcon className="animate-spin" /> : undefined
+                    }
+                    isDisabled={pending !== undefined || reauthorizing}
+                    onPress={() => void remove(source, account.id)}
+                    size="sm"
+                  >
+                    {messages.plugins_remove_account()}
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
       {source.kind === "composio" ? (
         <div className="col-span-2 col-start-2">
           <ConfirmationPanel
@@ -374,6 +484,9 @@ function sourceSubtitle(
     if (parts.length > 0) return parts.join(" · ");
   }
   if (source.state === "ready") {
+    if (source.kind === "composio" && source.accounts && source.accounts.length > 0) {
+      return messages.plugins_personal_source_ready();
+    }
     const labels = source.accountLabels
       ?.map((label) => label.trim())
       .filter((label) => label.length > 0);

@@ -990,7 +990,7 @@ enum PageState {
 
 ///|
 /// The Tasks page in `parent`.
-pub fn tasks_page(parent : view::View, f : Frame) -> Unit {
+pub fn tasks_page(parent : view::View, f : Frame, active~ : () -> Bool = fn() { true }) -> Unit {
   let m = f.model
   // (the page's own: the cards checked into a selection, none as the page is made)
   let picked : signals::Signal[Array[String]] = signals::signal([])
@@ -1020,14 +1020,21 @@ pub fn tasks_page(parent : view::View, f : Frame) -> Unit {
     // Isolate `seen` behind a single effect so route transitions away from Tasks never fan out through
     // board/list `scrolls_window` and `keyed_by` subscribers.
     page.reacts(fn() {
-      match m.route.get() {
-        comma_app_state::Route::Tasks(_, _, _) => Some(read_seen())
-        _ => None
+      if active() {
+        match m.route.get() {
+          comma_app_state::Route::Tasks(_, _, None) => Some(read_seen())
+          _ => None
+        }
+      } else {
+        None
       }
     }, fn(next : Option[(Array[comma_app_state::TaskItem], Bool)]) -> Unit {
       match next {
         Some(v) => seen.set(v)
-        None => ()
+        None =>
+          if picked.untracked().length() > 0 {
+            picked.set([])
+          }
       }
     }, at_start=false)
     // (Escape lets go of a selection: TaskWorkspace.tsx's keydown while one stands)
@@ -1047,7 +1054,12 @@ pub fn tasks_page(parent : view::View, f : Frame) -> Unit {
       }
     })
     // (a read that failed while Tasks are on show is said in a notice, the board kept: TASKS_SYNC_ERROR_TOAST_ID)
-    page.reacts(fn() { if m.tasks.get().length() > 0 { m.more.tasks_load.get().error } else { "" } }, fn(code : String) -> Unit {
+    page.reacts(fn() {
+      match m.route.get() {
+        comma_app_state::Route::Tasks(_, _, None) => if m.tasks.get().length() > 0 { m.more.tasks_load.get().error } else { "" }
+        _ => ""
+      }
+    }, fn(code : String) -> Unit {
       if code != "" {
         m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(load_error_words(code), "", comma_app_state::NoticeTone::NoticeFailed)))
       }
@@ -1105,22 +1117,97 @@ pub fn tasks_page(parent : view::View, f : Frame) -> Unit {
     let _ = page.box(fn(n : view::View) -> Unit { keepalive_notice(n, f) })
     let _ = page.box(fn(content : view::View) -> Unit {
       let _ = content.fill()
-      // (Feed and Split handle their own states: Split keeps the right inline New task card mounted while rail loads/empty)
-      content.switch_by(fn() { let view_ = signals_view(m); (if view_ == comma_app_state::TasksView::Feed || view_ == comma_app_state::TasksView::Inbox { PageState::PageTasks } else { state() }, view_) }, fn(v : view::View, key : (PageState, comma_app_state::TasksView)) -> Unit {
-        let _ = v.fill()
-        match key.0 {
-          PageState::PageLoading => page_loading(v)
-          PageState::PageFailed => page_failed(v, m)
-          PageState::PageEmpty => page_empty(v, m, true)
-          PageState::PageNoMatches => page_empty(v, m, false)
-          PageState::PageTasks =>
-          match key.1 {
-            comma_app_state::TasksView::Inbox => tasks_split(v, f, shown, picked, state)
-            comma_app_state::TasksView::Board => tasks_board(v, f, shown, picked)
-            comma_app_state::TasksView::List => tasks_list(v, f, shown, picked)
-            comma_app_state::TasksView::Feed => tasks_feed(v, f)
+      // Lazily mount and retain visited Board / Inbox(Split) / List / Feed subtrees behind `laid_nowhere` + `quiet_cycles`
+      // so switching between Tasks views avoids tearing down and rebuilding 100+ cards/rows, and ignore `m.tasks_view`
+      // changes while `tasks_page` itself is hidden.
+      let read_mode = fn() -> (PageState, Int) {
+        let view_ = signals_view(m)
+        let st = if view_ == comma_app_state::TasksView::Feed || view_ == comma_app_state::TasksView::Inbox {
+          PageState::PageTasks
+        } else {
+          state()
+        }
+        let vid = match view_ {
+          comma_app_state::TasksView::Inbox => 0
+          comma_app_state::TasksView::Board => 1
+          comma_app_state::TasksView::List => 2
+          comma_app_state::TasksView::Feed => 3
+        }
+        (st, vid)
+      }
+      let (init_st, init_vid) = signals::untracked(read_mode)
+      let non_task_state : signals::Signal[Option[PageState]] = signals::signal(match init_st {
+        PageState::PageTasks => None
+        other => Some(other)
+      })
+      let view_mounted : Array[signals::Signal[Bool]] = []
+      let view_active : Array[signals::Signal[Bool]] = []
+      for i in 0..<4 {
+        let on = init_st == PageState::PageTasks && i == init_vid
+        view_mounted.push(signals::signal(on))
+        view_active.push(signals::signal(on))
+      }
+      let prev_vid = [if init_st == PageState::PageTasks { init_vid } else { -1 }]
+      content.reacts(fn() {
+        if active() { Some(read_mode()) } else { None }
+      }, fn(next : Option[(PageState, Int)]) -> Unit {
+        match next {
+          None => ()
+          Some((st, vid)) => {
+            let want_non_task : Option[PageState] = match st {
+              PageState::PageTasks => None
+              other => Some(other)
+            }
+            if non_task_state.untracked() != want_non_task {
+              non_task_state.set(want_non_task)
+            }
+            let next_vid = if st == PageState::PageTasks { vid } else { -1 }
+            let pv = prev_vid[0]
+            if pv != next_vid {
+              if pv >= 0 && pv < 4 {
+                view_active[pv].set(false)
+              }
+              if next_vid >= 0 && next_vid < 4 {
+                if !view_mounted[next_vid].untracked() {
+                  view_mounted[next_vid].set(true)
+                }
+                view_active[next_vid].set(true)
+              }
+              prev_vid[0] = next_vid
+            }
           }
         }
+      }, at_start=false)
+      content.switch_by(fn() { non_task_state.get() }, fn(v : view::View, st : Option[PageState]) -> Unit {
+        match st {
+          None => ()
+          Some(PageState::PageLoading) => { let _ = v.fill(); page_loading(v) }
+          Some(PageState::PageFailed) => { let _ = v.fill(); page_failed(v, m) }
+          Some(PageState::PageEmpty) => { let _ = v.fill(); page_empty(v, m, true) }
+          Some(PageState::PageNoMatches) => { let _ = v.fill(); page_empty(v, m, false) }
+          Some(PageState::PageTasks) => ()
+        }
+      })
+      let retain_view = fn(idx : Int, build : (view::View) -> Unit) -> Unit {
+        let vm = view_mounted[idx]
+        let va = view_active[idx]
+        content.show(fn() { vm.get() }, fn(v : view::View) -> Unit {
+          f.layer.scope_surface(v, fn() { active() && va.get() })
+          let _ = v
+            .fill()
+            .laid_nowhere(view::Live::By(fn() { !va.get() }))
+            .quiet_cycles(view::Live::By(fn() { !va.get() }))
+          build(v)
+        })
+      }
+      retain_view(0, fn(v : view::View) { tasks_split(v, f, shown, picked, state) })
+      retain_view(1, fn(v : view::View) { tasks_board(v, f, shown, picked) })
+      retain_view(2, fn(v : view::View) { tasks_list(v, f, shown, picked) })
+      // Feed owns a live server feed subscription (`MoreCmd::FeedHide` on leave), so it unmounts when inactive.
+      let feed_on = view_active[3]
+      content.show(fn() { active() && feed_on.get() }, fn(v : view::View) -> Unit {
+        let _ = v.fill()
+        tasks_feed(v, f)
       })
     })
     // (SelectionBar while cards are checked: "n selected", Ask Comma, Archive, clear)
@@ -1696,20 +1783,41 @@ fn text_mono(s : String) -> text::Run {
 /// find while one is on and Show task details at its end) over its conversation (the senders named over their
 /// bubbles) and the composer.
 /// The conversation is `chat` when given, else the model's for the task (`ChatLoaded`).
-pub fn task_detail_page(parent : view::View, f : Frame, chat? : Array[comma_app_state::Message]) -> Unit {
+pub fn task_detail_page(parent : view::View, f : Frame, chat? : Array[comma_app_state::Message], dialogs~ : Bool = true) -> Unit {
   let m = f.model
   set_chat_layer(f.layer)
-  reset_chat_dialogs()
+  if dialogs {
+    reset_chat_dialogs()
+  }
+  // Keep the active task id sticky when this retained route slot is hidden so returning to the same task
+  // reuses its detail pane instead of unmounting to `""`.
+  let active_id : signals::Signal[String] = signals::signal(match signals::untracked(fn() { m.route.get() }) {
+    comma_app_state::Route::Tasks(_, _, Some(i)) => i
+    _ => ""
+  })
+  parent.reacts(fn() {
+    match m.route.get() {
+      comma_app_state::Route::Tasks(_, _, Some(i)) => Some(i)
+      _ => None
+    }
+  }, fn(next : Option[String]) -> Unit {
+    match next {
+      Some(i) => if i != active_id.untracked() { active_id.set(i) }
+      None => ()
+    }
+  }, at_start=false)
   // (the dialogs a task's page opens: a message sent on to a collaboration, the Task's public link, the run switched
   // to another model (opened from the details' model))
   let switching = signals::signal(false)
   let _ = parent.box(fn(d : view::View) -> Unit {
     let _ = d.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
-    send_to_dialog(f.layer, m)
-    share_dialog(f.layer, m)
-    task_run_dialog(d, f, fn() { match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(i)) => i; _ => "" } }, switching)
+    if dialogs {
+      send_to_dialog(f.layer, m)
+      share_dialog(f.layer, m)
+    }
+    task_run_dialog(d, f, fn() { active_id.get() }, switching)
   })
-  parent.switch_by(fn() { match m.route.get() { comma_app_state::Route::Tasks(_, _, Some(i)) => i; _ => "" } }, fn(slot : view::View, id : String) -> Unit {
+  parent.switch_by(fn() { active_id.get() }, fn(slot : view::View, id : String) -> Unit {
     task_detail_pane(slot, f, id, chat=chat, switching=Some(switching))
   })
 }
@@ -1744,10 +1852,14 @@ fn task_detail_pane(
   let held = signals::signal(false)
   let _ = slot.box(fn(page : view::View) -> Unit {
     let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().main_panel_bg }))
+    task_turn_switch.provide(page, view::Live::Is(Some(fn() {
+      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))
+      comma_ui::cause(fn() { sw.set(true) })
+    })))
     // (TaskPanelFold: the details dock beside the conversation where the page is at least `--container-4xl` wide)
     let wide = fn() { match page.laid_size_told() { Some((w, _)) => w >= comma_tokens::width_4xl; None => false } }
     // (files dropped anywhere on the Task go with its next message)
-    let _ = comma_ui::file_drop(page, held, fn(pick : ui::Pick) { take_drop(page, m, id, pick) })
+    let _ = drop_on_surface(page, m, id, held)
     // (the header: ContentHeader `h-11 gap-md pl-xl pr-lg` over a 0.5px border-primary foot; the title (`.comma-chat-title`
     // in a Task's header: text-sm `font-normal` text-primary, one line) and beside it, `gap-sm`, the Share button
     // (TaskShareButton: `size-5 rounded-sm text-sidebar-icon-primary`, the 14 chain link); at its end the find while
@@ -1769,6 +1881,7 @@ fn task_detail_pane(
         })
       })
       task_find_node(head, m, id)
+      agent_browser_trigger_node(head, m)
       // ("3 / 16" and its arrows: ConversationRoute.tsx's header, after the find)
       task_sequence_node(head, f, id, sequence=sequence, on_select=on_select_seq)
       task_details_toggle_in(head, f, id, wide, sw)
@@ -1972,15 +2085,32 @@ fn run_model_words(r : comma_app_state::TaskRunView) -> String {
   }
 }
 
-// (a model's maker's mark in its 20 slot at the glyphs' 16 optical size (WorkerModelMark): Comma's own, else the
-// generic model mark)
-fn model_mark(g : view::View, vendor : String) -> Unit {
-  match vendor {
-    "comma" => { let _ = comma_ui::product_mark_node(g, side=comma_tokens::space_xl, label="") }
-    "anthropic" => { let _ = comma_ui::icon_node(g, ic("ClaudeAiIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary }) }
-    "openai" => { let _ = comma_ui::icon_node(g, ic("OpenAiIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary }) }
-    _ => { let _ = comma_ui::icon_node(g, ic("SparklesIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_quaternary }) }
+// (a task run's resolved vendor key: explicit vendor, else runtime maker, else model prefix)
+fn run_vendor(r : comma_app_state::TaskRunView) -> String {
+  if r.vendor != "" {
+    r.vendor
+  } else if r.model_provider != "" {
+    comma_icons::runtime_vendor(r.model_provider)
+  } else {
+    comma_icons::worker_vendor("", r.model_name)
   }
+}
+
+// (WorkerModelMark.tsx:23 + chat-task-activity.css:87: circular disc `size-4` with `main_panel_item_bg`,
+// `0.5px border_primary`, inner glyph at 85% of the content box (`side - 2 * 0.5px`, matching CSS border-box);
+// built-in/comma renders `comma_product_mark` in `palette_gray_true_500` `#737373`, non-comma renders `model_vendor_icon_node`)
+fn model_mark(g : view::View, vendor : String) -> Unit {
+  let side = comma_tokens::space_xl
+  let inner = (side - comma_tokens::border_width_0_5 * 2.0) * 0.85
+  let _ = g.box(fn(disc : view::View) -> Unit {
+    let _ = disc.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(disc, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().main_panel_item_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+    if vendor != "" && vendor != "comma" {
+      let _ = comma_ui::model_vendor_icon_node(disc, vendor, side=inner)
+    } else {
+      let _ = comma_ui::product_mark_node(disc, side=inner, ink=fn() { comma_tokens::palette_gray_true_500 }, label="")
+    }
+  })
 }
 
 // (Properties: the status pill, which opens Done and Cancelled where the Task can be ended by hand (its menu, under it
@@ -2155,7 +2285,8 @@ fn workers_section(p : view::View, m : comma_app_state::AppModel, id : String) -
       for w in workers {
         let state = match w.state { "active" => "task_worker_session_state_active"; "waiting" => "task_worker_session_state_waiting"; "error" => "task_worker_session_state_error"; _ => "task_worker_session_state_idle" }
         let words = w.label + (if w.model != "" { " · " + w.model } else { "" }) + " · " + msg(state)
-        let _ = panel_pill(sec, fn(g : view::View) { let _ = comma_ui::avatar_node(g, fn() { w.label }, size=comma_ui::AvatarSize::AvatarXs) }, fn() { words })
+        let vend = comma_icons::worker_vendor(w.runtime, w.model)
+        let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, vend) }, fn() { words })
       }
     })
   })
@@ -2180,12 +2311,12 @@ fn environment_section(p : view::View, f : Frame, id : String, switching : signa
       let shown = if model != "" { model } else { msg("task_run_default_model") }
       let can_switch = r.place != "sandbox" || r.repo == ""
       if can_switch {
-        let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, r.vendor) }, fn() { shown }, press=fn() {
+        let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, run_vendor(r)) }, fn() { shown }, press=fn() {
           m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::ReadTaskRunChoices)))
           comma_ui::cause(fn() { switching.set(true) })
         }, label=shown + " · " + msg("task_run_switch"))
       } else if model != "" {
-        let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, r.vendor) }, fn() { model })
+        let _ = panel_pill(sec, fn(g : view::View) { model_mark(g, run_vendor(r)) }, fn() { model })
       }
       match k.1 {
         Some(s) => sandbox_rows(sec, f, id, s)
@@ -2313,7 +2444,7 @@ fn task_run_dialog(owner : view::View, f : Frame, task : () -> String, open : si
             let _ = words_node(cur, fn() { msg("task_run_current") }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, weight=comma_tokens::weight_medium)
             let _ = cur.box(fn(box_ : view::View) -> Unit {
               let _ = box_.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((comma_tokens::space_lg + comma_tokens::space_xxs, comma_tokens::space_md, comma_tokens::space_lg + comma_tokens::space_xxs, comma_tokens::space_md))).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
-              model_mark(box_, r.vendor)
+              model_mark(box_, run_vendor(r))
               let model = run_model_words(r)
               let words = if model != "" { msg("task_panel_run", args=[("place", run_place_words(r)), ("model", model)]) } else { run_place_words(r) }
               let _ = words_node(box_, fn() { words }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, max_lines=1)
@@ -2474,6 +2605,24 @@ fn docked_details(parent : view::View, f : Frame, id : String, on : () -> Bool, 
   })
 }
 
+// (drop target for any Task / New Task / Inbox / Sidebar chat surface: local paths stream directly to `thread` via
+// the host path hook without letting window-root `paths_into` hijack them, while byte-only drops go through `take_drop`)
+fn drop_on_surface(v : view::View, m : comma_app_state::AppModel, thread : String, held : signals::Signal[Bool], takes~ : () -> Bool = fn() { true }) -> view::View {
+  comma_ui::file_drop(
+    v,
+    held,
+    fn(pick : ui::Pick) { take_drop(v, m, thread, pick) },
+    takes~,
+    on_paths=Some(fn(paths : Array[ui::DroppedPath]) {
+      match composer_path_drop.v {
+        Some(h) => h(thread, paths)
+        None => ()
+      }
+    }),
+    takes_paths=fn() { composer_path_drop.v is Some(_) },
+  )
+}
+
 // (files dropped on the Task: read, then sent into the workspace's files as the Task's next message's attachments)
 fn take_drop(owner : view::View, m : comma_app_state::AppModel, thread : String, pick : ui::Pick) -> Unit {
   let taken = signals::signal(false)
@@ -2485,7 +2634,10 @@ fn take_drop(owner : view::View, m : comma_app_state::AppModel, thread : String,
         Some(got) => { for p in got { files.push((p.name, p.bytes)) } }
         None => ()
       }
-      attach_files(m, files, false, thread~)
+      match composer_files_drop.v {
+        Some(h) => h(thread, files)
+        None => attach_files(m, files, false, thread~)
+      }
     }
   })
 }

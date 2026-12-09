@@ -99,6 +99,7 @@ export function usePersonalMeetings({ enabled = true }: { enabled?: boolean } = 
 
   const updateSettings = useCallback(
     async (patch: {
+      enabled?: boolean;
       botName?: string | null;
       captionLanguage?: string;
       calendarAutojoinMode?: PersonalMeetingAutojoinMode;

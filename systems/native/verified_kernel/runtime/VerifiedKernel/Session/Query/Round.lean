@@ -341,6 +341,17 @@ def taskReplyTargets (origin : Term) : Term :=
   else list [.map [(b "tool", b "im_api.internal.send_message"),
     (b "params", .map [(b "connect_id", b "internal"), (b "conversation_id", conversation)])]]
 
+/-- The Home target of a Router's internal system wakeup (such as a proactive
+handoff or advice closure): the internal Conversation that `origin` came from,
+never an `agent_task`. Empty for any other origin. -/
+def internalSystemReplyTargets (origin : Term) : Term :=
+  let conversation := textKey origin "conversation_id"
+  if textKey origin "provider" != b "internal" || textKey origin "source_actor_type" != b "system" ||
+    textKey origin "conversation_kind" == b "agent_task" ||
+    !conversation.isBinary || conversation == b "" then list []
+  else list [.map [(b "tool", b "im_api.internal.send_message"),
+    (b "params", .map [(b "connect_id", b "internal"), (b "conversation_id", conversation)])]]
+
 /-- The open person entries of the ledger (not owed Task cards), in key order. -/
 def ledgerPeople (state : Term) : KernelM (List Term) := do
   return (← ledgerOpen state).filter (fun entry => entry.get (b "kind") != b "task_card")

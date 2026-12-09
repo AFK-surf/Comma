@@ -1,0 +1,1015 @@
+// Desktop Router voice call UI (`packages/app/src/components/voice/DesktopCall.tsx` + `desktopCall.css`, P1-285):
+// - `sidebar_call_item`: phone button in the left rail's footer above the workspace switcher.
+//   Hidden on non-desktop (`!available`), hidden for guests, hidden when idle and (`!call_ready` or team workspace).
+//   Idle starts a call in the current personal workspace; active stays visible with `CallFilledIcon` in
+//   `fg_success_primary` on `sidebar_bg_item` and brings the floating call surface forward (expanded).
+// - `desktop_call_surface`: floating solid card anchored at the route area's top right (draggable within the window),
+//   showing Comma mark with voice-reactive / breathing ripples, Router name, workspace pill (when multiple workspaces),
+//   status label, live elapsed timer (`mm:ss` / `h:mm:ss`), expand/collapse, mute, and red hang-up controls; compact
+//   active delegation row; expanded panel with delegations list, live captions (caller brand bubble on right, agent
+//   plain text on left), and microphone/speaker/captions controls.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+fn desktop_call_act(m : comma_app_state::AppModel, a : comma_app_state::DesktopCallAct) -> Unit {
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(a)))
+}
+
+fn call_status_label(dc : comma_app_state::DesktopCallState) -> String {
+  match dc.phase {
+    comma_app_state::DesktopCallPhase::CallCalling => msg("voice_call_calling")
+    comma_app_state::DesktopCallPhase::CallReconnecting => msg("voice_call_reconnecting")
+    comma_app_state::DesktopCallPhase::CallConnected =>
+      if dc.call_state == "listening" {
+        msg("voice_call_listening")
+      } else if dc.call_state == "speaking" {
+        msg("voice_call_speaking")
+      } else if dc.call_state == "thinking" {
+        msg("voice_call_thinking")
+      } else if dc.call_state == "working" {
+        msg("voice_call_working")
+      } else {
+        ""
+      }
+    comma_app_state::DesktopCallPhase::CallIdle => ""
+  }
+}
+
+fn call_waiting_state(dc : comma_app_state::DesktopCallState) -> Bool {
+  dc.phase != comma_app_state::DesktopCallPhase::CallConnected ||
+    dc.call_state == "thinking" ||
+    dc.call_state == "working"
+}
+
+fn current_active_delegation(
+  delegations : Array[comma_app_state::DesktopCallDelegation],
+) -> Option[comma_app_state::DesktopCallDelegation] {
+  let mut found : Option[comma_app_state::DesktopCallDelegation] = None
+  for d in delegations {
+    if d.status == "started" || d.status == "progress" {
+      found = Some(d)
+    }
+  }
+  found
+}
+
+fn call_workspace_label(m : comma_app_state::AppModel, ws_id : String) -> String {
+  if ws_id == "" {
+    return ""
+  }
+  let all = m.ui.workspaces.get()
+  if all.length() < 2 {
+    return ""
+  }
+  for w in all {
+    if w.id == ws_id {
+      return if w.name != "" { w.name } else { msg("workspace_personal_label") }
+    }
+  }
+  ""
+}
+
+fn workspace_takes_calls(m : comma_app_state::AppModel) -> Bool {
+  if m.more.guest_session.get() {
+    return false
+  }
+  let ws_id = m.ui.workspace_id.get()
+  if ws_id == "" {
+    return false
+  }
+  for w in m.ui.workspaces.get() {
+    if w.id == ws_id {
+      return w.kind != "team"
+    }
+  }
+  !m.settings_feed.get().team
+}
+
+///|
+/// Left-rail phone button above the workspace switcher (`DesktopCall.tsx` `SidebarCallItem`).
+pub fn sidebar_call_item(r : view::View, f : Frame) -> Unit {
+  let m = f.model
+  let visible = fn() -> Bool {
+    let dc = m.more.desktop_call.get()
+    if !dc.available || m.more.guest_session.get() {
+      return false
+    }
+    if dc.active() {
+      return true
+    }
+    dc.call_ready && workspace_takes_calls(m)
+  }
+  r.show(visible, at_once=true, fn(slot : view::View) -> Unit {
+    let label = fn() -> String {
+      if m.more.desktop_call.get().active() {
+        msg("voice_call_show")
+      } else {
+        msg("voice_call_start")
+      }
+    }
+    let btn = plain_button(
+      slot,
+      label,
+      fn() {
+        let dc = signals::untracked(fn() { m.more.desktop_call.get() })
+        if dc.active() {
+          desktop_call_act(m, comma_app_state::DesktopCallAct::RevealCard)
+        } else {
+          let ws_id = signals::untracked(fn() { m.ui.workspace_id.get() })
+          if ws_id != "" {
+            desktop_call_act(m, comma_app_state::DesktopCallAct::Start(ws_id))
+          }
+        }
+      },
+      fn(b : view::View) -> Unit {
+        let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { true }) }, 50.0, comma_tokens::ease_smooth_out)
+        let _ = b
+        .width(view::Live::Is(Some(comma_ui::left_rail_width - comma_tokens::space_md)))
+        .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+        .radius(view::Live::Is(comma_tokens::radius_lg))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = b.box(fn(icon_slot : view::View) -> Unit {
+          let _ = icon_slot
+          .width(view::Live::Is(Some(comma_ui::tw(8.0))))
+          .height(view::Live::Is(Some(comma_ui::tw(8.0))))
+          .radius(view::Live::Is(comma_tokens::radius_sm))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          .ground(view::Live::By(fn() {
+            let c = comma_ui::colors()
+            if m.more.desktop_call.get().active() {
+              c.sidebar_bg_item
+            } else {
+              comma_ui::alpha(c.sidebar_bg_item, hand.shown(b))
+            }
+          }))
+          icon_slot.switch_by(fn() { m.more.desktop_call.get().active() }, fn(v : view::View, active : Bool) -> Unit {
+            let _ = comma_ui::icon_node(
+              v,
+              ic(if active { "CallFilledIcon" } else { "CallIcon" }),
+              comma_ui::tw(4.5),
+              fn() {
+                let c = comma_ui::colors()
+                if active {
+                  c.fg_success_primary
+                } else if b.pointed() {
+                  c.text_primary
+                } else {
+                  c.fg_quaternary
+                }
+              },
+            )
+          })
+        })
+      },
+      hover_ground=false,
+    )
+    comma_ui::tooltip_node(f.layer, btn, label, side=view::Side::Right)
+  })
+}
+
+fn call_control_btn(
+  parent : view::View,
+  icon : comma_icons::Icon,
+  label : () -> String,
+  press : () -> Unit,
+  kind : String,
+  pressed~ : () -> Bool = fn() { false },
+  rotate_deg~ : Double = 0.0,
+) -> view::View {
+  let sz = comma_tokens::space_4xl
+  headless::button(parent, label, fn(_v : view::View) { press() }, fn(c : view::View, _b : headless::Button) -> Unit {
+    let _ = c
+    .width(view::Live::Is(Some(sz)))
+    .height(view::Live::Is(Some(sz)))
+    .shrink(view::Live::Is(0.0))
+    .clips(view::Live::Is(true))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .ground(view::Live::By(fn() {
+      let col = comma_ui::colors()
+      if kind == "hang-up" {
+        if c.pointed() { col.button_primary_error_bg_hover } else { col.button_primary_error_bg }
+      } else if kind == "mute" {
+        if pressed() {
+          col.fg_primary
+        } else if c.pointed() {
+          col.bg_quaternary
+        } else {
+          col.bg_tertiary
+        }
+      } else {
+        if c.pointed() { col.bg_quaternary } else { 0L }
+      }
+    }))
+    let ink = fn() -> Int64 {
+      let col = comma_ui::colors()
+      if kind == "hang-up" {
+        col.button_primary_error_fg
+      } else if kind == "mute" {
+        if pressed() { col.bg_primary } else { col.text_primary }
+      } else {
+        if c.pointed() || pressed() { col.text_primary } else { col.fg_quaternary }
+      }
+    }
+    let iv = comma_ui::icon_node(c, icon, comma_tokens::space_xl, ink)
+    if rotate_deg != 0.0 {
+      let _ = iv.turn(view::Live::Is(rotate_deg))
+    }
+  })
+}
+
+fn call_mark_node(parent : view::View, m : comma_app_state::AppModel) -> Unit {
+  let sz = comma_tokens::space_4xl
+  let _ = parent.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap
+    .width(view::Live::Is(Some(sz)))
+    .height(view::Live::Is(Some(sz)))
+    .shrink(view::Live::Is(0.0))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .points(view::Live::Is(false))
+
+    let ripple_scale = fn(v : view::View, reach : Double, phase_shift : Double) -> Double {
+      let dc = m.more.desktop_call.get()
+      let spread = if dc.expanded { 0.75 } else { 0.6 }
+      if call_waiting_state(dc) {
+        if ui::reduced_motion() {
+          return 1.0
+        }
+        let raw = v.cycle(3600.0) + phase_shift
+        let t = if raw >= 1.0 { raw - 1.0 } else { raw }
+        let wave = 1.0 - (2.0 * t - 1.0).abs()
+        1.0 + reach * spread * 0.4 * wave
+      } else if dc.call_state == "speaking" {
+        let lvl = meeting_waveform_level(dc.agent_level)
+        1.0 + reach * spread * lvl
+      } else if dc.call_state == "listening" && !dc.muted {
+        let lvl = meeting_waveform_level(dc.user_level)
+        1.0 + reach * spread * lvl
+      } else {
+        1.0
+      }
+    }
+
+    // Outer ripple
+    let _ = wrap.box(fn(r : view::View) -> Unit {
+      let _ = r
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().text_primary, 0.08) }))
+      .scale(view::Live::By(fn() { ripple_scale(r, 0.5, 0.1) }))
+    })
+    // Inner ripple
+    let _ = wrap.box(fn(r : view::View) -> Unit {
+      let _ = r
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().text_primary, 0.14) }))
+      .scale(view::Live::By(fn() { ripple_scale(r, 0.26, 0.0) }))
+    })
+    // Disc + Comma mark
+    let _ = wrap.box(fn(disc : view::View) -> Unit {
+      let _ = disc
+      .width(view::Live::Is(Some(sz)))
+      .height(view::Live::Is(Some(sz)))
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      .ground(view::Live::By(fn() { comma_ui::colors().bg_tertiary }))
+      let _ = comma_mark_node(disc, comma_tokens::space_xl, fn() { comma_ui::colors().text_primary })
+    })
+  })
+}
+
+fn call_work_row(
+  parent : view::View,
+  m : comma_app_state::AppModel,
+  d : comma_app_state::DesktopCallDelegation,
+  compact : Bool,
+) -> Unit {
+  let title_fn = fn() -> String {
+    if d.task_title != "" {
+      d.task_title
+    } else if d.summary != "" {
+      d.summary
+    } else {
+      msg("voice_call_work_untitled")
+    }
+  }
+  let detail = if !compact && d.task_title != "" && d.summary != "" { d.summary } else { "" }
+  let running = d.status == "started" || d.status == "progress"
+  let icon_name = if running {
+    "LoaderIcon"
+  } else if d.status == "done" {
+    "CircleCheckIcon"
+  } else {
+    "CircleXIcon"
+  }
+  let icon_ink = fn() -> Int64 {
+    let c = comma_ui::colors()
+    if d.status == "done" {
+      c.fg_success_primary
+    } else if d.status == "failed" {
+      c.fg_error_primary
+    } else {
+      c.fg_quaternary
+    }
+  }
+  let body = fn(row : view::View, clickable : Bool) -> Unit {
+    let _ = row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(if compact { view::Along::Middle } else { view::Along::Start })))
+    .gap(view::Live::Is(comma_tokens::space_md))
+    .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+    .radius(view::Live::Is(comma_tokens::radius_md))
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    let _ = row.box(fn(ib : view::View) -> Unit {
+      let _ = ib
+      .height(view::Live::Is(Some(comma_tokens::type_small.line)))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .shrink(view::Live::Is(0.0))
+      let iv = comma_ui::icon_node(ib, ic(icon_name), comma_tokens::space_xl, icon_ink)
+      if running {
+        let _ = iv.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { iv.cycle(1200.0) * 360.0 } }))
+      }
+    })
+    let _ = row.box(fn(tb : view::View) -> Unit {
+      let _ = tb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = words_node(tb, title_fn, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+      if detail != "" {
+        let _ = words_node(tb, fn() { detail }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+      }
+    })
+    if clickable {
+      let _ = row.box(fn(ch : view::View) -> Unit {
+        let _ = ch
+        .shrink(view::Live::Is(0.0))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .alpha(view::Live::By(fn() { if row.pointed() { 1.0 } else { 0.45 } }))
+        let _ = comma_ui::icon_node(ch, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
+      })
+    }
+  }
+  if d.task_id != "" {
+    let tid = d.task_id
+    let _ = headless::button(
+      parent,
+      fn() { msg("voice_call_open_task", args=[("title", title_fn())]) },
+      fn(_v : view::View) { desktop_call_act(m, comma_app_state::DesktopCallAct::OpenTask(tid)) },
+      fn(btn : view::View, _b : headless::Button) -> Unit {
+        let _ = btn.ground(view::Live::By(fn() { if btn.pointed() { comma_ui::colors().bg_quaternary } else { 0L } }))
+        body(btn, true)
+      },
+    )
+  } else {
+    let _ = parent.box(fn(box : view::View) -> Unit {
+      body(box, false)
+    })
+  }
+}
+
+fn call_captions_node(
+  parent : view::View,
+  agent_name : String,
+  transcripts : Array[comma_app_state::DesktopCallTranscript],
+) -> Unit {
+  let _ = parent.box(fn(sec : view::View) -> Unit {
+    let _ = sec
+    .fills_across(view::Live::Is(true))
+    .height(view::Live::Is(Some(comma_ui::tw(48.0))))
+    .clips(view::Live::Is(true))
+    .padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+    .says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=msg("voice_call_captions"))) }))
+    .scrolls(view::Scroll::new(), fn(content : view::View) -> Unit {
+      let _ = content
+      .fills_across(view::Live::Is(true))
+      .gap(view::Live::Is(comma_tokens::space_lg))
+      if transcripts.length() == 0 {
+        let _ = words_node(
+          content,
+          fn() { msg("voice_call_captions_empty", args=[("name", agent_name)]) },
+          comma_tokens::type_small,
+          fn() { comma_ui::colors().text_tertiary },
+          wrap=true,
+        )
+      } else {
+        let last_idx = transcripts.length() - 1
+        for i, turn in transcripts {
+          let is_current = i == last_idx
+          let is_caller = turn.role == "caller"
+          let _ = content.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .fills_across(view::Live::Is(true))
+            .gap(view::Live::Is(comma_tokens::space_xxs))
+            .lines_up(view::Live::Is(Some(if is_caller { view::Along::End } else { view::Along::Start })))
+            .alpha(view::Live::By(fn() {
+              if is_caller && !is_current { 0.55 } else { 1.0 }
+            }))
+            if !is_caller {
+              let _ = words_node(
+                row,
+                fn() { agent_name },
+                comma_tokens::type_mini,
+                fn() {
+                  let c = comma_ui::colors()
+                  if is_current { c.text_tertiary } else { c.text_quaternary }
+                },
+                max_lines=1,
+              )
+            }
+            if is_caller {
+              let _ = row.box(fn(bubble : view::View) -> Unit {
+                let _ = bubble
+                .max_width(view::Live::Is(Some(comma_ui::tw(64.0))))
+                .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs)))
+                .radius(view::Live::Is(comma_tokens::radius_xl))
+                .ground(view::Live::By(fn() { comma_ui::colors().bg_brand_solid }))
+                let _ = words_node(
+                  bubble,
+                  fn() { turn.text },
+                  comma_tokens::type_small,
+                  fn() {
+                    let w = comma_ui::colors().text_white
+                    if is_current && !turn.is_final { comma_ui::alpha(w, 0.75) } else { w }
+                  },
+                  wrap=true,
+                )
+              })
+            } else {
+              let _ = words_node(
+                row,
+                fn() { turn.text },
+                comma_tokens::type_small,
+                fn() {
+                  let c = comma_ui::colors()
+                  if is_current {
+                    if turn.is_final { c.text_primary } else { c.text_tertiary }
+                  } else {
+                    c.text_quaternary
+                  }
+                },
+                wrap=true,
+              )
+            }
+          })
+        }
+      }
+    })
+  })
+}
+
+fn call_device_menu(parent : view::View, f : Frame, is_mic : Bool) -> Unit {
+  let m = f.model
+  let open = signals::signal(false)
+  let label = fn() -> String {
+    if is_mic { msg("voice_call_microphone") } else { msg("voice_call_speaker") }
+  }
+  let trigger = call_control_btn(
+    parent,
+    ic(if is_mic { "MicrophoneIcon" } else { "VolumeFullIcon" }),
+    label,
+    fn() {
+      let next = !signals::untracked(fn() { open.get() })
+      if next {
+        desktop_call_act(m, comma_app_state::DesktopCallAct::RefreshDevices)
+      }
+      comma_ui::cause(fn() { open.set(next) })
+    },
+    "ghost",
+    pressed=fn() { open.get() },
+  )
+  comma_ui::tooltip_node(f.layer, trigger, label, side=view::Side::Top, disabled=fn() { open.get() })
+  comma_ui::menu_node(
+    f.layer,
+    trigger,
+    open,
+    fn() {
+      let dc = m.more.desktop_call.get()
+      let list = if is_mic { dc.mics } else { dc.speakers }
+      let chosen = if is_mic { dc.selected_mic } else { dc.selected_speaker }
+      let rows : Array[comma_ui::MenuRow] = [
+        comma_ui::menu_item(
+          msg("voice_call_device_default"),
+          fn() {
+            if is_mic {
+              desktop_call_act(m, comma_app_state::DesktopCallAct::SelectMic(""))
+            } else {
+              desktop_call_act(m, comma_app_state::DesktopCallAct::SelectSpeaker(""))
+            }
+          },
+          checked=chosen == "",
+        ),
+      ]
+      for i, dev in list {
+        let id = dev
+        let text = if dev != "" {
+          dev
+        } else {
+          msg("voice_call_device_unnamed", args=[("number", (i + 1).to_string())])
+        }
+        rows.push(
+          comma_ui::menu_item(
+            text,
+            fn() {
+              if is_mic {
+                desktop_call_act(m, comma_app_state::DesktopCallAct::SelectMic(id))
+              } else {
+                desktop_call_act(m, comma_app_state::DesktopCallAct::SelectSpeaker(id))
+              }
+            },
+            checked=chosen == id,
+          ),
+        )
+      }
+      rows
+    },
+    label=signals::untracked(label),
+    width=comma_ui::tw(56.0),
+    side=view::Side::Top,
+  )
+}
+
+///|
+/// Floating desktop voice call card anchored over the route area's top right (`DesktopCall.tsx` `CallFloat` + `CallSurface`).
+pub fn desktop_call_surface(f : Frame) -> Unit {
+  let m = f.model
+  let host = f.layer.node()
+  let active = fn() -> Bool { m.more.desktop_call.get().active() }
+
+  // Drag offset from top-right anchor, reset whenever a new call starts.
+  let dragged : signals::Signal[(Double, Double)] = signals::signal((0.0, 0.0))
+  let drag_from : signals::Ref[Option[(Double, Double, Double, Double, (Double, Double, Double, Double))]] = signals::ref_new(None)
+  // Live 1-second timer tick while connected.
+  let tick : signals::Signal[Int] = signals::signal(0)
+  let ran_ms : signals::Signal[Int64] = signals::signal(0L)
+  let start_clock_ms : signals::Ref[Double] = signals::ref_new(-1.0)
+
+  host.reacts(active, fn(on : Bool) {
+    if !on {
+      dragged.set((0.0, 0.0))
+      drag_from.v = None
+      ran_ms.set(0L)
+      start_clock_ms.v = -1.0
+    }
+  })
+
+  host.show(active, leave=comma_tokens::ms_toast_exit, fn(layer_slot : view::View) -> Unit {
+    let e = comma_ui::opening(layer_slot, active, comma_tokens::ms_toast_enter, comma_tokens::ms_toast_exit)
+    let _ = layer_slot
+    .over(view::Live::Is(true), edges=(None, Some(comma_tokens::space_5xl), Some(comma_tokens::space_xl), None))
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(true))
+    .offset(view::Live::By(fn() {
+      let (dx, dy) = dragged.get()
+      (dx, dy - comma_tokens::motion_distance_reveal_item * (1.0 - e.shown(layer_slot)))
+    }))
+    .alpha(view::Live::By(fn() { comma_ui::ground_share(e.shown(layer_slot)) }))
+
+    // Bounded 1s timer tick while call is past `calling` phase (matching `meeting_bar` in `shell_overlays.pion`).
+    let connected_clock = fn() -> Bool {
+      let dc = m.more.desktop_call.get()
+      dc.active() && dc.phase != comma_app_state::DesktopCallPhase::CallCalling && dc.connected_at_ms > 0L
+    }
+    let timer_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    let timer_next : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    timer_next.v = fn() {
+      timer_cancel.v = layer_slot.at_moment(layer_slot.cause_at() + 1000.0, fn() {
+        if start_clock_ms.v < 0.0 {
+          start_clock_ms.v = layer_slot.cause_at()
+        } else {
+          let dt = (layer_slot.cause_at() - start_clock_ms.v).to_int64()
+          if dt > 0L {
+            ran_ms.set(dt)
+          }
+        }
+        tick.set(signals::untracked(fn() { tick.get() }) + 1)
+        if signals::untracked(connected_clock) {
+          (timer_next.v)()
+        }
+      }, later=true)
+    }
+    layer_slot.reacts(connected_clock, fn(on : Bool) {
+      (timer_cancel.v)()
+      timer_cancel.v = fn() { () }
+      if on {
+        start_clock_ms.v = layer_slot.cause_at()
+        ran_ms.set(0L)
+        (timer_next.v)()
+      }
+    })
+    let _ = layer_slot.owns(fn() { (timer_cancel.v)() })
+
+    let drag_by = fn(d : view::Drag) -> Unit {
+      match d.kind {
+        view::DragIs::Down => {
+          let (dx, dy) = dragged.get()
+          drag_from.v = Some((d.wx, d.wy, dx, dy, layer_slot.rect()))
+        }
+        view::DragIs::Moved =>
+          match drag_from.v {
+            Some((sx, sy, ox, oy, (rx, ry, rw, rh))) => {
+              let (wx, wy, ww, wh) = host.rect()
+              let edge = comma_tokens::space_md
+              let bx = rx - ox
+              let by = ry - oy
+              let clamp = fn(v : Double, lo : Double, hi : Double) -> Double {
+                if hi < lo { lo } else if v < lo { lo } else if v > hi { hi } else { v }
+              }
+              let nx = clamp(ox + d.wx - sx, wx + edge - bx, wx + ww - rw - edge - bx)
+              let ny = clamp(oy + d.wy - sy, wy + edge - by, wy + wh - rh - edge - by)
+              dragged.set((nx, ny))
+            }
+            None => ()
+          }
+        view::DragIs::Up | view::DragIs::Off => drag_from.v = None
+      }
+    }
+
+    // Solid desktop floating surface (`bg_popup_primary` + 0.5px `border_primary` + `shadow_lg`).
+    let _ = layer_slot.box(fn(card : view::View) -> Unit {
+      let _ = card
+      .width(view::Live::Is(Some(comma_tokens::meeting_recorder_width)))
+      .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
+      .gap(view::Live::Is(comma_tokens::space_md))
+      .points(view::Live::Is(true))
+      .cursor(view::Live::Is(Some(view::Cursor::Grab)))
+      .on_drag(drag_by)
+      .says(view::Live::By(fn() { Some(view::said(view::Role::Region, label=msg("voice_call_show"))) }))
+      comma_ui::face(
+        card,
+        fn() { comma_tokens::radius_xl },
+        fn() { comma_ui::colors().bg_popup_primary },
+        edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
+      )
+
+      // Top row: Mark | Copy (name + workspace + status) | Actions (timer + expand/collapse + mute + hang up)
+      let _ = card.box(fn(top : view::View) -> Unit {
+        let _ = top
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_lg))
+        .fills_across(view::Live::Is(true))
+        .min_width(view::Live::Is(Some(0.0)))
+
+        call_mark_node(top, m)
+
+        let _ = top.box(fn(copy : view::View) -> Unit {
+          let _ = copy
+          .grow(view::Live::Is(1.0))
+          .shrink(view::Live::Is(1.0))
+          .min_width(view::Live::Is(Some(0.0)))
+          .gap(view::Live::Is(comma_tokens::space_xxs))
+          let name_fn = fn() -> String {
+            let n = m.more.desktop_call.get().agent_name
+            if n != "" {
+              n
+            } else {
+              let rn = m.assistant_name.get()
+              if rn != "" { rn } else { comma_app_state::ASSISTANT_BRAND_NAME }
+            }
+          }
+          let _ = words_node(
+            copy,
+            name_fn,
+            comma_tokens::type_small,
+            fn() { comma_ui::colors().text_primary },
+            weight=comma_tokens::weight_medium,
+            max_lines=1,
+          )
+          let _ = copy.box(fn(sub : view::View) -> Unit {
+            let _ = sub
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(comma_tokens::space_xs))
+            .min_width(view::Live::Is(Some(0.0)))
+            let ws_text = fn() -> String { call_workspace_label(m, m.more.desktop_call.get().workspace) }
+            let st_text = fn() -> String { call_status_label(m.more.desktop_call.get()) }
+            sub.show(fn() { ws_text() != "" }, at_once=true, fn(ws_v : view::View) -> Unit {
+              let _ = ws_v.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = words_node(ws_v, ws_text, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+            })
+            sub.show(fn() { ws_text() != "" && st_text() != "" }, at_once=true, fn(dot_v : view::View) -> Unit {
+              let _ = words_node(dot_v, fn() { "·" }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+            })
+            sub.show(fn() { st_text() != "" }, at_once=true, fn(st_v : view::View) -> Unit {
+              let _ = words_node(
+                st_v,
+                st_text,
+                comma_tokens::type_mini,
+                fn() {
+                  let dc = m.more.desktop_call.get()
+                  if call_waiting_state(dc) {
+                    shine_ink(st_v, fn() { true })
+                  } else {
+                    comma_ui::colors().text_tertiary
+                  }
+                },
+                max_lines=1,
+              )
+            })
+          })
+        })
+
+        // Actions: Timer | Expand/Collapse | Mute | Hang Up
+        let _ = top.box(fn(acts : view::View) -> Unit {
+          let _ = acts
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(comma_tokens::space_xs))
+          .shrink(view::Live::Is(0.0))
+
+          acts.show(connected_clock, at_once=true, fn(tv : view::View) -> Unit {
+            let _ = tv.padding(view::Live::Is((comma_tokens::space_xs, 0.0, comma_tokens::space_xs, 0.0)))
+            let elapsed = fn() -> String {
+              let _ = tick.get()
+              let dc = m.more.desktop_call.get()
+              let by_clock = m.clock.get() - dc.connected_at_ms
+              let by_view = ran_ms.get()
+              let ms = if by_view > by_clock { by_view } else { by_clock }
+              comma_app_state::format_call_elapsed(if ms > 0L { ms } else { 0L })
+            }
+            let _ = words_node(tv, elapsed, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, max_lines=1)
+          })
+
+          acts.switch_by(fn() { m.more.desktop_call.get().expanded }, fn(ev : view::View, exp : Bool) -> Unit {
+            let lbl = fn() { msg(if exp { "voice_call_collapse" } else { "voice_call_expand" }) }
+            let btn = call_control_btn(
+              ev,
+              ic(if exp { "ChevronsCollapseVerticalIcon" } else { "ChevronsExpandVerticalIcon" }),
+              lbl,
+              fn() { desktop_call_act(m, comma_app_state::DesktopCallAct::SetExpanded(!exp)) },
+              "ghost",
+            )
+            comma_ui::tooltip_node(f.layer, btn, lbl, side=view::Side::Bottom)
+          })
+
+          let mute_lbl = fn() -> String {
+            msg(if m.more.desktop_call.get().muted { "voice_call_unmute" } else { "voice_call_mute" })
+          }
+          let mute_btn = call_control_btn(
+            acts,
+            ic("MicrophoneOffFilledIcon"),
+            mute_lbl,
+            fn() { desktop_call_act(m, comma_app_state::DesktopCallAct::ToggleMute) },
+            "mute",
+            pressed=fn() { m.more.desktop_call.get().muted },
+          )
+          comma_ui::tooltip_node(f.layer, mute_btn, mute_lbl, side=view::Side::Bottom)
+
+          let end_lbl = fn() -> String { msg("voice_call_end") }
+          let end_btn = call_control_btn(
+            acts,
+            ic("CallFilledIcon"),
+            end_lbl,
+            fn() { desktop_call_act(m, comma_app_state::DesktopCallAct::HangUp) },
+            "hang-up",
+            rotate_deg=135.0,
+          )
+          comma_ui::tooltip_node(f.layer, end_btn, end_lbl, side=view::Side::Bottom)
+        })
+      })
+
+      // Inline media error notice if microphone failed.
+      card.show(fn() { m.more.desktop_call.get().media_error != "" }, at_once=true, fn(err_v : view::View) -> Unit {
+        let _ = err_v
+        .fills_across(view::Live::Is(true))
+        .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs)))
+        .radius(view::Live::Is(comma_tokens::radius_md))
+        .ground(view::Live::By(fn() { comma_ui::colors().bg_error_primary }))
+        let _ = words_node(
+          err_v,
+          fn() { m.more.desktop_call.get().media_error },
+          comma_tokens::type_mini,
+          fn() { comma_ui::colors().text_error_primary },
+        )
+      })
+
+      // Compact mode: latest active delegation row below the header.
+      let compact_work = fn() -> Option[comma_app_state::DesktopCallDelegation] {
+        let dc = m.more.desktop_call.get()
+        if dc.expanded {
+          None
+        } else {
+          current_active_delegation(dc.delegations)
+        }
+      }
+      card.switch_by(compact_work, fn(cw : view::View, item : Option[comma_app_state::DesktopCallDelegation]) -> Unit {
+        match item {
+          Some(d) => call_work_row(cw, m, d, true)
+          None => ()
+        }
+      })
+
+      // Expanded panel: Delegations list + Live Captions + Audio device controls.
+      card.show(fn() { m.more.desktop_call.get().expanded }, at_once=true, fn(panel : view::View) -> Unit {
+        let _ = panel
+        .fills_across(view::Live::Is(true))
+        .gap(view::Live::Is(comma_tokens::space_md))
+
+        // Delegations (newest first, matching `call.delegations.toReversed()`).
+        panel.switch_by(fn() { m.more.desktop_call.get().delegations }, fn(dv : view::View, list : Array[comma_app_state::DesktopCallDelegation]) -> Unit {
+          if list.length() == 0 {
+            return
+          }
+          let _ = dv
+          .fills_across(view::Live::Is(true))
+          .max_height(view::Live::Is(Some(comma_ui::tw(36.0))))
+          .clips(view::Live::Is(true))
+          .says(view::Live::By(fn() { Some(view::said(view::Role::List, label=msg("voice_call_work"))) }))
+          .scrolls(view::Scroll::new(), fn(inner : view::View) -> Unit {
+            let _ = inner.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xxs))
+            let mut i = list.length() - 1
+            while i >= 0 {
+              call_work_row(inner, m, list[i], false)
+              i = i - 1
+            }
+          })
+        })
+
+        // Live Captions (when enabled).
+        panel.show(fn() { m.more.desktop_call.get().captions }, at_once=true, fn(cv : view::View) -> Unit {
+          cv.switch_by(
+            fn() {
+              let dc = m.more.desktop_call.get()
+              let n = if dc.agent_name != "" {
+                dc.agent_name
+              } else {
+                let rn = m.assistant_name.get()
+                if rn != "" { rn } else { comma_app_state::ASSISTANT_BRAND_NAME }
+              }
+              (n, dc.transcripts)
+            },
+            fn(inner : view::View, pair : (String, Array[comma_app_state::DesktopCallTranscript])) -> Unit {
+              call_captions_node(inner, pair.0, pair.1)
+            },
+          )
+        })
+
+        // Hairline separator above tools footer
+        let _ = panel.box(fn(sep : view::View) -> Unit {
+          let _ = sep
+          .fills_across(view::Live::Is(true))
+          .height(view::Live::Is(Some(comma_tokens::border_width_0_5)))
+          .ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+        })
+
+        // Tools footer: Microphone menu | Speaker menu | Captions toggle.
+        let _ = panel.box(fn(tools : view::View) -> Unit {
+          let _ = tools
+          .fills_across(view::Live::Is(true))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(comma_tokens::space_xs))
+
+          call_device_menu(tools, f, true)
+          call_device_menu(tools, f, false)
+
+          let cap_lbl = fn() -> String {
+            msg(if m.more.desktop_call.get().captions { "voice_call_captions_hide" } else { "voice_call_captions_show" })
+          }
+          let cap_btn = call_control_btn(
+            tools,
+            ic("TextIcon"),
+            cap_lbl,
+            fn() { desktop_call_act(m, comma_app_state::DesktopCallAct::ToggleCaptions) },
+            "ghost",
+            pressed=fn() { m.more.desktop_call.get().captions },
+          )
+          comma_ui::tooltip_node(f.layer, cap_btn, cap_lbl, side=view::Side::Top)
+        })
+      })
+    })
+  })
+}
+
+test "desktop voice call sidebar entry and floating card lifecycle" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=820.0)
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "personal", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "" },
+  ], "ws-personal")))
+  let fx : Array[comma_app_state::Effect] = []
+  m.on_effect(fn(e : comma_app_state::Effect) { fx.push(e) })
+
+  let t = ui::Tester::tree(fn(root : view::View) { app_frame(root, m, route_page) }, w=1280.0, h=820.0, theme=comma_ui::ui_theme, platform=0)
+
+  // Unavailable (e.g., Web) -> sidebar call button hidden.
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is None, "call button hidden when unavailable")
+
+  // Available + call_ready on personal workspace -> sidebar call button visible.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(true, comma_app_state::DesktopCallPhase::CallIdle, "", "", "", "", false, 0L, [], []),
+  )))
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCallReady(true),
+  )))
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is Some(_), "call button visible when available + call_ready on personal workspace")
+
+  // Team workspace when idle -> sidebar call button hidden.
+  let ws_list = [
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "personal", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "" },
+  ]
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws-team")))
+  t.run_shown(200.0)
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is None, "call button hidden on team workspace when idle")
+
+  // Back to personal workspace and click Call button -> emits StartCall("ws-personal").
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws-personal")))
+  t.run_shown(200.0)
+  t.click(view::Role::Button, label=msg("voice_call_start"))
+  t.run_shown(200.0)
+  let mut saw_start = false
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(comma_app_state::DesktopCallCmd::StartCall("ws-personal"))) {
+      saw_start = true
+    }
+  }
+  debug_assert(saw_start, "clicking sidebar call button emits StartCall")
+
+  // Connected with delegation & captions -> floating card renders, expand/mute/open-task/hang-up all work.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+    comma_app_state::DesktopCallAct::FedCore(
+      true,
+      comma_app_state::DesktopCallPhase::CallConnected,
+      "ws-personal",
+      "sess-1",
+      "Comma",
+      "speaking",
+      false,
+      m.clock.untracked() - 65000L,
+      [comma_app_state::DesktopCallDelegation::{ id: "d-1", status: "progress", summary: "Checking calendar", task_id: "t-7", task_title: "Prepare agenda" }],
+      [
+        comma_app_state::DesktopCallTranscript::{ id: 1, role: "caller", text: "Can you prepare today's agenda?", is_final: true },
+        comma_app_state::DesktopCallTranscript::{ id: 2, role: "agent", text: "Sure, I started a task for your agenda.", is_final: true },
+      ],
+    ),
+  )))
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_show")) is Some(_), "sidebar button switches to active show label")
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_expand")) is Some(_), "compact call card shows expand control")
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_end")) is Some(_), "compact call card shows hang-up control")
+
+  // Expand card -> captions & device controls appear.
+  t.click(view::Role::Button, label=msg("voice_call_expand"))
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_collapse")) is Some(_), "expanded card shows collapse control")
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_microphone")) is Some(_), "expanded card shows mic menu")
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_speaker")) is Some(_), "expanded card shows speaker menu")
+
+  // Click delegated task -> emits OpenDelegationTask without hangup.
+  fx.clear()
+  t.click(view::Role::Button, label=msg("voice_call_open_task", args=[("title", "Prepare agenda")]))
+  t.run_shown(250.0)
+  let mut saw_open_task = false
+  let mut saw_hangup = false
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(comma_app_state::DesktopCallCmd::OpenDelegationTask("ws-personal", "t-7"))) {
+      saw_open_task = true
+    }
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(comma_app_state::DesktopCallCmd::HangUpCall)) {
+      saw_hangup = true
+    }
+  }
+  debug_assert(saw_open_task && !saw_hangup, "clicking delegation opens task without hanging up")
+
+  // Mute and Hang up emit expected commands.
+  fx.clear()
+  t.click(view::Role::Button, label=msg("voice_call_mute"))
+  t.click(view::Role::Button, label=msg("voice_call_end"))
+  t.run_shown(250.0)
+  let mut saw_mute = false
+  let mut saw_end = false
+  for e in fx {
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(comma_app_state::DesktopCallCmd::SetCallMuted(true))) {
+      saw_mute = true
+    }
+    if e == comma_app_state::Effect::More(comma_app_state::MoreCmd::DesktopCall(comma_app_state::DesktopCallCmd::HangUpCall)) {
+      saw_end = true
+    }
+  }
+  debug_assert(saw_mute && saw_end, "mute and hangup buttons emit SetCallMuted and HangUpCall")
+  t.dispose()
+}

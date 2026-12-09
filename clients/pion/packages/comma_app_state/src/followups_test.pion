@@ -54,6 +54,7 @@ test "routines: refresh once at a time; handled and dismissed rows leave at once
     ..routines_none,
     workspace: "ws_1",
     state: "fresh",
+    has_snapshot: true,
     cards: [RoutineCard::{ id: "c1", title: "Replies", template: "text-list@1", fallback_text: "", items: [routine("i1", "s1"), routine("i2", "s2"), routine("i3", "")] }],
   }
   let _ = m.dispatch(AppAction::RecommendationsLoaded(feed))
@@ -90,7 +91,7 @@ test "new task: a station remembered per device, its own when gone; a repository
   let m = fu_model()
   let _ = m.dispatch(AppAction::OpenNewTask)
   let _ = m.dispatch(AppAction::NewTaskType("Fix the build"))
-  let dev = NewTaskDevice::{ id: "dev_1", name: "Lab", own_station: "st_1", stations: [("st_1", "gt"), ("st_2", "pvg")] }
+  let dev = NewTaskDevice::{ id: "dev_1", name: "Lab", own_station: "st_1", stations: [("st_1", "gt"), ("st_2", "pvg")], task_models: [] }
   let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([dev]))
   let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetStation("dev_1", "st_2")))
   debug_assert(m.station_for(dev) == "st_2", "remembered")
@@ -109,6 +110,9 @@ test "new task: a station remembered per device, its own when gone; a repository
   let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetRepo("acme", "app", "")))
   debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartTaskAt(key, "Fix the build", NewTaskTarget::TargetRepo("acme", "app", ""))], "repo start")
   let _ = m.dispatch(AppAction::CloseNewTask)
+  let _ = m.dispatch(AppAction::NewTaskModelsLoaded([
+    NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let _ = m.dispatch(AppAction::OpenNewTask)
   let _ = m.dispatch(AppAction::NewTaskType("Plain"))
   let fx = m.dispatch(AppAction::NewTaskSubmit)
@@ -160,7 +164,7 @@ test "return links read what they changed again; a sign-out forgets the stations
   debug_assert(m.dispatch(AppAction::RevisitRecommendations) == [Effect::RevisitRecommendations], "revisit")
   let _ = m.dispatch(AppAction::OpenNewTask)
   let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetStation("dev_1", "st_2")))
-  let dev = NewTaskDevice::{ id: "dev_1", name: "Lab", own_station: "st_1", stations: [("st_1", "gt"), ("st_2", "pvg")] }
+  let dev = NewTaskDevice::{ id: "dev_1", name: "Lab", own_station: "st_1", stations: [("st_1", "gt"), ("st_2", "pvg")], task_models: [] }
   debug_assert(m.station_for(dev) == "st_2", "remembered")
   let _ = m.dispatch(AppAction::SignedOut)
   debug_assert(m.station_for(dev) == "st_1", "another account starts from the device's own")

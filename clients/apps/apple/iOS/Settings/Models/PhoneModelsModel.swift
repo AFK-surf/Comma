@@ -104,7 +104,7 @@ final class PhoneModelsModel {
 final class PhoneRouterSettingsModel {
     let scope: WorkspaceSettingsScope
     private(set) var name = ""
-    private(set) var style = "default"
+    private(set) var style = "chat"
     private(set) var loaded = false
     var draftName = ""
     var instructions = ""
@@ -136,7 +136,7 @@ final class PhoneRouterSettingsModel {
         let previous = self.name
         self.name = name
         if !loaded || draftName == previous { draftName = name }
-        style = json.string("reply_style") ?? "default"
+        style = json.string("reply_style") ?? "chat"
         loaded = true
     }
 

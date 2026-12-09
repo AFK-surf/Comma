@@ -320,7 +320,7 @@ fn needs_station(c : WorkspaceComputer) -> Bool {
 ///|
 /// The machine picker's Your devices (NewStationTaskDialog `stations`, `connectorOnlyDevices`): the enrolled stations
 /// first, then the stations of the person's own computers not among them (stations/index.ts `#readOwnComputers`: a
-/// still.fail station's left out, one per station, a connected one first; its alias or name), except a computer that
+/// still.fail station's left out, one per station, a connected one first; its name or alias), except a computer that
 /// needs its station installed or updated; then each connected computer that needs one and whose station is not
 /// listed, as a row that opens Settings › Devices.
 pub fn task_machines(stations : Array[EnrolledStation], computers : Array[WorkspaceComputer]) -> (Array[TaskMachine], Array[TaskInstall]) {
@@ -339,8 +339,8 @@ pub fn task_machines(stations : Array[EnrolledStation], computers : Array[Worksp
       continue
     }
     let connected = c.status == "" || c.status == "connected"
-    let alias = c.alias.trim(" ").to_string()
-    let name = if alias != "" { alias } else { c.name.trim(" ").to_string() }
+    let display = c.name.trim(" ").to_string()
+    let name = if display != "" { display } else { c.alias.trim(" ").to_string() }
     let mut at = -1
     for i, o in own {
       if o.0 == c.station_id {

@@ -77,16 +77,57 @@ internal fun Context.meetMark(size: Int): ImageView = ImageView(this).apply {
  * Google Meet's mark on a small rounded card, [size] dp square, as the iOS app's meeting tile: the mark at 60% of
  * the tile, on the sheet's card colour with a hairline edge, so it reads as the meeting app's icon.
  */
-internal fun Context.meetTile(size: Int): FrameLayout = FrameLayout(this).apply {
+internal fun Context.meetTile(size: Int): FrameLayout = meetingTileFrame(size).apply {
+    val mark = (size * TILE_MARK).toInt()
+    addView(meetMark(mark), FrameLayout.LayoutParams(dp(mark), dp(mark), Gravity.CENTER))
+}
+
+/** Shared rounded app tile frame used by meeting surfaces (`MeetingBotBar`, `MeetingBotCard`, `UpcomingMeetingCard`). */
+internal fun Context.meetingTileFrame(size: Int): FrameLayout = FrameLayout(this).apply {
     background = GradientDrawable().apply {
         cornerRadius = dp(size) * TILE_RADIUS
         setColor(color(R.color.token_card_primary))
         setStroke(maxOf(1, (resources.displayMetrics.density * 0.5f).toInt()), color(R.color.token_border_primary))
     }
     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-    val mark = (size * TILE_MARK).toInt()
-    addView(meetMark(mark), FrameLayout.LayoutParams(dp(mark), dp(mark), Gravity.CENTER))
     layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
+}
+
+/** Binds the platform or calendar provider artwork into a tile made by [meetingTileFrame]. */
+internal fun Context.bindMeetingPlatformTile(tile: FrameLayout, size: Int, meeting: UpcomingMeeting) {
+    tile.removeAllViews()
+    val mark = (size * TILE_MARK).toInt()
+    val image = ImageView(this).apply {
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    when {
+        meeting.meetingUrl != null && meeting.meetingPlatform == "google_meet" -> {
+            image.setImageResource(R.drawable.provider_googlemeet)
+            image.imageTintList = null
+        }
+        meeting.meetingUrl != null && meeting.meetingPlatform == "lark" -> {
+            image.setImageResource(R.drawable.provider_feishu)
+            image.imageTintList = null
+        }
+        meeting.meetingUrl != null -> {
+            image.setImageResource(R.drawable.ic_media_file_video)
+            image.imageTintList = android.content.res.ColorStateList.valueOf(color(R.color.token_bg_brand_solid))
+        }
+        meeting.sourceToolkit.equals("googlecalendar", ignoreCase = true) -> {
+            image.setImageResource(R.drawable.provider_googlecalendar)
+            image.imageTintList = null
+        }
+        meeting.sourceToolkit.equals("outlook", ignoreCase = true) -> {
+            image.setImageResource(R.drawable.provider_outlook)
+            image.imageTintList = null
+        }
+        else -> {
+            image.setImageResource(R.drawable.ic_media_file_video)
+            image.imageTintList = android.content.res.ColorStateList.valueOf(color(R.color.token_text_secondary))
+        }
+    }
+    tile.addView(image, FrameLayout.LayoutParams(dp(mark), dp(mark), Gravity.CENTER))
 }
 
 private const val TILE_RADIUS = 0.28f

@@ -211,6 +211,9 @@ test "Chat: the router circle opens Comma's chat with its code highlighted; its 
 test "Task: a row opens its sheet with the conversation and status; close returns to Home" {
   let ph = phones()[1]
   let m = mobile_model(w=ph.w, h=ph.h)
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let nav = MobileNav::new()
   let t = on_phone(ph, false, m, nav)
   nav.choose_bucket(comma_app_state::TaskState::NeedsReview)
@@ -287,6 +290,9 @@ test "Settings: from the bar's menu; grouped sections; the account row pushes th
 test "Tab bar: native reselect handles both primary tabs and reopening the overflow menu on a menu tab" {
   let ph = phones()[1]
   let m = mobile_model(w=ph.w, h=ph.h)
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let nav = MobileNav::new()
   let t = on_phone(ph, false, m, nav)
   debug_assert(nav.tab.get() == Tab::Home && nav.reselect.get() == 0, "starts on Home with reselect=0")
@@ -352,6 +358,9 @@ test "Home: the greeting follows the time of day the host reads (a Tester's as i
 test "Inbox W11: the filter sheet narrows to Unread only and a status, and the applied status comes off" {
   let ph = phones()[1]
   let m = mobile_model(w=ph.w, h=ph.h)
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let nav = MobileNav::new()
   let t = on_phone(ph, false, m, nav)
   t.click(view::Role::Tab, label="Inbox")
@@ -388,6 +397,9 @@ test "Inbox W11: the filter sheet narrows to Unread only and a status, and the a
 test "Home W9: a platform card opens the router chat with a question about it ready to send" {
   let ph = phones()[1]
   let m = mobile_model(w=ph.w, h=ph.h)
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let nav = MobileNav::new()
   let t = on_phone(ph, false, m, nav)
   t.tap_text("Slack")
@@ -479,6 +491,9 @@ test "Router: a task mention opens its sheet without closing the chat" {
 test "Router and Task composers restore drafts when the workspace changes" {
   let ph = phones()[0]
   let m = mobile_model(w=ph.w, h=ph.h)
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let nav = MobileNav::new()
   let spaces = [
     comma_app_state::WorkspaceRef::{ id: "first", name: "First workspace", kind: "standard", org_name: "", icon_hash: "" },
@@ -704,6 +719,9 @@ test "Home: a search with no matches is distinct from an empty status" {
 test "New task: failure retains the prompt and retry opens the created task" {
   let ph = phones()[1]
   let m = mobile_model(w=ph.w, h=ph.h)
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let nav = MobileNav::new()
   let starts : Array[(String, String)] = []
   m.on_effect(fn(effect : comma_app_state::Effect) {

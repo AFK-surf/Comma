@@ -41,10 +41,24 @@ defmodule CommaWeb.ProactiveOwnerTest do
         "members" => [%{"user_id" => "usr_alice"}]
       }
 
+      team_ws = %{
+        "kind" => "team",
+        "owner_user_id" => "usr_alice",
+        "members" => [%{"user_id" => "usr_alice"}]
+      }
+
       refute ProactiveOwner.personal_workspace_owner?(shared_ws, "usr_alice")
       refute ProactiveOwner.personal_workspace_owner?(shared_ws, "usr_bob")
       refute ProactiveOwner.personal_workspace_owner?(personal_ws, "usr_bob")
       assert ProactiveOwner.personal_workspace_owner?(personal_ws, "usr_alice")
+      refute ProactiveOwner.personal_workspace_owner?(team_ws, "usr_alice")
+
+      assert ProactiveOwner.single_owner_workspace?(personal_ws, "usr_alice")
+      assert ProactiveOwner.single_owner_workspace?(team_ws, "usr_alice")
+      refute ProactiveOwner.single_owner_workspace?(team_ws, "usr_bob")
+      refute ProactiveOwner.single_owner_workspace?(shared_ws, "usr_alice")
+
+      assert ProactiveOwner.device_owner_emails("grp_team", "usr_alice", team_ws) == %{}
 
       # In a shared workspace, device_owner_emails must return %{} for both Alice and Bob,
       # so Bob's row on Bob's device never passes for Alice.

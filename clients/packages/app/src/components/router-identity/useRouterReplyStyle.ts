@@ -4,7 +4,7 @@ import { useCallback, useState } from "react";
 import { useActiveWorkspaceId } from "../activeWorkspace";
 
 export function isReplyStyle(value: string): value is ReplyStyle {
-  return value === "default" || value === "concise";
+  return value === "default" || value === "chat";
 }
 
 /**
@@ -31,7 +31,7 @@ export function useRouterReplyStyle(enabled: boolean) {
     [call, workspaceId]
   );
   return {
-    value: router ? (router.reply_style ?? "default") : undefined,
+    value: router ? (router.reply_style ?? "chat") : undefined,
     disabled: !router,
     error,
     set,

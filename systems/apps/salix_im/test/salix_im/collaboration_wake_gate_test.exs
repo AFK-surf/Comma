@@ -176,6 +176,7 @@ defmodule SalixIM.CollaborationWakeGateTest do
       assert attrs["metadata"]["triggered_message_ids"] == ["msg_4", "msg_5"]
       assert attrs[:agent_input][:no_wake] == false
       assert attrs[:agent_input][:role] == "user"
+      assert attrs[:agent_input][:trusted_origin]["triggered_message_ids"] == ["msg_4", "msg_5"]
       refute Map.has_key?(attrs[:agent_input], :name)
 
       built =

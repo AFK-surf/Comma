@@ -43,13 +43,24 @@ export function useMeetingRecorder() {
     },
     [call, state.meeting, state.generation]
   );
-  const startManual = useCallback(() => {
-    setError(undefined);
-    void call("meetingRecorder.startManual", {
-      generation: state.generation,
-    }).catch((failure: unknown) => {
-      setError(failure instanceof Error ? failure.message : "Recording action failed.");
-    });
-  }, [call, state.generation]);
+  const startManual = useCallback(
+    (options?: {
+      manualOnly?: boolean;
+      occurrenceKey?: string;
+    }): Promise<MeetingRecorderValue | null> => {
+      setError(undefined);
+      return call("meetingRecorder.startManual", {
+        generation: state.generation,
+        ...(options?.manualOnly ? { manualOnly: true } : {}),
+        ...(options?.occurrenceKey ? { occurrenceKey: options.occurrenceKey } : {}),
+      }).catch((failure: unknown) => {
+        setError(
+          failure instanceof Error ? failure.message : "Recording action failed."
+        );
+        return null;
+      });
+    },
+    [call, state.generation]
+  );
   return { state, action, startManual, error };
 }

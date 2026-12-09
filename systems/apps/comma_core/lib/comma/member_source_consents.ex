@@ -204,4 +204,54 @@ defmodule Comma.MemberSourceConsents do
     |> Repo.all()
     |> Map.new()
   end
+
+  @doc "Whether another member of `workspace_id` holds a consent receipt for `connection_id`."
+  def other_member_consented?(workspace_id, user_id, connection_id)
+      when is_binary(workspace_id) and is_binary(user_id) and is_binary(connection_id) do
+    Repo.exists?(
+      from(receipt in MemberSourceConsent,
+        where:
+          receipt.workspace_id == ^workspace_id and receipt.connection_id == ^connection_id and
+            receipt.user_id != ^user_id
+      )
+    )
+  end
+
+  def other_member_consented?(_workspace_id, _user_id, _connection_id), do: false
+
+  @doc """
+  Canonical identity fields for equality comparison, ignoring display-only
+  metadata so pre-existing receipts match receipts that also store `display`.
+  """
+  def identity_key(subject) when is_map(subject), do: Map.delete(subject, "display")
+  def identity_key(_subject), do: nil
+
+  @doc "Attaches a human-readable display label onto a provider subject map when not already present."
+  def with_display(subject, display)
+      when is_map(subject) and is_binary(display) do
+    cond do
+      not is_nil(label(subject)) ->
+        subject
+
+      String.trim(display) == "" ->
+        subject
+
+      true ->
+        Map.put(subject, "display", String.slice(String.trim(display), 0, 120))
+    end
+  end
+
+  def with_display(subject, _display), do: subject
+
+  @doc "Human-readable account label extracted from a stored provider subject."
+  def label(%{"provider_mailbox" => mailbox}) when is_binary(mailbox) and mailbox != "",
+    do: mailbox
+
+  def label(%{"provider_calendar_id" => calendar}) when is_binary(calendar) and calendar != "",
+    do: calendar
+
+  def label(%{"display" => display}) when is_binary(display) and display != "",
+    do: display
+
+  def label(_), do: nil
 end

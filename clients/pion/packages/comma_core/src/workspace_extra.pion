@@ -134,7 +134,9 @@ pub enum ExtraCmd {
   MoreTaskRequests
   ReplyCftRequest(String, comma_protocol::CftReplyAction)
   WithdrawSentRequest(String)
+  UpdateSentRequest(String, String)
   HideSentRequest(String)
+  ArchiveIncomingRequest(String)
   // Settings › Task requests (useTaskRequestsCategory.tsx): an invite link made; a pasted invite or chat account link
   // previewed, accepted, or put away (the made invite with it); a linked chat account unlinked; whether the person's own
   // requests become Tasks at once (`task-request-own`); an organization's Comma for Teams link removed, and a link
@@ -156,6 +158,8 @@ pub enum ExtraCmd {
   // Settings › Devices › Add device (`devices.enroll`).
   EnrollDevice
   ClearEnrollment
+  // Settings › Devices' list and changes (settings_devices.pion).
+  Devices(DevicesCmd)
 }
 
 #derive(Eq)
@@ -206,6 +210,7 @@ enum ExtraReq {
   // (workspace, profile): a profile answered, or removed
   ProfileSaved(String, String)
   ProfileRemoved(String, String)
+  ProfileQuotaChecked(String, String)
   SignInBegin(String, String)
   SignInComplete(String, String)
   SignInPoll(String, String, Int)
@@ -216,6 +221,7 @@ enum ExtraReq {
   Blocks(String)
   IncomingRequests(String)
   TaskRequestAction(String, String)
+  IncomingRequestArchived(String, String, String)
   // (workspace, the cursor asked with)
   MoreIncomingRequests(String, String)
   SentRequests(String)
@@ -241,6 +247,18 @@ enum ExtraReq {
   Condensed(String)
   CondensedChange(String, String)
   EnrollDevice(String, Int)
+}
+
+///|
+/// Per-profile completion outcome of the last `CheckProfile` (`POST .../quota`) for `id`, isolated per account and
+/// decoupled from profile mutations (`ChangeProfile`/`DeleteProfile`) so concurrent edits never block or overwrite
+/// quota checks.
+#derive(Eq, Debug)
+pub struct ProfileResult {
+  pub id : String
+  pub seq : Int
+  pub ok : Bool
+  pub err : String
 }
 
 ///|
@@ -275,6 +293,9 @@ pub struct ExtraView {
   pub summary : Option[comma_protocol::BillingSummary]
   pub plans : Array[comma_protocol::BillingPlan]
   pub billing_error : Option[String]
+  pub billing_read_ms : Int64
+  pub billing_loading : Bool
+  pub profiles_loading : Bool
   pub credit_warning : Option[comma_protocol::CreditWarning]
   // A code redeemed ("" none yet).
   pub redeemed : String
@@ -353,8 +374,12 @@ pub struct ExtraView {
   pub team : Bool
   // The changes in flight, by their key (`session:<id>`, `label:<id>`, `unarchive:<id>`, `share:<id>`, …).
   pub busy : Array[String]
+  // Subscription quota checks (`POST .../quota`) currently in flight, keyed by profile id (decoupled from `busy`).
+  pub quota_busy : Array[String]
   // The change that failed last: its key and the server's code.
   pub failed : Option[(String, String)]
+  // Per-profile quota completion records keyed by profile id (`ProfileResult`), immune to concurrent account checks and edits.
+  pub quota_results : Array[ProfileResult]
   // A page the host opens (Stripe), counted so each opens once.
   pub page : Option[(Int, String)]
   // This device's preferences.
@@ -381,6 +406,7 @@ struct ExtraState {
   mut summary : Option[comma_protocol::BillingSummary]
   mut plans : Array[comma_protocol::BillingPlan]
   mut billing_error : Option[String]
+  mut billing_read_ms : Int64
   credit_dismissed : Map[String, (String, Int)]
   mut credit_watch_ws : String
   mut credit_watchers : Int
@@ -450,7 +476,9 @@ struct ExtraState {
   // An Agent's model chosen while its last save is in flight, by its key: saved once that one is answered.
   waiting : Map[String, ExtraCmd]
   busy : Array[String]
+  quota_busy : Array[String]
   mut failed : Option[(String, String)]
+  quota_results : Map[String, ProfileResult]
   mut pages : Int
   mut page : Option[(Int, String)]
   prefs : Map[String, String]
@@ -478,6 +506,7 @@ fn new_extra_state() -> ExtraState {
     summary: None,
     plans: [],
     billing_error: None,
+    billing_read_ms: 0L,
     credit_dismissed: Map::new(),
     credit_watch_ws: "",
     credit_watchers: 0,
@@ -542,7 +571,9 @@ fn new_extra_state() -> ExtraState {
     reading: Map::new(),
     waiting: Map::new(),
     busy: [],
+    quota_busy: [],
     failed: None,
+    quota_results: Map::new(),
     pages: 0,
     page: None,
     prefs: Map::new(),
@@ -590,8 +621,8 @@ fn Core::on_credit_warning_poll(self : Core, gen : Int, ws : String) -> Unit {
     Some((w, _)) => w
     None => ""
   }
+  // (another workspace now: `extra_ws` moved the watch and its poll there)
   if cur_ws != ws {
-    self.extra.credit_watch_ws = ""
     return
   }
   self.extra_read("summary", comma_protocol::billing_summary_path(ws), ExtraReq::Summary(ws))
@@ -647,6 +678,9 @@ pub fn Core::extra(self : Core) -> ExtraView {
     summary: x.summary,
     plans: x.plans,
     billing_error: x.billing_error,
+    billing_read_ms: x.billing_read_ms,
+    billing_loading: x.reading.get("summary").unwrap_or(false),
+    profiles_loading: x.reading.get("profiles").unwrap_or(false),
     credit_warning: self.credit_warning(),
     redeemed: x.redeemed,
     preview: match x.preview { Some((plan, p, _)) => Some((plan, p)); None => None },
@@ -749,7 +783,18 @@ pub fn Core::extra(self : Core) -> ExtraView {
     cft_links: x.cft_links,
     team: match x.summary { Some(s) => s.workspace_kind == Some("team"); None => false },
     busy: x.busy.copy(),
+    quota_busy: x.quota_busy.copy(),
     failed: x.failed,
+    quota_results: {
+      let out : Array[ProfileResult] = []
+      for k in x.quota_results.keys() {
+        match x.quota_results.get(k) {
+          Some(pr) => out.push(pr)
+          None => ()
+        }
+      }
+      out
+    },
     page: x.page,
     prefs,
   }
@@ -831,14 +876,17 @@ fn Core::forget_extra(self : Core) -> Unit {
     }
   }
   self.extra.ver = ver + 1
+  self.forget_settings_devices()
 }
 
 // The lease closed: nothing is read or changed any more (an answer under it is dropped).
 fn Core::close_extra(self : Core) -> Unit {
   self.extra.reading.clear()
   self.extra.busy.clear()
+  self.extra.quota_busy.clear()
   self.extra.sessions_reading = false
   self.bump_extra()
+  self.close_settings_devices()
 }
 
 fn Core::extra_request(self : Core, method : String, path : String, body : Option[json::Json], req : ExtraReq) -> Bool {
@@ -937,7 +985,14 @@ fn Core::extra_ws(self : Core) -> Option[(String, String)] {
         let prefs = self.extra.prefs
         let ver = self.extra.ver
         let sessions = self.extra.sessions
+        // (the chat's credit warning watches whichever workspace is current (`useCreditWarning.ts`): its watchers and
+        // the dismissals, which are per billing account, stay; the poll moves to this one)
+        let watchers = self.extra.credit_watchers
+        let dismissed = self.extra.credit_dismissed
+        match self.extra.credit_poll_timer { Some(id) => self.cancel_timer(id); None => () }
         self.extra = new_extra_state()
+        for k in dismissed.keys() { match dismissed.get(k) { Some(v) => self.extra.credit_dismissed.set(k, v); None => () } }
+        self.extra.credit_watchers = watchers
         for k in prefs.keys() {
           match prefs.get(k) {
             Some(v) => self.extra.prefs.set(k, v)
@@ -949,6 +1004,11 @@ fn Core::extra_ws(self : Core) -> Option[(String, String)] {
         self.extra.ver = ver + 1
         self.extra.workspace = ws.id
         self.extra.group = ws.group_id
+        if watchers > 0 {
+          self.extra.credit_watch_ws = ws.id
+          self.extra_read("summary", comma_protocol::billing_summary_path(ws.id), ExtraReq::Summary(ws.id))
+          self.schedule_credit_poll(ws.id)
+        }
       }
       Some((ws.id, ws.group_id))
     }
@@ -974,6 +1034,7 @@ fn Core::on_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
     ExtraCmd::AddAccount => return self.add_account()
     ExtraCmd::SwitchAccount(u) => return self.switch_account(u)
     ExtraCmd::SignOutAccount(u) => return self.sign_out_account(u)
+    ExtraCmd::Devices(d) => return self.on_devices_cmd(d)
     _ => ()
   }
   if self.lease().is_none() {
@@ -1413,10 +1474,17 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
         Some(p) => self.extra_change("account:" + id, "DELETE", comma_protocol::model_profile_path(ws, id), Some(comma_protocol::jobj([("version", comma_protocol::jstr(p.version))])), ExtraReq::ProfileRemoved(ws, id))
         None => ()
       }
-    // (a key's state is the list's: read again)
+    // (a key's state is the list's: read again; a subscription's quota check uses its own `quota_busy`/`quota_results` lane
+    // decoupled from `ChangeProfile`/`DeleteProfile` under `account:<id>` and never reads/writes `x.failed`)
     ExtraCmd::CheckProfile(id) =>
       match self.extra_profile(id) {
-        Some(p) if p.subscription => self.extra_change("account:" + id, "POST", comma_protocol::model_profile_path(ws, id) + "/quota", Some(comma_protocol::jobj([])), ExtraReq::ProfileSaved(ws, id))
+        Some(p) if p.subscription =>
+          if !self.extra.quota_busy.contains(id) {
+            if self.extra_request("POST", comma_protocol::model_profile_path(ws, id) + "/quota", Some(comma_protocol::jobj([])), ExtraReq::ProfileQuotaChecked(ws, id)) {
+              self.extra.quota_busy.push(id)
+              self.bump_extra()
+            }
+          }
         Some(_) => self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
         None => ()
       }
@@ -1548,9 +1616,17 @@ fn Core::on_ws_extra_cmd(self : Core, cmd : ExtraCmd) -> Unit {
       if req_id != "" {
         self.extra_change("sent_request:" + req_id, "POST", comma_protocol::sent_task_request_withdraw_path(req_id, ws), Some(comma_protocol::jobj([])), ExtraReq::SentRequestChange(ws, "sent_request:" + req_id))
       }
+    ExtraCmd::UpdateSentRequest(req_id, action) =>
+      if req_id != "" && (action == "complete" || action == "cancel" || action == "archive" || action == "unarchive") {
+        self.extra_change("sent_request:" + req_id, "PATCH", comma_protocol::sent_task_request_path(req_id, ws), Some(comma_protocol::sent_task_request_update_body(action)), ExtraReq::SentRequestChange(ws, "sent_request:" + req_id))
+      }
     ExtraCmd::HideSentRequest(req_id) =>
       if req_id != "" {
         self.extra_change("sent_request:" + req_id, "DELETE", comma_protocol::sent_task_request_path(req_id, ws), None, ExtraReq::SentRequestChange(ws, "sent_request:" + req_id))
+      }
+    ExtraCmd::ArchiveIncomingRequest(req_id) =>
+      if req_id != "" {
+        self.extra_change("task_request:" + req_id, "POST", comma_protocol::incoming_task_request_archive_path(ws, req_id), Some(comma_protocol::jobj([])), ExtraReq::IncomingRequestArchived(ws, "task_request:" + req_id, req_id))
       }
     ExtraCmd::CreateInvite =>
       self.extra_change("invite:create", "POST", comma_protocol::task_request_grants_path(ws), Some(comma_protocol::create_invite_body()), ExtraReq::InviteCreated(ws))
@@ -1705,6 +1781,10 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
     self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
     self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
     self.extra_read("catalog", comma_protocol::MODEL_CATALOG_PATH, ExtraReq::Catalog(ws))
+  } else if area == "profiles" {
+    // Tray open refresh (`status-tray-usage.ts` `models.refresh({ only: "profiles" })`): read profiles only, never POST /quota.
+    self.extra.models_error = None
+    self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws))
   } else if area == "general" {
     self.extra_read("models", comma_protocol::agent_models_path(ws), ExtraReq::AgentModels(ws))
     // (read again; a refusal before is said again only if it is refused again)
@@ -1715,6 +1795,7 @@ fn Core::open_extra(self : Core, area : String) -> Unit {
   } else if area == "briefing" {
     self.extra_read("briefing", comma_protocol::recommendations_path(ws), ExtraReq::Briefing(ws))
   } else if area == "voice" {
+    self.extra.voice_error = false
     self.extra_read("voice_line", comma_protocol::voice_line_path(ws), ExtraReq::VoiceLine(ws))
     self.extra_read("voice_keys", comma_protocol::voice_keys_path(ws), ExtraReq::VoiceKeys(ws))
   } else if area == "archived" {
@@ -1999,6 +2080,7 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         Ok(s) => {
           x.summary = Some(s)
           x.billing_error = None
+          x.billing_read_ms = self.now_ms()
           if s.workspace_kind == Some("team") {
             self.extra_read("blocks", comma_protocol::task_request_blocks_path(ws), ExtraReq::Blocks(ws))
           }
@@ -2217,6 +2299,14 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
           if ws == x.workspace {
             x.briefing = Some(b)
           }
+          match r {
+            Ok(raw) =>
+              match comma_protocol::decode_recommendation_envelope(raw, "$") {
+                Ok(e) => self.adopt_rec_envelope(ws, e, raw)
+                Err(_) => ()
+              }
+            Err(_) => ()
+          }
           self.extra_settled(key, None)
         }
         Err(e) => {
@@ -2356,7 +2446,16 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
                 kept.push(p)
               } else {
                 match now {
-                  Some(n) => kept.push(n)
+                  Some(n) =>
+                    // PATCH owns profile metadata (`name`, `disabled`, `key_hint`, `models`, `disabled_models`, `protocol`, `version`);
+                    // unconditionally preserve existing quota fields (`plan`, `observed_at`, `windows` — even when `windows` is `[]`)
+                    // so a late PATCH never resurrects stale quota over a newer POST /quota.
+                    kept.push(comma_protocol::ModelProfile::{
+                      ..n,
+                      plan: p.plan,
+                      observed_at: p.observed_at,
+                      windows: p.windows,
+                    })
                   None => ()
                 }
               }
@@ -2366,7 +2465,59 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
         // (changed elsewhere: what holds is read again)
         Err(e) => if e == "conflict" && ws == x.workspace { self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws)) }
       }
-      self.extra_settled("account:" + id, match answer { Err(e) => Some(e); Ok(_) => None })
+      let err_opt = match answer { Err(e) => Some(e); Ok(_) => None }
+      self.extra_settled("account:" + id, err_opt)
+    }
+    ExtraReq::ProfileQuotaChecked(ws, id) => {
+      let answer = match r {
+        Err(e) => Err(e)
+        Ok(v) => match decode_or(v, comma_protocol::decode_model_profile) { Ok(p) => Ok(p); Err(e) => Err(e) }
+      }
+      match answer {
+        Ok(n) =>
+          if ws == x.workspace {
+            let kept : Array[comma_protocol::ModelProfile] = []
+            for p in x.profiles {
+              // POST /quota owns quota & check status (`status`, `plan`, `observed_at`, `windows`);
+              // preserve existing metadata (`name`, `disabled`, `key_hint`, `models`, `disabled_models`, `protocol`, `version`)
+              // so a late POST /quota never rolls back a concurrent PATCH.
+              kept.push(if p.id == id {
+                comma_protocol::ModelProfile::{
+                  ..p,
+                  status: n.status,
+                  plan: n.plan,
+                  observed_at: n.observed_at,
+                  windows: n.windows,
+                }
+              } else {
+                p
+              })
+            }
+            x.profiles = kept
+          }
+        Err(e) => if e == "conflict" && ws == x.workspace { self.extra_read("profiles", comma_protocol::model_profiles_page_path(ws), ExtraReq::Profiles(ws)) }
+      }
+      let err_opt = match answer { Err(e) => Some(e); Ok(_) => None }
+      let keep : Array[String] = []
+      for k in x.quota_busy {
+        if k != id {
+          keep.push(k)
+        }
+      }
+      x.quota_busy.clear()
+      for k in keep {
+        x.quota_busy.push(k)
+      }
+      if ws == x.workspace {
+        let prev_seq = match x.quota_results.get(id) { Some(pr) => pr.seq; None => 0 }
+        x.quota_results.set(id, ProfileResult::{
+          id,
+          seq: prev_seq + 1,
+          ok: err_opt.is_none(),
+          err: err_opt.unwrap_or(""),
+        })
+      }
+      self.bump_extra()
     }
     ExtraReq::SignInBegin(ws, provider) => {
       match then(r, comma_protocol::decode_subscription_sign_in) {
@@ -2655,6 +2806,20 @@ fn Core::on_extra_answer(self : Core, req : ExtraReq, r : Result[json::Json, Str
     ExtraReq::TaskRequestAction(ws, key) => {
       self.extra_settled(key, err_of(r))
       if ws == x.workspace {
+        self.extra_read("incoming_requests", comma_protocol::incoming_task_requests_path(ws, None), ExtraReq::IncomingRequests(ws))
+      }
+    }
+    ExtraReq::IncomingRequestArchived(ws, key, req_id) => {
+      let err = err_of(r)
+      self.extra_settled(key, err)
+      if ws == x.workspace {
+        if err.is_none() {
+          x.incoming_extras = keep(x.incoming_extras, fn(row : comma_protocol::IncomingTaskRequest) { row.id != req_id })
+          match x.incoming_requests {
+            Some(rows) => x.incoming_requests = Some(keep(rows, fn(row : comma_protocol::IncomingTaskRequest) { row.id != req_id }))
+            None => ()
+          }
+        }
         self.extra_read("incoming_requests", comma_protocol::incoming_task_requests_path(ws, None), ExtraReq::IncomingRequests(ws))
       }
     }

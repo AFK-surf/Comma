@@ -24,6 +24,7 @@ fn make_test_history_record(id : String, kind : String, summary : String) -> com
     dest_name: "",
     metrics: None,
     raw_json: "{}",
+    step_args: comma_protocol::history_step_args_none,
   }
 }
 
@@ -44,6 +45,95 @@ test "session_history: merge_history_records deduplicates 1000 records via O(1) 
   debug_assert(merged[400].id == "401" && merged[400].summary == "new-401", "overlap replaced by incoming")
   debug_assert(merged[600].id == "601" && merged[600].summary == "old-601", "existing preserved")
   debug_assert(merged[999].id == "1000", "last is 1000")
+}
+
+// (the median wall clock of 31 merges of `page` into `current`, in µs)
+fn sh_merge_median_us(current : Array[comma_protocol::HistoryRecord], page : Array[comma_protocol::HistoryRecord]) -> (Int64, Array[comma_protocol::HistoryRecord]) {
+  let times : Array[Int64] = []
+  let mut merged : Array[comma_protocol::HistoryRecord] = []
+  for _ in 0..<31 {
+    let t0 = clock_monotonic_us()
+    merged = merge_history_records(current, page)
+    times.push(clock_monotonic_us() - t0)
+  }
+  for i in 1..<times.length() {
+    let mut j = i
+    while j > 0 && times[j - 1] > times[j] {
+      let t = times[j]
+      times[j] = times[j - 1]
+      times[j - 1] = t
+      j = j - 1
+    }
+  }
+  (times[times.length() / 2], merged)
+}
+
+test "session_history: a page of 50 merges into 2,000 loaded records in at most 1 ms (median wall clock): older, newer, between" {
+  // 2,000 records loaded (ids 51..2050) and three pages of exactly 50 records: the next older one (2..50 + repeating 51
+  // changed), a newer one (2051..2100) and one inside them (51, 91, .. 2011, each changed): each runs the whole 2,000 once.
+  let loaded : Array[comma_protocol::HistoryRecord] = []
+  for i in 51..=2050 {
+    loaded.push(make_test_history_record(i.to_string(), "assistant", "old-" + i.to_string()))
+  }
+  let current = merge_history_records([], loaded)
+  let older : Array[comma_protocol::HistoryRecord] = []
+  for i in 2..=50 {
+    older.push(make_test_history_record(i.to_string(), "assistant", "page-" + i.to_string()))
+  }
+  older.push(make_test_history_record("51", "assistant", "page-51"))
+  let newer : Array[comma_protocol::HistoryRecord] = []
+  for i in 2051..=2100 {
+    newer.push(make_test_history_record(i.to_string(), "assistant", "new-" + i.to_string()))
+  }
+  let between : Array[comma_protocol::HistoryRecord] = []
+  let mut k = 51
+  while between.length() < 50 {
+    between.push(make_test_history_record(k.to_string(), "assistant", "mid-" + k.to_string()))
+    k = k + 40
+  }
+  debug_assert(older.length() == 50 && newer.length() == 50 && between.length() == 50, "each page has exactly 50 records")
+  for page in [older, newer, between] {
+    let (median_us, merged) = sh_merge_median_us(current, page)
+    debug_assert(median_us <= 1000L, "2,000 + 50 merges within 1 ms, median " + median_us.to_string() + " us")
+    let expected = if page[0].id == "2" { 2049 } else if page[0].id == "2051" { 2050 } else { 2000 }
+    debug_assert(merged.length() == expected, "one record each: " + merged.length().to_string())
+    for i in 1..<merged.length() {
+      debug_assert(compare_history_ids(merged[i - 1].id, merged[i].id) < 0, "in order at " + i.to_string())
+    }
+  }
+  let (_, a) = sh_merge_median_us(current, older)
+  debug_assert(a[0].id == "2" && a[49].id == "51" && a[49].summary == "page-51" && a[50].summary == "old-52", "the older page first, its repeat its own")
+  let (_, b) = sh_merge_median_us(current, newer)
+  debug_assert(b[1999].id == "2050" && b[2000].id == "2051" && b[2049].id == "2100", "the newer page last")
+  let (_, c) = sh_merge_median_us(current, between)
+  debug_assert(c[0].summary == "mid-51" && c[1].summary == "old-52" && c[40].summary == "mid-91", "the records between replaced in place")
+  debug_assert(current.length() == 2000 && current[0].summary == "old-51", "the loaded history is not changed")
+}
+
+test "session_history: a merge orders mixed ids as history.ts compareIds and keeps the last of a page's repeats" {
+  let current = merge_history_records([], [
+    make_test_history_record("01HZZZ", "assistant", "ulid"),
+    make_test_history_record("9", "assistant", "nine"),
+    make_test_history_record("10", "assistant", "ten"),
+  ])
+  debug_assert(current[0].id == "9" && current[1].id == "10" && current[2].id == "01HZZZ", "numbers by value, before a ULID")
+  let merged = merge_history_records(current, [
+    make_test_history_record("2", "assistant", "a"),
+    make_test_history_record("2", "assistant", "b"),
+    make_test_history_record("10", "assistant", "ten again"),
+  ])
+  debug_assert(merged.length() == 4 && merged[0].summary == "b" && merged[2].summary == "ten again", "the last repeat wins")
+  // A history given out of order is still merged in order.
+  let jumbled = [make_test_history_record("5", "user", "five"), make_test_history_record("3", "user", "three")]
+  let fixed = merge_history_records(jumbled, [make_test_history_record("4", "user", "four")])
+  debug_assert(fixed.length() == 3 && fixed[0].id == "3" && fixed[1].id == "4" && fixed[2].id == "5", "sorted whole when not in order")
+  debug_assert(compare_history_ids("00000000000000000000000000000012", "12") == 0, "a number equals its padded key")
+  // (two ids of one order key are two distinct records ordered deterministically by raw id, and re-merging both in
+  // either order deduplicates each by exact id without duplicating either)
+  let two = merge_history_records([make_test_history_record("12", "user", "number")], [make_test_history_record("00000000000000000000000000000012", "user", "padded")])
+  debug_assert(two.length() == 2 && two[0].id == "00000000000000000000000000000012" && two[0].summary == "padded" && two[1].id == "12" && two[1].summary == "number", "both kept, tie broken by raw id")
+  let again = merge_history_records(two, [make_test_history_record("12", "user", "number again"), make_test_history_record("00000000000000000000000000000012", "user", "padded again")])
+  debug_assert(again.length() == 2 && again[0].summary == "padded again" && again[1].summary == "number again", "each replaced by its own id regardless of incoming order")
 }
 
 test "session_history: decode_history_record extracts tool_calls, metrics, destination and raw_json" {
@@ -175,4 +265,94 @@ test "session_history P2: long call_id preserved, ISO created_at parsed, and >16
   debug_assert(rec.call_id == long_id, "call_id >320 chars preserved intact")
   debug_assert(rec.timestamp_ms == 1783126923456L, "ISO created_at parsed to exact epoch ms: " + rec.timestamp_ms.to_string())
   debug_assert(rec.raw_json.contains("END_OF_PAYLOAD_OK"), "raw_json >16KB preserves tail field")
+}
+
+test "session_history: iterative merge sort handles reverse, shuffled, odd-sized, and mixed-id 1000+ merges" {
+  // Build 1003 reverse-ordered records with duplicates (last occurrence must win) and mixed ULID/padded/decimal ids.
+  let raw : Array[comma_protocol::HistoryRecord] = []
+  let mut i = 1000
+  while i >= 1 {
+    raw.push(make_test_history_record(i.to_string(), "assistant", "first-" + i.to_string()))
+    i = i - 1
+  }
+  raw.push(make_test_history_record("01HZZZ_B", "assistant", "ulid-b"))
+  raw.push(make_test_history_record("01HZZZ_A", "assistant", "ulid-a"))
+  raw.push(make_test_history_record("00000000000000000000000000000012", "assistant", "padded-12"))
+  // Overwrite a handful of ids later in the input to verify last-wins dedup.
+  raw.push(make_test_history_record("42", "assistant", "win-42"))
+  raw.push(make_test_history_record("999", "assistant", "win-999"))
+
+  let sorted = merge_history_records([], raw)
+  debug_assert(sorted.length() == 1003, "1003 unique records: " + sorted.length().to_string())
+  for k in 1..<sorted.length() {
+    debug_assert(history_record_order(sorted[k - 1].id, sorted[k].id) < 0, "strict total order at " + k.to_string())
+  }
+  // Padded 12 ties numeric key with "12" and sorts before "12" by raw id ("0..." < "1...").
+  debug_assert(sorted[11].id == "00000000000000000000000000000012", "padded 12 before raw 12")
+  debug_assert(sorted[12].id == "12", "raw 12 follows padded 12")
+  debug_assert(sorted[42].id == "42" && sorted[42].summary == "win-42", "last duplicate won for 42")
+  debug_assert(sorted[999].id == "999" && sorted[999].summary == "win-999", "last duplicate won for 999")
+  debug_assert(sorted[1001].id == "01HZZZ_A" && sorted[1002].id == "01HZZZ_B", "ULIDs sort after decimal seqs")
+
+  // Re-merging an already-sorted slice with an empty incoming slice preserves exact contents.
+  let same = merge_history_records(sorted, [])
+  debug_assert(same.length() == 1003 && same[0].id == "1" && same[1002].id == "01HZZZ_B", "empty incoming preserves order")
+}
+
+fn make_test_task(id : String, updated_at : Option[Double]) -> comma_protocol::TaskConversation {
+  comma_protocol::TaskConversation::{
+    group_id: "g1",
+    id,
+    kind: "task",
+    status: "open",
+    title: "Task " + id,
+    activity_status: None,
+    origin: None,
+    labels: [],
+    requested_by: None,
+    requested_by_id: None,
+    review_version: None,
+    parent_message_id: None,
+    created_at: updated_at,
+    updated_at,
+    loop_state: None,
+    client_platform: None,
+    last_message_role: None,
+    last_message_text: None,
+    latest_agent_text: None,
+    together: [],
+    together_count: None,
+    task_loop: None,
+    pull_request: None,
+    runs_on: None,
+    station_host: None,
+  }
+}
+
+test "tasks: sort_by_updated preserves descending order and tie stability for >32 tasks" {
+  // 120 tasks across 20 timestamp buckets (6 ties per bucket), inserted out of timestamp order
+  // while keeping tie index 0..5 ascending so stability is directly observable.
+  let xs : Array[comma_protocol::TaskConversation] = []
+  for tie in 0..<6 {
+    for b in 0..<20 {
+      let bucket = (b * 7 + 3) % 20
+      let ts : Option[Double] = if bucket == 0 { None } else { Some((bucket * 1000).to_double()) }
+      xs.push(make_test_task("b" + bucket.to_string() + "_t" + tie.to_string(), ts))
+    }
+  }
+  sort_by_updated(xs)
+  debug_assert(xs.length() == 120, "all 120 tasks kept")
+  // Verify descending updated_at order and exact tie stability (t0..t5 in order per bucket).
+  let mut idx = 0
+  let mut bucket = 19
+  while bucket >= 0 {
+    let expected_ts = (bucket * 1000).to_double()
+    for tie in 0..<6 {
+      let t = xs[idx]
+      debug_assert(t.updated_at.unwrap_or(0.0) == expected_ts, "descending bucket at " + idx.to_string())
+      debug_assert(t.id == "b" + bucket.to_string() + "_t" + tie.to_string(), "stable tie order: got " + t.id)
+      idx = idx + 1
+    }
+    bucket = bucket - 1
+  }
 }

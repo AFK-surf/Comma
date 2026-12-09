@@ -426,23 +426,65 @@ internal class PluginDetailPage(ctx: SettingsContext, private val model: Plugins
 
     private fun sourceRows(plugin: Plugin, source: org.json.JSONObject): List<View> {
         val rows = mutableListOf<View>()
-        val oauth = source.string("kind") == "native_mcp_oauth"
-        val detail = listOfNotNull(source.string("selectedAccountId"), colabUsage(source),
+        val kind = source.string("kind")
+        val oauth = kind == "native_mcp_oauth"
+        val composio = kind == "composio"
+        val accounts = if (composio) source.objects("accounts") else emptyList()
+        val labels = source.strings("accountLabels").map { it.trim() }.filter { it.isNotEmpty() }
+        val accountSummary = when {
+            composio && accounts.isNotEmpty() -> null
+            composio -> labels.joinToString(", ").ifEmpty { null }
+            else -> source.string("selectedAccountId")
+        }
+        val detail = listOfNotNull(accountSummary, colabUsage(source),
             activity.getString(R.string.ds_plugins_tool_authorization).takeIf { oauth }).joinToString("\n")
         rows += activity.describedRow(sourceName(source.string("toolkit"), plugin.name), detail,
             status = activity.getString(R.string.ds_plugins_needs_reconnect).takeIf { source.string("state") == "needs_reauthorization" },
             statusColor = R.color.token_text_error_primary)
-        if (source.string("state") != "ready" && !oauth) {
-            source.objects("candidates").mapNotNull { it.string("id") }.forEach { account ->
-                rows += activity.actionRow(account) {
-                    launch { sources.run("plugin.sources.prepare", json("toolkit" to source.string("toolkit").orEmpty(), "account" to account)) }
+        val toolkit = source.string("toolkit").orEmpty()
+        val connection = source.string("connectionId")
+        if (composio && accounts.isNotEmpty()) {
+            accounts.forEach { account ->
+                val accountId = account.string("id") ?: return@forEach
+                val label = account.string("label")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: activity.getString(R.string.ds_plugins_account_ending, accountId.takeLast(4))
+                val needsReconnect = account.string("state") == "needs_reauthorization"
+                rows += activity.describedRow(label, "",
+                    status = activity.getString(R.string.ds_plugins_needs_reconnect).takeIf { needsReconnect },
+                    statusColor = R.color.token_text_error_primary)
+                if (connection != null) {
+                    rows += activity.actionRow(activity.getString(R.string.ds_reconnect_account)) {
+                        launch { model.install(plugin, connection = connection, mode = "repair", accountId = accountId)?.let(activity::openLink) }
+                    }.apply { isEnabled = !sources.pending }
+                }
+                rows += activity.actionRow(activity.getString(R.string.ds_plugins_remove_account)) {
+                    launch { sources.run("plugin.sources.remove", json("toolkit" to toolkit, "account" to accountId)) }
                 }.apply { isEnabled = !sources.pending }
             }
         }
-        source.string("connectionId")?.let { connection ->
-            rows += activity.actionRow(activity.getString(R.string.ds_reconnect_account)) {
-                launch { model.install(plugin, connection = connection, binding = source.string("bindingId"))?.let(activity::openLink) }
-            }.apply { isEnabled = !sources.pending }
+        val connectedIds = accounts.mapNotNull { it.string("id") }.toSet()
+        if ((source.string("state") != "ready" || composio) && !oauth) {
+            source.objects("candidates").mapNotNull { it.string("id") }
+                .filter { it !in connectedIds && it != source.string("selectedAccountId") }
+                .forEach { account ->
+                    val label = activity.getString(R.string.ds_plugins_account_ending, account.takeLast(4))
+                    rows += activity.actionRow(label) {
+                        val params = json("toolkit" to toolkit, "account" to account)
+                        if (accounts.isNotEmpty()) params.put("mode", "add")
+                        launch { sources.run("plugin.sources.prepare", params) }
+                    }.apply { isEnabled = !sources.pending }
+                }
+        }
+        if (connection != null) {
+            if (composio && accounts.isNotEmpty()) {
+                rows += activity.actionRow(activity.getString(R.string.ds_plugins_add_account)) {
+                    launch { model.install(plugin, connection = connection, mode = "add")?.let(activity::openLink) }
+                }.apply { isEnabled = !sources.pending }
+            } else {
+                rows += activity.actionRow(activity.getString(R.string.ds_reconnect_account)) {
+                    launch { model.install(plugin, connection = connection, binding = source.string("bindingId"))?.let(activity::openLink) }
+                }.apply { isEnabled = !sources.pending }
+            }
         }
         return rows
     }
@@ -474,6 +516,7 @@ internal class PluginDetailPage(ctx: SettingsContext, private val model: Plugins
         "gmail" -> "Gmail"
         "googlecalendar" -> "Google Calendar"
         "googledrive" -> "Google Drive"
+        "outlook" -> "Outlook"
         "slack" -> "Slack"
         else -> fallback
     }

@@ -639,6 +639,10 @@ defmodule BridgeForTeams.Salix.Client do
   # reference: a catalog model, a station runtime model or a platform tier.
   # The catalog models (`SalixAgent.Models.list/0`): platform data, no credentials.
   @callback model_catalog() :: {:ok, [map()]} | {:error, term()}
+  # The catalog models served by enabled platform API keys
+  # (`SalixAgent.AccountPool.platform_catalog_models/1`).
+  @callback platform_catalog_models() :: {:ok, [map()]} | {:error, term()}
+  @optional_callbacks platform_catalog_models: 0
   # Check a model choice against a tenant; answers the value to store.
   @callback choose_model(choice :: map(), tenant_id :: String.t()) :: result()
   # The catalog models a tenant's own enabled accounts can serve now, with

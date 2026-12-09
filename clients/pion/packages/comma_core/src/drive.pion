@@ -33,10 +33,23 @@ pub fn Core::drive(self : Core) -> DriveView {
   }
   DriveView::{
     workspace_id: self.current_workspace,
-    // The hosted space as the web reads it (drive/index.ts:1106) and the Task Files space (:127).
+    // The hosted space (named after the organization for Team Workspaces, writable when the server says so;
+    // drive/index.ts:1179) and the Task Files space (:127).
     spaces: [
-      DriveSpace::{ id: comma_protocol::DRIVE_HOSTED_SPACE, name: "Drive", remote: true, writable: false },
-      DriveSpace::{ id: comma_protocol::DRIVE_TASK_FILES_SPACE, name: "", remote: true, writable: false },
+      DriveSpace::{
+        id: comma_protocol::DRIVE_HOSTED_SPACE,
+        name: d.hosted_name,
+        remote: true,
+        writable: d.hosted_writable,
+        truncated: d.truncated,
+      },
+      DriveSpace::{
+        id: comma_protocol::DRIVE_TASK_FILES_SPACE,
+        name: "",
+        remote: true,
+        writable: false,
+        truncated: false,
+      },
     ],
     files,
     truncated: d.truncated,
@@ -49,6 +62,10 @@ pub fn Core::drive_read(self : Core, file_id : String) -> Option[DriveRead] {
   self.live.drive.reads.get(file_id)
 }
 
+pub fn Core::drive_write(self : Core, key : String) -> Option[DriveWriteState] {
+  self.live.drive.writes.get(key)
+}
+
 pub fn Core::version_drive(self : Core) -> Int {
   self.live.ver_drive
 }
@@ -57,24 +74,45 @@ fn Core::bump_drive(self : Core) -> Unit {
   self.live.ver_drive = self.live.ver_drive + 1
 }
 
+fn Core::hosted_space_name(self : Core, w : comma_protocol::Workspace) -> String {
+  if self.workspace_kind(w.id) == "team" {
+    let org = self.workspace_org_name(w.id)
+    if org != "" {
+      org
+    } else if w.name != "" {
+      w.name
+    } else {
+      "Drive"
+    }
+  } else {
+    "Drive"
+  }
+}
+
 fn Core::refresh_drive(self : Core) -> Unit {
   let w = match self.current_ws() {
     Some(w) => w
     None => return
   }
   let d = self.live.drive
+  let space_name = self.hosted_space_name(w)
   if d.group != w.group_id {
     // Another workspace: nothing of the one before shows.
     d.hosted = []
+    d.hosted_rows = []
+    d.hosted_writable = false
     d.tasks = []
     d.task_rows = []
     d.truncated = false
     d.reads.clear()
+    d.writes.clear()
     d.group = w.group_id
   }
+  d.hosted_name = space_name
+  d.hosted_rows = []
   d.epoch = d.epoch + 1
   d.error = None
-  d.loading_tree = self.live_request("GET", comma_protocol::drive_tree_path(w.group_id), None, LiveReq::DriveTree(d.epoch))
+  d.loading_tree = self.live_request("GET", comma_protocol::drive_tree_path(w.group_id), None, LiveReq::DriveTree(d.epoch, ""))
   d.task_rows = []
   d.loading_tasks = self.live_request("GET", comma_protocol::task_files_path(w.group_id, None), None, LiveReq::TaskFiles(d.epoch, 0))
   self.bump_drive()
@@ -91,22 +129,26 @@ fn folder_of(path : String) -> Option[String] {
   None
 }
 
-fn Core::on_drive_tree(self : Core, epoch : Int, r : Result[json::Json, String]) -> Unit {
+fn Core::on_drive_tree(self : Core, epoch : Int, cursor : String, r : Result[json::Json, String]) -> Unit {
   let d = self.live.drive
   if epoch != d.epoch {
     return
   }
-  d.loading_tree = false
   match r {
     Ok(v) =>
     match comma_protocol::decode_drive_tree(v, "$") {
       Ok(tree) => {
-        let files : Array[DriveFile] = []
+        let mut truncated = tree.truncated
+        let writable = tree.writable
         for e in tree.entries {
           if e.kind != "file" {
             continue
           }
-          files.push(DriveFile::{
+          if d.hosted_rows.length() >= comma_protocol::DRIVE_MAX_FILES {
+            truncated = true
+            break
+          }
+          d.hosted_rows.push(DriveFile::{
             // `driveFileIdFor` (drive/node-files.ts:29).
             id: "synch:" + comma_protocol::DRIVE_HOSTED_SPACE + ":" + e.path,
             space_id: comma_protocol::DRIVE_HOSTED_SPACE,
@@ -114,16 +156,35 @@ fn Core::on_drive_tree(self : Core, epoch : Int, r : Result[json::Json, String])
             folder_path: folder_of(e.path),
             size: e.size.unwrap_or(0.0).to_int64(),
             modified_at: (e.modified_at.unwrap_or(0.0) * 1000.0).to_int64(),
-            writable: false,
+            writable,
             media_type: comma_protocol::drive_media_type(e.name),
             source: DriveSource::Hosted(e.path),
+            etag: e.etag,
           })
         }
-        forget_changed_reads(d.reads, d.hosted, files)
-        d.hosted = files
-        d.truncated = tree.truncated
+        let next_cursor = tree.next_cursor.unwrap_or("")
+        if next_cursor != "" && next_cursor != cursor && d.hosted_rows.length() < comma_protocol::DRIVE_MAX_FILES {
+          d.hosted_writable = writable
+          d.loading_tree = self.live_request("GET", comma_protocol::drive_tree_path(d.group, cursor=Some(next_cursor)), None, LiveReq::DriveTree(epoch, next_cursor))
+          if d.loading_tree {
+            self.bump_drive()
+            return
+          }
+        }
+        if next_cursor != "" {
+          truncated = true
+        }
+        d.loading_tree = false
+        d.hosted_writable = writable
+        forget_changed_reads(d.reads, d.hosted, d.hosted_rows)
+        d.hosted = d.hosted_rows
+        d.hosted_rows = []
+        d.truncated = truncated
       }
       Err(e) => {
+        d.loading_tree = false
+        d.hosted_writable = false
+        d.hosted_rows = []
         forget_changed_reads(d.reads, d.hosted, [])
         d.hosted = []
         d.error = Some("bad_response: " + e.to_string())
@@ -131,6 +192,9 @@ fn Core::on_drive_tree(self : Core, epoch : Int, r : Result[json::Json, String])
     }
     Err(code) => {
       // A failed listing shows nothing of the hosted Drive (drive/index.ts:1131).
+      d.loading_tree = false
+      d.hosted_writable = false
+      d.hosted_rows = []
       forget_changed_reads(d.reads, d.hosted, [])
       d.hosted = []
       d.error = Some(code)
@@ -211,6 +275,7 @@ fn task_drive_files(rows : Array[comma_protocol::TaskFile]) -> Array[DriveFile] 
       writable: false,
       media_type: comma_protocol::drive_media_type(name),
       source: DriveSource::TaskFile(f.conversation_id, f.message_id, f.index),
+      etag: None,
     })
   }
   out
@@ -307,4 +372,124 @@ fn Core::on_drive_read(self : Core, id : String, r : Result[Bytes, String]) -> U
     Err(code) => d.reads.set(id, DriveRead::ReadFailed(code))
   }
   self.bump_drive()
+}
+
+fn Core::upload_drive_file(self : Core, key : String, path : String, data : ImmArray[Byte], expected_etag : Option[String]) -> Unit {
+  let d = self.live.drive
+  if !d.hosted_writable {
+    d.writes.set(key, DriveWriteState::WriteFailed("read_only"))
+    self.bump_drive()
+    return
+  }
+  if path == "" || path.starts_with("/") {
+    d.writes.set(key, DriveWriteState::WriteFailed("invalid"))
+    self.bump_drive()
+    return
+  }
+  if data.length() > comma_protocol::DRIVE_HOSTED_UPLOAD_MAX {
+    d.writes.set(key, DriveWriteState::WriteFailed("too_large"))
+    self.bump_drive()
+    return
+  }
+  let group = d.group
+  if group == "" {
+    d.writes.set(key, DriveWriteState::WriteFailed("unavailable"))
+    self.bump_drive()
+    return
+  }
+  let lease = match self.lease() {
+    Some(l) => l
+    None => {
+      d.writes.set(key, DriveWriteState::WriteFailed("signed_out"))
+      self.bump_drive()
+      return
+    }
+  }
+  let raw = Bytes::new(data.length())
+  for i in 0..<data.length() {
+    raw[i] = data[i]
+  }
+  let url = comma_protocol::drive_file_path(group, path, expected_etag~)
+  let id = self.fresh_id()
+  let gen = self.lease_gen()
+  self.pending.set(id, Pending::Live(gen, LiveReq::DrivePut(key, path)))
+  let headers : Array[(String, String)] = [("content-type", "application/octet-stream")]
+  self.emit(Effect::Http(id, HttpRequest::{ method: "PUT", path: url, headers, body: Some(raw.to_string()), lease: Some(lease), credential: None }, 120000L))
+  d.writes.set(key, DriveWriteState::Writing)
+  self.bump_drive()
+}
+
+fn Core::on_drive_put(self : Core, key : String, path : String, r : Result[Unit, String]) -> Unit {
+  let d = self.live.drive
+  match r {
+    Ok(_) => {
+      d.writes.set(key, DriveWriteState::Written("synch:" + comma_protocol::DRIVE_HOSTED_SPACE + ":" + path))
+      self.refresh_drive()
+    }
+    Err(code) => {
+      d.writes.set(key, DriveWriteState::WriteFailed(code))
+      if code == "changed" || code == "conflict" {
+        self.refresh_drive()
+      }
+      self.bump_drive()
+    }
+  }
+}
+
+fn Core::delete_drive_file(self : Core, key : String, id : String, expected_etag : Option[String]) -> Unit {
+  let d = self.live.drive
+  let file = match self.drive_file(id) {
+    Some(f) => f
+    None => {
+      d.writes.set(key, DriveWriteState::WriteFailed("not_found"))
+      self.bump_drive()
+      return
+    }
+  }
+  let rel_path = match file.source {
+    DriveSource::Hosted(p) => p
+    DriveSource::TaskFile(_, _, _) => {
+      d.writes.set(key, DriveWriteState::WriteFailed("read_only"))
+      self.bump_drive()
+      return
+    }
+  }
+  if !d.hosted_writable {
+    d.writes.set(key, DriveWriteState::WriteFailed("read_only"))
+    self.bump_drive()
+    return
+  }
+  if d.group == "" {
+    d.writes.set(key, DriveWriteState::WriteFailed("unavailable"))
+    self.bump_drive()
+    return
+  }
+  let etag = match expected_etag {
+    Some(e) if e != "" => Some(e)
+    _ => file.etag
+  }
+  let url = comma_protocol::drive_file_path(d.group, rel_path, expected_etag=etag)
+  if self.live_request("DELETE", url, None, LiveReq::DriveDelete(key, id)) {
+    d.writes.set(key, DriveWriteState::Writing)
+  } else {
+    d.writes.set(key, DriveWriteState::WriteFailed("signed_out"))
+  }
+  self.bump_drive()
+}
+
+fn Core::on_drive_delete(self : Core, key : String, id : String, r : Result[Unit, comma_protocol::ApiError]) -> Unit {
+  let d = self.live.drive
+  match r {
+    Ok(_) => {
+      d.writes.set(key, DriveWriteState::Written(id))
+      self.refresh_drive()
+    }
+    Err(e) => {
+      d.writes.set(key, DriveWriteState::WriteFailed(e.code))
+      if e.code == "changed" || e.status == Some(409) {
+        self.refresh_drive()
+      }
+      self.bump_drive()
+    }
+  }
 }

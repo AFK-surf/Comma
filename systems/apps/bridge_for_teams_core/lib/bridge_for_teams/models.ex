@@ -82,6 +82,35 @@ defmodule BridgeForTeams.Models do
   end
 
   @doc """
+  Catalog entries served by enabled platform API keys
+  (`SalixAgent.AccountPool.platform_catalog_models/1`), the same set Team
+  Workspaces offer.
+  """
+  @spec platform_catalog() :: {:ok, [map()]} | {:error, term()}
+  def platform_catalog do
+    case Client.call_optional(:platform_catalog_models, []) do
+      {:ok, models} when is_list(models) -> {:ok, models}
+      {:error, _reason} = error -> error
+      other -> {:error, {:unexpected, other}}
+    end
+  end
+
+  @doc "Platform-served catalog models as options for `tier` (`\"router\"` or `\"worker\"`)."
+  @spec platform_options([map()], String.t()) :: [option()]
+  def platform_options(models, tier) when is_list(models) and tier in @roles do
+    for %{"id" => id} = model <- models, is_binary(id) do
+      choice = %{"kind" => "platform", "tier" => tier, "model" => id}
+
+      %{
+        "key" => key(choice),
+        "choice" => choice,
+        "label" => text(model["name"]) || id,
+        "vendor" => text(model["vendor"])
+      }
+    end
+  end
+
+  @doc """
   What the org's own enabled accounts can serve now, by model id: a map with
   `served_by` (`"subscription"` or `"api_key"`), `plans` (the subscription
   sources, such as `"codex"`) and `key_sources` (the names of the Provider API
@@ -318,6 +347,15 @@ defmodule BridgeForTeams.Models do
       %Project{org: %Organization{default_task_model: %{"kind" => "catalog"} = choice}} ->
         {:ok, normalize(choice)}
 
+      %Project{
+        org: %Organization{
+          default_task_model:
+            %{"kind" => "platform", "tier" => "worker", "model" => model} = choice
+        }
+      }
+      when is_binary(model) ->
+        {:ok, choice}
+
       %Project{org: %Organization{}} ->
         {:ok, nil}
 
@@ -502,6 +540,24 @@ defmodule BridgeForTeams.Models do
   the choice when the catalog does not offer it.
   """
   @spec option(choice(), [option()]) :: option()
+  def option(%{"kind" => "platform", "model" => id} = choice, catalog) when is_binary(id) do
+    choice = normalize(choice)
+
+    Enum.find(catalog, &(&1["choice"] == choice)) ||
+      case Enum.find(catalog, &(&1["choice"]["model"] == id)) do
+        %{"label" => name, "vendor" => vendor} ->
+          %{
+            "key" => key(choice),
+            "choice" => choice,
+            "label" => with_effort(name, choice),
+            "vendor" => vendor
+          }
+
+        _ ->
+          %{"key" => key(choice), "choice" => choice, "label" => label(choice), "vendor" => nil}
+      end
+  end
+
   def option(choice, catalog) do
     choice = normalize(choice)
 
@@ -531,6 +587,10 @@ defmodule BridgeForTeams.Models do
   def key(%{"kind" => "runtime", "provider" => provider, "model" => model} = choice),
     do: "runtime:#{provider}:#{model}" <> suffix(choice)
 
+  def key(%{"kind" => "platform", "tier" => tier, "model" => model} = choice)
+      when is_binary(model),
+      do: "platform:#{tier}:#{model}" <> suffix(choice)
+
   def key(%{"kind" => "platform", "tier" => tier}), do: "platform:#{tier}"
   def key(choice), do: "other:" <> Jason.encode!(choice)
 
@@ -547,6 +607,9 @@ defmodule BridgeForTeams.Models do
   @spec label(choice()) :: String.t()
   def label(%{"kind" => "runtime", "provider" => provider, "model" => model} = choice),
     do: with_effort("#{String.capitalize(provider)}: #{model}", choice)
+
+  def label(%{"kind" => "platform", "model" => model} = choice) when is_binary(model),
+    do: with_effort(model, choice)
 
   def label(%{"kind" => "platform", "tier" => tier}), do: "Platform model (#{tier})"
   def label(%{"model" => model} = choice) when is_binary(model), do: with_effort(model, choice)

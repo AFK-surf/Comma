@@ -111,6 +111,10 @@ internal class HomeMeetings(
     private var model: PersonalMeetingsModel? = null
 
     val active: PersonalMeeting? get() = model?.takeIf { it.supported == true }?.active
+    val botModel: PersonalMeetingsModel? get() = model?.takeIf { it.supported == true }
+    val botSupported: Boolean get() = model?.supported == true
+    val botName: String get() = model?.settings?.effectiveBotName ?: "Comma"
+    val botMeetings: List<PersonalMeeting> get() = model?.takeIf { it.supported == true }?.meetings.orEmpty()
     fun leaving(meeting: PersonalMeeting): Boolean = model?.leaving?.contains(meeting.meetingId) == true
 
     /** Follows until cancelled (the activity stopping). */

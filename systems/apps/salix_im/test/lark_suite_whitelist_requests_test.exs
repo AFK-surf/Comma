@@ -645,6 +645,15 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
       assert members(group_id) == []
       assert_received {:decision, ^group_id, %{"decision" => "rejected"}}
 
+      assert [
+               {["im", "v1", "messages", "om_to_" <> @lead],
+                %{"header" => %{"template" => "grey"}}}
+             ] =
+               for(
+                 {:open_api, "PATCH", path, body} <- collect(),
+                 do: {path, Jason.decode!(body["content"])}
+               )
+
       approve = cards[@lead].values["approve"]
       _ = socket(provider, connect, press(@lead, "om_to_" <> @lead, approve, "ev_late"))
       assert members(group_id) == []
@@ -778,6 +787,34 @@ defmodule SalixIM.LarkSuiteWhitelistRequestsTest do
 
       assert card_text(response) =~ "<at id=#{@lead}></at>"
       assert members(group_id) == [key.(@applicant)]
+    end
+
+    @tag provider: provider
+    test "#{provider}: an expired request updates all cards to grey", ctx do
+      SystemsClock.manual()
+      on_exit(&SystemsClock.reset/0)
+      %{connect: connect, group_id: group_id} = ctx
+      provider = connect["provider"]
+      cards = ask!(provider, connect)
+      approve = cards[@lead].values["approve"]
+
+      SystemsClock.advance(7 * 24 * 60 * 60 * 1000 + 1)
+
+      response =
+        shown(socket(provider, connect, press(@lead, "om_to_" <> @lead, approve, "ev_expired")))
+
+      assert response["card"]["data"]["header"]["template"] == "grey"
+      refute Enum.any?(response["card"]["data"]["body"]["elements"], &(&1["tag"] == "button"))
+      assert members(group_id) == []
+
+      assert [
+               {["im", "v1", "messages", "om_to_" <> @other_lead],
+                %{"header" => %{"template" => "grey"}}}
+             ] =
+               for(
+                 {:open_api, "PATCH", path, body} <- collect(),
+                 do: {path, Jason.decode!(body["content"])}
+               )
     end
 
     @tag provider: provider

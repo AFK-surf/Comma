@@ -103,11 +103,15 @@ defmodule SalixAgent.PlatformModelsTest do
 
     assert {:error, _} = ModelChoice.choose(%{"kind" => "platform", "tier" => "max"}, c.tenant)
 
-    assert {:error, _} =
-             ModelChoice.choose(
-               %{"kind" => "platform", "tier" => "worker", "model" => "gpt-6-sol"},
-               c.tenant
-             )
+    # Without platform_models: true, member write paths cannot pick a specific
+    # platform-funded catalog model.
+    for tier <- ["worker", "router"] do
+      assert {:error, :invalid_model_configuration} =
+               ModelChoice.choose(
+                 %{"kind" => "platform", "tier" => tier, "model" => "gpt-6-sol"},
+                 c.tenant
+               )
+    end
 
     # Unconfigured or disabled, the tier serves nothing.
     assert {:error, :platform_model_unconfigured} = PlatformModels.record("worker")
@@ -120,6 +124,88 @@ defmodule SalixAgent.PlatformModelsTest do
       })
 
     assert {:error, :platform_model_unavailable} = PlatformModels.record("worker")
+  end
+
+  test "platform_models: true accepts platform-served catalog models and resolves them as platform-funded",
+       c do
+    for tier <- ["worker", "router"] do
+      choice = %{"kind" => "platform", "tier" => tier, "model" => "gpt-6-sol"}
+      assert {:ok, ^choice} = ModelChoice.choose(choice, c.tenant, platform_models: true)
+
+      assert {:ok, llm} = ModelChoice.resolve_llm(choice, c.tenant)
+      llm = Map.new(llm, fn {key, value} -> {to_string(key), value} end)
+      assert llm["model"] == "gpt-6-sol"
+      assert llm["credential_scope"] == "platform"
+      refute SalixAgent.LLMMetering.tenant_funded_route?(llm)
+    end
+
+    # Unserved models, invalid tiers, and extra keys are refused even with platform_models: true.
+    assert {:error, _} =
+             ModelChoice.choose(
+               %{"kind" => "platform", "tier" => "worker", "model" => "gpt-unknown"},
+               c.tenant,
+               platform_models: true
+             )
+
+    assert {:error, _} =
+             ModelChoice.choose(
+               %{"kind" => "platform", "tier" => "max", "model" => "gpt-6-sol"},
+               c.tenant,
+               platform_models: true
+             )
+
+    assert {:error, _} =
+             ModelChoice.choose(
+               %{
+                 "kind" => "platform",
+                 "tier" => "worker",
+                 "model" => "gpt-6-sol",
+                 "profile_id" => "foreign"
+               },
+               c.tenant,
+               platform_models: true
+             )
+  end
+
+  test "AgentControl rejects platform-specific models by default and allows them with platform_models: true",
+       c do
+    group_id = SalixStore.Ids.new_group_id(c.tenant)
+    agent_id = SalixStore.Ids.new_agent_id(group_id)
+    choice = %{"kind" => "platform", "tier" => "router", "model" => "gpt-6-sol"}
+
+    assert {:error, {:bad_request, "invalid model"}} =
+             SalixAgent.Control.create(
+               %{"group_id" => group_id, "role" => "router", "model" => choice},
+               c.tenant
+             )
+
+    assert {:error, {:bad_request, "invalid model"}} =
+             SalixAgent.Control.create_owned_preallocated(
+               %{"group_id" => group_id, "role" => "router", "model" => choice},
+               c.tenant,
+               agent_id
+             )
+
+    assert {:ok, _created} =
+             SalixAgent.Control.create_owned_preallocated(
+               %{"group_id" => group_id, "role" => "router", "model" => choice},
+               c.tenant,
+               agent_id,
+               platform_models: true
+             )
+
+    assert {:error, {:bad_request, "invalid model"}} =
+             SalixAgent.Control.configure(agent_id, %{"model" => choice}, c.tenant)
+
+    assert {:ok, updated} =
+             SalixAgent.Control.configure(
+               agent_id,
+               %{"model" => choice},
+               c.tenant,
+               platform_models: true
+             )
+
+    assert updated["model"] == choice
   end
 
   test "an LMHub tier carries the deployment's user agent; members cannot use LMHub", c do

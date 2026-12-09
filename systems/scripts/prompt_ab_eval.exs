@@ -893,7 +893,7 @@ defmodule PromptAbEval do
         end
       end)
       |> then(fn m ->
-        if concise?, do: Map.put(m, "reply_style", "concise"), else: m
+        if v["chat"] == true or concise?, do: Map.put(m, "reply_style", "chat"), else: m
       end)
 
     prompt =

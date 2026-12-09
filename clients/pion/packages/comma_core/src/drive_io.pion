@@ -1,22 +1,60 @@
-// A file sent into the current workspace's files, as the composer's attachments are (core chat/http.ts
-// `uploadGroupFile`: `POST /v1/comma/groups/{group}/files`, one `multipart/form-data` part named `file`, answered
-// 201 with `{path, name, size}`; the server's `Comma.GroupFiles.store`): the message then names the file by its path
-// (comma_app_state `compose_with_attachments`). The hosted Drive itself takes no file from a client (its API is
-// `GET /drive/tree` and `GET /drive/file` only): Drive's own uploads are refused by the bridge, not sent here.
+// A file sent into a workspace's files, as the composer's attachments are:
+// - Small allowlisted files (<= 10,000,000 bytes, `Comma.GroupFiles.allowed_extensions`) go in one request
+//   (`POST /v1/comma/groups/{group}/files`, multipart/form-data);
+// - Larger files (> 10,000,000 bytes up to 512 MiB), arbitrary binary types (`.dmg`, `.tar.gz`, `.7z`, etc.), and
+//   local-path files (`CoreCmd::UploadGroupFilePath`) stream in chunks through `/v1/comma/groups/{group}/uploads`:
+//   `POST .../uploads` `{size}` -> `PUT .../uploads/{id}/parts/{n}` (for local paths, via `Effect::HttpFile` so the
+//   core never holds file bytes in memory) -> `POST .../uploads/{id}/complete` `{name, etags}`.
 //
-// Bounds: a file over 10 MB is refused before it is sent (`too_large`, the server's `@max_upload_bytes`); one upload
-// in flight per key; the request's timeout grows a second for each 32 KiB, as chat/http.ts's does.
+// Bounds: at most `GROUP_STREAM_UPLOAD_MAX` (512 MiB) per file; at most `GROUP_UPLOAD_CONCURRENCY` (4) uploads in
+// flight at once (the rest queued FIFO); one upload in flight per key; cancellable mid-flight via `CancelGroupUpload`
+// (`Effect::Abort`), and aborted cleanly on workspace switch or sign-out.
 
 import "comma_protocol"
 import "json"
 
 ///|
-/// The largest file sent (bytes): the server's bound.
+/// The largest file sent in a single multipart request (bytes): `Comma.GroupFiles.@max_upload_bytes`.
 pub let GROUP_UPLOAD_MAX : Int = 10000000
 
 ///|
+/// The largest file sent in chunks (bytes): `Comma.GroupFiles.@max_stream_upload_bytes` (512 MiB).
+pub let GROUP_STREAM_UPLOAD_MAX : Int64 = 536870912L
+
+///|
+/// Maximum number of concurrent chat attachment uploads in flight at once.
+pub let GROUP_UPLOAD_CONCURRENCY : Int = 4
+
+// Extensions accepted by single-request `POST /v1/comma/groups/{group}/files` (`Comma.GroupFiles.allowed_extensions`).
+let SIMPLE_UPLOAD_EXTS : Array[String] = [
+  ".png", ".jpg", ".jpeg", ".gif", ".webp",
+  ".md", ".markdown", ".txt", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml", ".toml", ".html", ".htm", ".log",
+  ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".svg", ".zip",
+  ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".mp4", ".mov", ".m4v", ".webm",
+]
+
+///|
+/// Whether `name` has an extension accepted by single-request `POST /files` (everything else uses chunked `/uploads`).
+pub fn is_simple_upload_ext(name : String) -> Bool {
+  let lower = comma_protocol::ascii_lower(name)
+  let mut dot = -1
+  let mut i = lower.length() - 1
+  while i >= 0 {
+    if lower.code_unit_at(i) == 0x2E {
+      dot = i
+      break
+    }
+    i = i - 1
+  }
+  if dot < 0 {
+    return false
+  }
+  SIMPLE_UPLOAD_EXTS.contains(lower.slice(dot, lower.length()))
+}
+
+///|
 /// Where a file sent is: on its way, in the workspace's files (its path there), or refused (why: an API error's code,
-/// `too_large`, `signed_out`, `no_workspace`).
+/// `too_large`, `empty`, `local_read`, `signed_out`, `no_workspace`).
 #derive(Eq, Debug)
 pub enum GroupUpload {
   Uploading
@@ -25,9 +63,69 @@ pub enum GroupUpload {
 }
 
 ///|
+/// Real-time byte and part progress for an in-flight or completed group file upload.
+#derive(Eq, Debug)
+pub struct GroupUploadProgress {
+  pub uploaded_bytes : Int64
+  pub total_bytes : Int64
+  pub uploaded_parts : Int
+  pub total_parts : Int
+  pub chunked : Bool
+}
+
+enum GroupUploadSource {
+  Simple(ImmArray[Byte])
+  ChunkedBytes(ImmArray[Byte])
+  ChunkedPath(String)
+}
+
+#derive(Eq)
+enum GroupUploadStage {
+  StageQueued
+  StageSimple
+  StageStart
+  StagePart(Int)
+  StageComplete
+}
+
+struct GroupUploadJob {
+  key : String
+  seq : Int
+  group_id : String
+  name : String
+  size : Int64
+  source : GroupUploadSource
+  mut stage : GroupUploadStage
+  mut req_id : Int
+  mut upload_id : String
+  mut part_size : Int64
+  mut total_parts : Int
+  etags : Array[String]
+  mut uploaded_bytes : Int64
+}
+
+///|
 /// A file sent, by its key; None never asked.
 pub fn Core::group_upload(self : Core, key : String) -> Option[GroupUpload] {
   self.live.drive.uploads.get(key)
+}
+
+///|
+/// Live byte/part progress of an upload by its key; None if unknown or cancelled.
+pub fn Core::group_upload_progress(self : Core, key : String) -> Option[GroupUploadProgress] {
+  self.live.drive.upload_progress.get(key)
+}
+
+///|
+/// Number of group uploads currently active (in flight over HTTP).
+pub fn Core::group_uploads_active(self : Core) -> Int {
+  self.live.drive.upload_active
+}
+
+///|
+/// Number of group uploads waiting in the concurrency queue.
+pub fn Core::group_uploads_queued(self : Core) -> Int {
+  self.live.drive.upload_queue.length()
 }
 
 ///|
@@ -69,6 +167,36 @@ fn Core::upload_group_file(self : Core, key : String, name : String, data : ImmA
 }
 
 fn Core::upload_group_file_in(self : Core, key : String, workspace_id : String, name : String, data : ImmArray[Byte]) -> Unit {
+  let size = data.length().to_int64()
+  let source = if data.length() <= GROUP_UPLOAD_MAX && is_simple_upload_ext(name) {
+    GroupUploadSource::Simple(data)
+  } else {
+    GroupUploadSource::ChunkedBytes(data)
+  }
+  self.enqueue_group_upload(key, workspace_id, name, size, source)
+}
+
+fn Core::upload_group_file_path(self : Core, key : String, workspace_id : String, name : String, path : String, size : Int64) -> Unit {
+  if path == "" {
+    self.live.drive.uploads.set(key, GroupUpload::UploadFailed("local_read"))
+    self.bump_drive()
+    self.release_held()
+    return
+  }
+  self.enqueue_group_upload(key, workspace_id, name, size, GroupUploadSource::ChunkedPath(path))
+}
+
+fn Core::enqueue_group_upload(
+  self : Core,
+  key : String,
+  workspace_id : String,
+  name : String,
+  size : Int64,
+  source : GroupUploadSource,
+) -> Unit {
+  if name != "" {
+    self.rename_held_upload(key, name)
+  }
   let d = self.live.drive
   match d.uploads.get(key) {
     Some(GroupUpload::Uploading) => return
@@ -76,9 +204,14 @@ fn Core::upload_group_file_in(self : Core, key : String, workspace_id : String, 
   }
   let fail = fn(why : String) {
     d.uploads.set(key, GroupUpload::UploadFailed(why))
+    d.upload_progress.remove(key)
     self.bump_drive()
+    self.release_held()
   }
-  if data.length() > GROUP_UPLOAD_MAX {
+  if size <= 0L {
+    return fail("empty")
+  }
+  if size > GROUP_STREAM_UPLOAD_MAX {
     return fail("too_large")
   }
   let target_ws = if workspace_id != "" { self.workspace(workspace_id) } else { self.current_ws() }
@@ -86,41 +219,617 @@ fn Core::upload_group_file_in(self : Core, key : String, workspace_id : String, 
     Some(w) => w
     None => return fail("no_workspace")
   }
-  let lease = match self.lease() {
-    Some(l) => l
-    None => return fail("signed_out")
+  if self.lease().is_none() {
+    return fail("signed_out")
   }
-  let boundary = "----comma-" + self.random_id("up")
-  let body = multipart_file(boundary, name, data)
-  let id = self.fresh_id()
-  let headers = self.base_headers()
-  headers.push(("content-type", "multipart/form-data; boundary=" + boundary))
-  let timeout = comma_protocol::REQUEST_TIMEOUT_MS + (body.length() / 32768 + 1).to_int64() * 1000L
-  self.pending.set(id, Pending::Live(self.lease_gen(), LiveReq::GroupUpload(key)))
-  let t = self.set_timer(Timer::RequestTimeout(id), timeout)
-  self.timeouts.set(id, t)
-  // (the request's body is a String of the part's bytes as they are: the hosts write a body's bytes unchanged)
-  self.emit(Effect::Http(id, HttpRequest::{ method: "POST", path: group_files_path(w.group_id), headers, body: Some(body.to_string()), lease: Some(lease), credential: None }, timeout))
+  d.upload_seq = d.upload_seq + 1
+  let seq = d.upload_seq
+  let chunked = !(source is GroupUploadSource::Simple(_))
+  let job = GroupUploadJob::{
+    key,
+    seq,
+    group_id: w.group_id,
+    name,
+    size,
+    source,
+    stage: GroupUploadStage::StageQueued,
+    req_id: -1,
+    upload_id: "",
+    part_size: 0L,
+    total_parts: if chunked { 0 } else { 1 },
+    etags: [],
+    uploaded_bytes: 0L,
+  }
+  d.upload_jobs.set(key, job)
   d.uploads.set(key, GroupUpload::Uploading)
+  d.upload_progress.set(key, GroupUploadProgress::{
+    uploaded_bytes: 0L,
+    total_bytes: size,
+    uploaded_parts: 0,
+    total_parts: job.total_parts,
+    chunked,
+  })
+  d.upload_queue.push(key)
+  self.pump_group_uploads()
   self.bump_drive()
 }
 
-fn Core::on_group_upload(self : Core, key : String, r : Result[json::Json, String]) -> Unit {
+fn Core::pump_group_uploads(self : Core) -> Unit {
   let d = self.live.drive
-  match d.uploads.get(key) {
-    Some(GroupUpload::Uploading) => ()
+  while d.upload_active < GROUP_UPLOAD_CONCURRENCY && d.upload_queue.length() > 0 {
+    let key = d.upload_queue[0]
+    let rest : Array[String] = []
+    for i in 1..<d.upload_queue.length() {
+      rest.push(d.upload_queue[i])
+    }
+    d.upload_queue.clear()
+    for k in rest {
+      d.upload_queue.push(k)
+    }
+    match d.upload_jobs.get(key) {
+      Some(job) if job.stage == GroupUploadStage::StageQueued => {
+        d.upload_active = d.upload_active + 1
+        self.start_group_upload_job(job)
+      }
+      _ => ()
+    }
+  }
+}
+
+fn Core::start_group_upload_job(self : Core, job : GroupUploadJob) -> Unit {
+  let lease = match self.lease() {
+    Some(l) => l
+    None => return self.finish_group_upload_job(job, Err("signed_out"))
+  }
+  match job.source {
+    GroupUploadSource::Simple(data) => {
+      job.stage = GroupUploadStage::StageSimple
+      let boundary = "----comma-" + self.random_id("up")
+      let body = multipart_file(boundary, job.name, data)
+      let id = self.fresh_id()
+      let headers = self.base_headers()
+      headers.push(("content-type", "multipart/form-data; boundary=" + boundary))
+      let timeout = comma_protocol::REQUEST_TIMEOUT_MS + (body.length() / 32768 + 1).to_int64() * 1000L
+      self.pending.set(id, Pending::Live(self.lease_gen(), LiveReq::GroupUpload(job.key, job.seq)))
+      let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+      self.timeouts.set(id, t)
+      job.req_id = id
+      self.emit(Effect::Http(id, HttpRequest::{ method: "POST", path: group_files_path(job.group_id), headers, body: Some(body.to_string()), lease: Some(lease), credential: None }, timeout))
+    }
+    GroupUploadSource::ChunkedBytes(_) | GroupUploadSource::ChunkedPath(_) => {
+      job.stage = GroupUploadStage::StageStart
+      match self.api_request_within(
+        "POST",
+        comma_protocol::uploads_path(job.group_id),
+        Some(comma_protocol::upload_start_body(job.size)),
+        Pending::Live(self.lease_gen(), LiveReq::GroupUpload(job.key, job.seq)),
+        comma_protocol::REQUEST_TIMEOUT_MS,
+      ) {
+        Some(id) => job.req_id = id
+        None => self.finish_group_upload_job(job, Err("signed_out"))
+      }
+    }
+  }
+}
+
+fn Core::send_next_upload_part(self : Core, job : GroupUploadJob) -> Unit {
+  let lease = match self.lease() {
+    Some(l) => l
+    None => return self.finish_group_upload_job(job, Err("signed_out"))
+  }
+  let part = job.etags.length() + 1
+  if part <= job.total_parts {
+    let offset = (part - 1).to_int64() * job.part_size
+    let rem = job.size - offset
+    let len = (if job.part_size < rem { job.part_size } else { rem }).to_int()
+    let timeout = comma_protocol::REQUEST_TIMEOUT_MS + (len.to_int64() + 32767L) / 32768L * 1000L
+    let id = self.fresh_id()
+    let headers = self.base_headers()
+    headers.push(("content-type", "application/octet-stream"))
+    self.pending.set(id, Pending::Live(self.lease_gen(), LiveReq::GroupUpload(job.key, job.seq)))
+    let t = self.set_timer(Timer::RequestTimeout(id), timeout)
+    self.timeouts.set(id, t)
+    job.stage = GroupUploadStage::StagePart(part)
+    job.req_id = id
+    let path = comma_protocol::upload_part_path(job.group_id, job.upload_id, part)
+    match job.source {
+      GroupUploadSource::ChunkedPath(file_path) =>
+        self.emit(Effect::HttpFile(
+          id,
+          HttpRequest::{ method: "PUT", path, headers, body: None, lease: Some(lease), credential: None },
+          FileSlice::{ path: file_path, offset, length: len, size: job.size },
+          timeout,
+        ))
+      GroupUploadSource::ChunkedBytes(data) => {
+        let slice = Bytes::new(len)
+        let base = offset.to_int()
+        for i in 0..<len {
+          slice[i] = data[base + i]
+        }
+        self.emit(Effect::Http(
+          id,
+          HttpRequest::{ method: "PUT", path, headers, body: Some(slice.to_string()), lease: Some(lease), credential: None },
+          timeout,
+        ))
+      }
+      GroupUploadSource::Simple(_) => self.finish_group_upload_job(job, Err("invalid_state"))
+    }
+  } else {
+    job.stage = GroupUploadStage::StageComplete
+    let timeout = comma_protocol::REQUEST_TIMEOUT_MS + (job.size + 8388607L) / 8388608L * 1000L
+    match self.api_request_within(
+      "POST",
+      comma_protocol::upload_complete_path(job.group_id, job.upload_id),
+      Some(comma_protocol::upload_complete_body(job.name, job.etags)),
+      Pending::Live(self.lease_gen(), LiveReq::GroupUpload(job.key, job.seq)),
+      timeout,
+    ) {
+      Some(id) => job.req_id = id
+      None => self.finish_group_upload_job(job, Err("signed_out"))
+    }
+  }
+}
+
+fn Core::on_group_upload_http(self : Core, gen : Int, key : String, seq : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  if gen != self.lease_gen() {
+    return
+  }
+  let job = match self.live.drive.upload_jobs.get(key) {
+    Some(j) if j.seq == seq => j
     _ => return
   }
-  let next = match r {
-    Ok(v) =>
-      match comma_protocol::req_str(v, "path", "$") {
-        Ok(p) => if p != "" { GroupUpload::Uploaded(p) } else { GroupUpload::UploadFailed("bad_response") }
-        Err(_) => GroupUpload::UploadFailed("bad_response")
+  job.req_id = -1
+  match r {
+    HttpResult::Failed(msg) => {
+      let code = if timed_out {
+        "timeout"
+      } else if msg.starts_with("local_read") {
+        "local_read"
+      } else {
+        comma_protocol::api_network_error(msg).code
       }
-    Err(code) => GroupUpload::UploadFailed(code)
+      self.finish_group_upload_job(job, Err(code))
+    }
+    HttpResult::Answered(status, _, body) => {
+      let parsed = comma_protocol::parse_body(body)
+      if status >= 200 && status < 300 {
+        match parsed {
+          Some(v) => self.on_group_upload_ok(job, v)
+          None => self.finish_group_upload_job(job, Err("bad_response"))
+        }
+      } else {
+        match comma_protocol::session_refusal(status, parsed) {
+          comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+          comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+          comma_protocol::SessionRefusal::NotSession => ()
+        }
+        let e = comma_protocol::api_refusal("", "", status, parsed)
+        self.finish_group_upload_job(job, Err(e.code))
+      }
+    }
   }
-  d.uploads.set(key, next)
+}
+
+fn Core::on_group_upload_ok(self : Core, job : GroupUploadJob, v : json::Json) -> Unit {
+  let d = self.live.drive
+  match job.stage {
+    GroupUploadStage::StageSimple =>
+      match comma_protocol::req_str(v, "path", "$") {
+        Ok(p) if p != "" => self.finish_group_upload_job(job, Ok(p))
+        _ => self.finish_group_upload_job(job, Err("bad_response"))
+      }
+    GroupUploadStage::StageStart =>
+      match comma_protocol::decode_upload_start(v) {
+        Ok((uid, part_size)) => {
+          job.upload_id = uid
+          job.part_size = part_size
+          job.total_parts = ((job.size + part_size - 1L) / part_size).to_int()
+          d.upload_progress.set(job.key, GroupUploadProgress::{
+            uploaded_bytes: 0L,
+            total_bytes: job.size,
+            uploaded_parts: 0,
+            total_parts: job.total_parts,
+            chunked: true,
+          })
+          self.bump_drive()
+          self.send_next_upload_part(job)
+        }
+        Err(_) => self.finish_group_upload_job(job, Err("bad_response"))
+      }
+    GroupUploadStage::StagePart(part) =>
+      match comma_protocol::decode_upload_part(v) {
+        Ok(etag) => {
+          job.etags.push(etag)
+          let offset = (part - 1).to_int64() * job.part_size
+          let rem = job.size - offset
+          let sent = if job.part_size < rem { job.part_size } else { rem }
+          job.uploaded_bytes = offset + sent
+          d.upload_progress.set(job.key, GroupUploadProgress::{
+            uploaded_bytes: job.uploaded_bytes,
+            total_bytes: job.size,
+            uploaded_parts: job.etags.length(),
+            total_parts: job.total_parts,
+            chunked: true,
+          })
+          self.bump_drive()
+          self.send_next_upload_part(job)
+        }
+        Err(_) => self.finish_group_upload_job(job, Err("bad_response"))
+      }
+    GroupUploadStage::StageComplete =>
+      match comma_protocol::decode_upload_complete(v) {
+        Ok((p, _, _)) if p != "" => self.finish_group_upload_job(job, Ok(p))
+        _ =>
+          match comma_protocol::req_str(v, "path", "$") {
+            Ok(p) if p != "" => self.finish_group_upload_job(job, Ok(p))
+            _ => self.finish_group_upload_job(job, Err("bad_response"))
+          }
+      }
+    GroupUploadStage::StageQueued => ()
+  }
+}
+
+fn Core::finish_group_upload_job(self : Core, job : GroupUploadJob, r : Result[String, String]) -> Unit {
+  let d = self.live.drive
+  d.upload_jobs.remove(job.key)
+  if d.upload_active > 0 {
+    d.upload_active = d.upload_active - 1
+  }
+  match r {
+    Ok(p) => {
+      d.failed_sources.remove(job.key)
+      d.uploads.set(job.key, GroupUpload::Uploaded(p))
+      d.upload_progress.set(job.key, GroupUploadProgress::{
+        uploaded_bytes: job.size,
+        total_bytes: job.size,
+        uploaded_parts: if job.total_parts > 0 { job.total_parts } else { 1 },
+        total_parts: if job.total_parts > 0 { job.total_parts } else { 1 },
+        chunked: !(job.source is GroupUploadSource::Simple(_)),
+      })
+    }
+    Err(code) => {
+      d.uploads.set(job.key, GroupUpload::UploadFailed(code))
+      d.upload_progress.remove(job.key)
+      if self.held_or_pending_uses_upload(job.key) {
+        d.failed_sources.set(job.key, GroupUploadJob::{
+          key: job.key,
+          seq: 0,
+          group_id: job.group_id,
+          name: job.name,
+          size: job.size,
+          source: job.source,
+          stage: GroupUploadStage::StageQueued,
+          req_id: -1,
+          upload_id: "",
+          part_size: 0L,
+          total_parts: 0,
+          etags: [],
+          uploaded_bytes: 0L,
+        })
+      }
+    }
+  }
+  self.pump_group_uploads()
   self.bump_drive()
-  // (a message waiting on this file may go now)
   self.release_held()
+}
+
+fn Core::abort_upload_request(self : Core, req_id : Int) -> Unit {
+  if req_id < 0 {
+    return
+  }
+  self.pending.remove(req_id)
+  match self.timeouts.get(req_id) {
+    Some(t) => {
+      self.timeouts.remove(req_id)
+      self.cancel_timer(t)
+    }
+    None => ()
+  }
+  self.emit(Effect::Abort(req_id))
+}
+
+fn Core::held_uses_upload(self : Core, key : String) -> Bool {
+  for h in self.live.held {
+    for f in h.files {
+      if f.upload_key == key {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Upload keys currently attached to pending/failed send `crid` in `conv` (used when discarding to cancel in-flight
+/// host preparation jobs owned by that send).
+pub fn Core::send_upload_keys(self : Core, conv : String, crid : String) -> Array[String] {
+  let _ = self.resolve_conv(conv)
+  let out : Array[String] = []
+  match self.live.held_files.get(crid) {
+    Some(files) => {
+      for f in files {
+        if f.upload_key != "" && !out.contains(f.upload_key) {
+          out.push(f.upload_key)
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+// Updates the stored display filename on any held/pending send referencing `key` (e.g. PNG transcoded to `.jpg`).
+fn Core::rename_held_upload(self : Core, key : String, name : String) -> Unit {
+  if key == "" || name == "" {
+    return
+  }
+  let mut changed = false
+  let touched_convs : Array[String] = []
+  let mut touched_home = false
+  for h in self.live.held {
+    for i, f in h.files {
+      if f.upload_key == key && f.name != name {
+        h.files[i] = HeldAttachment::{ ..f, name }
+        changed = true
+        if h.conv != "" {
+          if !touched_convs.contains(h.conv) {
+            touched_convs.push(h.conv)
+          }
+        } else if h.thread == "home" {
+          touched_home = true
+        }
+      }
+    }
+  }
+  for crid in self.live.held_files.keys() {
+    match self.live.held_files.get(crid) {
+      Some(files) => {
+        for i, f in files {
+          if f.upload_key == key && f.name != name {
+            files[i] = HeldAttachment::{ ..f, name }
+            changed = true
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if !changed {
+    return
+  }
+  for cv in touched_convs {
+    match self.chats.get(cv) {
+      Some(c) => self.keep_sends(c)
+      None => ()
+    }
+  }
+  if touched_home {
+    self.keep_home_sends()
+  }
+}
+
+///|
+/// Whether any queued or failed message send currently depends on upload `key`.
+pub fn Core::has_queued_upload(self : Core, key : String) -> Bool {
+  self.held_or_pending_uses_upload(key)
+}
+
+fn Core::fail_group_upload(self : Core, key : String, reason : String) -> Unit {
+  if key == "" || !self.held_or_pending_uses_upload(key) {
+    return
+  }
+  self.live.drive.uploads.set(key, GroupUpload::UploadFailed(reason))
+  self.live.drive.upload_progress.remove(key)
+  self.bump_drive()
+  self.release_held()
+}
+
+fn Core::alias_group_upload(self : Core, from_key : String, to_key : String) -> Unit {
+  if from_key == "" || to_key == "" || from_key == to_key {
+    return
+  }
+  let mut changed = false
+  let touched_convs : Array[String] = []
+  let mut touched_home = false
+  for h in self.live.held {
+    for i, f in h.files {
+      if f.upload_key == from_key {
+        h.files[i] = HeldAttachment::{ ..f, upload_key: to_key }
+        changed = true
+        if h.conv != "" {
+          if !touched_convs.contains(h.conv) {
+            touched_convs.push(h.conv)
+          }
+        } else if h.thread == "home" {
+          touched_home = true
+        }
+      }
+    }
+  }
+  for crid in self.live.held_files.keys() {
+    match self.live.held_files.get(crid) {
+      Some(files) => {
+        for i, f in files {
+          if f.upload_key == from_key {
+            files[i] = HeldAttachment::{ ..f, upload_key: to_key }
+            changed = true
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if !changed {
+    return
+  }
+  for cv in touched_convs {
+    match self.chats.get(cv) {
+      Some(c) => self.keep_sends(c)
+      None => ()
+    }
+  }
+  if touched_home {
+    self.keep_home_sends()
+  }
+  self.release_held()
+}
+
+fn Core::held_or_pending_uses_upload(self : Core, key : String) -> Bool {
+  if self.held_uses_upload(key) {
+    return true
+  }
+  for crid in self.live.held_files.keys() {
+    match self.live.held_files.get(crid) {
+      Some(files) => {
+        for f in files {
+          if f.upload_key == key {
+            return true
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+fn Core::has_failed_upload_source(self : Core, key : String, group_id : String) -> Bool {
+  match self.live.drive.failed_sources.get(key) {
+    Some(job) => job.group_id == group_id
+    None => false
+  }
+}
+
+// Releases retained failed upload source bytes/path and failed status once no pending or held send still depends on `key`.
+fn Core::release_unused_upload_source(self : Core, key : String) -> Unit {
+  if key == "" || self.held_or_pending_uses_upload(key) {
+    return
+  }
+  let d = self.live.drive
+  let mut changed = false
+  if d.failed_sources.get(key).is_some() {
+    d.failed_sources.remove(key)
+    changed = true
+  }
+  match d.uploads.get(key) {
+    Some(GroupUpload::UploadFailed(_)) => {
+      d.uploads.remove(key)
+      d.upload_progress.remove(key)
+      changed = true
+    }
+    _ => ()
+  }
+  if changed {
+    self.bump_drive()
+  }
+}
+
+fn Core::retry_failed_group_upload(self : Core, key : String, group_id : String) -> Bool {
+  let d = self.live.drive
+  let saved = match d.failed_sources.get(key) {
+    Some(j) if j.group_id == group_id => j
+    _ => return false
+  }
+  d.failed_sources.remove(key)
+  d.upload_seq = d.upload_seq + 1
+  let job = GroupUploadJob::{
+    key: saved.key,
+    seq: d.upload_seq,
+    group_id: saved.group_id,
+    name: saved.name,
+    size: saved.size,
+    source: saved.source,
+    stage: GroupUploadStage::StageQueued,
+    req_id: -1,
+    upload_id: "",
+    part_size: 0L,
+    total_parts: 0,
+    etags: [],
+    uploaded_bytes: 0L,
+  }
+  d.uploads.set(key, GroupUpload::Uploading)
+  d.upload_progress.set(key, GroupUploadProgress::{
+    uploaded_bytes: 0L,
+    total_bytes: job.size,
+    uploaded_parts: 0,
+    total_parts: 0,
+    chunked: !(job.source is GroupUploadSource::Simple(_)),
+  })
+  d.upload_jobs.set(key, job)
+  d.upload_queue.push(key)
+  self.pump_group_uploads()
+  self.bump_drive()
+  true
+}
+
+fn Core::cancel_group_upload(self : Core, key : String) -> Unit {
+  // (a queued message send already claimed this upload when the composer cleared its chips)
+  if self.held_uses_upload(key) {
+    return
+  }
+  let d = self.live.drive
+  let next_q : Array[String] = []
+  for k in d.upload_queue {
+    if k != key {
+      next_q.push(k)
+    }
+  }
+  d.upload_queue.clear()
+  for k in next_q {
+    d.upload_queue.push(k)
+  }
+  match d.upload_jobs.get(key) {
+    Some(job) => {
+      if job.req_id >= 0 {
+        self.abort_upload_request(job.req_id)
+      }
+      if job.stage != GroupUploadStage::StageQueued && d.upload_active > 0 {
+        d.upload_active = d.upload_active - 1
+      }
+      d.upload_jobs.remove(key)
+    }
+    None => ()
+  }
+  d.uploads.remove(key)
+  d.upload_progress.remove(key)
+  d.failed_sources.remove(key)
+  self.pump_group_uploads()
+  self.bump_drive()
+}
+
+fn Core::abort_all_group_uploads(self : Core, clear~ : Bool) -> Unit {
+  let d = self.live.drive
+  let keys : Array[String] = []
+  for k in d.upload_jobs.keys() {
+    keys.push(k)
+  }
+  for k in keys {
+    match d.upload_jobs.get(k) {
+      Some(job) => if job.req_id >= 0 { self.abort_upload_request(job.req_id) }
+      None => ()
+    }
+  }
+  d.upload_jobs.clear()
+  d.failed_sources.clear()
+  d.upload_queue.clear()
+  d.upload_active = 0
+  if clear {
+    d.uploads.clear()
+    d.upload_progress.clear()
+  } else {
+    let uploading : Array[String] = []
+    for k in d.uploads.keys() {
+      if d.uploads.get(k) == Some(GroupUpload::Uploading) {
+        uploading.push(k)
+      }
+    }
+    for k in uploading {
+      d.uploads.set(k, GroupUpload::UploadFailed("signed_out"))
+      d.upload_progress.remove(k)
+    }
+    if uploading.length() > 0 {
+      self.release_held()
+    }
+  }
 }

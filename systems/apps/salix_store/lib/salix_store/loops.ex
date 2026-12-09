@@ -197,6 +197,46 @@ defmodule SalixStore.Loops do
     _ -> {:error, :unavailable}
   end
 
+  @doc """
+  Whether any active or paused Loop in `group_id` still references `trigger_id`.
+  Fails safe (`true`) on store error so a shared provider trigger is never
+  deleted while a Loop might depend on it.
+  """
+  def composio_trigger_in_use?(group_id, trigger_id)
+      when is_binary(group_id) and is_binary(trigger_id) and trigger_id != "" do
+    Repo.exists?(
+      from(r in Row,
+        where:
+          r.group_id == ^group_id and r.status in ["active", "paused"] and
+            fragment("?->>'trigger_id'", r.composio_trigger) == ^trigger_id
+      )
+    )
+  rescue
+    _ -> true
+  end
+
+  def composio_trigger_in_use?(_group_id, _trigger_id), do: false
+
+  @doc """
+  Whether any active or paused Loop in `group_id` binds a trigger on
+  `connected_account_id`. Fails safe (`true`) on store error so a Loop's
+  connected account is never removed underneath it.
+  """
+  def composio_account_in_use?(group_id, connected_account_id)
+      when is_binary(group_id) and is_binary(connected_account_id) and connected_account_id != "" do
+    Repo.exists?(
+      from(r in Row,
+        where:
+          r.group_id == ^group_id and r.status in ["active", "paused"] and
+            fragment("?->>'connected_account_id'", r.composio_trigger) == ^connected_account_id
+      )
+    )
+  rescue
+    _ -> true
+  end
+
+  def composio_account_in_use?(_group_id, _connected_account_id), do: false
+
   @doc "Indexed active subscribers of one product event. A Group admits at most 100 active Loops."
   def product_event_subscribers(group_id, event) when is_binary(group_id) and is_binary(event) do
     rows =

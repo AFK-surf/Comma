@@ -1,0 +1,511 @@
+// The desktop onboarding's light and sound (OnboardingLightField.tsx, onboarding.css's `.comma-onboarding-light-field`,
+// OnboardingSound.tsx).
+//
+// The light: a veil that turns what lies behind it deep blue, light welling up from the bottom edge (the horizon,
+// breathing in place) with two softer blooms drifting at the lower corners against each other, a deeper blue fading
+// in step by step as the setup's items finish (`depth`), the night deepening the top behind the welcome page and the
+// light rising higher there, all lifting away as it exits. Drawn as one fragment shader on the GPU (Invar's
+// `GpuPass` / `GpuCanvas`: every layer of the CSS in one pass, its gradients' eased stops and the blooms' radial
+// falloff worked out per pixel); the layers' opacities move as the CSS transitions them (`--onboarding-light-*`, their
+// durations and easings by intensity), the drift steps ten times a second (the CSS's `steps()`: the window server
+// recomposites the sheet ten times a second, not 120). Over the desktop (`window`) the veil dims evenly in a deep blue
+// so the wallpaper shows faintly, and the Dock's band is covered by light that never moves; over the product
+// (`overlay`) the veil is solid. Where the host draws no shader (a Tester, a host without offscreen layers) the veil,
+// the deep step and the horizon are each one linear gradient, each change there at once.
+//
+// The sound: the intro plays once as the onboarding opens, the clicks as Start and Start chatting are pressed, at the
+// person's volume (this onboarding's only: a slider in the corner, M mutes) and faded out as the light lifts. The host
+// plays them (`set_onboarding_sound`); without one the onboarding is silent, nothing said.
+
+import "comma_app_state"
+import "comma_tokens"
+import "comma_ui"
+import "hostapi"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+// --- What the light shows --------------------------------------------------------------------------------------------
+
+///|
+/// The light's state (OnboardingLightIntensity): dimming in, behind the thread, the finale (the shortcut and the
+/// welcome page), lifting away.
+#derive(Eq)
+pub enum LightIntensity {
+  LightIntro
+  LightThread
+  LightFinale
+  LightExit
+}
+
+///|
+/// The light's state for the onboarding as it stands (OnboardingOverlay's `intensity`).
+pub fn light_intensity_of(o : Option[comma_app_state::Onboarding]) -> LightIntensity {
+  match o {
+    None => LightIntensity::LightExit
+    Some(x) =>
+    match x.phase {
+      comma_app_state::OnboardingPhase::Exit => LightIntensity::LightExit
+      comma_app_state::OnboardingPhase::Welcome | comma_app_state::OnboardingPhase::Shortcut => LightIntensity::LightFinale
+      comma_app_state::OnboardingPhase::Conversation => LightIntensity::LightThread
+      comma_app_state::OnboardingPhase::Intro => LightIntensity::LightIntro
+    }
+  }
+}
+
+///|
+/// How deep the light is (onboardingLightDepth): the items finished over the items and the greeting while the thread
+/// runs, 1 from the shortcut on.
+pub fn light_depth_of(o : Option[comma_app_state::Onboarding]) -> Double {
+  match o {
+    None => 1.0
+    Some(x) =>
+    match x.phase {
+      comma_app_state::OnboardingPhase::Intro | comma_app_state::OnboardingPhase::Conversation =>
+        x.results.length().to_double() / (x.items.length() + 1).to_double()
+      _ => 1.0
+    }
+  }
+}
+
+///|
+/// The light's layers' opacities and how they move to them (`--onboarding-light-*` by `data-intensity`, over the
+/// desktop): (veil, deep, night, glow, rise), its duration (ms) and easing.
+pub fn light_targets(i : LightIntensity) -> (Array[Double], Double, comma_tokens::Bezier) {
+  match i {
+    LightIntensity::LightIntro => ([1.0, 1.0, 0.0, 1.0, 1.0], comma_tokens::ms_onboarding_dim, comma_tokens::ease_calm_in_out)
+    LightIntensity::LightThread => ([1.0, 1.0, 0.0, 0.9, 1.0], comma_tokens::ms_onboarding_light_shift, comma_tokens::ease_soft_in_out)
+    LightIntensity::LightFinale => ([1.0, 1.0, 1.0, 1.0, 1.25], comma_tokens::ms_onboarding_light_shift, comma_tokens::ease_surface_smooth_out)
+    LightIntensity::LightExit => ([0.0, 0.0, 0.0, 0.0, 1.0], comma_tokens::ms_onboarding_exit, comma_tokens::ease_soft_in_out)
+  }
+}
+
+///|
+/// Where the Dock sits under the sheet, from its display's full bounds and work area (readDock): its side (0 none,
+/// 1 bottom, 2 left, 3 right) and its band's size, the widest of the edges the work area leaves out below the menu bar.
+pub fn dock_band(full : (Double, Double, Double, Double), work : (Double, Double, Double, Double)) -> (Int, Double) {
+  let (fx, fy, fw, fh) = full
+  let (wx, wy, ww, wh) = work
+  if fw <= 0.0 || ww <= 0.0 {
+    return (0, 0.0)
+  }
+  let bottom = fy + fh - (wy + wh)
+  let left = wx - fx
+  let right = fx + fw - (wx + ww)
+  let mut side = 1
+  let mut size = bottom
+  if left > size {
+    side = 2
+    size = left
+  }
+  if right > size {
+    side = 3
+    size = right
+  }
+  if size > 0.0 { (side, size) } else { (0, 0.0) }
+}
+
+///|
+/// The drift at `t` seconds (the CSS's alternate loops): the horizon's scale (x, y), and the left and right blooms'
+/// moves as shares of their own size, each a triangle wave (`alternate`) of its own length.
+pub fn light_drift(t : Double) -> Array[Double] {
+  let tri = fn(len : Double, reverse : Bool) {
+    let q = t / len
+    let k = q - q.floor()
+    let w = if (q.floor().to_int() % 2) == 0 { k } else { 1.0 - k }
+    if reverse { 1.0 - w } else { w }
+  }
+  let drift_s = comma_tokens::ms_onboarding_light_drift / 1000.0
+  let h = tri(drift_s * 0.4, false)
+  let l = tri(drift_s * 0.7, false)
+  let r = tri(drift_s * 0.9, true)
+  // (breathe: scale 1 → (1.03, 1.06); drift: translate (-2%, 1%) → (3%, -1.5%))
+  [1.0 + 0.03 * h, 1.0 + 0.06 * h, -0.02 + 0.05 * l, 0.01 - 0.025 * l, -0.02 + 0.05 * r, 0.01 - 0.025 * r]
+}
+
+// --- The shader --------------------------------------------------------------------------------------------------
+
+// (a decimal GLSL takes as a float, whole numbers too)
+fn glf(x : Double) -> String {
+  let n = (x * 10000.0).round().to_int()
+  let neg = n < 0
+  let a = if neg { 0 - n } else { n }
+  let frac = (a % 10000).to_string()
+  let pad = "0000".slice(0, 4 - frac.length())
+  (if neg { "-" } else { "" }) + (a / 10000).to_string() + "." + pad + frac
+}
+
+// (a palette colour RRGGBBAA at `alpha` as a GLSL vec4, straight)
+fn glc(c : Int64, alpha : Double) -> String {
+  let ch = fn(shift : Int) { ((c >> shift) & 0xFFL).to_int().to_double() / 255.0 }
+  "vec4(" + glf(ch(24)) + ", " + glf(ch(16)) + ", " + glf(ch(8)) + ", " + glf(alpha) + ")"
+}
+
+///|
+/// The light field's fragment shader (portable GLSL ES 3.00 body, Invar's `invar_frag`), its colours the palette's
+/// (onboarding.css's custom properties). Uniforms: u0 (w, h, window, dark), u1 (veil, deep, night, glow), u2 (rise,
+/// depth, dock side, dock size), u3 (floor span, horizon scale x, y, -), u4 (left bloom dx, dy, right bloom dx, dy).
+/// Its output premultiplied, as Invar composites a layer's texture.
+pub fn light_field_shader() -> String {
+  let b = fn(n : Int64, a : Double) { glc(n, a) }
+  // (the CSS's eased fades: a stop list falling from 1 to 0 as (1 - x)^1.55 does, so no band shows where it starts;
+  // guard t <= 0.0 so GLSL/D3D11 pow(0.0, 1.55) never yields NaN)
+  "float fall(float x) {\n" +
+  "  float t = 1.0 - clamp(x, 0.0, 1.0);\n" +
+  "  return t <= 0.0 ? 0.0 : pow(t, 1.55);\n" +
+  "}\n" +
+  "vec4 put(vec4 dst, vec4 c, float a) {\n" +
+  "  float k = clamp(c.a * a, 0.0, 1.0);\n" +
+  "  return vec4(dst.rgb * (1.0 - k) + c.rgb * k, dst.a * (1.0 - k) + k);\n" +
+  "}\n" +
+  "vec4 stops4(float y, vec4 a, vec4 b, vec4 c, vec4 d) {\n" +
+  "  if (y < 0.4) { return mix(a, b, y / 0.4); }\n" +
+  "  if (y < 0.75) { return mix(b, c, (y - 0.4) / 0.35); }\n" +
+  "  return mix(c, d, (y - 0.75) / 0.25);\n" +
+  "}\n" +
+  "vec4 horizon(float d) {\n" +
+  "  vec4 HCORE = " + b(comma_tokens::palette_brand_25, 0.95) + ";\n" +
+  "  vec4 HMID = " + b(comma_tokens::palette_brand_100, 0.75) + ";\n" +
+  "  vec4 HEDGE = " + b(comma_tokens::palette_brand_300, 0.4) + ";\n" +
+  "  if (d < 0.3) { return mix(HCORE, HMID, smoothstep(0.0, 1.0, d / 0.3)); }\n" +
+  "  if (d < 0.62) { return mix(HMID, HEDGE, smoothstep(0.0, 1.0, (d - 0.3) / 0.32)); }\n" +
+  "  return vec4(HEDGE.rgb, HEDGE.a * fall((d - 0.62) / 0.38));\n" +
+  "}\n" +
+  "vec4 invar_frag(vec2 uv) {\n" +
+  "  vec4 VL0 = " + b(comma_tokens::palette_brand_700, 1.0) + ";\n" +
+  "  vec4 VL1 = " + b(comma_tokens::palette_brand_600, 1.0) + ";\n" +
+  "  vec4 VL2 = " + b(comma_tokens::palette_brand_500, 1.0) + ";\n" +
+  "  vec4 VL3 = " + b(comma_tokens::palette_brand_400, 1.0) + ";\n" +
+  "  vec4 VD0 = " + b(comma_tokens::palette_brand_800, 1.0) + ";\n" +
+  "  vec4 VD1 = " + b(comma_tokens::palette_brand_700, 1.0) + ";\n" +
+  "  vec4 VD2 = " + b(comma_tokens::palette_brand_600, 1.0) + ";\n" +
+  "  vec4 VD3 = " + b(comma_tokens::palette_brand_500, 1.0) + ";\n" +
+  "  vec4 B900 = " + b(comma_tokens::palette_brand_900, 1.0) + ";\n" +
+  "  vec4 B800 = " + b(comma_tokens::palette_brand_800, 1.0) + ";\n" +
+  "  vec4 B700 = " + b(comma_tokens::palette_brand_700, 1.0) + ";\n" +
+  "  vec4 BLOOM = " + b(comma_tokens::palette_brand_200, 0.55) + ";\n" +
+  "  vec4 FLOOR = " + b(comma_tokens::palette_brand_50, 1.0) + ";\n" +
+  "  vec4 FLOORD = " + b(comma_tokens::palette_brand_200, 1.0) + ";\n" +
+  "  vec4 u0 = invar_u(0);\n" +
+  "  vec4 u1 = invar_u(1);\n" +
+  "  vec4 u2 = invar_u(2);\n" +
+  "  vec4 u3 = invar_u(3);\n" +
+  "  vec4 u4 = invar_u(4);\n" +
+  "  float W = u0.x;\n" +
+  "  float H = u0.y;\n" +
+  "  float win = u0.z;\n" +
+  "  float dark = u0.w;\n" +
+  "  vec2 p = uv * u0.xy;\n" +
+  "  float y = uv.y;\n" +
+  "  float depth = u2.y;\n" +
+  "  vec4 acc = vec4(0.0, 0.0, 0.0, 0.0);\n" +
+  // (the veil: over the desktop brand-800 thinning from 78% to 34%; over the product the solid gradient)
+  "  if (win > 0.5) {\n" +
+  "    acc = put(acc, vec4(B800.rgb, 0.34 + 0.44 * fall(y)), u1.x);\n" +
+  "  } else {\n" +
+  "    vec4 vl = stops4(y, VL0, VL1, VL2, VL3);\n" +
+  "    vec4 vd = stops4(y, VD0, VD1, VD2, VD3);\n" +
+  "    acc = put(acc, mix(vl, vd, dark), u1.x);\n" +
+  "  }\n" +
+  // (a step deeper with each finished item)
+  "  float deep = u1.y * depth * 0.7;\n" +
+  "  if (win > 0.5) {\n" +
+  "    acc = put(acc, vec4(B900.rgb, 0.1 + 0.6 * fall(y)), deep);\n" +
+  "  } else {\n" +
+  "    vec4 dc = y < 0.5 ? mix(B900, B800, y / 0.5) : mix(B800, B700, (y - 0.5) / 0.5);\n" +
+  "    acc = put(acc, dc, deep);\n" +
+  "  }\n" +
+  // (the night behind the welcome page's words: whole to 30%, gone by 90%)
+  "  float na = win > 0.5 ? 0.55 : 0.7;\n" +
+  "  float nf = y < 0.3 ? 1.0 : fall((y - 0.3) / 0.6);\n" +
+  "  acc = put(acc, vec4(B900.rgb, na * nf), u1.z);\n" +
+  // (the glow, risen from the bottom edge, a little dimmer as the field deepens)
+  "  float glow = u1.w * (1.0 - depth * 0.2);\n" +
+  "  vec2 q = vec2(p.x, H - (H - p.y) / u2.x);\n" +
+  "  vec2 hc = vec2(0.5 * W, 1.04 * H);\n" +
+  "  float hd = length((q - hc) / (vec2(0.85 * W, 0.5 * H) * u3.yz));\n" +
+  "  acc = put(acc, horizon(hd), glow);\n" +
+  "  vec2 br = vec2(0.4 * W, 0.42 * H);\n" +
+  "  vec2 lc = vec2(0.04 * W + u4.x * 0.8 * W, H + u4.y * 0.84 * H);\n" +
+  "  acc = put(acc, vec4(BLOOM.rgb, BLOOM.a * fall(length((q - lc) / br))), glow);\n" +
+  "  vec2 rc = vec2(0.96 * W + u4.z * 0.8 * W, H + u4.w * 0.84 * H);\n" +
+  "  acc = put(acc, vec4(BLOOM.rgb, BLOOM.a * fall(length((q - rc) / br))), glow);\n" +
+  // (the Dock's band, light all the way through, fading out above it)
+  "  if (win > 0.5 && u2.z > 0.5) {\n" +
+  "    float dist = u2.z < 1.5 ? H - p.y : (u2.z < 2.5 ? p.x : W - p.x);\n" +
+  "    float fa = dist <= u2.w ? 1.0 : fall((dist - u2.w) / u3.x);\n" +
+  "    acc = put(acc, vec4(FLOOR.rgb, fa), u1.x);\n" +
+  "    acc = put(acc, vec4(FLOORD.rgb, fa), u1.x * depth);\n" +
+  "  }\n" +
+  // (dithered half a step of 8 bits, as the renderer dithers its own gradients: no bands in the long fades)
+  "  float n = fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);\n" +
+  "  acc = vec4(clamp(acc.rgb + vec3((n - 0.5) / 255.0 * acc.a), vec3(0.0), vec3(acc.a)), acc.a);\n" +
+  "  return acc;\n" +
+  "}\n"
+}
+
+// --- The field -----------------------------------------------------------------------------------------------------
+
+// (the CSS's `--onboarding-floor-span`: twice `spacing-11xl`)
+let floor_span : Double = 2.0 * comma_tokens::space_11xl
+
+///|
+/// The light field filling `parent` (OnboardingLightField): `intensity` and `depth` as the onboarding stands, `window`
+/// over the desktop (else over the product), `dock` the Dock's band under the sheet (`dock_band`).
+pub fn light_field_node(parent : view::View, intensity : () -> LightIntensity, depth : () -> Double, window~ : Bool, dock~ : () -> (Int, Double) = fn() { (0, 0.0) }) -> Unit {
+  let _ = parent.box(fn(field : view::View) -> Unit {
+    let _ = field.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true)).hides(view::Live::Is(true))
+    // (veil, deep, night, glow, rise: each from its starting style, the veil and glow from nothing)
+    let first = light_targets(signals::untracked(intensity)).0
+    let ch : Array[comma_ui::Eased] = [
+      comma_ui::Eased::new(0.0),
+      comma_ui::Eased::new(first[1]),
+      comma_ui::Eased::new(first[2]),
+      comma_ui::Eased::new(0.0),
+      comma_ui::Eased::new(first[4]),
+    ]
+    let deep_e = comma_ui::Eased::new(signals::untracked(depth))
+    // (where the host compiles no shader the light is the gradients' stand-in, still: each change there at once, so
+    // nothing of the light keeps the window drawing)
+    let pass = ui::GpuPass::portable(light_field_shader())
+    let moves = hostapi::layer_supported() && pass.get(field) is Some(_)
+    field.reacts(fn() { (intensity(), depth()) }, fn(now : (LightIntensity, Double)) {
+      let (to, ms, ease) = light_targets(now.0)
+      // (onboarding.css:635: on exit the page's words leave first over dialog-exit, then the light lifts)
+      let delay = if now.0 == LightIntensity::LightExit { comma_tokens::ms_dialog_exit } else { 0.0 }
+      for i, e in ch {
+        e.go(field, to[i], if moves { ms } else { 1.0 }, ease, delay~)
+      }
+      let (_, dms, dease) = light_targets(if now.0 == LightIntensity::LightExit { LightIntensity::LightThread } else { now.0 })
+      deep_e.go(field, now.1, if moves { dms } else { 1.0 }, dease, delay~)
+    })
+    let shown = fn(i : Int) { ch[i].shown(field) }
+    // (over the product (`!window`) the veil is opaque blue, covering the app behind it before words show)
+    if !window {
+      let _ = field.box(fn(backing : view::View) -> Unit {
+        let _ = backing
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() { if comma_ui::is_dark() { comma_tokens::palette_brand_800 } else { comma_tokens::palette_brand_700 } }))
+        .alpha(view::Live::By(fn() { comma_ui::ground_share(shown(0)) }))
+      })
+    }
+    let canvas = ui::GpuCanvas::new(field, cap=2.0)
+    // (the drift's clock: a step every 100 ms while the shader draws and motion is not reduced)
+    let tick = signals::signal(0)
+    // (the shader has drawn: the gradients' stand-ins go)
+    let gpu_on = signals::signal(false)
+    let stepping = signals::ref_new(false)
+    let step : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    step.v = fn() {
+      if !field.alive() || ui::reduced_motion() || !canvas.drawn() {
+        stepping.v = false
+        return
+      }
+      tick.set(tick.untracked() + 1)
+      let _ = ui::after(field, 100.0, fn() { (step.v)() }, later=true)
+    }
+    let _ = field.box(fn(img : view::View) -> Unit {
+      let _ = canvas.show_in(img.over(view::Live::Is(true)).points(view::Live::Is(false)))
+    })
+    field.reacts(fn() {
+      let (w, h) = field.laid_size_told().unwrap_or((0.0, 0.0))
+      let (side, size) = dock()
+      let dark = if comma_ui::is_dark() { 1.0 } else { 0.0 }
+      let drift = light_drift(tick.get().to_double() * 0.1)
+      [
+        w, h, if window { 1.0 } else { 0.0 }, dark,
+        shown(0), shown(1), shown(2), shown(3),
+        shown(4), deep_e.shown(field), side.to_double(), size,
+        floor_span, drift[0], drift[1], 0.0,
+        drift[2], drift[3], drift[4], drift[5],
+      ]
+    }, fn(u : Array[Double]) {
+      if u[0] >= 1.0 && u[1] >= 1.0 && canvas.draw(pass, u[0], u[1], uniforms=u) {
+        if !gpu_on.get() {
+          gpu_on.set(true)
+        }
+        if !stepping.v {
+          stepping.v = true
+          (step.v)()
+        }
+      }
+    })
+    // (no shader here: the veil, the deep step and the horizon as linear gradients, at the same opacities)
+    field.show(fn() { !gpu_on.get() }, fn(flat : view::View) -> Unit {
+      let _ = flat.over(view::Live::Is(true)).points(view::Live::Is(false))
+      let layer = fn(top : Int64, bottom : Int64, a : () -> Double) {
+        let _ = flat.box(fn(l : view::View) -> Unit {
+          let _ = l.over(view::Live::Is(true)).points(view::Live::Is(false)).alpha(view::Live::By(a))
+          let _ = l.gradient(view::Live::Is(Some(paint_gradient(top, bottom))))
+        })
+      }
+      let veil_a = if window { 0.78 } else { 1.0 }
+      let veil_b = if window { 0.34 } else { 1.0 }
+      layer(with_alpha(comma_tokens::palette_brand_800, veil_a), with_alpha(if window { comma_tokens::palette_brand_800 } else { comma_tokens::palette_brand_400 }, veil_b), fn() { shown(0) })
+      layer(with_alpha(comma_tokens::palette_brand_900, if window { 0.7 } else { 1.0 }), with_alpha(if window { comma_tokens::palette_brand_900 } else { comma_tokens::palette_brand_700 }, if window { 0.1 } else { 1.0 }), fn() { shown(1) * deep_e.shown(field) * 0.7 })
+      layer(with_alpha(comma_tokens::palette_brand_900, 0.0), with_alpha(comma_tokens::palette_brand_25, 0.6), fn() { shown(3) * (1.0 - deep_e.shown(field) * 0.2) })
+    })
+  })
+}
+
+// (`c` RRGGBBAA at `a`)
+fn with_alpha(c : Int64, a : Double) -> Int64 {
+  let n = (a * 255.0).round().to_int64()
+  (c & 0xFFFFFF00L) | (if n < 0L { 0L } else if n > 255L { 255L } else { n })
+}
+
+fn paint_gradient(top : Int64, bottom : Int64) -> paint::LinearGradient {
+  paint::linear_gradient(from=top, to=bottom)
+}
+
+// --- The sound ---------------------------------------------------------------------------------------------------
+
+///|
+/// How the host plays the onboarding's sounds: the intro started at a volume (0 to 1; the host applies its own gain
+/// for a loud output), the volume changed as it plays, a click at a volume, the intro faded out over `ms` and stopped,
+/// stopped at once.
+pub struct OnboardingSoundPort {
+  intro : (Double) -> Unit
+  volume : (Double) -> Unit
+  click : (Double) -> Unit
+  fade : (Double) -> Unit
+  stop : () -> Unit
+}
+
+///|
+/// A port from the host's own ways (comma_desktop's player).
+pub fn OnboardingSoundPort::new(intro~ : (Double) -> Unit, volume~ : (Double) -> Unit, click~ : (Double) -> Unit, fade~ : (Double) -> Unit, stop~ : () -> Unit) -> OnboardingSoundPort {
+  OnboardingSoundPort::{ intro, volume, click, fade, stop }
+}
+
+let sound_port : signals::Ref[Option[OnboardingSoundPort]] = signals::ref_new(None)
+
+///|
+/// The host that plays the onboarding's sounds, or none (silent).
+pub fn set_onboarding_sound(p : Option[OnboardingSoundPort]) -> Unit {
+  sound_port.v = p
+}
+
+///|
+/// One opening's sound (useOnboardingSound): its volume (this onboarding's only), the last volume with sound (what
+/// unmuting brings back), whether it is ending.
+pub struct OnboardingSound {
+  pub volume : signals::Signal[Double]
+  mut audible : Double
+  mut ending : Bool
+  // (whether the intro is currently playing and needs fade-out on exit)
+  mut intro_playing : Bool
+  // (whether either intro or click touched the host audio session; unmount must always call stop() to release the stream)
+  mut session_open : Bool
+}
+
+///|
+/// The sound of an onboarding mounted in `owner`: the intro started now where `play` (a fresh onboarding, from its
+/// intro), stopped as `owner` goes.
+pub fn OnboardingSound::new(owner : view::View, play~ : Bool) -> OnboardingSound {
+  let s = OnboardingSound::{ volume: signals::signal(1.0), audible: 1.0, ending: false, intro_playing: false, session_open: false }
+  match sound_port.v {
+    Some(p) if play => {
+      (p.intro)(1.0)
+      s.intro_playing = true
+      s.session_open = true
+    }
+    _ => ()
+  }
+  owner.owns(fn() {
+    if s.session_open {
+      match sound_port.v {
+        Some(p) => (p.stop)()
+        None => ()
+      }
+      s.session_open = false
+    }
+    s.intro_playing = false
+  })
+  s
+}
+
+///|
+/// The volume set (0 muted, 1 full), at once for the intro and the clicks alike.
+pub fn OnboardingSound::set_volume(self : OnboardingSound, v : Double) -> Unit {
+  let x = if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+  if x > 0.0 {
+    self.audible = x
+  }
+  self.volume.set(x)
+  if !self.ending {
+    match sound_port.v {
+      Some(p) => (p.volume)(x)
+      None => ()
+    }
+  }
+}
+
+///|
+/// Muted, or the volume before brought back.
+pub fn OnboardingSound::toggle_muted(self : OnboardingSound) -> Unit {
+  let v = self.volume.untracked()
+  self.set_volume(if v > 0.0 { 0.0 } else { self.audible })
+}
+
+///|
+/// A click (Start, Start chatting), unless muted.
+pub fn OnboardingSound::click(self : OnboardingSound) -> Unit {
+  let v = self.volume.untracked()
+  if v <= 0.0 {
+    return
+  }
+  match sound_port.v {
+    Some(p) => {
+      (p.click)(v)
+      self.session_open = true
+    }
+    None => ()
+  }
+}
+
+///|
+/// The intro faded out as the light lifts (`onboardingExit`), once; leaves `session_open` set so unmount releases the stream.
+pub fn OnboardingSound::end(self : OnboardingSound) -> Unit {
+  if self.ending {
+    return
+  }
+  self.ending = true
+  match sound_port.v {
+    Some(p) => if self.intro_playing { (p.fade)(comma_tokens::ms_onboarding_exit) }
+    None => ()
+  }
+  self.intro_playing = false
+}
+
+///|
+/// The sound's volume beside Close (OnboardingSoundControl): the media player's volume control, its slider opening
+/// under it; M mutes wherever the focus is but a text field (`on_key` on the onboarding's own node).
+pub fn onboarding_sound_control(parent : view::View, layer : comma_ui::Layer, sound : OnboardingSound) -> view::View {
+  let percent = fn() { (sound.volume.get() * 100.0).round().to_int().to_string() }
+  comma_ui::volume_control_node(
+    parent,
+    layer,
+    fn() { sound.volume.get() },
+    fn(v : Double) { sound.set_volume(v) },
+    fn() { sound.toggle_muted() },
+    label=fn() { if sound.volume.get() <= 0.0 { msg("onboarding_sound_muted") } else { msg("onboarding_sound_volume", args=[("percent", percent())]) } },
+    tip=fn() { if sound.volume.get() <= 0.0 { msg("onboarding_sound_unmute") } else { msg("onboarding_sound_mute") } },
+    group=msg("onboarding_sound_controls"),
+    slider=msg("onboarding_sound_slider"),
+  )
+}
+
+///|
+/// Whether `k` is the media mute key (M, no modifier but Shift).
+pub fn is_media_mute_key(k : view::Key) -> Bool {
+  (k.code == 1000 + 109 || k.code == 109) && (k.mods & (ui::mod_cmd + ui::mod_ctrl + ui::mod_alt)) == 0
+}
+
+///|
+/// Whether the host plays the onboarding's sound here.
+pub fn onboarding_sound_here() -> Bool {
+  sound_port.v is Some(_)
+}

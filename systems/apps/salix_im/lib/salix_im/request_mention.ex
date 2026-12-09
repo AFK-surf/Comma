@@ -144,11 +144,23 @@ defmodule SalixIM.RequestMention do
     reply = [went, not_went] |> Enum.reject(&(&1 == "")) |> Enum.join(" ")
 
     context =
-      if sent != [],
-        do:
-          "The person sent #{names(Enum.map(sent, &elem(&1, 0)))} a Task request directly from Home by naming them, " <>
-            "so you were not asked: \"#{mention.text}\". Each recipient decides whether it runs. " <>
-            "This is context only, not a request."
+      if sent != [] do
+        ids =
+          sent
+          |> Enum.map(fn {_r, s} -> s["id"] end)
+          |> Enum.filter(&is_binary/1)
+
+        id_note =
+          case ids do
+            [] -> ""
+            list -> " (request_id: #{Enum.join(list, ", ")})"
+          end
+
+        "The person sent #{names(Enum.map(sent, &elem(&1, 0)))} a Task request#{id_note} directly from Home by naming them, " <>
+          "so you were not asked: \"#{mention.text}\". Each recipient decides whether it runs. " <>
+          "You can check or update its sender-side status with task_request.list and task_request.update. " <>
+          "This is context only, not a request."
+      end
 
     {reply, context}
   end

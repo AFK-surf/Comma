@@ -2235,6 +2235,14 @@ internal class GlassMenuLayer private constructor(private val root: ViewGroup) :
         }
     }
 
+    fun dismissNow() {
+        dispatcher?.unregisterOnBackInvokedCallback(back)
+        dispatcher = null
+        closing = true
+        morph?.cancelAndRestore()
+        root.removeView(this)
+    }
+
     /** A glass card of [radius] at [bounds] in the window, with the glass's own shadow or without. */
     fun backdrop(bounds: RectF, radius: Float, shadow: Boolean = false) = GlassBackdrop(context, root, this, bounds, radius, shadow)
 
@@ -2243,6 +2251,11 @@ internal class GlassMenuLayer private constructor(private val root: ViewGroup) :
         fun over(anchor: View, bounds: RectF): GlassMenuLayer? {
             val root = anchor.rootView as? ViewGroup ?: return null
             if (!LiquidGlass.enabled || !anchor.isHardwareAccelerated || !RectF(0f, 0f, root.width.toFloat(), root.height.toFloat()).contains(bounds)) return null
+            // Finish any closing submenu transition on the same anchor before the next morph reads anchor.alpha.
+            for (i in root.childCount - 1 downTo 0) {
+                val existing = root.getChildAt(i) as? GlassMenuLayer ?: continue
+                if (existing.morph?.owns(anchor) == true) existing.dismissNow()
+            }
             return GlassMenuLayer(root)
         }
     }

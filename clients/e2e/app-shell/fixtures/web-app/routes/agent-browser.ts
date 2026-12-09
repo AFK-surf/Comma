@@ -22,6 +22,8 @@ export function agentBrowserRoutes() {
   let active = false;
   let scopedReads = 0;
   const inputs: Record<string, unknown>[] = [];
+  const navigations: string[] = [];
+  let tabUrl = "https://example.com";
   let control = "agent";
   let revision = 0;
   let streams = 0;
@@ -68,7 +70,7 @@ export function agentBrowserRoutes() {
       }
       const command = JSON.parse(await read(request)) as {
         operation: string;
-        args: { input: Record<string, unknown> };
+        args: { input: Record<string, unknown>; url?: string };
       };
       if (command.operation === "take_control") {
         control = "human";
@@ -80,15 +82,17 @@ export function agentBrowserRoutes() {
         revision += 1;
       }
       if (command.operation === "input") inputs.push(command.args.input);
+      if (command.operation === "navigate" && command.args.url) {
+        navigations.push(command.args.url);
+        tabUrl = command.args.url;
+      }
       if (command.operation === "close" || command.operation === "clear_storage")
         active = false;
       if (command.operation === "clear_storage") cleared = true;
       json(response, {
         ...binding(),
         status: active ? "ready" : "closed",
-        tabs: [
-          { tab_id: "tab", title: "Remote test page", url: "https://example.com" },
-        ],
+        tabs: [{ tab_id: "tab", title: "Remote test page", url: tabUrl }],
       });
       return true;
     },
@@ -100,7 +104,13 @@ export function agentBrowserRoutes() {
       setBrowserActive: (next: boolean) => {
         active = next;
       },
-      browserState: () => ({ scopedReads, inputs: [...inputs], streams, cleared }),
+      browserState: () => ({
+        scopedReads,
+        inputs: [...inputs],
+        navigations: [...navigations],
+        streams,
+        cleared,
+      }),
     },
   };
 }

@@ -25,6 +25,22 @@ defmodule CommaWeb.ProactiveOwner do
   def owner_email(_owner_user_id), do: nil
 
   @doc """
+  True when `workspace` is a single-owner standard or team Workspace with
+  `owner_user_id` as its owner and sole member.
+  """
+  def single_owner_workspace?(%{"owner_user_id" => owner} = workspace, owner_user_id)
+      when is_binary(owner_user_id) and owner == owner_user_id do
+    if Map.get(workspace, "kind", "standard") in ["standard", "team"] do
+      members = workspace["members"] || []
+      Enum.map(members, & &1["user_id"]) in [[], [owner_user_id]]
+    else
+      false
+    end
+  end
+
+  def single_owner_workspace?(_workspace, _owner_user_id), do: false
+
+  @doc """
   True only when `workspace` has `owner_user_id` as its owner and sole member.
   Only in that single-owner personal Workspace can the Group's still.fail
   station bindings be attributed unambiguously to `owner_user_id`.

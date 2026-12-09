@@ -1,0 +1,532 @@
+// End-to-end Core -> Bridge -> FakeHost HTTP POST parity gates for Wave E-25E R4:
+// 1. still.fail cold-start GET /stillfail-stations with top-level task_models -> cross-brand submenu -> POST /tasks
+//    carries runs_on + model { kind: "runtime", provider, model }
+// 2. Inbox waiting request in Cloud with single named model (Claude B) -> direct Create sends
+//    POST /task-requests/:id/accept with {"to":"task","model":{"kind":"catalog","model":"claude-b"}}
+// 3. Ordinary New Task in Cloud with empty cloudTaskModels and non-empty text -> both Model & Create disabled, 0 POSTs
+// 4. Online Mac (TargetComputer) honest boundary until P1-121 Mesh -> both Model & Create disabled, 0 POSTs
+
+import "comma_app"
+import "comma_app_state"
+import "comma_i18n"
+import "comma_ui"
+import "ui"
+import "view"
+
+test "R4 E2E: still.fail cold-start task_models projects from /stillfail-stations, groups cross-brand models, and POSTs provider+model" {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  pdt_frame(r, t)
+  // Open New Task directly (cold start: never visited Settings > Devices!)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r, t)
+  let sf_path = "/v1/comma/workspaces/ws_1/plugins/stillfail/stillfail-stations"
+  debug_assert(r.asks("GET", sf_path) == 1, "opening New Task fetches /stillfail-stations")
+  pdt_answer(
+    r,
+    t,
+    "GET",
+    sf_path,
+    200,
+    "{\"stations\":[{\"id\":\"sf-1\",\"name\":\"Example workspace\",\"connected\":true,\"task_models\":{\"codex\":[\"gpt-a\",\"claude-b\"]},\"workspace\":{\"name\":\"Example workspace\",\"station\":\"s1\",\"stations\":[{\"id\":\"s1\",\"name\":\"gt1\"}]}}]}",
+  )
+  debug_assert(r.b.model.new_task_devices.get().length() == 1 && r.b.model.new_task_devices.get()[0].task_models == [("codex", ["gpt-a", "claude-b"])], "cold-start task_models projected into NewTaskDevice")
+  // Switch machine to connected still.fail workspace -> immediately shows gpt-a (not Monoid default)
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_cloud"))
+  pdt_click(r, t, view::Role::MenuItem, "Example workspace")
+  debug_assert(t.query(view::Role::Button, label="gpt-a") is Some(_), "cold-start still.fail chip shows gpt-a immediately")
+  // Open model chip -> Runtime > Codex -> OpenAI (gpt-a) & Claude (claude-b) -> pick claude-b
+  pdt_click(r, t, view::Role::Button, "gpt-a")
+  debug_assert(pdt_shown(t, comma_app::msg("session_timeline_runtime")) && pdt_shown(t, comma_app::msg("coding_runtime_codex")), "Runtime section + Codex submenu shown")
+  let codex_r = t.get(view::Role::MenuItem, label=comma_app::msg("coding_runtime_codex")).rect
+  t.tap(codex_r.0 + codex_r.2 / 2.0, codex_r.1 + codex_r.3 / 2.0)
+  pdt_frame(r, t)
+  debug_assert(pdt_shown(t, "OpenAI") && pdt_shown(t, "Claude") && pdt_shown(t, "gpt-a") && pdt_shown(t, "claude-b"), "Codex submenu groups OpenAI and Claude sections")
+  pdt_click(r, t, view::Role::MenuItem, "claude-b")
+  debug_assert(t.query(view::Role::Button, label="claude-b") is Some(_), "Model chip updated to claude-b")
+  // Type prompt and click Create task -> real POST /v1/comma/workspaces/ws_1/tasks includes runs_on + model
+  t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
+  t.type_text("Ship R4 parity")
+  pdt_frame(r, t)
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
+  let tasks_path = "/v1/comma/workspaces/ws_1/tasks"
+  debug_assert(r.asks("POST", tasks_path) == 1, "exactly one POST /tasks sent")
+  let body = pdt_body(r, "POST", tasks_path)
+  debug_assert(body.contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"sf-1\",\"station\":\"s1\"}"), "POST body has station runs_on: \{body}")
+  debug_assert(body.contains("\"model\":{\"kind\":\"runtime\",\"provider\":\"codex\",\"model\":\"claude-b\"}"), "POST body carries runtime provider+model: \{body}")
+  t.dispose()
+}
+
+test "R4 E2E: Inbox waiting request in Cloud with single named model Claude B sends catalog model on direct Create" {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  pdt_frame(r, t)
+  // Navigate to Inbox so Bridge opens incoming_requests through Core -> FakeHost
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  pdt_frame(r, t)
+  pdt_answer(
+    r,
+    t,
+    "GET",
+    "/v1/comma/workspaces/ws_1/task-requests?status=all",
+    200,
+    "{\"data\":[{\"id\":\"rq-r4\",\"grant_id\":\"g1\",\"sender\":{\"id\":\"u_a\",\"name\":\"Lin\",\"email\":\"lin@example.com\"},\"title\":\"Review R4\",\"content\":\"Please review\",\"status\":\"pending\",\"task\":null,\"created_at\":1719990000,\"decline_reason\":null}],\"next_cursor\":null}",
+  )
+  // Load a single named cloud model (Claude B, no built-in)
+  r.b.model.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "claude-b", name: "Claude B", vendor: "anthropic", family: "Claude", efforts: [], explicit: false, default: true },
+  ]))
+  pdt_frame(r, t)
+  // Open the pending request, switch run target to Cloud -> chip displays Claude B
+  pdt_click(r, t, view::Role::Button, "Review R4")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_workspace_default"))
+  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
+  debug_assert(t.query(view::Role::Button, label="Claude B") is Some(_), "Inbox Cloud model chip displays Claude B")
+  // Click Create task directly without re-picking model -> POST /accept MUST send catalog claude-b (never platform/worker)
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
+  let accept_path = "/v1/comma/workspaces/ws_1/task-requests/rq-r4/accept"
+  debug_assert(r.asks("POST", accept_path) == 1, "exactly one POST /accept sent")
+  let body = pdt_body(r, "POST", accept_path)
+  debug_assert(body == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"claude-b\",\"allow_paid\":true}}", "accept POST carries catalog claude-b: \{body}")
+  t.dispose()
+}
+
+test "R4 E2E: empty cloud model list disables both Model and Create and emits 0 POSTs even with non-empty text; TargetComputer stays honestly disabled" {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  pdt_frame(r, t)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r, t)
+  // Respond with an online Mac station and leave cloud models empty
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/stations", 200, "{\"stations\":[{\"id\":\"st_mac\",\"name\":\"MacBook Pro\",\"online\":true}]}")
+  r.b.model.act(comma_app_state::AppAction::NewTaskModelsLoaded([]))
+  pdt_frame(r, t)
+  t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
+  t.type_text("Non-empty prompt")
+  pdt_frame(r, t)
+  // 1. Cloud with empty model list: both Model and Create disabled, 0 POSTs
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_model")).disabled, "empty cloud models: Model disabled")
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_create")).disabled, "empty cloud models: Create disabled")
+  r.b.act(comma_app_state::AppAction::NewTaskSubmit)
+  pdt_frame(r, t)
+  let tasks_path = "/v1/comma/workspaces/ws_1/tasks"
+  debug_assert(r.asks("POST", tasks_path) == 0, "empty cloud models emits 0 POST /tasks")
+  // 2. Online Mac (TargetComputer): honest boundary — Model disabled, Create disabled, host unreachable, 0 POSTs
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_cloud"))
+  pdt_click(r, t, view::Role::MenuItem, "MacBook Pro")
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_model")).disabled, "TargetComputer: Model disabled")
+  debug_assert(t.get(view::Role::Button, label=comma_app::msg("station_task_create")).disabled, "TargetComputer: Create disabled")
+  debug_assert(pdt_shown(t, comma_app::msg("compute_workload_problem_host_unreachable")), "TargetComputer shows host unreachable")
+  r.b.act(comma_app_state::AppAction::NewTaskSubmit)
+  pdt_frame(r, t)
+  debug_assert(r.asks("POST", tasks_path) == 0, "TargetComputer emits 0 POST /tasks")
+  t.dispose()
+}
+
+test "R5 E2E (P1 #1): Inbox Cloud with team catalog [Claude B (default), Comma built-in] picks workspace default Claude B on direct Accept and honors explicit built-in pick" {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  pdt_frame(r, t)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  pdt_frame(r, t)
+  pdt_answer(
+    r,
+    t,
+    "GET",
+    "/v1/comma/workspaces/ws_1/task-requests?status=all",
+    200,
+    "{\"data\":[{\"id\":\"rq-team-1\",\"grant_id\":\"g1\",\"sender\":{\"id\":\"u_a\",\"name\":\"Lin\",\"email\":\"lin@example.com\"},\"title\":\"Team default req\",\"content\":\"Use team default\",\"status\":\"pending\",\"task\":null,\"created_at\":1719990000,\"decline_reason\":null},{\"id\":\"rq-team-2\",\"grant_id\":\"g1\",\"sender\":{\"id\":\"u_a\",\"name\":\"Lin\",\"email\":\"lin@example.com\"},\"title\":\"Explicit builtin req\",\"content\":\"Use builtin\",\"status\":\"pending\",\"task\":null,\"created_at\":1719990001,\"decline_reason\":null}],\"next_cursor\":null}",
+  )
+  // Opening the pending request triggers ReadTaskModels through Core -> FakeHost
+  pdt_click(r, t, view::Role::Button, "Team default req")
+  pdt_answer(
+    r,
+    t,
+    "GET",
+    "/v1/comma/model-catalog",
+    200,
+    "{\"sources\":{\"anthropic\":{\"name\":\"Anthropic\"}},\"models\":[{\"id\":\"claude-b\",\"name\":\"Claude B\",\"family\":\"Claude\",\"vendor\":\"anthropic\",\"efforts\":[\"high\"],\"routes\":{\"anthropic\":{\"protocol\":\"anthropic\"}}}]}",
+  )
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
+  pdt_answer(
+    r,
+    t,
+    "GET",
+    "/v1/comma/workspaces/ws_1/agent-models",
+    200,
+    "{\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"selection\":{\"kind\":\"builtin\"}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-b\",\"reasoning_effort\":null,\"allow_paid\":false}},\"cloud_task_model_ids\":[\"claude-b\"]}",
+  )
+  // Verify projected order: [Claude B (default), Comma built-in (id="")]
+  let ms = r.b.model.new_task_models.get()
+  debug_assert(ms.length() == 2 && ms[0].id == "claude-b" && ms[0].default && ms[0].efforts == ["high"] && ms[1].id == "" && ms[1].explicit, "team catalog order [Claude B (default), built-in]")
+  // 1. Switch rq-team-1 to Cloud -> displays Claude B (NEVER Comma built-in), direct Create posts catalog claude-b
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_workspace_default"))
+  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
+  debug_assert(t.query(view::Role::Button, label="Claude B") is Some(_), "Inbox Cloud chip displays workspace default Claude B")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("station_task_builtin_model")) is None, "Inbox Cloud chip does not skip default to Comma built-in")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
+  let accept1 = "/v1/comma/workspaces/ws_1/task-requests/rq-team-1/accept"
+  debug_assert(r.asks("POST", accept1) == 1, "one accept POST for rq-team-1")
+  let body1 = pdt_body(r, "POST", accept1)
+  debug_assert(body1.contains("\"kind\":\"catalog\",\"model\":\"claude-b\"") && !body1.contains("platform"), "direct Accept sends claude-b, not platform/worker: \{body1}")
+  // 2. Open rq-team-2, switch to Cloud, explicitly choose Comma built-in -> sends platform/worker
+  pdt_click(r, t, view::Role::Button, "Explicit builtin req")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_workspace_default"))
+  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
+  pdt_click(r, t, view::Role::Button, "Claude B")
+  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_builtin_model"))
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("station_task_builtin_model")) is Some(_), "explicit pick switches chip to Comma built-in")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
+  let accept2 = "/v1/comma/workspaces/ws_1/task-requests/rq-team-2/accept"
+  debug_assert(r.asks("POST", accept2) == 1, "one accept POST for rq-team-2")
+  debug_assert(pdt_body(r, "POST", accept2) == "{\"to\":\"task\",\"model\":{\"kind\":\"platform\",\"tier\":\"worker\"}}", "explicit built-in sends platform/worker")
+  t.dispose()
+}
+
+test "R5 E2E (P1 #2): Settings Devices stale codex/gpt-a is ignored when /stillfail-stations returns task_models: {}" {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  pdt_frame(r, t)
+  // 1. Visit Settings > Devices where stale device cache reports codex/gpt-a
+  r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  pdt_frame(r, t)
+  pdt_answer(
+    r,
+    t,
+    "GET",
+    "/v1/comma/workspaces/ws_1/devices",
+    200,
+    "{\"devices\":[{\"device_id\":\"sf-1\",\"name\":\"Example workspace\",\"status\":\"connected\",\"allows_operations\":true,\"task_models\":{\"codex\":[\"gpt-a\"]}}],\"next_cursor\":null}",
+  )
+  debug_assert(r.b.model.devices.get().rows.length() == 1 && r.b.model.devices.get().rows[0].task_models == [("codex", ["gpt-a"])], "Settings Devices cache populated with stale codex/gpt-a")
+  r.b.act(comma_app_state::AppAction::CloseSettings)
+  pdt_frame(r, t)
+  // 2. Open New Task where fresh /stillfail-stations explicitly returns task_models: {}
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r, t)
+  pdt_answer(
+    r,
+    t,
+    "GET",
+    "/v1/comma/workspaces/ws_1/plugins/stillfail/stillfail-stations",
+    200,
+    "{\"stations\":[{\"id\":\"sf-1\",\"name\":\"Example workspace\",\"connected\":true,\"task_models\":{},\"workspace\":{\"name\":\"Example workspace\",\"station\":\"s1\",\"stations\":[{\"id\":\"s1\",\"name\":\"gt1\"}]}}]}",
+  )
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_cloud"))
+  pdt_click(r, t, view::Role::MenuItem, "Example workspace")
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("station_task_monoid_default_model")) is Some(_), "fresh empty task_models:{} shows Monoid default")
+  debug_assert(t.query(view::Role::Button, label="gpt-a") is None, "stale Settings gpt-a must not leak into New Task")
+  t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
+  t.type_text("Use fresh default")
+  pdt_frame(r, t)
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
+  let tasks_path = "/v1/comma/workspaces/ws_1/tasks"
+  debug_assert(r.asks("POST", tasks_path) == 1, "one POST /tasks sent")
+  let body = pdt_body(r, "POST", tasks_path)
+  debug_assert(body.contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"sf-1\",\"station\":\"s1\"}"), "POST has station runs_on: \{body}")
+  debug_assert(!body.contains("\"model\"") && !body.contains("codex") && !body.contains("gpt-a"), "POST omits stale provider/model: \{body}")
+  t.dispose()
+}
+
+test "R5 E2E (P2 #3): Cloud model effort submenu (high) in both New Task and Inbox Request updates chip and POSTs effort" {
+  // Part A: Ordinary New Task with catalog Claude B (efforts=["high"])
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  pdt_frame(r, t)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r, t)
+  let catalog_json = "{\"sources\":{\"anthropic\":{\"name\":\"Anthropic\"}},\"models\":[{\"id\":\"claude-b\",\"name\":\"Claude B\",\"family\":\"Claude\",\"vendor\":\"anthropic\",\"efforts\":[\"high\"],\"routes\":{\"anthropic\":{\"protocol\":\"anthropic\"}}}]}"
+  let agents_json = "{\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"selection\":{\"kind\":\"builtin\"}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-b\",\"reasoning_effort\":null,\"allow_paid\":false}},\"cloud_task_model_ids\":[\"claude-b\"]}"
+  pdt_answer(r, t, "GET", "/v1/comma/model-catalog", 200, catalog_json)
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/agent-models", 200, agents_json)
+  pdt_click(r, t, view::Role::Button, "Claude B")
+  let cb_r = t.get(view::Role::MenuItem, label="Claude B").rect
+  t.tap(cb_r.0 + cb_r.2 / 2.0, cb_r.1 + cb_r.3 / 2.0)
+  pdt_frame(r, t)
+  debug_assert(pdt_shown(t, comma_app::msg("settings_providers_picker_default_effort")) && pdt_shown(t, "high"), "New Task effort submenu shows Default and high")
+  pdt_click(r, t, view::Role::MenuItem, "high")
+  debug_assert(t.query(view::Role::Button, label="Claude B high") is Some(_), "New Task chip displays Claude B high")
+  t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
+  t.type_text("Deep effort task")
+  pdt_frame(r, t)
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
+  let tasks_path = "/v1/comma/workspaces/ws_1/tasks"
+  debug_assert(r.asks("POST", tasks_path) == 1, "New Task POST sent")
+  let task_body = pdt_body(r, "POST", tasks_path)
+  debug_assert(task_body.contains("\"model\":{\"id\":\"claude-b\",\"effort\":\"high\"}"), "New Task POST carries effort high: \{task_body}")
+  t.dispose()
+
+  // Part B: Inbox waiting request with same Claude B (efforts=["high"])
+  let r2 = pcb_run()
+  let t2 = ui::Tester::tree(fn(root : view::View) { render_app(root, r2.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  pdt_frame(r2, t2)
+  r2.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  pdt_frame(r2, t2)
+  pdt_answer(
+    r2,
+    t2,
+    "GET",
+    "/v1/comma/workspaces/ws_1/task-requests?status=all",
+    200,
+    "{\"data\":[{\"id\":\"rq-eff\",\"grant_id\":\"g1\",\"sender\":{\"id\":\"u_a\",\"name\":\"Lin\",\"email\":\"lin@example.com\"},\"title\":\"Effort request\",\"content\":\"Run high effort\",\"status\":\"pending\",\"task\":null,\"created_at\":1719990002,\"decline_reason\":null}],\"next_cursor\":null}",
+  )
+  pdt_click(r2, t2, view::Role::Button, "Effort request")
+  pdt_answer(r2, t2, "GET", "/v1/comma/model-catalog", 200, catalog_json)
+  pdt_answer(r2, t2, "GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
+  pdt_answer(r2, t2, "GET", "/v1/comma/workspaces/ws_1/agent-models", 200, agents_json)
+  pdt_click(r2, t2, view::Role::Button, comma_app::msg("station_task_workspace_default"))
+  pdt_click(r2, t2, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
+  pdt_click(r2, t2, view::Role::Button, "Claude B")
+  let icb_r = t2.get(view::Role::MenuItem, label="Claude B").rect
+  t2.tap(icb_r.0 + icb_r.2 / 2.0, icb_r.1 + icb_r.3 / 2.0)
+  pdt_frame(r2, t2)
+  debug_assert(pdt_shown(t2, comma_app::msg("settings_providers_picker_default_effort")) && pdt_shown(t2, "high"), "Inbox effort submenu shows Default and high")
+  pdt_click(r2, t2, view::Role::MenuItem, "high")
+  debug_assert(t2.query(view::Role::Button, label="Claude B high") is Some(_), "Inbox chip displays Claude B high")
+  pdt_click(r2, t2, view::Role::Button, comma_app::msg("station_task_create"))
+  let accept_path = "/v1/comma/workspaces/ws_1/task-requests/rq-eff/accept"
+  debug_assert(r2.asks("POST", accept_path) == 1, "Inbox accept POST sent")
+  let accept_body = pdt_body(r2, "POST", accept_path)
+  debug_assert(accept_body == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"claude-b\",\"reasoning_effort\":\"high\",\"allow_paid\":true}}", "Inbox accept POST carries reasoning_effort high: \{accept_body}")
+  t2.dispose()
+}
+
+test "R6 E2E (P1): Inbox personal workspace implicit Comma built-in (explicit=false) omits model and POSTs runs_on salix" {
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  pdt_frame(r, t)
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Inbox)))
+  pdt_frame(r, t)
+  pdt_answer(
+    r,
+    t,
+    "GET",
+    "/v1/comma/workspaces/ws_1/task-requests?status=all",
+    200,
+    "{\"data\":[{\"id\":\"rq-imp\",\"grant_id\":\"g1\",\"sender\":{\"id\":\"u_a\",\"name\":\"Lin\",\"email\":\"lin@example.com\"},\"title\":\"Implicit builtin req\",\"content\":\"Run on personal cloud default\",\"status\":\"pending\",\"task\":null,\"created_at\":1719990003,\"decline_reason\":null}],\"next_cursor\":null}",
+  )
+  pdt_click(r, t, view::Role::Button, "Implicit builtin req")
+  pdt_answer(r, t, "GET", "/v1/comma/model-catalog", 200, "{\"sources\":{},\"models\":[]}")
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
+  pdt_answer(
+    r,
+    t,
+    "GET",
+    "/v1/comma/workspaces/ws_1/agent-models",
+    200,
+    "{\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"selection\":{\"kind\":\"builtin\"}}},\"task_model\":{\"selection\":{\"kind\":\"builtin\"}}}",
+  )
+  let ms = r.b.model.new_task_models.get()
+  debug_assert(ms.length() == 1 && ms[0].id == "" && !ms[0].explicit && ms[0].default, "personal implicit built-in has explicit=false")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_workspace_default"))
+  pdt_click(r, t, view::Role::MenuItem, comma_app::msg("station_task_cloud"))
+  debug_assert(t.query(view::Role::Button, label=comma_app::msg("station_task_builtin_model")) is Some(_), "chip shows Comma built-in")
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
+  let accept_path = "/v1/comma/workspaces/ws_1/task-requests/rq-imp/accept"
+  debug_assert(r.asks("POST", accept_path) == 1, "one accept POST sent")
+  let body = pdt_body(r, "POST", accept_path)
+  debug_assert(body == "{\"to\":\"task\",\"runs_on\":{\"kind\":\"salix\"}}", "implicit built-in omits model and sends runs_on salix: \{body}")
+  t.dispose()
+}
+
+test "R6 E2E (P2): Reopening New Task preserves cloud effort (Claude B / high) and still.fail runtime+model (codex / claude-b)" {
+  // Part A: Cloud Claude B / high survives close + reopen on same workspace and submits effort: "high"
+  let r = pcb_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, r.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  pdt_frame(r, t)
+  let catalog_json = "{\"sources\":{\"anthropic\":{\"name\":\"Anthropic\"}},\"models\":[{\"id\":\"claude-b\",\"name\":\"Claude B\",\"family\":\"Claude\",\"vendor\":\"anthropic\",\"efforts\":[\"high\"],\"routes\":{\"anthropic\":{\"protocol\":\"anthropic\"}}}]}"
+  let agents_json = "{\"agents\":{\"router\":{\"agent_id\":\"ag_r\",\"selection\":{\"kind\":\"builtin\"}}},\"task_model\":{\"selection\":{\"kind\":\"catalog\",\"model\":\"claude-b\",\"reasoning_effort\":null,\"allow_paid\":false}},\"cloud_task_model_ids\":[\"claude-b\"]}"
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r, t)
+  pdt_answer(r, t, "GET", "/v1/comma/model-catalog", 200, catalog_json)
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/agent-models", 200, agents_json)
+  pdt_click(r, t, view::Role::Button, "Claude B")
+  let cb_r = t.get(view::Role::MenuItem, label="Claude B").rect
+  t.tap(cb_r.0 + cb_r.2 / 2.0, cb_r.1 + cb_r.3 / 2.0)
+  pdt_frame(r, t)
+  pdt_click(r, t, view::Role::MenuItem, "high")
+  debug_assert(t.query(view::Role::Button, label="Claude B high") is Some(_), "first open selected Claude B high")
+  // Close and reopen New Task with same unchanged catalog -> must restore Claude B high and submit effort: "high"
+  r.b.act(comma_app_state::AppAction::CloseNewTask)
+  pdt_frame(r, t)
+  r.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r, t)
+  pdt_answer(r, t, "GET", "/v1/comma/model-catalog", 200, catalog_json)
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/subscription-accounts?view=profiles&after=", 200, "{\"accounts\":[],\"next\":\"\"}")
+  pdt_answer(r, t, "GET", "/v1/comma/workspaces/ws_1/agent-models", 200, agents_json)
+  debug_assert(t.query(view::Role::Button, label="Claude B high") is Some(_), "reopened New Task restores Claude B high")
+  t.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
+  t.type_text("Reopened high effort")
+  pdt_frame(r, t)
+  pdt_click(r, t, view::Role::Button, comma_app::msg("station_task_create"))
+  let tasks_path = "/v1/comma/workspaces/ws_1/tasks"
+  debug_assert(r.asks("POST", tasks_path) == 1, "reopened cloud POST sent")
+  let cloud_body = pdt_body(r, "POST", tasks_path)
+  debug_assert(cloud_body.contains("\"model\":{\"id\":\"claude-b\",\"effort\":\"high\"}"), "reopened cloud POST preserves effort high: \{cloud_body}")
+  t.dispose()
+
+  // Part B: still.fail Codex / claude-b survives close + reopen on same device and submits codex/claude-b
+  let r2 = pcb_run()
+  let t2 = ui::Tester::tree(fn(root : view::View) { render_app(root, r2.b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  pdt_frame(r2, t2)
+  let sf_path = "/v1/comma/workspaces/ws_1/plugins/stillfail/stillfail-stations"
+  let sf_json = "{\"stations\":[{\"id\":\"sf-1\",\"name\":\"Example workspace\",\"connected\":true,\"task_models\":{\"codex\":[\"gpt-a\",\"claude-b\"]},\"workspace\":{\"name\":\"Example workspace\",\"station\":\"s1\",\"stations\":[{\"id\":\"s1\",\"name\":\"gt1\"}]}}]}"
+  r2.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r2, t2)
+  pdt_answer(r2, t2, "GET", sf_path, 200, sf_json)
+  pdt_click(r2, t2, view::Role::Button, comma_app::msg("station_task_cloud"))
+  pdt_click(r2, t2, view::Role::MenuItem, "Example workspace")
+  pdt_click(r2, t2, view::Role::Button, "gpt-a")
+  let codex_r = t2.get(view::Role::MenuItem, label=comma_app::msg("coding_runtime_codex")).rect
+  t2.tap(codex_r.0 + codex_r.2 / 2.0, codex_r.1 + codex_r.3 / 2.0)
+  pdt_frame(r2, t2)
+  pdt_click(r2, t2, view::Role::MenuItem, "claude-b")
+  debug_assert(t2.query(view::Role::Button, label="claude-b") is Some(_), "first open selected claude-b on sf-1")
+  // Close and reopen New Task with same unchanged device roster -> must restore claude-b and submit codex/claude-b
+  r2.b.act(comma_app_state::AppAction::CloseNewTask)
+  pdt_frame(r2, t2)
+  r2.b.act(comma_app_state::AppAction::OpenNewTask)
+  pdt_frame(r2, t2)
+  pdt_answer(r2, t2, "GET", sf_path, 200, sf_json)
+  debug_assert(t2.query(view::Role::Button, label="claude-b") is Some(_), "reopened New Task restores claude-b on sf-1")
+  t2.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
+  t2.type_text("Reopened stillfail pick")
+  pdt_frame(r2, t2)
+  pdt_click(r2, t2, view::Role::Button, comma_app::msg("station_task_create"))
+  debug_assert(r2.asks("POST", tasks_path) == 1, "reopened stillfail POST sent")
+  let sf_body = pdt_body(r2, "POST", tasks_path)
+  debug_assert(sf_body.contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"sf-1\",\"station\":\"s1\"}"), "reopened stillfail runs_on: \{sf_body}")
+  debug_assert(sf_body.contains("\"model\":{\"kind\":\"runtime\",\"provider\":\"codex\",\"model\":\"claude-b\"}"), "reopened stillfail POST preserves codex/claude-b: \{sf_body}")
+  t2.dispose()
+}
+
+fn r7_sf_boot(saved : Map[String, String]) -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let ws_json = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Other\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  r7_review_app(saved, ws_json)
+}
+
+fn r7_frame(host : comma_core::FakeHost, b : Bridge, settle : () -> Unit, t : ui::Tester) -> Unit {
+  t.run_shown(300.0)
+  settle()
+  t.run_shown(300.0)
+  let _ = host
+  let _ = b
+}
+
+fn r7_answer(host : comma_core::FakeHost, b : Bridge, settle : () -> Unit, t : ui::Tester, method : String, path : String, status : Int, body : String) -> Unit {
+  debug_assert(host.respond(method, path, status, body), "answer \{method} \{path}")
+  r7_frame(host, b, settle, t)
+}
+
+fn r7_click(host : comma_core::FakeHost, b : Bridge, settle : () -> Unit, t : ui::Tester, role : view::Role, label : String) -> Unit {
+  t.click(role, label=label)
+  r7_frame(host, b, settle, t)
+}
+
+test "R7 E2E (P2): still.fail runtime+model persists across workspace A->B->A switch and cold restart, and falls back when catalog withdraws model" {
+  comma_app::set_locale(comma_i18n::Locale::En)
+  ui::set_pointing(None)
+  let sf_ws1_path = "/v1/comma/workspaces/ws_1/plugins/stillfail/stillfail-stations"
+  let sf_ws2_path = "/v1/comma/workspaces/ws_2/plugins/stillfail/stillfail-stations"
+  let sf_both_json = "{\"stations\":[{\"id\":\"sf-1\",\"name\":\"Example workspace\",\"connected\":true,\"task_models\":{\"codex\":[\"gpt-a\",\"claude-b\"]},\"workspace\":{\"name\":\"Example workspace\",\"station\":\"s1\",\"stations\":[{\"id\":\"s1\",\"name\":\"gt1\"}]}}]}"
+  let sf_only_gpt_json = "{\"stations\":[{\"id\":\"sf-1\",\"name\":\"Example workspace\",\"connected\":true,\"task_models\":{\"codex\":[\"gpt-a\"]},\"workspace\":{\"name\":\"Example workspace\",\"station\":\"s1\",\"stations\":[{\"id\":\"s1\",\"name\":\"gt1\"}]}}]}"
+  let ws1_tasks_path = "/v1/comma/workspaces/ws_1/tasks"
+
+  // 1. In ws_1: pick sf-1 and codex/claude-b.
+  let (host1, b1, settle1) = r7_sf_boot(Map::new())
+  let t1 = ui::Tester::tree(fn(root : view::View) { render_app(root, b1) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  r7_frame(host1, b1, settle1, t1)
+  b1.act(comma_app_state::AppAction::OpenNewTask)
+  r7_frame(host1, b1, settle1, t1)
+  r7_answer(host1, b1, settle1, t1, "GET", sf_ws1_path, 200, sf_both_json)
+  r7_click(host1, b1, settle1, t1, view::Role::Button, comma_app::msg("station_task_cloud"))
+  r7_click(host1, b1, settle1, t1, view::Role::MenuItem, "Example workspace")
+  r7_click(host1, b1, settle1, t1, view::Role::Button, "gpt-a")
+  let codex_r = t1.get(view::Role::MenuItem, label=comma_app::msg("coding_runtime_codex")).rect
+  t1.tap(codex_r.0 + codex_r.2 / 2.0, codex_r.1 + codex_r.3 / 2.0)
+  r7_frame(host1, b1, settle1, t1)
+  r7_click(host1, b1, settle1, t1, view::Role::MenuItem, "claude-b")
+  debug_assert(t1.query(view::Role::Button, label="claude-b") is Some(_), "ws_1 picked claude-b")
+  debug_assert(host1.core.new_task_stillfail_runs("ws_1") == [("sf-1", "codex", "claude-b")], "ws_1 choice persisted to Core KV")
+
+  // 2. Scenario A: Switch workspace ws_1 -> ws_2 -> ws_1.
+  //    ws_2 must NOT inherit ws_1's claude-b; returning to ws_1 must restore button + POST codex/claude-b.
+  b1.act(comma_app_state::AppAction::CloseNewTask)
+  r7_frame(host1, b1, settle1, t1)
+  b1.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+  r7_frame(host1, b1, settle1, t1)
+  b1.act(comma_app_state::AppAction::OpenNewTask)
+  r7_frame(host1, b1, settle1, t1)
+  r7_answer(host1, b1, settle1, t1, "GET", sf_ws2_path, 200, sf_both_json)
+  r7_click(host1, b1, settle1, t1, view::Role::Button, comma_app::msg("station_task_cloud"))
+  r7_click(host1, b1, settle1, t1, view::Role::MenuItem, "Example workspace")
+  debug_assert(t1.query(view::Role::Button, label="gpt-a") is Some(_), "ws_2 starts on first model gpt-a, never leaking ws_1 claude-b")
+
+  b1.act(comma_app_state::AppAction::CloseNewTask)
+  r7_frame(host1, b1, settle1, t1)
+  b1.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_1")))
+  r7_frame(host1, b1, settle1, t1)
+  b1.act(comma_app_state::AppAction::OpenNewTask)
+  r7_frame(host1, b1, settle1, t1)
+  r7_answer(host1, b1, settle1, t1, "GET", sf_ws1_path, 200, sf_both_json)
+  debug_assert(t1.query(view::Role::Button, label="claude-b") is Some(_), "returning to ws_1 restores claude-b button")
+  t1.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
+  t1.type_text("After workspace A->B->A")
+  r7_frame(host1, b1, settle1, t1)
+  r7_click(host1, b1, settle1, t1, view::Role::Button, comma_app::msg("station_task_create"))
+  let ws1_post = match host1.find("POST", ws1_tasks_path) {
+    Some(req) => req.req.body.unwrap_or("")
+    None => ""
+  }
+  debug_assert(ws1_post.contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"sf-1\",\"station\":\"s1\"}"), "ws A->B->A POST runs_on: \{ws1_post}")
+  debug_assert(ws1_post.contains("\"model\":{\"kind\":\"runtime\",\"provider\":\"codex\",\"model\":\"claude-b\"}"), "ws A->B->A POST preserves codex/claude-b: \{ws1_post}")
+  t1.dispose()
+
+  // 3. Scenario B: Cold restart reusing host1.store with fresh Core, Bridge, and AppModel.
+  let (host2, b2, settle2) = r7_sf_boot(host1.store)
+  let t2 = ui::Tester::tree(fn(root : view::View) { render_app(root, b2) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  r7_frame(host2, b2, settle2, t2)
+  b2.act(comma_app_state::AppAction::OpenNewTask)
+  r7_frame(host2, b2, settle2, t2)
+  r7_answer(host2, b2, settle2, t2, "GET", sf_ws1_path, 200, sf_both_json)
+  debug_assert(t2.query(view::Role::Button, label="claude-b") is Some(_), "cold restart restores claude-b button on sf-1")
+  t2.click(view::Role::TextField, label=comma_app::msg("station_task_first_message"))
+  t2.type_text("After cold restart")
+  r7_frame(host2, b2, settle2, t2)
+  r7_click(host2, b2, settle2, t2, view::Role::Button, comma_app::msg("station_task_create"))
+  let cold_post = match host2.find("POST", ws1_tasks_path) {
+    Some(req) => req.req.body.unwrap_or("")
+    None => ""
+  }
+  debug_assert(cold_post.contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"sf-1\",\"station\":\"s1\"}"), "cold restart POST runs_on: \{cold_post}")
+  debug_assert(cold_post.contains("\"model\":{\"kind\":\"runtime\",\"provider\":\"codex\",\"model\":\"claude-b\"}"), "cold restart POST preserves codex/claude-b: \{cold_post}")
+
+  // 4. Withdrawal check: when catalog withdraws claude-b on cold restart, button falls back to gpt-a.
+  let (host3, b3, settle3) = r7_sf_boot(host1.store)
+  let t3 = ui::Tester::tree(fn(root : view::View) { render_app(root, b3) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  r7_frame(host3, b3, settle3, t3)
+  b3.act(comma_app_state::AppAction::OpenNewTask)
+  r7_frame(host3, b3, settle3, t3)
+  r7_answer(host3, b3, settle3, t3, "GET", sf_ws1_path, 200, sf_only_gpt_json)
+  debug_assert(t3.query(view::Role::Button, label="gpt-a") is Some(_), "withdrawn claude-b falls back cleanly to catalog first item gpt-a")
+  t3.dispose()
+  t2.dispose()
+}

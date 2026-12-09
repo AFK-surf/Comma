@@ -60,6 +60,14 @@ defmodule Salix.Composio do
     end
   end
 
+  @doc "Delete one of the group's Composio triggers."
+  def delete_group_trigger(tenant_id, group_id, trigger_id)
+      when is_binary(trigger_id) and trigger_id != "" do
+    with {:ok, settings} <- settings().get(tenant_id) do
+      client().manage_trigger(settings, group_id, trigger_id, "delete")
+    end
+  end
+
   defp verify_owner(account, group_id) do
     if to_string(account["user_id"] || "") == to_string(group_id) do
       :ok

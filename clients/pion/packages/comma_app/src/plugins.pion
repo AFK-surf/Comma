@@ -87,6 +87,10 @@ fn plugin_brand_candidate(raw : String) -> String {
 }
 
 fn draw_plugin_glyph(a : view::View, icon : String, glyph : Double, fallback : String) -> Unit {
+  // (the Mac apps' own: this Mac's icon, or nothing while it is read: plugins_mac.pion)
+  if mac_glyph(a, icon, glyph) {
+    return
+  }
   let cand = plugin_brand_candidate(icon)
   match comma_ui::brand_logo_node(a, cand, glyph, ink=fn() { comma_ui::colors().text_primary }) {
     Some(_) => return
@@ -531,10 +535,15 @@ fn installed_list(parent : view::View, m : comma_app_state::AppModel, all_instal
     let query = signals::signal("")
     let field = ui::Field::new()
     let _ = comma_ui::input_node(col, field, placeholder=msg("plugins_search_placeholder"), label=msg("plugins_search"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { comma_ui::cause(fn() { query.set(q) }) }, quiet=true)
-    col.switch_by(fn() { (m.plugins.get(), query.get()) }, fn(body : view::View, key : (Array[comma_app_state::Plugin], String)) -> Unit {
-      let (ps, q) = key
+    col.switch_by(fn() { (m.plugins.get(), mac_plugin(m), query.get()) }, fn(body : view::View, key : (Array[comma_app_state::Plugin], Option[comma_app_state::Plugin], String)) -> Unit {
+      let (ps, mac, q) = key
       let shown : Array[comma_app_state::Plugin] = []
-      for p in comma_app_state::parted_plugins(ps, signals::untracked(fn() { m.plugins_feed.get() })).0 {
+      let all = comma_app_state::parted_plugins(ps, signals::untracked(fn() { m.plugins_feed.get() })).0
+      match mac {
+        Some(p) if p.status == comma_app_state::PluginStatus::Connected => all.push(p)
+        _ => ()
+      }
+      for p in all {
         if plugin_found(p, q.trim(" ").to_string()) {
           shown.push(p)
         }
@@ -657,6 +666,11 @@ fn listed_added(m : comma_app_state::AppModel) -> Array[comma_app_state::Plugin]
       out.push(p)
     }
   }
+  // (Comma on a Mac lists the Mac apps itself, last among those installed: PluginsRoute.tsx:420)
+  match mac_plugin(m) {
+    Some(p) if p.status == comma_app_state::PluginStatus::Connected && plugin_found(p, q) => out.push(p)
+    _ => ()
+  }
   out
 }
 
@@ -676,6 +690,11 @@ fn listed_categories(m : comma_app_state::AppModel, opened : signals::Signal[Arr
   let out : Array[ListedCategory] = []
   // (by category in the catalog's order, one the server names none of with Integrations: plugins.ts:284 `listsOf`)
   let groups : Array[(String, Array[comma_app_state::Plugin])] = []
+  // (not installed, the Mac apps are the first category, Mac, alone: PluginsRoute.tsx:421)
+  match mac_plugin(m) {
+    Some(p) if p.status != comma_app_state::PluginStatus::Connected => groups.push((p.category, [p]))
+    _ => ()
+  }
   for p in comma_app_state::parted_plugins(m.plugins.get(), m.plugins_feed.get()).1 {
     let c = p.category.trim(" ").to_string()
     let key = if c == "" { "Integrations" } else { c }
@@ -852,6 +871,7 @@ fn source_display_name(src : comma_app_state::PluginSourceRow, plugin_name : Str
       "gmail" => "Gmail"
       "googlecalendar" => "Google Calendar"
       "googledrive" => "Google Drive"
+      "outlook" => "Outlook"
       "slack" => "Slack"
       _ => plugin_name
     }
@@ -865,6 +885,9 @@ fn source_display_name(src : comma_app_state::PluginSourceRow, plugin_name : Str
 fn source_subtitle_words(src : comma_app_state::PluginSourceRow) -> String {
   match src.state {
     "ready" => {
+      if src.kind == "composio" && src.accounts.length() > 0 {
+        return msg("plugins_personal_source_ready")
+      }
       let labels : Array[String] = []
       for raw in src.account_labels {
         let t = raw.trim(" \t\r\n").to_string()
@@ -1112,6 +1135,7 @@ fn plugin_personal_sources_section(body : view::View, m : comma_app_state::AppMo
     "load_failed" => msg("plugins_personal_source_load_failed")
     "not_personal" => msg("plugins_personal_source_not_personal")
     "confirm_failed" => msg("plugins_personal_source_confirm_failed")
+    "remove_failed" => msg("plugins_personal_source_remove_failed")
     _ => ""
   }
   if sources.length() == 0 && error == "" {
@@ -1160,10 +1184,17 @@ fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : c
   let needs_authorization = src.state == "needs_authorization"
   let reconnecting = d.sources_busy != "" && (d.sources_busy == src.connection_id || (src.binding_id != "" && d.sources_busy == src.binding_id))
   let waiting = d.sources_pending.is_some()
+  let has_accounts = src.kind == "composio" && src.accounts.length() > 0
   let candidates : Array[String] = []
   if src.kind == "composio" {
     for c in src.candidates {
-      if c != src.selected_account_id {
+      let mut in_accounts = false
+      for a in src.accounts {
+        if a.id == c {
+          in_accounts = true
+        }
+      }
+      if c != src.selected_account_id && !in_accounts {
         candidates.push(c)
       }
     }
@@ -1171,7 +1202,9 @@ fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : c
   // (an account's id means nothing to its owner: its ending tells accounts apart)
   let candidate_words = fn(account : String) {
     let suffix = if account.length() > 4 { account.slice(account.length() - 4, account.length()).to_string() } else { account }
-    if src.state == "ready" {
+    if has_accounts {
+      msg("plugins_personal_source_add_existing", args=[("suffix", suffix)])
+    } else if src.state == "ready" {
       msg("plugins_personal_source_switch_account", args=[("suffix", suffix)])
     } else if candidates.length() > 1 {
       msg("plugins_personal_source_check_account_ending", args=[("suffix", suffix)])
@@ -1194,16 +1227,57 @@ fn personal_source_row(parent : view::View, m : comma_app_state::AppModel, p : c
         for c in candidates {
           let account = c
           let _ = plugin_row_button(acts, candidate_words(account), comma_ui::Hierarchy::SecondaryGray, fn() {
-            more_do(m, comma_app_state::MoreCmd::PreparePluginSource(pid, src.toolkit, account))
+            if has_accounts {
+              more_do(m, comma_app_state::MoreCmd::PreparePluginSourceWithMode(pid, src.toolkit, account, "add"))
+            } else {
+              more_do(m, comma_app_state::MoreCmd::PreparePluginSource(pid, src.toolkit, account))
+            }
           }, disabled=fn() { waiting }, pending=fn() { d.sources_pending == Some(("prepare", account)) })
         }
-        let words = if needs_authorization { msg("plugins_connect") } else { msg("plugins_reconnect") }
-        let aria = if needs_authorization { msg("plugins_connect_named", args=[("name", name)]) } else { msg("plugins_reconnect_named", args=[("name", name)]) }
-        let _ = plugin_row_button(acts, words, if needs_authorization || src.state == "needs_reauthorization" { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::TertiaryGray }, fn() {
-          more_do(m, comma_app_state::MoreCmd::ReauthorizePluginSource(pid, src.connection_id, src.binding_id))
-        }, disabled=fn() { waiting }, pending=fn() { reconnecting }, aria~)
+        if has_accounts {
+          let _ = plugin_row_button(acts, msg("plugins_add_account"), comma_ui::Hierarchy::SecondaryGray, fn() {
+            more_do(m, comma_app_state::MoreCmd::AddPluginSourceAccount(pid, src.connection_id))
+          }, disabled=fn() { waiting }, pending=fn() { reconnecting }, aria=msg("plugins_add_account_named", args=[("name", name)]))
+        } else {
+          let is_ready = src.state == "ready"
+          let words = if needs_authorization { msg("plugins_connect") } else if is_ready { msg("plugins_reauthorize") } else { msg("plugins_reconnect") }
+          let aria = if needs_authorization { msg("plugins_connect_named", args=[("name", name)]) } else if is_ready { msg("plugins_reauthorize_named", args=[("name", name)]) } else { msg("plugins_reconnect_named", args=[("name", name)]) }
+          let _ = plugin_row_button(acts, words, if needs_authorization || src.state == "needs_reauthorization" { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::TertiaryGray }, fn() {
+            more_do(m, comma_app_state::MoreCmd::ReauthorizePluginSource(pid, src.connection_id, src.binding_id))
+          }, disabled=fn() { waiting }, pending=fn() { reconnecting }, aria~)
+        }
       })
     })
+    if has_accounts {
+      let _ = li.box(fn(accts : view::View) -> Unit {
+        let _ = accts.padding(view::Live::Is((comma_tokens::space_3xl + comma_tokens::space_md, comma_tokens::space_xs, 0.0, 0.0))).gap(view::Live::Is(comma_tokens::space_xs))
+        for a in src.accounts {
+          let acct = a
+          let suffix = if acct.id.length() > 4 { acct.id.slice(acct.id.length() - 4, acct.id.length()).to_string() } else { acct.id }
+          let label = if acct.label.trim(" \t\r\n").to_string() != "" { acct.label.trim(" \t\r\n").to_string() } else { msg("plugins_personal_source_account_ending", args=[("suffix", suffix)]) }
+          let needs_reauth = acct.state == "needs_reauthorization"
+          let _ = accts.box(fn(ar : view::View) -> Unit {
+            let _ = ar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_xs, comma_tokens::space_md, comma_tokens::space_xs))).radius(view::Live::Is(comma_tokens::radius_lg)).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary }))
+            let _ = ar.box(fn(aw : view::View) -> Unit {
+              let _ = aw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+              let _ = words_node(aw, fn() { label }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, max_lines=1)
+              if needs_reauth {
+                let _ = words_node(aw, fn() { msg("plugins_personal_source_needs_reauthorization") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+              }
+            })
+            let _ = ar.box(fn(ab : view::View) -> Unit {
+              let _ = ab.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).shrink(view::Live::Is(0.0))
+              let _ = plugin_row_button(ab, msg("plugins_reconnect"), if needs_reauth { comma_ui::Hierarchy::SecondaryGray } else { comma_ui::Hierarchy::TertiaryGray }, fn() {
+                more_do(m, comma_app_state::MoreCmd::RepairPluginSourceAccount(pid, src.connection_id, acct.id))
+              }, disabled=fn() { waiting || reconnecting }, aria=msg("plugins_reconnect_named", args=[("name", label)]))
+              let _ = plugin_row_button(ab, msg("plugins_remove_account"), comma_ui::Hierarchy::TertiaryGray, fn() {
+                more_do(m, comma_app_state::MoreCmd::RemovePluginSourceAccount(pid, src.toolkit, acct.id))
+              }, disabled=fn() { waiting || reconnecting }, pending=fn() { d.sources_pending == Some(("remove", acct.id)) }, aria=msg("plugins_remove_account_named", args=[("account", label)]))
+            })
+          })
+        }
+      })
+    }
     // (ConfirmationPanel, under the name and the actions: `pt-sm`, `flex flex-col gap-md rounded-2xl bg-secondary p-md`,
     // the account `text-pretty text-sm text-primary`, then Confirm (primary) and Cancel (tertiary-gray), `gap-sm`)
     match d.confirmation {
@@ -1751,6 +1825,7 @@ pub fn plugins_page(parent : view::View, f : Frame) -> Unit {
   let pending : signals::Keyed[String] = signals::keyed()
   // (what an install waits on from the person, over whichever of the page's views shows)
   plugin_install_dialogs(parent, m, f.layer)
+  mac_icons_registered(parent, m)
   parent.reacts(fn() { m.plugins_feed.get() }, fn(feed : comma_app_state::PluginsFeed) -> Unit {
     let ids : Array[String] = []
     for x in feed.acting {
@@ -1760,15 +1835,19 @@ pub fn plugins_page(parent : view::View, f : Frame) -> Unit {
     }
     pending.set(ids)
   })
-  parent.switch_by(fn() { (m.plugins_feed.get().load, m.plugin_open.get(), all_installed.get(), skill_shown()) }, fn(v : view::View, now : (comma_app_state::PluginsLoad, Option[String], Bool, Option[comma_app_state::SkillCatalogRow])) -> Unit {
+  parent.switch_by(fn() { (m.plugins_feed.get().load, m.plugin_open.get(), all_installed.get(), skill_shown(), m.mac.shown_row() is Some(_)) }, fn(v : view::View, now : (comma_app_state::PluginsLoad, Option[String], Bool, Option[comma_app_state::SkillCatalogRow], Bool)) -> Unit {
     let _ = v.fill()
     match now {
-      (comma_app_state::PluginsLoad::PluginsLoading, _, _, _) => plugins_status(v, m, false)
-      (comma_app_state::PluginsLoad::PluginsFailed, _, _, _) => plugins_status(v, m, true)
-      (_, Some(id), _, _) => detail(v, m, id, f.layer)
-      (_, None, _, Some(s)) => skill_detail(v, m, s, f.layer, skill_back)
-      (_, None, true, None) => installed_list(v, m, all_installed, pending)
-      (_, None, false, None) => catalog(v, m, tab, all_installed, pending, family, skill_open, layer=f.layer)
+      (comma_app_state::PluginsLoad::PluginsLoading, _, _, _, _) => plugins_status(v, m, false)
+      (comma_app_state::PluginsLoad::PluginsFailed, _, _, _, _) => plugins_status(v, m, true)
+      // (the Mac apps' own page while this Mac serves them: PluginsRoute.tsx:262; if unavailable, fall back to the list)
+      (_, Some(id), _, _, true) if id == comma_app_state::mac_apps_plugin_id => mac_detail(v, m)
+      (_, Some(id), true, _, false) if id == comma_app_state::mac_apps_plugin_id => installed_list(v, m, all_installed, pending)
+      (_, Some(id), false, _, false) if id == comma_app_state::mac_apps_plugin_id => catalog(v, m, tab, all_installed, pending, family, skill_open, layer=f.layer)
+      (_, Some(id), _, _, _) => detail(v, m, id, f.layer)
+      (_, None, _, Some(s), _) => skill_detail(v, m, s, f.layer, skill_back)
+      (_, None, true, None, _) => installed_list(v, m, all_installed, pending)
+      (_, None, false, None, _) => catalog(v, m, tab, all_installed, pending, family, skill_open, layer=f.layer)
     }
   })
 }

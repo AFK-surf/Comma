@@ -71,3 +71,18 @@ fn lost_id(o : Option[LostWorkspaceInfo]) -> String {
     None => ""
   }
 }
+
+test "review: restoring a team workspace lets its interrupted task preview load again" {
+  let h = lost_host()
+  h.cmd(CoreCmd::SelectWorkspace("ws_t"))
+  let path = "/v1/comma/groups/g_t/conversations/t/messages"
+  h.cmd(CoreCmd::LoadTaskPreview("g_t", "t"))
+  debug_assert(h.has_request("GET", path), "team preview started")
+  reread(h, LOST_MINE)
+  debug_assert(h.core.current_workspace().is_none(), "access lost")
+  debug_assert(h.respond("GET", path, 200, fu_page([fu_msg("m1", 1, "agent", "")])), "reply while lost")
+  reread(h, LOST_BOTH)
+  debug_assert(h.core.current_workspace() == Some("ws_t"), "access restored")
+  h.cmd(CoreCmd::LoadTaskPreview("g_t", "t"))
+  debug_assert(h.has_request("GET", path), "restored workspace still blocks preview reload")
+}

@@ -195,7 +195,7 @@ describe("CommaApp", () => {
     renderCommaApp();
     await settle();
     expect(window.location.hash).toBe("#/inbox");
-    expect(screen.getByRole("link", { name: "Notifications" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "Alerts" })).toHaveAttribute(
       "aria-current",
       "page"
     );
@@ -2148,13 +2148,11 @@ describe("CommaApp", () => {
 
     // Inbox is merged into Tasks (as Inbox view); People stays hidden until enabled in Debug.
     expect(links).toHaveLength(6);
-    ["Home", "Notifications", "Tasks", "Drive", "Apps", "Plugins"].forEach(
-      (name, index) => {
-        expect(links[index]).toHaveAccessibleName(name);
-        expect(links[index]).toHaveAttribute("data-slot", "left-rail-item");
-        expect(links[index]).toHaveClass("comma-sidebar-link");
-      }
-    );
+    ["Home", "Alerts", "Tasks", "Drive", "Apps", "Plugins"].forEach((name, index) => {
+      expect(links[index]).toHaveAccessibleName(name);
+      expect(links[index]).toHaveAttribute("data-slot", "left-rail-item");
+      expect(links[index]).toHaveClass("comma-sidebar-link");
+    });
     expect(links.map((link) => link.getAttribute("href"))).toEqual([
       "#/",
       "#/inbox",
@@ -2181,7 +2179,7 @@ describe("CommaApp", () => {
     ]);
     expect(
       within(nav)
-        .getByRole("link", { name: "Notifications" })
+        .getByRole("link", { name: "Alerts" })
         .querySelector('[data-slot="left-rail-item-badge"]')
     ).toBeNull();
     expect(screen.queryByRole("link", { name: "Search" })).toBeNull();
@@ -2208,7 +2206,7 @@ describe("CommaApp", () => {
       "pinned"
     );
     expect(["", "#/"]).toContain(window.location.hash);
-    expect(within(nav).getByRole("link", { name: "Notifications" })).toHaveAttribute(
+    expect(within(nav).getByRole("link", { name: "Alerts" })).toHaveAttribute(
       "data-selected",
       "true"
     );
@@ -2308,7 +2306,7 @@ describe("CommaApp", () => {
     await settle();
 
     const sidebar = screen.getByRole("complementary", { name: "App sidebar" });
-    const inboxLink = within(sidebar).getByRole("link", { name: "Notifications" });
+    const inboxLink = within(sidebar).getByRole("link", { name: "Alerts" });
     expect(
       inboxLink.querySelector('[data-slot="left-rail-item-badge"]')
     ).toBeInTheDocument();
@@ -2385,9 +2383,7 @@ describe("CommaApp", () => {
       "data-window-drag-region",
       "false"
     );
-    expect(
-      within(popover).getByRole("heading", { name: "Notifications" })
-    ).toBeVisible();
+    expect(within(popover).getByRole("heading", { name: "Alerts" })).toBeVisible();
     fireEvent.pointerLeave(bell);
     fireEvent.pointerEnter(popover);
     await advance(200);
@@ -2421,7 +2417,7 @@ describe("CommaApp", () => {
     expect(popover).toHaveAttribute("data-open", "false");
 
     // A press pins it: leaving does not close it, and it renders no header close button.
-    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await user.click(within(bell).getByRole("link", { name: "Alerts" }));
     await settle();
     expect(popover).toHaveAttribute("data-mode", "pinned");
     expect(within(popover).queryByTestId("notifications-close")).toBeNull();
@@ -2443,28 +2439,28 @@ describe("CommaApp", () => {
     expect(popover).toHaveAttribute("data-mode", "pinned");
 
     // Escape on the bell that pinned it closes it.
-    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await user.click(within(bell).getByRole("link", { name: "Alerts" }));
     await settle();
     expect(popover).toHaveAttribute("data-open", "false");
-    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await user.click(within(bell).getByRole("link", { name: "Alerts" }));
     await settle();
     expect(popover).toHaveAttribute("data-mode", "pinned");
-    fireEvent.keyDown(within(bell).getByRole("link", { name: "Notifications" }), {
+    fireEvent.keyDown(within(bell).getByRole("link", { name: "Alerts" }), {
       key: "Escape",
     });
     await settle();
     expect(popover).toHaveAttribute("data-open", "false");
-    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await user.click(within(bell).getByRole("link", { name: "Alerts" }));
     await settle();
     expect(popover).toHaveAttribute("data-mode", "pinned");
 
     // A second press on the bell closes a pinned popover.
-    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await user.click(within(bell).getByRole("link", { name: "Alerts" }));
     await settle();
     expect(popover).toHaveAttribute("data-open", "false");
 
     // Clicking outside a pinned popover closes it.
-    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await user.click(within(bell).getByRole("link", { name: "Alerts" }));
     await settle();
     expect(popover).toHaveAttribute("data-mode", "pinned");
     await user.click(screen.getByRole("region", { name: "Content" }));
@@ -2472,7 +2468,7 @@ describe("CommaApp", () => {
     expect(popover).toHaveAttribute("data-open", "false");
 
     // Switching to another tab in the left rail closes a pinned popover.
-    await user.click(within(bell).getByRole("link", { name: "Notifications" }));
+    await user.click(within(bell).getByRole("link", { name: "Alerts" }));
     await settle();
     expect(popover).toHaveAttribute("data-mode", "pinned");
     await user.click(screen.getByRole("link", { name: "Drive" }));

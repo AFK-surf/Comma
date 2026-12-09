@@ -27,6 +27,7 @@ import surf.comma.android.core.TopicValue
 import surf.comma.android.remote.RemoteBrowser
 import surf.comma.android.tasks.coding.CodingRepo
 import surf.comma.android.tasks.coding.CodingReview
+import surf.comma.android.tasks.coding.NewTaskChoiceStore
 import surf.comma.android.tasks.coding.NewTaskForm
 import surf.comma.android.tasks.coding.RepositoryOwner
 import surf.comma.android.tasks.coding.RepositoryPicker
@@ -230,7 +231,15 @@ class TaskToolsTest {
 
     // MARK: New task
 
-    private fun form(core: Core) = NewTaskForm(calls(core), NewTaskForm.Labels("Comma cloud", "Write code", "Sandbox", "Default", "Unavailable", "Comma built-in"))
+    private fun form(
+        core: Core,
+        workspaceKind: String? = null,
+        choiceStore: NewTaskChoiceStore = NewTaskChoiceStore.memory(),
+    ) = NewTaskForm(
+        WorkspaceCalls(CommaApi(core), "wsp_1", "grp_1", workspaceKind) { current },
+        NewTaskForm.Labels("Cloud computer", "Write code", "Default", "Unavailable", "Comma built-in"),
+        choiceStore,
+    )
 
     private fun models() = TopicValue.Value<JSONObject?>(JSONObject().put("workspace", "wsp_1").put("catalog", JSONObject())
         .put("models", JSONArray().put(JSONObject().put("id", "gpt").put("name", "GPT").put("serving", JSONArray().put("p1"))))
@@ -295,9 +304,102 @@ class TaskToolsTest {
             .put("sandboxTaskRuns", JSONArray().put(JSONObject().put("runtime", "codex")))
         form.modelsChanged(TopicValue.Value<JSONObject?>(shown))
         form.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1").put("stations", JSONArray())))
-        form.chooseEnvironment("plain_sandbox")
+        assertTrue(form.environments.none { it.id == NewTaskForm.RETIRED_PLAIN_SANDBOX })
+        form.chooseEnvironment(NewTaskForm.SANDBOX)
         // Claude Code has no subscription, and nothing Salix lends the sandbox runs it.
         assertEquals(listOf("codex"), form.runs.map { it.runtime })
+    }
+
+    @Test
+    fun aMonoidWorkspaceRoutesStationsModelsAndRestoresRememberedChoice() = runBlocking {
+        val core = Core()
+        val store = NewTaskChoiceStore.memory()
+        val form = form(core, choiceStore = store)
+        form.modelsChanged(models())
+        form.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1").put("stations", JSONArray())))
+        val stillfailPayload = TopicValue.Value<JSONObject?>(JSONObject().put("stations", JSONArray()
+            .put(JSONObject().put("id", "sf_1").put("name", "AFK").put("workspace", "AFK").put("station", "tokyo")
+                .put("connected", true).put("connectedAt", "2026-12-01T00:00:00Z")
+                .put("stations", JSONArray()
+                    .put(JSONObject().put("id", "st_us").put("name", "us-west"))
+                    .put(JSONObject().put("id", "st_jp").put("name", "tokyo")))
+                .put("taskModels", JSONObject()
+                    .put("claude", JSONArray().put("claude-opus-4-6"))
+                    .put("codex", JSONArray())))
+            .put(JSONObject().put("id", "sf_off").put("workspace", "Lab").put("connected", false).put("connectedAt", "2026-12-01T00:00:00Z"))
+            .put(JSONObject().put("id", "sf_wait").put("workspace", "Pending").put("connected", false))))
+        form.stillfailChanged(stillfailPayload)
+
+        assertEquals(listOf("st_jp", "st_us"), form.stillfailStations.first().stationChoices?.map { it.id })
+        assertFalse(form.environments.first { it.id == "stillfail:sf_off" }.online)
+        assertFalse(form.environments.first { it.id == "stillfail:sf_wait" }.online)
+
+        val targetKey = NewTaskForm.stillfailMachineKey("sf_1", "st_us")
+        form.chooseEnvironment(targetKey)
+        assertTrue(form.inStillfail)
+        assertEquals("AFK · us-west", form.selectedEnvironmentLabel)
+        val claudeRun = form.stillfailRuns.first { it.provider == "claude" && it.model == "claude-opus-4-6" }
+        form.chooseStillfailRun(claudeRun.id)
+        form.text = "Check station logs"
+        assertTrue(form.canStart)
+        core.answer = { _, _ -> JSONObject().put("conversationId", "task_sf_1") }
+        assertEquals("task_sf_1", form.start())
+
+        val sent = core.named("chat.startTask").single()
+        val sf = sent.getJSONObject("stillfail")
+        assertEquals("sf_1", sf.getString("deviceId"))
+        assertEquals("st_us", sf.getString("station"))
+        assertEquals("claude", sf.getString("provider"))
+        assertEquals("claude-opus-4-6", sf.getString("model"))
+        assertFalse(sent.has("model"))
+        form.loadEnvironment()
+        assertTrue(core.named("stations.profiles").isEmpty())
+
+        // Reopening restores the remembered Monoid workspace, station, and model once pluginStations resolves.
+        val reopened = form(Core(), choiceStore = store)
+        reopened.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1").put("stations", JSONArray())))
+        assertEquals("", reopened.environmentId)
+        reopened.stillfailChanged(stillfailPayload)
+        assertEquals(targetKey, reopened.environmentId)
+        assertEquals(claudeRun.id, reopened.chosenStillfailRun?.id)
+    }
+
+    @Test
+    fun ownComputersMergeExcludesUnreadyAndDisambiguatesDuplicateNames() {
+        val form = form(Core())
+        form.stationsChanged(TopicValue.Value(JSONObject().put("workspace", "wsp_1")
+            .put("stations", JSONArray().put(JSONObject().put("id", "st_abcd1111").put("name", "Studio").put("link", JSONObject().put("state", "online"))))
+            .put("ownComputers", JSONArray()
+                .put(JSONObject().put("id", "st_efgh2222").put("deviceId", "dev_2").put("name", "Studio").put("link", JSONObject().put("state", "online")))
+                .put(JSONObject().put("id", "st_old").put("deviceId", "dev_3").put("name", "Old Mac").put("link", JSONObject().put("state", "online"))))))
+        form.devicesChanged(TopicValue.Value(JSONObject().put("devices", JSONArray()
+            .put(JSONObject().put("device_id", "dev_2").put("name", "Studio").put("tasks_readiness", "ready"))
+            .put(JSONObject().put("device_id", "dev_3").put("name", "Old Mac").put("tasks_readiness", "station_outdated")))))
+        assertEquals(listOf("st_abcd1111", "st_efgh2222"), form.mergedStations.map { it.id })
+        assertEquals(listOf("ID 1111", "ID 2222"), form.mergedStations.map { it.subtitle })
+    }
+
+    @Test
+    fun aTeamWorkspaceDisablesLocalMachinesAndSendsExplicitBuiltInNull() = runBlocking {
+        val core = Core()
+        val store = NewTaskChoiceStore.memory()
+        store.update("wsp_1") { it.copy(machine = NewTaskForm.RETIRED_PLAIN_SANDBOX) }
+        val form = form(core, workspaceKind = "team", choiceStore = store)
+        assertFalse(form.localMachines)
+        assertEquals(NewTaskForm.SALIX, form.environmentId)
+        assertEquals(listOf(NewTaskForm.SALIX, NewTaskForm.SANDBOX), form.environments.map { it.id })
+        form.modelsChanged(TopicValue.Value<JSONObject?>(JSONObject().put("workspace", "wsp_1").put("catalog", JSONObject())
+            .put("models", JSONArray())
+            .put("cloudTaskModels", JSONArray()
+                .put(JSONObject().put("id", JSONObject.NULL).put("explicit", true))
+                .put(JSONObject().put("id", "gpt-5.5").put("name", "GPT-5.5").put("vendor", "openai")))))
+        form.text = "Run team task"
+        assertTrue(form.canStart)
+        core.answer = { _, _ -> JSONObject().put("conversationId", "task_team") }
+        assertEquals("task_team", form.start())
+        val sent = core.named("chat.startTask").single()
+        assertTrue(sent.has("model"))
+        assertTrue(sent.isNull("model"))
     }
 
     @Test

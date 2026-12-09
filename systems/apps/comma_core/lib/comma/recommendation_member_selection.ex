@@ -78,7 +78,7 @@ defmodule Comma.RecommendationMemberSelection do
                 "facts" =>
                   Map.take(
                     record,
-                    ~w(identifier number dueDate priority start end attendeeCount attendeesSummary channelName userNames botUserIds channelNames groupDm updated_at updatedAt modifiedTime ts messageTimestamp)
+                    ~w(identifier number dueDate priority start end attendeeCount attendeesSummary meetingUrl meetingPlatform organizerSelf allDay isAllDay status isCancelled responseStatus channelName userNames botUserIds channelNames groupDm updated_at updatedAt modifiedTime ts messageTimestamp)
                   )
               }
             ]
@@ -104,7 +104,12 @@ defmodule Comma.RecommendationMemberSelection do
     |> Enum.map(fn candidate ->
       mail? = get_in(context, [:sources, candidate["source"], "toolkit"]) in ~w(gmail outlook)
       facts = candidate["facts"] || %{}
-      display_facts = Map.drop(facts, ~w(userNames channelNames botUserIds))
+
+      display_facts =
+        Map.drop(
+          facts,
+          ~w(userNames channelNames botUserIds meetingUrl meetingPlatform organizerSelf allDay isAllDay status isCancelled responseStatus)
+        )
 
       candidate
       |> Map.drop(~w(quote sourceVersion))

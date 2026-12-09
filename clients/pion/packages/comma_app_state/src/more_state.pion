@@ -1025,6 +1025,10 @@ pub enum MoreFeed {
   Attachments(ThreadAttachments)
   // The pictures among the composers' files, for their tiles and the preview: (the file's key, its bytes).
   AttachPictures(Array[(String, Bytes)])
+  // Live uploaded byte counters for in-flight composer uploads: (upload key, uploaded_bytes).
+  AttachProgress(Array[(String, Int64)])
+  // Missing/unrecoverable attachments on failed sends requiring explicit re-selection: (crid, [(att_id, file_name)]).
+  SendMissing(Array[(String, Array[(String, String)])])
   // The composer's unsent words kept for this account, each thread's: (thread, words).
   Drafts(Array[(String, String)])
   // What this host can do (`reset`, `meeting`): what it cannot is not offered.
@@ -1056,6 +1060,12 @@ pub enum MoreFeed {
   MeetingDevices(Array[String], String)
   // Whether opening/repairing the local recordings folder is in progress.
   MeetingFolderOpening(Bool)
+  // Active detected meeting ended and 5 s auto-stop grace countdown is running.
+  MeetingEnding(Bool)
+  // Actual active capture tracks while recording: `(system_audio_active, mic_active)`.
+  MeetingTracks(Bool, Bool)
+  // Honest mid-recording interruption / zero-input issue message ("" when healthy).
+  MeetingCaptureIssue(String)
   // Installed plugin detail resources (stations, tool groups, personal sources).
   PluginDetail(PluginDetailFeed)
   // What an install waits on from the person (its scan's code, or the credential it asks for), None nothing.
@@ -1146,6 +1156,7 @@ pub struct TaskDetail {
   pub refusal_words : String
   pub switched : Int
   pub blocked : Option[(String, String)]
+  pub turn_failed : Option[(String, TurnFailure)]
   pub activity : Array[TaskActivityRow]
   pub files : Array[TaskFileRow]
   pub files_status : String
@@ -1187,6 +1198,15 @@ pub struct PluginToolGroupRow {
 }
 
 ///|
+/// One connected account inside a multi-account personal connection source (`PluginSourceAccount`).
+#derive(Eq, Debug)
+pub struct PluginSourceAccountRow {
+  pub id : String
+  pub label : String
+  pub state : String
+}
+
+///|
 /// A personal connection source row inside an installed plugin's detail page (`PluginPersonalSources.tsx`).
 #derive(Eq, Debug)
 pub struct PluginSourceRow {
@@ -1198,6 +1218,7 @@ pub struct PluginSourceRow {
   // The account in use ("" none), stored account labels (e.g. mailbox), every account's id, and the MCPs an MCP grant authorizes.
   pub selected_account_id : String
   pub account_labels : Array[String]
+  pub accounts : Array[PluginSourceAccountRow]
   pub candidates : Array[String]
   pub mcp_ids : Array[String]
   pub missing_scopes : Array[String]
@@ -1550,12 +1571,20 @@ pub enum MoreCmd {
   StopDictation
   ResetStep(String)
   LostAct
-  // the meeting recorder: start, stop, paused (true) or going on, retry failed cloud upload, discard retained recording
+  // the meeting recorder: start, stop, paused (true) or going on, retry failed cloud upload, discard retained recording,
+  // dismiss a detected meeting offer ("Not now") so the host remembers not to re-prompt for this meeting
   RecordMeeting
+  // explicit manual start (never inherits an offered detected meeting key)
+  RecordMeetingManual
+  // explicit detected/accepted/auto start for `(meeting_key, app_name)`
+  RecordMeetingFor(String, String)
   StopMeeting
   PauseMeeting(Bool)
   RetryMeeting
   DiscardMeeting
+  DismissMeeting
+  // dismiss a specific offered meeting key
+  DismissMeetingFor(String)
   // Settings › Meeting local recordings & recovery + microphone selector
   OpenRecordingsFolder
   RetryPendingSync(String, Bool)
@@ -1588,10 +1617,18 @@ pub enum MoreCmd {
   SetPluginToolGroup(String, String, Bool)
   // (plugin_id, connection_id, binding_id)
   ReauthorizePluginSource(String, String, String)
+  // (plugin_id, connection_id)
+  AddPluginSourceAccount(String, String)
+  // (plugin_id, connection_id, account_id)
+  RepairPluginSourceAccount(String, String, String)
   // A source's account to switch to or check: (plugin_id, toolkit, account); then confirmed, or let go.
   PreparePluginSource(String, String, String)
+  // (plugin_id, toolkit, account, mode)
+  PreparePluginSourceWithMode(String, String, String, String)
   ConfirmPluginSource(String)
   CancelPluginSource(String)
+  // (plugin_id, toolkit, account_id)
+  RemovePluginSourceAccount(String, String, String)
   // The credential an install waits for: (plugin_id, typed), or its form closed.
   SubmitPluginCredentials(String, String)
   ClosePluginCredentials
@@ -1624,6 +1661,8 @@ pub enum MoreCmd {
   FeedReply(String, String, String)
   // What a Task's details and the sidebar's tabs ask (task_work.pion).
   Work(WorkCmd)
+  // Desktop Router voice call (P1-285).
+  DesktopCall(DesktopCallCmd)
 }
 
 ///|
@@ -1676,8 +1715,14 @@ pub enum MoreAct {
   ClaimConfirm
   // The composer's message sent while its files upload (thread, words, files: name and the upload's key).
   QueueSend(String, String, Array[(String, String)])
+  // Same as `QueueSend`, carrying an explicit reply target frozen when the user pressed Enter.
+  QueueSendWithReply(String, String, Array[(String, String)], Option[String])
+  // Sends a message whose attachments were already composed from a frozen snapshot (never re-scanning live attachments).
+  SendComposed(String, String, Option[String])
   // A long paste staged as a text for the next message of the thread (draftSnippets.ts `kind: "paste"`).
   StagePaste(String, String)
+  // Desktop Router voice call (P1-285).
+  DesktopCall(DesktopCallAct)
 }
 
 ///|
@@ -1721,6 +1766,8 @@ pub struct MoreState {
   lost : signals::Signal[LostWorkspace]
   attachments : signals::Signal[ThreadAttachments]
   attach_pictures : signals::Signal[Array[(String, Bytes)]]
+  attach_progress : signals::Signal[Array[(String, Int64)]]
+  send_missing : signals::Signal[Array[(String, Array[(String, String)])]]
   // The composer's unsent words, each thread's ("home" Home's Router chat, else the task's or conversation's id).
   drafts : signals::Signal[Array[(String, String)]]
   // The texts staged for each thread's next message (a Home card's Edit in chat), as tiles over its words.
@@ -1736,6 +1783,7 @@ pub struct MoreState {
   reset : signals::Signal[AppReset]
   meeting : signals::Signal[MeetingRecorder]
   call : signals::Signal[VoiceCall]
+  pub desktop_call : signals::Signal[DesktopCallState]
   quick : signals::Signal[QuickChat]
   onboarding : signals::Signal[Option[Onboarding]]
   meeting_paused : signals::Signal[Bool]
@@ -1744,6 +1792,15 @@ pub struct MoreState {
   meeting_devices : signals::Signal[Array[String]]
   meeting_selected_mic : signals::Signal[String]
   meeting_folder_opening : signals::Signal[Bool]
+  meeting_ending : signals::Signal[Bool]
+  // Stable key of the currently displayed Detected offer (paired atomically with `meeting = Detected(app)`).
+  meeting_detected_key : signals::Signal[String]
+  // Active capture tracks during recording (`meeting_tracks_ready` stays false until Started/TracksChanged confirms).
+  meeting_tracks_ready : signals::Signal[Bool]
+  meeting_sys_active : signals::Signal[Bool]
+  meeting_mic_active : signals::Signal[Bool]
+  // Non-empty when a recording was interrupted mid-capture (partial audio preserved) or has zero active inputs.
+  meeting_capture_issue : signals::Signal[String]
   abilities : signals::Signal[Array[String]]
   channel : signals::Signal[String]
   guest_available : signals::Signal[Bool]
@@ -1979,6 +2036,28 @@ pub fn AppModel::attach_picture(self : AppModel, key : String) -> Option[Bytes] 
 }
 
 ///|
+/// Bytes uploaded so far for the composer's file `key` (0L when unknown or not yet started).
+pub fn AppModel::attach_uploaded(self : AppModel, key : String) -> Int64 {
+  for p in self.more.attach_progress.get() {
+    if p.0 == key {
+      return p.1
+    }
+  }
+  0L
+}
+
+///|
+/// Missing attachments `(att_id, file_name)` on failed send `id` that require explicit re-selection before retry.
+pub fn AppModel::send_missing_attachments(self : AppModel, id : String) -> Array[(String, String)] {
+  for p in self.more.send_missing.get() {
+    if p.0 == id {
+      return p.1
+    }
+  }
+  []
+}
+
+///|
 /// The words `thread`'s composer holds unsent ("" none).
 pub fn AppModel::draft_for(self : AppModel, thread : String) -> String {
   draft_in(self.more.drafts.get(), thread)
@@ -2040,6 +2119,8 @@ pub fn MoreState::new() -> MoreState {
     lost: signals::signal(LostWorkspace::Clear),
     attachments: signals::signal(ThreadAttachments::new()),
     attach_pictures: signals::signal([]),
+    attach_progress: signals::signal([]),
+    send_missing: signals::signal([]),
     drafts: signals::signal([]),
     snippets: signals::signal([]),
     together: signals::signal([]),
@@ -2050,6 +2131,7 @@ pub fn MoreState::new() -> MoreState {
     reset: signals::signal(AppReset::Idle),
     meeting: signals::signal(MeetingRecorder::NotRecording),
     call: signals::signal(VoiceCall::NoCall),
+    desktop_call: signals::signal(desktop_call_idle),
     quick: signals::signal(QuickChat::new()),
     onboarding: signals::signal(None),
     meeting_paused: signals::signal(false),
@@ -2058,6 +2140,12 @@ pub fn MoreState::new() -> MoreState {
     meeting_devices: signals::signal([]),
     meeting_selected_mic: signals::signal(""),
     meeting_folder_opening: signals::signal(false),
+    meeting_ending: signals::signal(false),
+    meeting_detected_key: signals::signal(""),
+    meeting_tracks_ready: signals::signal(false),
+    meeting_sys_active: signals::signal(false),
+    meeting_mic_active: signals::signal(false),
+    meeting_capture_issue: signals::signal(""),
     abilities: signals::signal([]),
     channel: signals::signal("prod"),
     guest_available: signals::signal(false),
@@ -2125,6 +2213,8 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
   self.lost.set(LostWorkspace::Clear)
   self.attachments.set(ThreadAttachments::new())
   self.attach_pictures.set([])
+  self.attach_progress.set([])
+  self.send_missing.set([])
   // (another workspace's Router chat or another account: their words come again from what the device kept)
   self.drafts.set([])
   self.preview_tabs.set(PreviewTabs::new())
@@ -2159,8 +2249,23 @@ fn MoreState::forget(self : MoreState, all : Bool) -> Unit {
     self.meeting_devices.set([])
     self.meeting_selected_mic.set("")
     self.meeting_folder_opening.set(false)
+    self.meeting_ending.set(false)
+    self.meeting_detected_key.set("")
+    self.meeting_tracks_ready.set(false)
+    self.meeting_sys_active.set(false)
+    self.meeting_mic_active.set(false)
+    self.meeting_capture_issue.set("")
     self.onboarding.set(None)
     self.pending_task_link = None
+    let dc = signals::untracked(fn() { self.desktop_call.get() })
+    self.desktop_call.set(DesktopCallState::{
+      ..desktop_call_idle,
+      available: dc.available,
+      mics: dc.mics,
+      speakers: dc.speakers,
+      selected_mic: dc.selected_mic,
+      selected_speaker: dc.selected_speaker,
+    })
   }
 }
 
@@ -2517,9 +2622,37 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
       }
     }
     MoreFeed::Lost(l) => s.lost.set(l)
-    MoreFeed::Attachments(a) => s.attachments.set(a)
+    MoreFeed::Attachments(a) => {
+      let prev = signals::untracked(fn() { s.attachments.get() })
+      let mut qc_added = false
+      for entry in a.by {
+        let is_qc = quick_chat_thread_workspace(entry.0).is_some()
+        let prev_items = if is_qc { prev.of(entry.0).items } else { [] }
+        for d in entry.1.items {
+          let _ = self.note_attachment_order(d.key)
+          if is_qc && !qc_added {
+            let mut existed = false
+            for old in prev_items {
+              if old.key == d.key {
+                existed = true
+                break
+              }
+            }
+            if !existed {
+              qc_added = true
+            }
+          }
+        }
+      }
+      if qc_added {
+        self.bump_quick_chat_draft_epoch()
+      }
+      s.attachments.set(a)
+    }
     MoreFeed::Together(xs) => if signals::untracked(fn() { s.together.get() }) != xs { s.together.set(xs) }
     MoreFeed::AttachPictures(xs) => s.attach_pictures.set(xs)
+    MoreFeed::AttachProgress(xs) => if signals::untracked(fn() { s.attach_progress.get() }) != xs { s.attach_progress.set(xs) }
+    MoreFeed::SendMissing(xs) => if signals::untracked(fn() { s.send_missing.get() }) != xs { s.send_missing.set(xs) }
     MoreFeed::Drafts(ds) => s.drafts.set(ds)
     MoreFeed::Abilities(xs) => if signals::untracked(fn() { s.abilities.get() }) != xs { s.abilities.set(xs) }
     MoreFeed::Channel(ch) => if signals::untracked(fn() { s.channel.get() }) != ch { s.channel.set(ch) }
@@ -2549,6 +2682,14 @@ fn AppModel::more_fed(self : AppModel, f : MoreFeed) -> Array[Effect] {
       s.meeting_selected_mic.set(sel)
     }
     MoreFeed::MeetingFolderOpening(on) => s.meeting_folder_opening.set(on)
+    MoreFeed::MeetingEnding(on) => s.meeting_ending.set(on)
+    MoreFeed::MeetingTracks(sys_on, mic_on) => {
+      if !signals::untracked(fn() { s.meeting_tracks_ready.get() }) { s.meeting_tracks_ready.set(true) }
+      if signals::untracked(fn() { s.meeting_sys_active.get() }) != sys_on { s.meeting_sys_active.set(sys_on) }
+      if signals::untracked(fn() { s.meeting_mic_active.get() }) != mic_on { s.meeting_mic_active.set(mic_on) }
+    }
+    MoreFeed::MeetingCaptureIssue(why) =>
+      if signals::untracked(fn() { s.meeting_capture_issue.get() }) != why { s.meeting_capture_issue.set(why) }
     MoreFeed::PluginDetail(pd) => s.plugin_detail.set(Some(pd))
     MoreFeed::PluginInstall(pi) => if signals::untracked(fn() { s.plugin_install.get() }) != pi { s.plugin_install.set(pi) }
     MoreFeed::McpLoad(l) => if signals::untracked(fn() { s.mcp_load.get() }) != l { s.mcp_load.set(l) }
@@ -2628,7 +2769,28 @@ fn AppModel::more_do(self : AppModel, c : MoreCmd) -> Array[Effect] {
         }
         None => ()
       }
-    MoreCmd::RemoveAttachment(key) => s.attachments.set(signals::untracked(fn() { s.attachments.get() }).remove(key))
+    MoreCmd::Attach(thread, _, _) | MoreCmd::AttachDriveFile(thread, _, _) =>
+      if quick_chat_thread_workspace(thread).is_some() {
+        self.bump_quick_chat_draft_epoch()
+      }
+    MoreCmd::RemoveAttachment(key) => {
+      let cur_att = signals::untracked(fn() { s.attachments.get() })
+      let mut qc_removed = false
+      for entry in cur_att.by {
+        if quick_chat_thread_workspace(entry.0).is_some() {
+          for d in entry.1.items {
+            if d.key == key {
+              qc_removed = true
+              break
+            }
+          }
+        }
+      }
+      if qc_removed {
+        self.bump_quick_chat_draft_epoch()
+      }
+      s.attachments.set(cur_att.remove(key))
+    }
     MoreCmd::StageSnippet(thread, text, source, app_id, url) => {
       let now = signals::untracked(fn() { s.snippets.get() })
       let mut known = false
@@ -2821,51 +2983,114 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
     }
     MoreAct::Meeting(e) => {
       let before = signals::untracked(fn() { s.meeting.get() })
+      let cur_key = signals::untracked(fn() { s.meeting_detected_key.get() })
+      // Reject stale clicks on a Detected offer whose candidate was replaced meanwhile.
+      match e {
+        MeetingEvent::DismissOffer(key) =>
+          if key != "" && cur_key != "" && key != cur_key {
+            return []
+          }
+        MeetingEvent::RecordDetected(_, key, _) =>
+          match before {
+            MeetingRecorder::Detected(_) =>
+              if key != "" && cur_key != "" && key != cur_key {
+                // Allow auto-start replacing a stale offer only when key differs and caller is not clicking an old prompt;
+                // click actions pass the rendered key, so a mismatch with cur_key is a stale click.
+                return []
+              }
+            _ => ()
+          }
+        _ => ()
+      }
       let effective = match e {
         MeetingEvent::MeetingFound(app) => {
           let mode = signals::untracked(fn() { self.pref("meetingStartRecording", "reminder") })
-          if mode == "auto" && before == MeetingRecorder::NotRecording {
+          if mode == "manual" {
+            return []
+          } else if mode == "auto" && (before == MeetingRecorder::NotRecording || (match before { MeetingRecorder::Saved(_) => true; _ => false })) {
             MeetingEvent::Record(signals::untracked(fn() { self.clock.get() }))
           } else {
             MeetingEvent::MeetingFound(app)
           }
         }
+        MeetingEvent::MeetingOffered(key, app) => {
+          let mode = signals::untracked(fn() { self.pref("meetingStartRecording", "reminder") })
+          if mode == "manual" {
+            return []
+          } else if mode == "auto" && (before == MeetingRecorder::NotRecording || (match before { MeetingRecorder::Saved(_) | MeetingRecorder::Detected(_) => true; _ => false })) {
+            MeetingEvent::RecordDetected(signals::untracked(fn() { self.clock.get() }), key, app)
+          } else {
+            MeetingEvent::MeetingOffered(key, app)
+          }
+        }
         _ => e
       }
       let next = meeting_step(before, effective)
-      s.meeting.set(next)
-      match next {
-        MeetingRecorder::Recording(_, _) => ()
-        _ => if signals::untracked(fn() { s.meeting_paused.get() }) { s.meeting_paused.set(false) }
-      }
       // (no recorder here: nothing starts that nobody would carry out)
       if !signals::untracked(fn() { s.abilities.get() }).contains("meeting") {
         match next {
-          MeetingRecorder::Recording(_, _) => {
-            s.meeting.set(before)
-            return []
-          }
+          MeetingRecorder::Recording(_, _) => return []
           _ => ()
         }
       }
+      s.meeting.set(next)
+      match next {
+        MeetingRecorder::Detected(_) =>
+          match effective {
+            MeetingEvent::MeetingOffered(key, _) => s.meeting_detected_key.set(key)
+            MeetingEvent::MeetingFound(_) => s.meeting_detected_key.set("")
+            _ => ()
+          }
+        _ => if signals::untracked(fn() { s.meeting_detected_key.get() }) != "" { s.meeting_detected_key.set("") }
+      }
+      match next {
+        MeetingRecorder::Recording(_, _) => ()
+        _ => {
+          if signals::untracked(fn() { s.meeting_paused.get() }) { s.meeting_paused.set(false) }
+          if signals::untracked(fn() { s.meeting_ending.get() }) { s.meeting_ending.set(false) }
+        }
+      }
       match (before, next) {
+        (MeetingRecorder::Detected(_), MeetingRecorder::NotRecording) =>
+          match e {
+            MeetingEvent::DismissOffer(key) => [Effect::More(MoreCmd::DismissMeetingFor(key))]
+            MeetingEvent::DismissDetected => [Effect::More(MoreCmd::DismissMeeting)]
+            _ => []
+          }
         (MeetingRecorder::Recording(_, _), MeetingRecorder::Recording(_, _)) => []
         (_, MeetingRecorder::Recording(_, _)) => {
           s.meeting_local_path.set("")
-          [Effect::More(MoreCmd::RecordMeeting)]
+          s.meeting_ending.set(false)
+          s.meeting_tracks_ready.set(false)
+          s.meeting_sys_active.set(false)
+          s.meeting_mic_active.set(false)
+          s.meeting_capture_issue.set("")
+          match effective {
+            MeetingEvent::StartManual(_) => [Effect::More(MoreCmd::RecordMeetingManual)]
+            MeetingEvent::RecordDetected(_, key, app) => [Effect::More(MoreCmd::RecordMeetingFor(key, app))]
+            MeetingEvent::Record(_) =>
+              match before {
+                MeetingRecorder::Detected(app) if cur_key != "" => [Effect::More(MoreCmd::RecordMeetingFor(cur_key, app))]
+                _ => [Effect::More(MoreCmd::RecordMeeting)]
+              }
+            _ => [Effect::More(MoreCmd::RecordMeeting)]
+          }
         }
         (MeetingRecorder::Recording(_, _), MeetingRecorder::Uploading(_)) => [Effect::More(MoreCmd::StopMeeting)]
         (MeetingRecorder::Recording(_, _), MeetingRecorder::NotRecording) => {
           s.meeting_local_path.set("")
+          s.meeting_capture_issue.set("")
           [Effect::More(MoreCmd::DiscardMeeting)]
         }
         (MeetingRecorder::UploadFailed(_, _), MeetingRecorder::Uploading(_)) => [Effect::More(MoreCmd::RetryMeeting)]
         (MeetingRecorder::UploadFailed(_, _), MeetingRecorder::NotRecording) => {
           s.meeting_local_path.set("")
+          s.meeting_capture_issue.set("")
           [Effect::More(MoreCmd::DiscardMeeting)]
         }
         (MeetingRecorder::Saved(_), MeetingRecorder::NotRecording) => {
           s.meeting_local_path.set("")
+          s.meeting_capture_issue.set("")
           []
         }
         _ => []
@@ -2875,6 +3100,7 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       s.call.set(voice_call_step(signals::untracked(fn() { s.call.get() }), e))
       []
     }
+    MoreAct::DesktopCall(act) => self.desktop_call_act(act)
     MoreAct::QuickOpen => { s.quick.set(signals::untracked(fn() { s.quick.get() }).open()); [] }
     MoreAct::QuickClose => { s.quick.set(signals::untracked(fn() { s.quick.get() }).close()); [] }
     MoreAct::QuickEdit(t) => { s.quick.set(signals::untracked(fn() { s.quick.get() }).edit(t)); [] }
@@ -2895,6 +3121,9 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
     }
     MoreAct::QuickSent(failed) => { s.quick.set(signals::untracked(fn() { s.quick.get() }).sent(failed)); [] }
     MoreAct::OnboardingBegin(permissions, shortcut) => {
+      self.onboarding_name_active_req.v = 0
+      self.onboarding_name_saving.set(false)
+      self.onboarding_name_error.set("")
       let name = signals::untracked(fn() { self.assistant_name.get() })
       let is_desktop = (permissions || shortcut) && !signals::untracked(fn() { self.can(web_sign_in) })
       if is_desktop {
@@ -2905,6 +3134,9 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       []
     }
     MoreAct::OnboardingBeginDesktop(permissions, shortcut) => {
+      self.onboarding_name_active_req.v = 0
+      self.onboarding_name_saving.set(false)
+      self.onboarding_name_error.set("")
       let name = signals::untracked(fn() { self.assistant_name.get() })
       s.onboarding.set(Some(Onboarding::new_desktop(permissions, shortcut, name)))
       []
@@ -2931,22 +3163,37 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       []
     }
     MoreAct::OnboardingSetAssistantName(raw) => {
-      let trimmed = raw.trim().to_string()
+      let trimmed = truncate_utf16(raw.trim().to_string(), 40)
+      let stored = onboarding_assistant_name(signals::untracked(fn() { self.assistant_name.get() }))
+      let saved = if stored == ASSISTANT_BRAND_NAME { "" } else { stored }
       if trimmed == "" {
-        // Skipping preserves the existing assistant name without sending PATCH (P1-6).
+        // Skipping invalidates any active rename req_id so its late response is dropped (OnboardingOverlay.tsx:681).
+        self.onboarding_name_active_req.v = 0
         self.onboarding_name_saving.set(false)
         self.onboarding_name_error.set("")
-        let kept_name = signals::untracked(fn() { self.assistant_name.get() })
         match signals::untracked(fn() { s.onboarding.get() }) {
-          Some(o) => s.onboarding.set(Some(o.answer(OnboardingResult::Named(kept_name, false))))
+          Some(o) => s.onboarding.set(Some(o.answer(OnboardingResult::Named(stored, false))))
+          None => ()
+        }
+        []
+      } else if saved != "" && trimmed == saved {
+        // Unchanged existing stored name continues immediately without resending PATCH (OnboardingOverlay.tsx:656).
+        self.onboarding_name_active_req.v = 0
+        self.onboarding_name_saving.set(false)
+        self.onboarding_name_error.set("")
+        match signals::untracked(fn() { s.onboarding.get() }) {
+          Some(o) => s.onboarding.set(Some(o.answer(OnboardingResult::Named(onboarding_assistant_name(trimmed), true))))
           None => ()
         }
         []
       } else {
-        // Wait for real PATCH confirmation before advancing to the next step (P1-6).
+        // Assign a strictly monotonic req_id so out-of-order or stale replies can never overwrite a newer save.
+        self.onboarding_name_next_req.v = self.onboarding_name_next_req.v + 1
+        let req_id = self.onboarding_name_next_req.v
+        self.onboarding_name_active_req.v = req_id
         self.onboarding_name_saving.set(true)
         self.onboarding_name_error.set("")
-        [Effect::RenameAssistant(trimmed)]
+        [Effect::RenameAssistant(req_id, trimmed)]
       }
     }
     MoreAct::OnboardingShortcut => {
@@ -2964,6 +3211,9 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       []
     }
     MoreAct::OnboardingClose => {
+      self.onboarding_name_active_req.v = 0
+      self.onboarding_name_saving.set(false)
+      self.onboarding_name_error.set("")
       match signals::untracked(fn() { s.onboarding.get() }) {
         Some(o) => s.onboarding.set(Some(Onboarding::{ ..o, phase: OnboardingPhase::Exit }))
         None => ()
@@ -2971,6 +3221,9 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
       []
     }
     MoreAct::OnboardingFinish => {
+      self.onboarding_name_active_req.v = 0
+      self.onboarding_name_saving.set(false)
+      self.onboarding_name_error.set("")
       match signals::untracked(fn() { s.onboarding.get() }) {
         Some(o) => s.onboarding.set(Some(o.finish()))
         None => ()
@@ -3029,7 +3282,30 @@ fn AppModel::more_life(self : AppModel, a : MoreAct) -> Array[Effect] {
         }
         _ => []
       }
-    MoreAct::QueueSend(thread, words, files) => [Effect::SendAfterUploads(thread, words, files)]
+    MoreAct::QueueSend(thread, words, files) =>
+      match signals::untracked(fn() { self.reply_target.get() }) {
+        Some(t) if t.thread == thread => {
+          self.reply_target.set(None)
+          [Effect::SendReplyAfterUploads(thread, words, files, t.message_id)]
+        }
+        _ => [Effect::SendAfterUploads(thread, words, files)]
+      }
+    MoreAct::QueueSendWithReply(thread, words, files, reply_to) =>
+      match reply_to {
+        Some(rid) if rid != "" => [Effect::SendReplyAfterUploads(thread, words, files, rid)]
+        _ => [Effect::SendAfterUploads(thread, words, files)]
+      }
+    MoreAct::SendComposed(thread, words, reply_to) => {
+      let w = words.trim(" ").to_string()
+      if w == "" {
+        []
+      } else {
+        match reply_to {
+          Some(rid) if rid != "" => [Effect::SendReply(thread, w, rid)]
+          _ => [Effect::SendMessage(thread, w)]
+        }
+      }
+    }
     MoreAct::StagePaste(thread, text) => {
       if text != "" {
         s.serial = s.serial + 1
@@ -3171,9 +3447,10 @@ pub fn link_mention_text(label : String, href : String) -> String {
 }
 
 ///|
-/// A model named in the Router chat (`modelMentionPlainText`, :48; its default effort: no query): a Task started with it.
-pub fn model_mention_text(name : String, model_id : String) -> String {
-  "[" + mention_label(name, model_id) + "](comma:model/" + model_id + ")"
+/// A model named in the Router chat (`modelMentionPlainText`, :48; optional `effort` adds `?effort=<effort>`): a Task started with it.
+pub fn model_mention_text(name : String, model_id : String, effort~ : String = "") -> String {
+  let query = if effort != "" { "?effort=" + effort } else { "" }
+  "[" + mention_label(name, model_id) + "](comma:model/" + model_id + query + ")"
 }
 
 ///|
@@ -3186,4 +3463,185 @@ pub fn share_mention_text(name : String, user_id : String) -> String {
 /// A person's Comma asked through their grant (`requestMentionPlainText`, :96).
 pub fn request_mention_text(name : String, grant_id : String) -> String {
   "[" + mention_label(name, grant_id) + "](comma:request/" + grant_id + ")"
+}
+
+///|
+/// Count UTF-16 code units of a UTF-8 string (`cp <= 0xFFFF` counts as 1, astral `cp > 0xFFFF` counts as 2),
+/// matching DOM `<input maxLength>`.
+pub fn utf16_len(s : String) -> Int {
+  let n = s.length()
+  let mut i = 0
+  let mut units = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    let step = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    if i + step > n {
+      break
+    }
+    units += if step == 4 { 2 } else { 1 }
+    i += step
+  }
+  units
+}
+
+///|
+/// Truncate a UTF-8 string to at most `max_units` UTF-16 code units on complete Unicode scalar boundaries
+/// (never splitting a multi-byte UTF-8 sequence or surrogate pair).
+pub fn truncate_utf16(s : String, max_units : Int) -> String {
+  if max_units <= 0 {
+    return ""
+  }
+  let n = s.length()
+  let mut i = 0
+  let mut units = 0
+  while i < n {
+    let b = s.code_unit_at(i)
+    let step = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    if i + step > n {
+      break
+    }
+    let cost = if step == 4 { 2 } else { 1 }
+    if units + cost > max_units {
+      break
+    }
+    units += cost
+    i += step
+  }
+  if i == n { s } else { s.slice(0, i) }
+}
+
+fn AppModel::desktop_call_act(self : AppModel, act : DesktopCallAct) -> Array[Effect] {
+  let s = self.more
+  let cur = signals::untracked(fn() { s.desktop_call.get() })
+  match act {
+    DesktopCallAct::Start(ws) => {
+      if !cur.available || cur.active() || ws == "" {
+        return []
+      }
+      s.desktop_call.set(DesktopCallState::{ ..cur, media_error: "" })
+      [Effect::More(MoreCmd::DesktopCall(DesktopCallCmd::StartCall(ws)))]
+    }
+    DesktopCallAct::HangUp => {
+      if !cur.active() {
+        return []
+      }
+      [Effect::More(MoreCmd::DesktopCall(DesktopCallCmd::HangUpCall))]
+    }
+    DesktopCallAct::ToggleMute => {
+      if !cur.active() {
+        return []
+      }
+      let next_muted = !cur.muted
+      s.desktop_call.set(DesktopCallState::{ ..cur, muted: next_muted })
+      [Effect::More(MoreCmd::DesktopCall(DesktopCallCmd::SetCallMuted(next_muted)))]
+    }
+    DesktopCallAct::SetExpanded(on) => {
+      if cur.expanded != on {
+        s.desktop_call.set(DesktopCallState::{ ..cur, expanded: on })
+      }
+      if on {
+        [Effect::More(MoreCmd::DesktopCall(DesktopCallCmd::RefreshCallDevices))]
+      } else {
+        []
+      }
+    }
+    DesktopCallAct::ToggleCaptions => {
+      s.desktop_call.set(DesktopCallState::{ ..cur, captions: !cur.captions })
+      []
+    }
+    DesktopCallAct::RevealCard => {
+      if !cur.active() {
+        return []
+      }
+      s.desktop_call.set(DesktopCallState::{
+        ..cur,
+        expanded: true,
+        reveal_seq: cur.reveal_seq + 1,
+      })
+      [Effect::More(MoreCmd::DesktopCall(DesktopCallCmd::RefreshCallDevices))]
+    }
+    DesktopCallAct::OpenTask(task_id) => {
+      if task_id == "" || cur.workspace == "" {
+        return []
+      }
+      s.desktop_call.set(DesktopCallState::{ ..cur, expanded: false })
+      [Effect::More(MoreCmd::DesktopCall(DesktopCallCmd::OpenDelegationTask(cur.workspace, task_id)))]
+    }
+    DesktopCallAct::OpenAddCredits => {
+      [Effect::More(MoreCmd::DesktopCall(DesktopCallCmd::OpenAddCredits))]
+    }
+    DesktopCallAct::RefreshDevices => {
+      [Effect::More(MoreCmd::DesktopCall(DesktopCallCmd::RefreshCallDevices))]
+    }
+    DesktopCallAct::SelectMic(id) => {
+      s.desktop_call.set(DesktopCallState::{ ..cur, selected_mic: id })
+      [Effect::More(MoreCmd::DesktopCall(DesktopCallCmd::SelectCallMic(id)))]
+    }
+    DesktopCallAct::SelectSpeaker(id) => {
+      s.desktop_call.set(DesktopCallState::{ ..cur, selected_speaker: id })
+      [Effect::More(MoreCmd::DesktopCall(DesktopCallCmd::SelectCallSpeaker(id)))]
+    }
+    DesktopCallAct::FedCore(
+      available,
+      phase,
+      workspace,
+      session_id,
+      agent_name,
+      call_state,
+      muted,
+      connected_at_ms,
+      delegations,
+      transcripts,
+    ) => {
+      let ended = phase == DesktopCallPhase::CallIdle
+      let next = DesktopCallState::{
+        ..cur,
+        available,
+        phase,
+        workspace,
+        session_id,
+        agent_name,
+        call_state,
+        muted,
+        connected_at_ms,
+        delegations,
+        transcripts,
+        expanded: if ended { false } else { cur.expanded },
+        user_level: if ended { 0.0 } else { cur.user_level },
+        agent_level: if ended { 0.0 } else { cur.agent_level },
+        media_error: if ended { "" } else { cur.media_error },
+      }
+      if next != cur {
+        s.desktop_call.set(next)
+      }
+      []
+    }
+    DesktopCallAct::FedCallReady(ready) => {
+      if cur.call_ready != ready {
+        s.desktop_call.set(DesktopCallState::{ ..cur, call_ready: ready })
+      }
+      []
+    }
+    DesktopCallAct::FedLevels(user_level, agent_level) => {
+      let u = if user_level < 0.0 { 0.0 } else if user_level > 1.0 { 1.0 } else { user_level }
+      let a = if agent_level < 0.0 { 0.0 } else if agent_level > 1.0 { 1.0 } else { agent_level }
+      if cur.user_level != u || cur.agent_level != a {
+        s.desktop_call.set(DesktopCallState::{ ..cur, user_level: u, agent_level: a })
+      }
+      []
+    }
+    DesktopCallAct::FedDevices(mics, speakers, selected_mic, selected_speaker) => {
+      let next = DesktopCallState::{ ..cur, mics, speakers, selected_mic, selected_speaker }
+      if next != cur {
+        s.desktop_call.set(next)
+      }
+      []
+    }
+    DesktopCallAct::FedMediaError(msg) => {
+      if cur.media_error != msg {
+        s.desktop_call.set(DesktopCallState::{ ..cur, media_error: msg })
+      }
+      []
+    }
+  }
 }

@@ -47,6 +47,9 @@ pub struct WireRequest {
 pub enum HostCall {
   // id, request, whether it is an event stream
   Http(Int, WireRequest, Bool)
+  // id, request, the part of a file on this device that is its body: path, offset, length, the file's size
+  // (`Effect::HttpFile`)
+  HttpFile(Int, WireRequest, String, Int64, Int, Int64)
   // id, request, the file's name (`Effect::Download`)
   Download(Int, WireRequest, String)
   // id, a picture's web address, the most bytes kept, the API origin (`Effect::WebGet`)
@@ -65,12 +68,17 @@ pub enum HostCall {
   StorePut(String, String)
   StoreDelete(String)
   StoreDeletePrefix(String)
+  StoreBatch(ImmArray[comma_core::StoreOp])
+  VoiceCallOpen(Int, Int, String, String, String)
+  VoiceCallSend(Int, String)
+  VoiceCallClose(Int, Bool)
 }
 
 pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
   match e {
     comma_core::Effect::Http(id, r, _) => HostCall::Http(id, wire(base, r), false)
     comma_core::Effect::OpenStream(id, r) => HostCall::Http(id, wire(base, r), true)
+    comma_core::Effect::HttpFile(id, r, f, _) => HostCall::HttpFile(id, wire(base, r), f.path, f.offset, f.length, f.size)
     comma_core::Effect::Abort(id) => HostCall::Cancel(id)
     comma_core::Effect::Download(id, r, name) => HostCall::Download(id, wire(base, r), name)
     comma_core::Effect::WebGet(id, url, max) => HostCall::WebGet(id, url, max, base)
@@ -86,6 +94,10 @@ pub fn host_call(base : String, e : comma_core::Effect) -> HostCall {
     comma_core::Effect::StorePut(k, v) => HostCall::StorePut(k, v)
     comma_core::Effect::StoreDelete(k) => HostCall::StoreDelete(k)
     comma_core::Effect::StoreDeletePrefix(p) => HostCall::StoreDeletePrefix(p)
+    comma_core::Effect::StoreBatch(ops) => HostCall::StoreBatch(ops)
+    comma_core::Effect::VoiceCallOpen(id, gen, url, key, first) => HostCall::VoiceCallOpen(id, gen, url, key, first)
+    comma_core::Effect::VoiceCallSend(id, text) => HostCall::VoiceCallSend(id, text)
+    comma_core::Effect::VoiceCallClose(id, graceful) => HostCall::VoiceCallClose(id, graceful)
   }
 }
 
@@ -179,6 +191,10 @@ pub enum NetEvent {
   Call(HostCall)
   // To `NetDriver`: a command for the core it runs.
   Command(comma_core::CoreCmd)
+  // Desktop voice call WebSocket events (voice_ws.pion).
+  VoiceCallOpened(Int)
+  VoiceCallMessage(Int, String)
+  VoiceCallClosed(Int, Int, String)
   Quit
 }
 
@@ -207,6 +223,9 @@ pub fn to_input(ev : NetEvent) -> Option[comma_core::Input] {
     NetEvent::VaultRead(id, r) => Some(comma_core::Input::VaultRead(id, Ok(vault_of(r))))
     NetEvent::VaultChanged(id, r) => Some(comma_core::Input::VaultChanged(id, answer_of(r)))
     NetEvent::Command(c) => Some(comma_core::Input::Cmd(c))
+    NetEvent::VoiceCallOpened(id) => Some(comma_core::Input::VoiceCallOpened(id))
+    NetEvent::VoiceCallMessage(id, text) => Some(comma_core::Input::VoiceCallMessage(id, text))
+    NetEvent::VoiceCallClosed(id, code, reason) => Some(comma_core::Input::VoiceCallClosed(id, code, reason))
     _ => None
   }
 }
@@ -232,6 +251,8 @@ pub struct NetHost {
   quit : AtomicInt
   // Where downloads go ("": this host keeps none).
   mut downloads : String
+  // Desktop voice call WebSocket (`comma.voice.v1`, voice_ws.pion).
+  voice_ws : VoiceSocketManager
 }
 
 // `events` is the host's one inbox: the calls sent to it and the results its threads post.
@@ -249,6 +270,7 @@ pub fn NetHost::new(events : Channel[NetEvent], secrets : dyn SecretStore, store
     timers: Timers::{ due: Mutex::new(empty) },
     quit: AtomicInt::new(0),
     downloads: "",
+    voice_ws: VoiceSocketManager::new(),
   }
 }
 
@@ -331,6 +353,7 @@ fn NetHost::shut(self : NetHost, w : World) -> Unit {
     }
   }
   self.held.clear()
+  self.voice_ws.close_call(false)
 }
 
 // What arrives, as the host's thread sees it first: a bearer in an auth answer goes into the vault (the core gets a
@@ -381,6 +404,7 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
   let events = self.events
   match c {
     HostCall::Http(id, req, stream) => self.start_exchange(w, s, id, req, stream)
+    HostCall::HttpFile(id, req, path, offset, length, size) => self.start_exchange(w, s, id, req, false, slice=Some((path, offset, length, size)))
     HostCall::Download(id, req, name) => self.start_download(w, s, id, req, name)
     HostCall::WebGet(id, url, max, base) => self.start_web_get(w, s, id, url, max, base)
     HostCall::Cancel(id) => self.cancel(id)
@@ -414,15 +438,32 @@ pub fn NetHost::call(self : NetHost, w : World, s : Scope, c : HostCall) -> Unit
       }
       None => ()
     }
-    HostCall::StorePut(k, v) => {
-      let _ = self.store.put(k, v)
+    HostCall::StorePut(_, _) | HostCall::StoreDelete(_) | HostCall::StoreDeletePrefix(_) | HostCall::StoreBatch(_) =>
+      self.apply_store_call(c)
+    HostCall::VoiceCallOpen(id, gen, url, key, first) => self.voice_ws.open(w, s, events, id, gen, url, key, first)
+    HostCall::VoiceCallSend(id, text) => self.voice_ws.send_text(id, text)
+    HostCall::VoiceCallClose(_, graceful) => self.voice_ws.close_call(graceful)
+  }
+}
+
+fn NetHost::apply_store_call(self : NetHost, call : HostCall) -> Unit {
+  match call {
+    HostCall::StorePut(k, v) => { let _ = self.store.put(k, v) }
+    HostCall::StoreDelete(k) => { let _ = self.store.delete(k) }
+    HostCall::StoreDeletePrefix(p) => { let _ = self.store.delete_prefix(p) }
+    HostCall::StoreBatch(ops) => {
+      let writes : Array[comma_store::StoreWrite] = []
+      for op in ops {
+        match op {
+          comma_core::StoreOp::Put(k, v) => writes.push(comma_store::StoreWrite::Put(k, v))
+          comma_core::StoreOp::PutIfExists(k, v) => writes.push(comma_store::StoreWrite::PutIfExists(k, v))
+          comma_core::StoreOp::Delete(k) => writes.push(comma_store::StoreWrite::Delete(k))
+          comma_core::StoreOp::DeletePrefix(p) => writes.push(comma_store::StoreWrite::DeletePrefix(p))
+        }
+      }
+      let _ = self.store.batch(writes)
     }
-    HostCall::StoreDelete(k) => {
-      let _ = self.store.delete(k)
-    }
-    HostCall::StoreDeletePrefix(p) => {
-      let _ = self.store.delete_prefix(p)
-    }
+    _ => ()
   }
 }
 
@@ -452,7 +493,9 @@ fn NetHost::cancel_google(self : NetHost, w : World, id : Int) -> Unit {
   }
 }
 
-fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : WireRequest, stream : Bool) -> Unit {
+// `slice`: the request's body is that part of a file on this device (path, offset, length, the file's size), read on
+// the request's own thread just before it is sent (a file whose size changed, or a link, is refused `local_read`).
+fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : WireRequest, stream : Bool, slice~ : Option[(String, Int64, Int, Int64)] = None) -> Unit {
   let events = self.events
   let fail = fn(why : String) -> Unit {
     if stream {
@@ -477,12 +520,16 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
       return
     }
   }
-  let encoded = match encode_request(origin, req.method, req.path, req.headers, auth, req.body) {
-    Ok(b) => b.to_string()
-    Err(why) => {
-      fail(why)
-      return
-    }
+  let encoded = match slice {
+    Some(_) => ""
+    None =>
+      match encode_request(origin, req.method, req.path, req.headers, auth, req.body) {
+        Ok(b) => b.to_string()
+        Err(why) => {
+          fail(why)
+          return
+        }
+      }
   }
   // An auth answer may carry a bearer: it is taken out on the host's thread before the core sees it.
   if req.lease.is_none() {
@@ -491,10 +538,34 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
   let intr = comma_tls::Interrupt::new()
   self.cancels.set(id, intr)
   spawn(s, fn() -> Unit {
+    let encoded = match slice {
+      None => encoded
+      Some((path, offset, length, size)) => {
+        let part = match fs_read_range_nofollow(w, path, offset, length, size) {
+          Ok(b) => b
+          Err(why) => {
+            events.send(NetEvent::HttpFailed(id, "local_read: " + why))
+            return
+          }
+        }
+        if part.length() != length {
+          events.send(NetEvent::HttpFailed(id, "local_read: short"))
+          return
+        }
+        match encode_request(origin, wr.method, wr.path, wr.headers.to_array(), auth, Some(part.to_string())) {
+          Ok(b) => b.to_string()
+          Err(why) => {
+            events.send(NetEvent::HttpFailed(id, why))
+            return
+          }
+        }
+      }
+    }
     let mut status = 0
     let hs_box : Array[(String, String)] = []
     let body = StringBuilder::new()
     let mut body_len = 0
+    let mut overflow = false
     let r = exchange(w, origin, encoded, intr, fn(ev : ResponseEvent) -> Bool {
       match ev {
         ResponseEvent::Head(st, hs) => {
@@ -509,9 +580,12 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
         ResponseEvent::Body(b) =>
         if stream && status >= 200 && status < 300 {
           events.send(NetEvent::StreamData(id, b.to_string()))
-        } else if body_len < 33554432 {
+        } else if !overflow && body_len + b.length() <= 52428800 {
           body_len = body_len + b.length()
           body.write_string(b.to_string())
+        } else {
+          overflow = true
+          return false
         }
         ResponseEvent::End => ()
       }
@@ -519,6 +593,14 @@ fn NetHost::start_exchange(self : NetHost, w : World, s : Scope, id : Int, wr : 
     })
     // Given up by the core: it expects nothing more of this request.
     if intr.fired() {
+      return
+    }
+    if overflow {
+      if stream {
+        events.send(NetEvent::StreamEnd(id, "response too large", true))
+      } else {
+        events.send(NetEvent::HttpFailed(id, "response too large"))
+      }
       return
     }
     match r {

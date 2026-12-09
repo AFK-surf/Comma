@@ -39,7 +39,7 @@ enum PhoneFeatureFixtures {
     }
 
     static var agents: [String: Any] {
-        ["workspace_id": "w1", "agents": ["router": ["agent_id": "router-agent", "name": "Comma", "role": "router", "reply_style": "concise",
+        ["workspace_id": "w1", "agents": ["router": ["agent_id": "router-agent", "name": "Comma", "role": "router", "reply_style": "chat",
            "selection": ["kind": "catalog", "model": "gpt-5.5", "reasoning_effort": "high", "profile_id": NSNull(), "allow_paid": false]]],
          "task_model": ["selection": ["kind": "builtin"]], "task_place": ["place": ["kind": "salix"]]]
     }
@@ -68,8 +68,8 @@ enum PhoneFeatureFixtures {
         core.serve("pluginToolGroups") { _ in groups }
         core.serve("pluginNotices") { _ in ["notices": []] }
         core.serve("models") { _ in models }
-        core.serve("router") { _ in ["agent": "router-agent", "name": "Comma", "reply_style": "concise"] }
-        core.on("router.refresh") { _ in ["agent_id": "router-agent", "name": "Comma", "role": "router", "reply_style": "concise"] }
+        core.serve("router") { _ in ["agent": "router-agent", "name": "Comma", "reply_style": "chat"] }
+        core.on("router.refresh") { _ in ["agent_id": "router-agent", "name": "Comma", "role": "router", "reply_style": "chat"] }
         core.on("systemFiles.instructions") { _ in
             ["content": "Keep replies concise and practical.\n\nWhen reviewing work, explain the trade-offs and suggest the next concrete step.", "hash": "instructions-v1"]
         }

@@ -85,35 +85,38 @@ defmodule SalixAgent.ToolPolicyTest do
     assert worker_content =~ "base"
   end
 
-  test "default and concise reply styles add their sections to Router and Worker prompts" do
-    concise = %{"reply_style" => "concise"}
-    default = %{"reply_style" => "default"}
+  test "Router reply styles default to chat (with concise fallback) or standard while Workers stay unchanged" do
+    chat = %{"reply_style" => "chat"}
+    legacy_concise = %{"reply_style" => "concise"}
+    standard = %{"reply_style" => "default"}
 
-    for role <- ["router", "worker"] do
-      unset_prompt = session_prompt(role, %{})
-      default_prompt = session_prompt(role, default)
-      concise_prompt = session_prompt(role, concise)
+    for prompts <- [%{}, chat, legacy_concise] do
+      router_prompt = session_prompt("router", prompts)
+      assert router_prompt =~ "## Reply style: chat"
+      refute router_prompt =~ "## Reply style: default"
+    end
 
-      assert unset_prompt =~ "## Reply style: default"
-      assert unset_prompt =~ "80 words (80 characters"
-      assert unset_prompt =~ "200 words (200 characters)"
-      assert unset_prompt =~ "500 words (500 characters)"
-      refute unset_prompt =~ "## Reply style: concise"
+    standard_router_prompt = session_prompt("router", standard)
+    assert standard_router_prompt =~ "## Reply style: default"
+    assert standard_router_prompt =~ "30 words (30 characters"
+    assert standard_router_prompt =~ "60 words (60 characters)"
+    assert standard_router_prompt =~ "100 words (100 characters)"
+    refute standard_router_prompt =~ "## Reply style: chat"
 
-      assert default_prompt =~ "## Reply style: default"
-      refute default_prompt =~ "## Reply style: concise"
-
-      assert concise_prompt =~ "## Reply style: concise"
-      assert concise_prompt =~ "30 words (30 characters"
-      assert concise_prompt =~ "60 words (60 characters)"
-      assert concise_prompt =~ "100 words (100 characters)"
-      refute concise_prompt =~ "## Reply style: default"
+    # Workers stay on the Task default regardless of the Router reply style.
+    for prompts <- [%{}, standard, chat, legacy_concise] do
+      worker_prompt = session_prompt("worker", prompts)
+      assert worker_prompt =~ "## Reply style: default"
+      assert worker_prompt =~ "80 words (80 characters"
+      assert worker_prompt =~ "200 words (200 characters)"
+      assert worker_prompt =~ "500 words (500 characters)"
+      refute worker_prompt =~ "## Reply style: chat"
     end
 
     # Custom instructions follow the preset style, so they decide where the two disagree.
     for {prompts, heading} <- [
-          {default, "## Reply style: default"},
-          {concise, "## Reply style: concise"}
+          {standard, "## Reply style: default"},
+          {chat, "## Reply style: chat"}
         ] do
       prompt =
         session_prompt("router", Map.put(prompts, "router_system_prompt", "Answer in detail."))
@@ -136,7 +139,7 @@ defmodule SalixAgent.ToolPolicyTest do
         |> ToolDisclosure.materialize(:internal, ctx)
         |> Map.put("collaboration_policy", policy)
 
-      for prompts <- [%{}, default, concise] do
+      for prompts <- [%{}, standard, chat, legacy_concise] do
         collab_prompt = ToolPolicy.session_prompt("worker", prompts, nil, :internal, disclosure)
         refute collab_prompt =~ "## Reply style:"
       end
@@ -146,11 +149,13 @@ defmodule SalixAgent.ToolPolicyTest do
   # Text the Router reads calls the person it serves "the user": "the owner"
   # came out as 主人 in Chinese replies.
   test "the Router prompt and proactive tools call the person the user, not the owner" do
-    prompt = session_prompt("router", %{"reply_style" => "concise"})
+    prompt = session_prompt("router", %{"reply_style" => "chat"})
+    default_router_prompt = session_prompt("router", %{})
     worker_prompt = session_prompt("worker", %{})
     descriptions = Enum.map_join(SalixAgent.Tools.Proactive.defs(), "\n", &inspect/1)
 
     refute prompt =~ ~r/\bthe owner\b/i
+    refute default_router_prompt =~ ~r/\bthe owner\b/i
     refute worker_prompt =~ ~r/\bthe owner\b/i
     refute descriptions =~ ~r/\bthe owner\b/i
   end
@@ -195,7 +200,7 @@ defmodule SalixAgent.ToolPolicyTest do
     guest_prompt = ToolPolicy.session_prompt("router", %{}, nil, :internal, guest_disclosure)
 
     assert session_prompt("router", %{}) =~ "## Answers for people"
-    assert session_prompt("router", %{"reply_style" => "concise"}) =~ "## Answers for people"
+    assert session_prompt("router", %{"reply_style" => "chat"}) =~ "## Answers for people"
     assert session_prompt("worker", %{}) =~ "## Answers for people"
     assert guest_prompt =~ "## Answers for people"
   end
@@ -364,19 +369,20 @@ defmodule SalixAgent.ToolPolicyTest do
     refute prompt =~ "## Sites that refuse cloud machines"
     refute prompt =~ "Available skills:"
 
-    concise_prompt =
-      ToolPolicy.compose_session_prompt(
-        "worker",
-        %{"reply_style" => "concise"},
-        "triage-worker",
-        :internal,
-        disclosure,
-        nil
-      )
+    for style <- ["chat", "concise"] do
+      triage_prompt =
+        ToolPolicy.compose_session_prompt(
+          "worker",
+          %{"reply_style" => style},
+          "triage-worker",
+          :internal,
+          disclosure,
+          nil
+        )
 
-    assert concise_prompt =~ "## Public voice for Triage replies"
-    assert concise_prompt =~ "## Reply style: concise"
-    refute concise_prompt =~ "## Reply style: default"
+      assert triage_prompt =~ "## Public voice for Triage replies"
+      refute triage_prompt =~ "## Reply style:"
+    end
   end
 
   test "router prompt starts read-only lookup tasks immediately and tries before reporting blocked sites" do
@@ -396,7 +402,7 @@ defmodule SalixAgent.ToolPolicyTest do
   end
 
   test "Triage keeps its completion protocol when Worker isolation owns identity and reply style" do
-    prompts = %{"reply_style" => "concise"}
+    prompts = %{"reply_style" => "chat"}
 
     for {policy, identity} <- [
           {"restricted", "You are the isolated Worker for this Collaborative Task."},
@@ -442,6 +448,17 @@ defmodule SalixAgent.ToolPolicyTest do
       assert prompt =~ "im_api.internal.station_task.list"
       assert prompt =~ ~s(runs_on {"kind":"station","device_id":...})
     end
+  end
+
+  test "router prompt guides plain billing and size-limit explanations for provider_attachment_error" do
+    prompt = session_prompt("router", %{})
+
+    assert prompt =~ "provider_attachment_error"
+    assert prompt =~ "insufficient_credits"
+    assert prompt =~ "Settings › Usage & billing"
+    assert prompt =~ "team_member_cap"
+    assert prompt =~ "team_pool_exhausted"
+    assert prompt =~ "size_limit"
   end
 
   defp callable_names(role) do

@@ -39,11 +39,18 @@ export type RowRelationshipProps = {
  * loaded. Only a reply still being sent, which has no root yet, joins its
  * parent's.
  */
-export function messageThreadRoots(messages: readonly ChatMessage[]) {
+export function messageThreadRoots(
+  messages: readonly ChatMessage[],
+  options?: { alwaysPreviewAssistantReplies?: boolean }
+) {
   const roots = new Map<string, string>();
   for (const message of messages) {
     // Committed messages keep exactly what the owner said, missing or not.
-    const parent = message.source === "pending" ? message.replyToMessageId : undefined;
+    const parent =
+      message.source === "pending" ||
+      (options?.alwaysPreviewAssistantReplies && message.role !== "user")
+        ? message.replyToMessageId
+        : undefined;
     roots.set(
       message.messageId,
       message.threadRootMessageId ??
@@ -81,10 +88,11 @@ export function sameMessageSender(a: ChatMessage, b: ChatMessage) {
 export function messageRelationships(
   messages: readonly ChatMessage[],
   breaks: ReadonlySet<string> = new Set(),
-  defaultActorRole?: ChatMessage["actorRole"]
+  defaultActorRole?: ChatMessage["actorRole"],
+  options?: { alwaysPreviewAssistantReplies?: boolean }
 ) {
   const positions = new Map<string, MessageGroupPosition>();
-  const roots = messageThreadRoots(messages);
+  const roots = messageThreadRoots(messages, options);
   const indexes = new Map(messages.map((message, index) => [message.messageId, index]));
   const groups: ChatMessage[][] = [];
   for (const message of messages) {
@@ -168,8 +176,16 @@ export function messageRelationships(
     // Extend this thread from its last avatar, not from each direct parent.
     // Only another thread's intervening connector occupies this interval,
     // or a left-side bubble in the path of a bubble-inset Router line.
+    // In a Collaborative Task, Worker replies always show a quoted preview
+    // targeting the exact participant message they answer, so it stays clear
+    // which person's message is being addressed.
+    const alwaysPreviewAssistant =
+      Boolean(options?.alwaysPreviewAssistantReplies) && first.role !== "user";
     const presentation =
-      targetIndex === undefined || targetIndex < occupied || obstructedByLeftBubble
+      alwaysPreviewAssistant ||
+      targetIndex === undefined ||
+      targetIndex < occupied ||
+      obstructedByLeftBubble
         ? "preview"
         : "line";
     // A member's reply has no preview slot: it connects only when the line is clear.
@@ -187,9 +203,14 @@ export function messageRelationships(
     // a cross-column connector line.
     if (isQuestionAnswer) continue;
     occupiedThrough = indexes.get(last.messageId)!;
+    const targetId = alwaysPreviewAssistant
+      ? (first.replyToMessageId ?? anchor ?? root)
+      : presentation === "preview"
+        ? root
+        : anchor!;
     replies.set(first.messageId, {
       messageId: first.messageId,
-      targetId: presentation === "preview" ? root : anchor!,
+      targetId,
       sourceAnchorId: last.messageId,
       targetAnchorId: anchor ?? root,
       presentation,

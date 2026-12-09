@@ -1,3 +1,5 @@
+import type { UpcomingMeetingItem } from "@comma/core/contract";
+import { formatDate, formatRelativeDate, type CommaLocale } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import type {
   RecommendationBriefOption,
@@ -19,13 +21,17 @@ import {
   XIcon,
 } from "@comma/ui/components/icons";
 import {
+  LinkContextMenu,
   Menu,
   MenuItem,
   MenuPopover,
   MenuSeparator,
   MenuTrigger,
+  type LinkContextMenuAction,
+  useTextEditContextMenuState,
 } from "@comma/ui/components/menu";
 import { ScrollArea } from "@comma/ui/components/scroll-area";
+import { copyWithFeedback } from "@comma/ui/components/toast";
 import { Tooltip } from "@comma/ui/components/tooltip";
 import {
   memo,
@@ -41,6 +47,12 @@ import {
 import { Button as AriaButton } from "react-aria-components";
 import { normalizeProviderBrandName } from "@comma/ui/components/provider-brand-logos";
 import { useChatSidebarOpen } from "../chat-sidebar/ChatSidebarContext";
+import {
+  copyTextToClipboard,
+  openUrlInExternalBrowser,
+  resolveHttpLinkFromEventTarget,
+} from "../chat/thread/inline/linkActions";
+import { normalizeTimestamp } from "../inbox/InboxGroup";
 import { LinkProviderIcon } from "../links/linkPreviewCards";
 import { useAvatarUrl } from "../useProfileAvatarUrl";
 import {
@@ -111,6 +123,8 @@ export interface HomeFirstPrinciplesProps {
    * an empty deck is cleared.
    */
   briefing?: HomeDeskBriefing | undefined;
+  /** Whether a calendar source is connected via the server's upcoming-meetings feed. */
+  calendarConnected?: boolean | undefined;
   /** Signed-in member's name for the left greeting column on Home. */
   greetingName?: string | undefined;
   items: readonly HomeReviewItem[];
@@ -137,6 +151,12 @@ export interface HomeFirstPrinciplesProps {
     | undefined;
   /** Active workspace Tasks shown in Home's left daily reminders panel. */
   tasks?: readonly TaskViewModel[] | undefined;
+  /** Direct calendar meetings from bound calendar plugins (Google Calendar, Outlook). */
+  upcomingMeetings?: readonly UpcomingMeetingItem[] | undefined;
+  /** Whether the direct calendar meetings request failed. */
+  upcomingMeetingsError?: boolean | undefined;
+  /** Whether the direct calendar meetings request is still loading. */
+  upcomingMeetingsLoading?: boolean | undefined;
   /**
    * Optional embedded Router Chat renderer (legacy two-hemisphere mode).
    * When omitted, Home renders the left greeting column beside the Decision Desk
@@ -193,13 +213,24 @@ export interface HomeFirstPrinciplesProps {
  */
 type SettledRecord =
   | { id: string; kind: "completed"; summary: string }
-  | { id: string; kind: "dismissed"; summary: string }
+  | { dismissKey: string; id: string; kind: "dismissed"; summary: string }
   | {
       id: string;
       kind: "snoozed";
       summary: string;
       snooze: { kind: HomeReviewItem["kind"]; key: string };
     };
+
+/**
+ * Stable identity for local dismissal tracking: a routine item's server key
+ * (`sourceId` + `sourceUrl`) survives briefing refreshes where positional row
+ * IDs (`item-1`, `item-2`) get reassigned to newer items.
+ */
+function dismissKeyFor(item: HomeReviewItem): string {
+  return item.dismissSource
+    ? `${item.dismissSource.sourceId}\0${item.dismissSource.sourceUrl}`
+    : item.id;
+}
 
 /**
  * A dismiss waits this long before it is sent (`recommendations.dismiss`
@@ -258,6 +289,20 @@ function DeckItemGlyph({ item }: { item: HomeReviewItem }) {
     <span aria-hidden className="comma-fp-card-glyph">
       <LinkProviderIcon source={item.source} />
     </span>
+  );
+}
+
+/** When a card last changed ("6h ago", "yesterday", "Dec 2"), its full time on hover. */
+function DeckItemTime({ at, locale }: { at: number; locale: CommaLocale }) {
+  const ms = normalizeTimestamp(at);
+  return (
+    <time
+      className="comma-fp-card-time"
+      dateTime={new Date(ms).toISOString()}
+      title={formatDate(ms, locale, { dateStyle: "medium", timeStyle: "short" })}
+    >
+      {formatRelativeDate(ms, locale, uiClock.now())}
+    </time>
   );
 }
 
@@ -405,6 +450,17 @@ function isInteractiveCardTarget(target: EventTarget | null): boolean {
   );
 }
 
+function resolveExternalHttpUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 function prefersReducedMotion(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -545,6 +601,7 @@ function useDeskNarrow(
  */
 export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   briefing,
+  calendarConnected = false,
   greetingName,
   items,
   onConnectApps,
@@ -562,6 +619,9 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   renderTaskPreview,
   surfaceActive = true,
   tasks,
+  upcomingMeetings,
+  upcomingMeetingsError = false,
+  upcomingMeetingsLoading = false,
   workspaceId,
 }: HomeFirstPrinciplesProps) {
   const messages = useCommaMessages();
@@ -572,6 +632,21 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     /[\u4e00-\u9fff]/.test(messages.tasks_all());
 
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const deskRef = useRef<HTMLDivElement | null>(null);
+  const linkMenuTargetRef = useRef<{
+    openInComma?: (() => void) | undefined;
+    url: string;
+  } | null>(null);
+  const [linkMenuCanOpenInComma, setLinkMenuCanOpenInComma] = useState(false);
+  const {
+    isOpen: isLinkMenuOpen,
+    pointerOffsets: linkMenuPointerOffsets,
+    handleOpenChange: setLinkMenuOpen,
+    openAtPointer: openLinkMenuAtPointer,
+  } = useTextEditContextMenuState({
+    isEnabled: true,
+    preserveTextSelection: true,
+  });
   const [deckWidth, setDeckWidth] = useState(initialDeckWidth);
   const [narrow, setDeskObserved] = useDeskNarrow(surfaceActive);
   // Folding the deck is the reader's choice on this desk alone, open until
@@ -633,6 +708,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
 
   const setDeskNode = useCallback(
     (node: HTMLDivElement | null) => {
+      deskRef.current = node;
       setDeskObserved(node);
       if (node) markLiveAfterMount(node);
     },
@@ -655,7 +731,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       items.filter(
         (item) =>
           !completedMap[item.id] &&
-          !dismissedIds.has(item.id) &&
+          !dismissedIds.has(dismissKeyFor(item)) &&
           !snoozedKeys.has(`${item.kind}:${item.snoozeKey}`)
       ),
     [completedMap, dismissedIds, items, snoozedKeys]
@@ -809,30 +885,65 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
   );
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
-  const sendDismiss = useCallback((id: string) => {
-    const pending = pendingDismissRef.current.get(id);
-    if (!pending) return;
-    pendingDismissRef.current.delete(id);
+  const sendDismiss = useCallback((dismissKey: string): Promise<void> => {
+    const pending = pendingDismissRef.current.get(dismissKey);
+    if (!pending) return Promise.resolve();
+    pendingDismissRef.current.delete(dismissKey);
     pending.cancel();
     const sent = pending.dismiss?.(pending.item);
-    void Promise.resolve(sent).then((ok) => {
+    return Promise.resolve(sent).then((ok) => {
       // The server kept it: the card comes back.
       if (ok !== false) return;
       setDismissedIds((prev) => {
+        if (!prev.has(dismissKey)) return prev;
         const next = new Set(prev);
-        next.delete(id);
+        next.delete(dismissKey);
         return next;
       });
     });
   }, []);
-  // Leaving Home sends what is waiting: the reader meant it.
+  const flushPendingDismisses = useCallback((): Promise<void> => {
+    const keys = [...pendingDismissRef.current.keys()];
+    if (keys.length === 0) return Promise.resolve();
+    noticeTimerRef.current?.();
+    noticeTimerRef.current = undefined;
+    setLastCompleted((current) => (current?.kind === "dismissed" ? null : current));
+    return Promise.all(keys.map((key) => sendDismiss(key))).then(() => undefined);
+  }, [sendDismiss]);
+  // Leaving Home or reloading/closing the window sends what is waiting: the reader meant it.
   useEffect(() => {
     const pending = pendingDismissRef.current;
+    const flushSync = () => {
+      for (const key of pending.keys()) void sendDismiss(key);
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", flushSync);
+      window.addEventListener("beforeunload", flushSync);
+    }
     return () => {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("pagehide", flushSync);
+        window.removeEventListener("beforeunload", flushSync);
+      }
       noticeTimerRef.current?.();
-      for (const id of pending.keys()) sendDismiss(id);
+      flushSync();
     };
   }, [sendDismiss]);
+  const [flushingRefresh, setFlushingRefresh] = useState(false);
+  const handleRefreshBriefing = useCallback(async () => {
+    if (!onRefreshBriefing || flushingRefresh) return;
+    if (pendingDismissRef.current.size === 0) {
+      onRefreshBriefing();
+      return;
+    }
+    setFlushingRefresh(true);
+    try {
+      await flushPendingDismisses();
+      onRefreshBriefing();
+    } finally {
+      setFlushingRefresh(false);
+    }
+  }, [flushPendingDismisses, flushingRefresh, onRefreshBriefing]);
 
   // What the reader settled here belongs to this workspace: another one (a
   // Team workspace after the personal one) starts the deck afresh. Dismisses
@@ -843,7 +954,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     const before = shownWorkspaceRef.current;
     shownWorkspaceRef.current = workspaceId;
     if (!before || before === workspaceId) return;
-    for (const id of pendingDismissRef.current.keys()) sendDismiss(id);
+    for (const key of pendingDismissRef.current.keys()) void sendDismiss(key);
     noticeTimerRef.current?.();
     noticeTimerRef.current = undefined;
     setCompletedMap({});
@@ -903,14 +1014,14 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       if (record.kind === "completed") return;
       captureCardTops();
       if (record.kind === "dismissed") {
-        const pending = pendingDismissRef.current.get(record.id);
+        const pending = pendingDismissRef.current.get(record.dismissKey);
         // Sent already: the briefing no longer has it, so there is no Undo.
         if (!pending) return;
         pending.cancel();
-        pendingDismissRef.current.delete(record.id);
+        pendingDismissRef.current.delete(record.dismissKey);
         setDismissedIds((prev) => {
           const next = new Set(prev);
-          next.delete(record.id);
+          next.delete(record.dismissKey);
           return next;
         });
       } else {
@@ -951,19 +1062,23 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
 
   const handleDismiss = useCallback(
     (item: HomeReviewItem) => {
+      const dismissKey = dismissKeyFor(item);
       playCardExit(feedRef.current, item.id);
       captureCardTops();
-      setDismissedIds((prev) => new Set([...prev, item.id]));
+      setDismissedIds((prev) => new Set([...prev, dismissKey]));
       advanceAfterRemoving(item.id);
       // Held for the Undo window, then sent; Undo inside it sends nothing.
-      pendingDismissRef.current.get(item.id)?.cancel();
-      pendingDismissRef.current.set(item.id, {
+      pendingDismissRef.current.get(dismissKey)?.cancel();
+      pendingDismissRef.current.set(dismissKey, {
         item,
         dismiss: onDismissRef.current,
-        cancel: uiClock.after(DISMISS_UNDO_WINDOW_MS, () => sendDismiss(item.id)),
+        cancel: uiClock.after(DISMISS_UNDO_WINDOW_MS, () => {
+          void sendDismiss(dismissKey);
+        }),
       });
       showSettled(
         {
+          dismissKey,
           id: item.id,
           kind: "dismissed",
           summary: messages.home_review_marked_done({ title: item.title }),
@@ -1031,6 +1146,91 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       }
     },
     [onOpenSource, onOpenUrl]
+  );
+
+  const handleLinkMenuOpenChange = useCallback(
+    (open: boolean) => {
+      const changed = setLinkMenuOpen(open);
+      if (!open && changed) {
+        linkMenuTargetRef.current = null;
+      }
+    },
+    [setLinkMenuOpen]
+  );
+
+  useEffect(() => {
+    if (!isLinkMenuOpen) return;
+    const close = () => handleLinkMenuOpenChange(false);
+    window.addEventListener("blur", close);
+    return () => window.removeEventListener("blur", close);
+  }, [handleLinkMenuOpenChange, isLinkMenuOpen]);
+
+  const openLinkMenu = useCallback(
+    (
+      event: MouseEvent<HTMLElement>,
+      rawUrl: string | undefined,
+      openInComma?: (() => void) | undefined
+    ) => {
+      const url = resolveExternalHttpUrl(rawUrl);
+      const desk = deskRef.current;
+      if (!url || !desk) return;
+      event.preventDefault();
+      event.stopPropagation();
+      linkMenuTargetRef.current = { openInComma, url };
+      setLinkMenuCanOpenInComma(Boolean(openInComma));
+      openLinkMenuAtPointer(
+        desk,
+        event.clientX,
+        event.clientY,
+        event.target instanceof Element ? event.target : event.currentTarget
+      );
+    },
+    [openLinkMenuAtPointer]
+  );
+
+  const handleLinkMenuAction = useCallback(
+    (action: LinkContextMenuAction) => {
+      const target = linkMenuTargetRef.current;
+      if (!target) return;
+      if (action === "open-external-browser") {
+        void openUrlInExternalBrowser(target.url);
+        return;
+      }
+      if (action === "open-in-comma") {
+        target.openInComma?.();
+        return;
+      }
+      if (action === "copy-link") {
+        void copyWithFeedback(() => copyTextToClipboard(target.url), messages);
+      }
+    },
+    [messages]
+  );
+
+  const handleDailyLinkContextMenu = useCallback(
+    (
+      event: MouseEvent<HTMLElement>,
+      url: string,
+      options?: { sourceId?: string | undefined }
+    ) => {
+      openLinkMenu(event, url, onOpenUrl ? () => onOpenUrl(url, options) : undefined);
+    },
+    [onOpenUrl, openLinkMenu]
+  );
+
+  const linkMenuDisabledActions = useMemo(
+    () => ({ openInComma: !linkMenuCanOpenInComma }),
+    [linkMenuCanOpenInComma]
+  );
+
+  const linkMenuLabels = useMemo(
+    () => ({
+      ariaLabel: messages.chat_link_menu(),
+      copyLink: messages.chat_copy_link(),
+      openInComma: messages.chat_open_in_comma(),
+      openInExternalBrowser: messages.chat_open_in_external_browser(),
+    }),
+    [messages]
   );
 
   const snoozePresets = useMemo(
@@ -1283,6 +1483,12 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     const canOpenCard = Boolean(
       itemTask || (showsSourceInHeader && canOpenHeaderSource)
     );
+    const cardExternalUrl = !itemTask
+      ? resolveExternalHttpUrl(sourceLink ?? item.sourceUrl)
+      : null;
+    const openCardInComma = canOpenHeaderSource
+      ? () => handleOpenReference(item, sourceLink)
+      : undefined;
     const handleCardClick = (event: MouseEvent<HTMLElement>) => {
       if (!canOpenCard || event.defaultPrevented) return;
       if (isInteractiveCardTarget(event.target)) return;
@@ -1294,6 +1500,26 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
       } else {
         handleOpenReference(item, sourceLink);
       }
+    };
+    const handleCardContextMenu = (event: MouseEvent<HTMLElement>) => {
+      if (event.defaultPrevented) return;
+      const anchorUrl = resolveHttpLinkFromEventTarget(
+        event.target,
+        event.currentTarget
+      );
+      if (anchorUrl) {
+        openLinkMenu(
+          event,
+          anchorUrl,
+          onOpenUrl ? () => onOpenUrl(anchorUrl) : undefined
+        );
+        return;
+      }
+      if (!cardExternalUrl || isInteractiveCardTarget(event.target)) return;
+      const selected =
+        typeof window !== "undefined" ? window.getSelection()?.toString().trim() : "";
+      if (selected) return;
+      openLinkMenu(event, cardExternalUrl, openCardInComma);
     };
 
     return (
@@ -1313,6 +1539,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
           }
         }}
         onClick={canOpenCard ? handleCardClick : undefined}
+        onContextMenu={!itemTask ? handleCardContextMenu : undefined}
       >
         {/* Subtle Brand-Tinted Top Header Strip (1 icon + 1 clean title, zero chrome clutter) */}
         <header className="comma-fp-feed-card-head" data-brand={brand}>
@@ -1322,6 +1549,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
           <h3 className="comma-fp-feed-card-title" title={item.title}>
             {item.title}
           </h3>
+          {item.at ? <DeckItemTime at={item.at} locale={locale} /> : null}
           {itemTask ? (
             <button
               className="comma-fp-card-details-btn"
@@ -1343,6 +1571,11 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
               className="comma-fp-card-details-btn comma-fp-card-source-btn"
               data-testid={`fp-source-${item.id}`}
               onClick={() => handleOpenReference(item, sourceLink)}
+              onContextMenu={
+                cardExternalUrl
+                  ? (event) => openLinkMenu(event, cardExternalUrl, openCardInComma)
+                  : undefined
+              }
               title={
                 isZh
                   ? `在 ${headerSourceAccessibleName} 中打开`
@@ -2009,12 +2242,16 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
               <AriaButton
                 aria-label={messages.home_review_refresh_briefing()}
                 className="comma-fp-refresh-btn"
-                data-refreshing={isRefreshingBriefing ? "true" : undefined}
+                data-refreshing={
+                  isRefreshingBriefing || flushingRefresh ? "true" : undefined
+                }
                 data-testid="fp-refresh-briefing"
-                isDisabled={isRefreshingBriefing || refreshBriefingDisabled}
-                onPress={onRefreshBriefing}
+                isDisabled={
+                  isRefreshingBriefing || flushingRefresh || refreshBriefingDisabled
+                }
+                onPress={() => void handleRefreshBriefing()}
               >
-                {isRefreshingBriefing ? (
+                {isRefreshingBriefing || flushingRefresh ? (
                   <LoadingCircleIcon aria-hidden className="motion-safe:animate-spin" />
                 ) : (
                   <ReloadIcon aria-hidden />
@@ -2132,6 +2369,18 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
     </div>
   );
 
+  const linkContextMenu = (
+    <LinkContextMenu
+      disabledActions={linkMenuDisabledActions}
+      isOpen={isLinkMenuOpen}
+      labels={linkMenuLabels}
+      onAction={handleLinkMenuAction}
+      onOpenChange={handleLinkMenuOpenChange}
+      pointerOffsets={linkMenuPointerOffsets}
+      triggerRef={deskRef}
+    />
+  );
+
   if (!renderRouterChat) {
     return (
       <div
@@ -2166,14 +2415,19 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
               </p>
             ) : null}
             <HomeDailyReminders
+              calendarConnected={calendarConnected}
               discovering={briefing?.discovering}
               envelope={briefing?.envelope}
               items={deckItems}
               onConnectApps={onConnectApps}
               onFocusItem={focusItem}
+              onLinkContextMenu={handleDailyLinkContextMenu}
               onOpenTask={onOpenTaskPage}
               onOpenUrl={onOpenUrl}
               tasks={tasks}
+              upcomingMeetings={upcomingMeetings}
+              upcomingMeetingsError={upcomingMeetingsError}
+              upcomingMeetingsLoading={upcomingMeetingsLoading}
             />
           </aside>
 
@@ -2181,6 +2435,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
             {decisionDeckView}
           </section>
         </div>
+        {linkContextMenu}
       </div>
     );
   }
@@ -2229,6 +2484,7 @@ export const HomeFirstPrinciples = memo(function HomeFirstPrinciples({
             {decisionDeckView}
           </HomeRail>
         </HomeLayout>
+        {linkContextMenu}
       </div>
     </HomeRailFoldProvider>
   );

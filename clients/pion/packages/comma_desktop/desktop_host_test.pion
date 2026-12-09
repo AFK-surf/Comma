@@ -2,6 +2,7 @@
 
 import "comma_app_state"
 import "comma_bridge"
+import "comma_core"
 import "comma_host"
 import "comma_app"
 import "comma_i18n"
@@ -320,6 +321,28 @@ test "helpers: found in the package, on PATH or where installed, else unavailabl
   debug_assert(j.get_str("status") == Some("unavailable") && j.get_str("reason") == Some("not-installed"), "said structured, never as success")
 }
 
+test "helpers: MacAppsHost requires macOS 14+ (Darwin 23+) while main app supports macOS 13" {
+  debug_assert(darwin_major_of("22.6.0\n") == Some(22), "macOS 13 Ventura is Darwin 22")
+  debug_assert(darwin_major_of("23.0.0") == Some(23), "macOS 14 Sonoma is Darwin 23")
+  debug_assert(darwin_major_of("26.0.1\n") == Some(26), "macOS 27 is Darwin 26")
+  debug_assert(darwin_major_of("") == None && darwin_major_of("unknown") == None, "invalid uname -r returns None")
+  let mac = DesktopOs::MacOS
+  let cands = ["/Applications/Comma.app/Contents/Resources/native/darwin/arm64/MacAppsHost"]
+  let present = fn(_p : String) { true }
+  // Even when bundled on disk, macOS 13 (Darwin 22) must not mark MacAppsHost available (minos 14.0).
+  debug_assert(probe_helper(Helper::MacAppsHost, mac, cands, present, darwin_major=Some(22)) == HelperState::Missing(HelperIssue::RequiresMacOS14), "macOS 13 reports requires-macos-14")
+  debug_assert(probe_helper(Helper::MacAppsHost, mac, cands, present, darwin_major=Some(23)) == HelperState::Found(cands[0]), "macOS 14 finds bundled MacAppsHost")
+  debug_assert(probe_helper(Helper::MacAppsHost, mac, cands, present, darwin_major=Some(26)) == HelperState::Found(cands[0]), "macOS 27 finds bundled MacAppsHost")
+  let said = comma_protocol::encode(json::Json::Array([helper_json(Helper::MacAppsHost, HelperState::Missing(HelperIssue::RequiresMacOS14))]))
+  debug_assert(said.contains("\"status\":\"unavailable\"") && said.contains("\"reason\":\"requires-macos-14\""), "structured code on worker: \{said}")
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let rows_en = helper_rows(said)
+  debug_assert(rows_en.length() == 1 && !rows_en[0].found && rows_en[0].reason == "Requires macOS 14 or later", "English macOS 14+ guidance: \{rows_en[0].reason}")
+  comma_app::set_locale(comma_i18n::Locale::ZhCn)
+  let rows_zh = helper_rows(said)
+  debug_assert(rows_zh.length() == 1 && !rows_zh[0].found && rows_zh[0].reason == "需要 macOS 14 或更高版本", "Chinese macOS 14+ guidance: \{rows_zh[0].reason}")
+}
+
 // The desk worker's probe is on a thread of its own: it reads none of the render thread's signals (the locale among
 // them: the launch crash of `signals::has_live_active_sub` racing the window), and says codes the render thread words.
 test "helpers: the probe says codes whatever the locale; the render thread words them in the locale now" {
@@ -511,4 +534,84 @@ test "P2-157b: a request about an area of a PDF goes on the chat open now, the a
   let now = signals::untracked(fn() { m.chat.get() })
   debug_assert(now.length() > before, "sent on Home's chat")
   debug_assert(comma_protocol::decode_user_message(words).body == "Make this bold", "the thread shows the person's words alone")
+}
+
+test "P1-1 devices desktop init: reads Electron connector device.json and protects this computer before and after resolution (0 local DELETE)" {
+  // 1. Electron workspaceStateDirName & device.json format parity.
+  let dir_name = connector_workspace_dir_name("ws_demo")
+  debug_assert(dir_name.starts_with("ws_demo-") && dir_name.length() == "ws_demo-".length() + 12, "workspace dir name: " + dir_name)
+  let device_path = "/fake/userData/connectors/" + dir_name + "/device.json"
+  let resolved = read_local_device_id_with(["/fake/userData"], "ws_demo", fn(p : String) {
+    if p == device_path { Some("{\"deviceId\":\"mac-local-1\"}\n") } else { None }
+  })
+  debug_assert(resolved == "mac-local-1", "read device.json: " + resolved)
+  debug_assert(parse_connector_device_id("{\"device_id\":\"mac-legacy-2\"}") == "mac-legacy-2", "legacy status file")
+
+  // 2. Desktop init wiring: fail-closed during resolution, then local id bound, 0 local DELETE before and after.
+  let ws_path = "/v1/comma/workspaces/ws_demo/devices"
+  let dev_json = fn(id : String, name : String, connected : Bool, access : String) -> String {
+    "{\"device_id\":\"" + id + "\",\"name\":\"" + name + "\",\"status\":\"" + (if connected { "connected" } else { "disconnected" }) + "\",\"allows_operations\":" + (if access == "full" { "true" } else { "false" }) + ",\"access\":\"" + access + "\",\"os\":\"darwin\",\"system_info\":{\"client_source\":\"comma\",\"hostname\":\"" + id + ".local\"}}"
+  }
+  let answer = fn(h : comma_core::FakeHost) -> Unit {
+    let page = "{\"devices\":[" + dev_json("mac-local-1", "Lin Mac", true, "full") + "," + dev_json("pc-3", "Other Mac", true, "read") + "],\"cloud_vm\":null,\"next_cursor\":null}"
+    let mut more = true
+    while more {
+      more = false
+      if h.respond("GET", ws_path + "?limit=20", 200, page) { more = true }
+      if h.respond("GET", ws_path + "/mac-local-1", 200, dev_json("mac-local-1", "Lin Mac", true, "full")) { more = true }
+    }
+  }
+  let count_req = fn(h : comma_core::FakeHost, method : String, path : String) -> Int {
+    let mut n = 0
+    for r in h.sent {
+      if r.req.method == method && r.req.path == path { n = n + 1 }
+    }
+    n
+  }
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      answer(app.host)
+      app.settle()
+    },
+    open_url: fn(_u : String) { () },
+    platform: platform_now(),
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  let (desk_w, _desk_ctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let book = script_book([], [])
+  // Initialize DeskHost with connector_dirs before sign-in (exact startup order in main.pion).
+  let desk = DeskHost::new(b, desk_w, "", book, connector_dirs=["/fake/userData"])
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  // Open Settings › Devices BEFORE local identity finishes resolving: computer rows must be protected fail-closed!
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  app.settle()
+  let before_feed = signals::untracked(fn() { b.model.devices.get() })
+  debug_assert(before_feed.local_resolving && !before_feed.removable("mac-local-1"), "protected while resolving")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RemoveDevice("mac-local-1"))))
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RemoveDevice("mac-local-1"))))
+  app.settle()
+  debug_assert(signals::untracked(fn() { b.model.settings_dialog.get() }) == comma_app_state::SettingsDialog::NoDialog, "no dialog while resolving")
+  debug_assert(count_req(app.host, "DELETE", ws_path + "/mac-local-1") == 0, "0 local DELETE before resolution")
+
+  // Now DeskHost syncs the active workspace and delivers the resolved device.json id.
+  desk.sync_local_device("ws_demo")
+  desk.heard(DeskEv::LocalDevice("ws_demo", resolved))
+  app.settle()
+  let after_feed = signals::untracked(fn() { b.model.devices.get() })
+  debug_assert(!after_feed.local_resolving && after_feed.local == "mac-local-1", "resolved local id bound: " + after_feed.local)
+  debug_assert(!after_feed.removable("mac-local-1") && after_feed.removable("pc-3"), "this computer stays protected; other computer removable")
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RemoveDevice("mac-local-1"))))
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RemoveDevice("mac-local-1"))))
+  app.settle()
+  debug_assert(count_req(app.host, "DELETE", ws_path + "/mac-local-1") == 0, "0 local DELETE after resolution")
+  desk_w.close()
 }

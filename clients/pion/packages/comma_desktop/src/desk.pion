@@ -27,8 +27,8 @@ import "ui"
 
 ///|
 /// The files the desktop keeps in its data directory beside the core's cache and vault (and its recordings,
-/// `recording-<n>.wav`): what a reset removes.
-pub let DESK_FILES : Array[String] = ["desktop-prefs.json", "site-permissions.json"]
+/// `recording-<n>.wav`; `mac-apps` holds the Mac apps' switches, mac_apps_host.pion): what a reset removes.
+pub let DESK_FILES : Array[String] = ["desktop-prefs.json", "site-permissions.json", "mac-apps"]
 
 ///|
 /// What the desk worker is asked.
@@ -47,6 +47,8 @@ pub enum DeskCmd {
   Rpc(String, ImmArray[String], String, String)
   // (a sound file, played by the system's player and left to it: nothing waits for it to end)
   Play(String)
+  // (candidate userData dirs, workspace_id): read Electron/Pion connector device identity off the render thread.
+  ReadLocalDevice(ImmArray[String], String)
 }
 
 ///|
@@ -63,6 +65,8 @@ pub enum DeskEv {
   Browsed(Bool, String)
   // (whether it answered, its result's JSON or why not)
   Answered(Bool, String)
+  // (workspace_id, local device_id ("" if none found on disk))
+  LocalDevice(String, String)
 }
 
 ///|
@@ -123,15 +127,24 @@ pub fn desk_step(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
           n = n + remove_tree(w, dir + "/" + f, failed)
         }
       }
+      n = n + remove_tree(w, dir + "/recording", failed)
       emit(DeskEv::ResetDone(n, failed.to_imm()))
     }
     DeskCmd::Probe(resources, arch, path, dir) => {
       let os = desktop_os()
+      let darwin_major = if os == DesktopOs::MacOS {
+        match proc_exec_capture(w, ["/usr/bin/uname", "-r"]) {
+          Ok(out) => darwin_major_of(out)
+          Err(_) => None
+        }
+      } else {
+        None
+      }
       let states : Array[json::Json] = []
       let mut synch = ""
       for h in all_helpers() {
         let env = env_get(w, h.env_name()).unwrap_or("")
-        let s = probe_helper(h, os, helper_candidates(h, os, env, resources, arch, path), fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) })
+        let s = probe_helper(h, os, helper_candidates(h, os, env, resources, arch, path), fn(p : String) { fs_exists(w, p) && !fs_is_dir(w, p) }, darwin_major~)
         states.push(helper_json(h, s))
         match (h, s) {
           (Helper::Synch, HelperState::Found(program)) => {
@@ -177,7 +190,148 @@ pub fn desk_step(w : World, cmd : DeskCmd, emit : (DeskEv) -> Unit) -> Unit {
         Err(e) => emit(DeskEv::Answered(false, e))
       }
     }
+    DeskCmd::ReadLocalDevice(dirs, ws) => {
+      let id = read_local_device_id(w, dirs.to_array(), ws)
+      emit(DeskEv::LocalDevice(ws, id))
+    }
   }
+}
+
+///|
+/// Electron Connector's per-workspace directory name under `<userData>/connectors` (connector-runtime/index.ts
+/// `workspaceStateDirName`: `safe(<=64)-sha256(ws)[0..12]`).
+pub fn connector_workspace_dir_name(workspace_id : String) -> String {
+  let sb = StringBuilder::new()
+  let limit = if workspace_id.length() < 64 { workspace_id.length() } else { 64 }
+  for i in 0..<limit {
+    let c = workspace_id.code_unit_at(i)
+    let ok = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x2E || c == 0x5F || c == 0x2D
+    sb.write_string(if ok { workspace_id.slice(i, i + 1) } else { "_" })
+  }
+  let digest = comma_protocol::sha256(workspace_id.to_bytes())
+  let hex = "0123456789abcdef"
+  sb.write_string("-")
+  for i in 0..<6 {
+    let b = digest[i].to_int()
+    let hi = (b >> 4) & 0xF
+    let lo = b & 0xF
+    sb.write_string(hex.slice(hi, hi + 1))
+    sb.write_string(hex.slice(lo, lo + 1))
+  }
+  sb.to_string()
+}
+
+///|
+/// Parse a connector device identity file (`device.json` `{deviceId}` or status file `{device_id}`), trimmed.
+pub fn parse_connector_device_id(text : String) -> String {
+  match json::parse(text) {
+    Ok(v) => {
+      let id = match v.get_str("deviceId") {
+        Some(s) => s.trim(" \t\r\n").to_string()
+        None =>
+          match v.get_str("device_id") {
+            Some(s) => s.trim(" \t\r\n").to_string()
+            None => ""
+          }
+      }
+      id
+    }
+    Err(_) => ""
+  }
+}
+
+///|
+/// Candidate userData directories where Electron or Comma Pion keeps `connectors/<ws>/device.json` and status files.
+pub fn electron_user_data_dirs(w : World, channel : comma_protocol::CommaChannel, data_dir : String) -> Array[String] {
+  let out : Array[String] = []
+  let add = fn(p : String) {
+    if p != "" && !out.contains(p) {
+      out.push(p)
+    }
+  }
+  match env_get(w, "COMMA_CONNECTORS_USER_DATA") {
+    Some(p) => add(p.trim(" \t\r\n").to_string())
+    None => ()
+  }
+  add(data_dir)
+  let ns = match channel {
+    comma_protocol::CommaChannel::Prod => "@comma"
+    comma_protocol::CommaChannel::Staging => "@comma-staging"
+    comma_protocol::CommaChannel::Dev => "@comma-dev"
+  }
+  if desktop_os() == DesktopOs::Windows {
+    match env_get(w, "APPDATA") {
+      Some(base) if base != "" => add(base + "\\" + ns)
+      _ => ()
+    }
+  } else if desktop_os() == DesktopOs::MacOS {
+    match env_get(w, "HOME") {
+      Some(home) if home != "" => add(home + "/Library/Application Support/" + ns)
+      _ => ()
+    }
+  } else {
+    match env_get(w, "XDG_CONFIG_HOME") {
+      Some(xdg) if xdg != "" => add(xdg + "/" + ns)
+      _ =>
+        match env_get(w, "HOME") {
+          Some(home) if home != "" => add(home + "/.config/" + ns)
+          _ => ()
+        }
+    }
+  }
+  out
+}
+
+///|
+/// Pure lookup of this computer's device id for `workspace_id` across candidate Electron/Pion userData dirs using
+/// `read_file` (`Some(text)` when present): checks `<ud>/connectors/<workspaceStateDirName>/device.json` first, then
+/// `<ud>/station/instances/<dir>.json.status.json`, then legacy `connector.json.status.json` / `static.json.status.json`.
+pub fn read_local_device_id_with(user_data_dirs : Array[String], workspace_id : String, read_file : (String) -> Option[String], sep~ : String = "/") -> String {
+  let try_file = fn(path : String) -> String {
+    match read_file(path) {
+      Some(text) => parse_connector_device_id(text)
+      None => ""
+    }
+  }
+  if workspace_id != "" {
+    let dir_name = connector_workspace_dir_name(workspace_id)
+    for ud in user_data_dirs {
+      let id = try_file(ud + sep + "connectors" + sep + dir_name + sep + "device.json")
+      if id != "" {
+        return id
+      }
+      let st = try_file(ud + sep + "station" + sep + "instances" + sep + dir_name + ".json.status.json")
+      if st != "" {
+        return st
+      }
+    }
+  }
+  for ud in user_data_dirs {
+    let legacy = try_file(ud + sep + "connector.json.status.json")
+    if legacy != "" {
+      return legacy
+    }
+    let st = try_file(ud + sep + "station" + sep + "instances" + sep + "static.json.status.json")
+    if st != "" {
+      return st
+    }
+  }
+  ""
+}
+
+///|
+/// Read this computer's device id for `workspace_id` from Electron/Pion connector files on disk ("" if absent).
+pub fn read_local_device_id(w : World, user_data_dirs : Array[String], workspace_id : String) -> String {
+  let sep = if desktop_os() == DesktopOs::Windows { "\\" } else { "/" }
+  read_local_device_id_with(user_data_dirs, workspace_id, fn(path : String) {
+    if !fs_exists(w, path) {
+      return None
+    }
+    match fs_read(w, path) {
+      Ok(text) => Some(text)
+      Err(_) => None
+    }
+  }, sep~)
 }
 
 fn parent_of_path(p : String) -> String {
@@ -291,13 +445,19 @@ pub struct DeskHost {
   pub mut resets : Int
   pub mut reset_failed : Array[String]
   mut loaded : Bool
+  // (who hears the helpers as each probe finds them: the Mac apps)
+  probed : Array[(String) -> Unit]
+  // (who hears that an app reset finished removing the desktop's files: the Mac apps)
+  reset_done : Array[() -> Unit]
+  connector_dirs : Array[String]
+  mut local_ws_seen : String
 }
 
 ///|
 /// The desk for `bridge`, its files in `dir`, its worker `worker` (its loop `desk_step`); `wipe` lets the cache go
 /// (comma_host `NetApp::wipe_store`; nothing for the demo); `prefs` as read before the window, till the worker reads
-/// them.
-pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd, DeskEv], dir : String, book : comma_host::WindowBook, wipe~ : () -> Unit = fn() { () }, audio? : AudioHost, awake? : AwakeGuard, prefs~ : DeskPrefs = default_desk_prefs()) -> DeskHost {
+/// them; `connector_dirs` are the Electron/Pion userData dirs searched for this computer's Connector `device.json`.
+pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd, DeskEv], dir : String, book : comma_host::WindowBook, wipe~ : () -> Unit = fn() { () }, audio? : AudioHost, awake? : AwakeGuard, prefs~ : DeskPrefs = default_desk_prefs(), connector_dirs~ : Array[String] = []) -> DeskHost {
   let d = DeskHost::{
     bridge,
     worker,
@@ -319,19 +479,54 @@ pub fn DeskHost::new(bridge : comma_bridge::Bridge, worker : ui::Worker[DeskCmd,
     resets: 0,
     reset_failed: [],
     loaded: false,
+    probed: [],
+    reset_done: [],
+    connector_dirs: connector_dirs.copy(),
+    local_ws_seen: "",
   }
+  // Offline local computer access changes take the local Connector scope path; when no embedded Connector runs, report
+  // an honest local error and send 0 remote PUTs.
+  bridge.on_local_connector_scope(fn(_ws : String, _sc : String) { Err("local_connector_unavailable") })
   d.sites.on_change(fn() {
     if d.loaded {
       d.save("site-permissions.json", d.sites.to_json())
     }
   })
   worker.bind(fn(ev : DeskEv) { d.heard(ev) })
+  if d.connector_dirs.length() > 0 {
+    // Protect computer rows fail-closed until this computer's connector identity is resolved from disk.
+    bridge.set_local_device_resolving(true)
+    let cur_ws = signals::untracked(fn() { bridge.model.ui.workspace_id.get() })
+    if cur_ws != "" {
+      d.sync_local_device(cur_ws)
+    }
+  }
   if dir != "" {
     let _ = worker.send(DeskCmd::Load(dir))
   } else {
     d.loaded = true
   }
   d
+}
+
+///|
+/// Resolve this computer's Connector device identity on disk for `workspace_id` and hand it to `bridge`.
+/// Marks `local_resolving = true` until the disk read finishes so matching computer rows cannot be removed in the gap.
+pub fn DeskHost::sync_local_device(self : DeskHost, workspace_id : String) -> Unit {
+  if workspace_id == self.local_ws_seen {
+    return
+  }
+  self.local_ws_seen = workspace_id
+  if self.connector_dirs.length() == 0 {
+    self.bridge.set_local_device("")
+    return
+  }
+  if workspace_id == "" {
+    self.bridge.set_local_device_resolving(true)
+    return
+  }
+  self.bridge.set_local_device_resolving(true)
+  let _ = self.worker.send(DeskCmd::ReadLocalDevice(self.connector_dirs.to_imm(), workspace_id))
 }
 
 fn DeskHost::save(self : DeskHost, name : String, text : String) -> Unit {
@@ -360,16 +555,26 @@ fn DeskHost::heard(self : DeskHost, ev : DeskEv) -> Unit {
       self.resets = self.resets + 1
       self.reset_failed = failed.to_array()
       hostapi::log("desk: reset removed " + n.to_string() + " entries")
+      for f in self.reset_done {
+        f()
+      }
       (self.after_reset)()
     }
     DeskEv::Probed(helpers, synch) => {
       self.helpers.set(helpers)
       self.synch.set(synch)
+      for f in self.probed {
+        f(helpers)
+      }
       // (the helpers as the pages show them: Settings › Channels' "This computer")
       self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Helpers(helper_rows(helpers)))))
     }
     DeskEv::Browsed(ok, said) => self.nearby.set(if ok { said } else { "{\"error\":" + comma_protocol::encode(comma_protocol::jstr(said)) + "}" })
     DeskEv::Answered(ok, said) => self.rpc_said.set((if ok { "ok " } else { "failed " }) + said)
+    DeskEv::LocalDevice(ws, id) =>
+      if ws == self.local_ws_seen {
+        self.bridge.set_local_device(id)
+      }
   }
 }
 
@@ -479,6 +684,18 @@ pub fn DeskHost::rpc(self : DeskHost, program : String, args : Array[String], me
 }
 
 ///|
+/// `f` hears the helpers' JSON (`helper_json`'s array) as each probe finds them.
+pub fn DeskHost::on_probed(self : DeskHost, f : (String) -> Unit) -> Unit {
+  self.probed.push(f)
+}
+
+///|
+/// `f` hears when an app reset has finished removing the desktop's files.
+pub fn DeskHost::on_reset_done(self : DeskHost, f : () -> Unit) -> Unit {
+  self.reset_done.push(f)
+}
+
+///|
 /// `f` closes windows of its own at a reset (the Mini App host's).
 pub fn DeskHost::on_reset_close(self : DeskHost, f : () -> Unit) -> Unit {
   self.closers.push(f)
@@ -522,6 +739,9 @@ pub fn DeskHost::reset(self : DeskHost, done~ : () -> Unit = fn() { () }) -> Boo
   if self.dir == "" {
     self.resetting = false
     self.resets = self.resets + 1
+    for f in self.reset_done {
+      f()
+    }
     done()
     return true
   }

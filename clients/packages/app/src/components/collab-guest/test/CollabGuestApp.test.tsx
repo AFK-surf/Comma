@@ -342,73 +342,84 @@ describe("CollabGuestApp & error mappings", () => {
     expect(listFiles).toHaveBeenCalledTimes(2);
   });
 
-  it("offers Ask Comma under the guest's own line that did not name Comma, and sends @Comma", async () => {
+  it("does not show an Ask Comma chip under unmentioned guest messages and quotes the referenced user on Worker replies", async () => {
     window.sessionStorage.setItem(
       "comma:collab-guest:v1:tok_live",
       JSON.stringify({ token: "cgs_live_token" })
     );
     const base = makeMockClient();
     const task = await base.getTask("cgs_live_token");
+    const hostLine = {
+      id: "m_host_q",
+      role: "user",
+      sender_name: "Jordan",
+      is_guest: false,
+      is_self: false,
+      content: [{ type: "text", text: "Can we move the launch to Thursday?" }],
+    };
+    const workerReply = {
+      id: "m_worker_r",
+      role: "assistant",
+      sender_name: "Comma",
+      is_guest: false,
+      is_self: false,
+      reply_to_message_id: "m_host_q",
+      thread_root_message_id: "m_host_q",
+      content: [{ type: "text", text: "Thursday works — I updated the schedule." }],
+    };
     const ownLine = {
       id: "m_own",
       role: "user",
       sender_name: "Alex",
       is_guest: true,
       is_self: true,
-      content: [{ type: "text", text: "Can we move the launch to Thursday?" }],
+      content: [{ type: "text", text: "Looks good to me too" }],
     };
-    const sendMessage = vi.fn(async () => ({
-      id: "m_ask",
-      role: "user" as const,
-      senderName: "Alex",
-      isGuestSender: true,
-      isSelf: true,
-      text: "@Comma",
-      miniApps: [],
-      attachments: [],
-    }));
     const client = makeMockClient({
-      getTask: vi.fn(async () => ({ ...task, messages: [...task.messages, ownLine] })),
-      sendMessage,
+      getTask: vi.fn(async () => ({
+        ...task,
+        messages: [...task.messages, hostLine, workerReply, ownLine],
+      })),
     });
     render(<CollabGuestApp client={client} inviteToken="tok_live" />);
 
-    const chip = await screen.findByTestId("chat-suggestion-ask-comma");
-    fireEvent.click(chip);
-    await waitFor(() =>
-      expect(sendMessage).toHaveBeenCalledWith("cgs_live_token", {
-        text: "@Comma",
-        mentionComma: true,
-      })
-    );
-    // Asked, the line that named Comma is the newest: no chip under it.
-    await waitFor(() =>
-      expect(screen.queryByTestId("chat-suggestion-ask-comma")).toBeNull()
-    );
+    await screen.findByText("Looks good to me too");
+    expect(screen.queryByTestId("chat-suggestion-ask-comma")).toBeNull();
+    const preview = screen.getByRole("button", {
+      name: /Jordan: Can we move the launch to Thursday\?/i,
+    });
+    expect(preview).toHaveAttribute("data-reply-preview-target", "m_host_q");
+    expect(preview).toHaveTextContent("Jordan");
+    expect(preview).toHaveTextContent("Can we move the launch to Thursday?");
   });
 
-  it("recognizes @Comma immediately following CJK text in guest messages", async () => {
+  it("recognizes @Comma immediately following CJK text when submitting guest messages", async () => {
     window.sessionStorage.setItem(
       "comma:collab-guest:v1:tok_cjk",
       JSON.stringify({ token: "cgs_cjk_token" })
     );
-    const base = makeMockClient();
-    const task = await base.getTask("cgs_cjk_token");
-    const cjkLine = {
+    const sendMessage = vi.fn(async () => ({
       id: "m_cjk",
-      role: "user",
-      sender_name: "Alex",
-      is_guest: true,
-      is_self: true,
-      content: [{ type: "text", text: "帮我看看@Comma总结一下" }],
-    };
-    const client = makeMockClient({
-      getTask: vi.fn(async () => ({ ...task, messages: [...task.messages, cjkLine] })),
-    });
+      role: "user" as const,
+      senderName: "Alex",
+      isGuestSender: true,
+      isSelf: true,
+      text: "帮我看看@Comma总结一下",
+      miniApps: [],
+      attachments: [],
+    }));
+    const client = makeMockClient({ sendMessage });
     render(<CollabGuestApp client={client} inviteToken="tok_cjk" />);
 
-    await screen.findByText("帮我看看@Comma总结一下");
-    expect(screen.queryByTestId("chat-suggestion-ask-comma")).toBeNull();
+    const composer = await screen.findByRole("textbox");
+    fireEvent.change(composer, { target: { value: "帮我看看@Comma总结一下" } });
+    fireEvent.keyDown(composer, { key: "Enter", code: "Enter" });
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith("cgs_cjk_token", {
+        text: "帮我看看@Comma总结一下",
+        mentionComma: true,
+      })
+    );
   });
 
   it("maps invite_daily_limit_reached in startFailure", () => {

@@ -104,7 +104,7 @@ test "Labels: a proposal approved, the table's head and Tasks column, View label
 
 test "Task requests: Sent with Withdraw, a linked account's Unlink, the own requests' switch, an invite made and copied (P1-268, P1-269, P2-238, P2-239)" {
   set_locale(comma_i18n::Locale::En)
-  let sent_row = comma_app_state::SentRequestRow::{ id: "s1", to_id: "", to: "Alice", email: "", title: "", content: "Review the deck", status: "pending", decline_reason: "", task_status: "", reply: "", updated_ms: 0L }
+  let sent_row = comma_app_state::SentRequestRow::{ id: "s1", to_id: "", to: "Alice", email: "", title: "", content: "Review the deck", status: "pending", sender_status: "", decline_reason: "", task_status: "", reply: "", updated_ms: 0L }
   let feed = comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
     incoming_requests: Some([]),

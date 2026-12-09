@@ -93,8 +93,30 @@ pub enum VaultAnswer {
   Failed(String)
 }
 
+///|
+/// A part of a file on this device sent as a request's body (`Effect::HttpFile`): the host reads `length` bytes at
+/// `offset` of the file at `path` (refused when its size is no longer `size`), never the core.
+#derive(Eq, Debug)
+pub struct FileSlice {
+  pub path : String
+  pub offset : Int64
+  pub length : Int
+  pub size : Int64
+}
+
+// One write inside an atomic `Effect::StoreBatch` transaction.
+pub enum StoreOp {
+  Put(String, String)
+  PutIfExists(String, String)
+  Delete(String)
+  DeletePrefix(String)
+}
+
 pub enum Effect {
   Http(Int, HttpRequest, Int64)
+  // A request whose body is a part of a file on this device (a meeting recording's part, meeting_tasks.pion), its
+  // timeout: answered by `HttpDone`; a part the host could not read fails `local_read: <why>` before anything is sent.
+  HttpFile(Int, HttpRequest, FileSlice, Int64)
   // An event stream: its body comes as `StreamChunk`s until `StreamEnded`.
   OpenStream(Int, HttpRequest)
   CloseStream(Int)
@@ -124,6 +146,15 @@ pub enum Effect {
   StorePut(String, String)
   StoreDelete(String)
   StoreDeletePrefix(String)
+  StoreBatch(ImmArray[StoreOp])
+  // Desktop voice call WebSocket (`comma.voice.v1`, voice_call.pion):
+  // (conn_id, call_gen, sessions_url, api_key, first_frame_json)
+  // `call_gen` identifies one logical call (unchanged across `session.resume`, bumped on every new call).
+  VoiceCallOpen(Int, Int, String, String, String)
+  // (conn_id, json_text)
+  VoiceCallSend(Int, String)
+  // Ends the call's socket and desktop audio devices (`graceful = true` drains queued `session.end` + Close(1000) first).
+  VoiceCallClose(Int, Bool)
 }
 
 pub enum Input {
@@ -143,6 +174,10 @@ pub enum Input {
   VaultRead(Int, Result[BearerVault, String])
   VaultChanged(Int, VaultAnswer)
   GoogleGranted(Int, Result[comma_protocol::GoogleGrant, String])
+  // Desktop voice call WebSocket events (voice_call.pion).
+  VoiceCallOpened(Int)
+  VoiceCallMessage(Int, String)
+  VoiceCallClosed(Int, Int, String)
 }
 
 pub enum Theme {
@@ -177,6 +212,9 @@ pub enum CoreCmd {
   SetComposer(String, String)
   Send(String)
   RetrySend(String, String)
+  // Rebind a missing attachment on a failed send (`conv, client_request_id, att_id, new_name, new_upload_key`) to an
+  // explicitly re-selected upload, preserving the original message text, request id, and reply target.
+  RebindSendAttachment(String, String, String, String, String)
   // A failed send left behind (conversation, its client request id): it leaves the thread.
   DiscardSend(String, String)
   StopReply(String)
@@ -241,14 +279,50 @@ pub enum CoreCmd {
   OpenDrive
   RefreshDrive
   ReadDriveFile(String)
+  // Upload/overwrite a file in a writable hosted Drive space (Team Workspace Organization Drive):
+  // (key, relative_path, bytes, expected_etag).
+  UploadDriveFile(String, String, ImmArray[Byte], Option[String])
+  // Delete a file in a writable hosted Drive space: (key, file_id, expected_etag).
+  DeleteDriveFile(String, String, Option[String])
+  // --- Remote Agent Browser (agent_browser.pion) ---
+  WatchSessionBrowser(String, String, String)
+  UnwatchSessionBrowser
+  RefreshSessionBrowser
+  OpenBrowserView(String, String, String, String)
+  CloseBrowserView
+  BrowserViewSelectTab(String)
+  BrowserViewReconnect
+  BrowserViewCommand(String)
+  BrowserViewInput(comma_protocol::BrowserViewInput)
   // A file sent into the current workspace's files (drive_io.pion): its key (the host's, its answer's), its name and
   // its bytes.
   UploadGroupFile(String, String, ImmArray[Byte])
   // A file sent into a specific workspace's files (key, workspace id, name, bytes) so retries stay bound to the
   // workspace where the recording or upload originated even if the user switched workspaces.
   UploadGroupFileIn(String, String, String, ImmArray[Byte])
+  // A local file on this device streamed in chunks via `Effect::HttpFile` (key, workspace id, name, path, size):
+  // never holds the file's bytes in core memory; accepts any file type up to 512 MiB.
+  UploadGroupFilePath(String, String, String, String, Int64)
+  // Cancel an active or queued group file upload by key, aborting any in-flight HTTP/HttpFile request.
+  CancelGroupUpload(String)
+  // Mark a preparing/pending upload key as failed (e.g. host worker refusal/EOF/cancel) when referenced by a queued send.
+  FailGroupUpload(String, String)
+  // Rebind a preparing upload key on a queued send to a concrete upload key (e.g. `picked:<id>`).
+  AliasGroupUpload(String, String)
+  // A desktop meeting's Task lane (meeting_tasks.pion).
+  Meeting(MeetingCmd)
   // Dictation's recording (a 16-bit WAV) transcribed, under the host's key (dictation.pion).
   TranscribeDictation(String, ImmArray[Byte])
+  // Quick Chat clip transcription (WAV or M4A bytes); `wait_for_slot=true` corresponds to `purpose: "quick_chat_send"`.
+  TranscribeQuickChatClip(String, ImmArray[Byte], Bool)
+  // Quick Chat (`quick_chat.pion`): prepareMessage, failPreparation, sendMessage, sendMessageAfterUploads, dictationTicket.
+  QuickChatPrepare(String, String, String)
+  QuickChatFailPreparation(String, String)
+  QuickChatDismissFailed(String, String)
+  QuickChatSend(String, String, String)
+  // (workspace_id, client_request_id, text, files: (name, upload_key, ready_path))
+  QuickChatSendAfterUploads(String, String, String, ImmArray[(String, String, String)])
+  QuickChatDictationTicket(String)
   // A message sent while its files upload (queued_send.pion): its thread ("home" Home's Router chat), its words, and its
   // files (name, the upload's key): one request once they are all in.
   SendAfterUploads(String, String, ImmArray[(String, String)])
@@ -263,10 +337,14 @@ pub enum CoreCmd {
   DisconnectPluginStation(String, String)
   SetPluginToolGroup(String, String, Bool)
   ReauthorizePluginSource(String, String, Option[String])
-  // Switching or checking a source's account (`plugin.sources.prepare`/`confirm`/`cancel`): (plugin, toolkit, account).
+  AddPluginSourceAccount(String, String)
+  RepairPluginSourceAccount(String, String, String)
+  // Switching or checking a source's account (`plugin.sources.prepare`/`confirm`/`cancel`/`remove`).
   PreparePluginSource(String, String, String)
+  PreparePluginSourceWithMode(String, String, String, String)
   ConfirmPluginSource(String)
   CancelPluginSource(String)
+  RemovePluginSourceAccount(String, String, String)
   // The credential an install waits for, typed (`config_values`), or the form closed.
   SubmitPluginCredentials(String, String)
   ClosePluginCredentials
@@ -320,6 +398,9 @@ pub enum CoreCmd {
   // The New task window's last choice for a workspace ("" the current), kept on the device: its place and its model
   // (task_places.pion `NewTaskChoice`).
   KeepNewTaskChoice(String, String, String)
+  // The New task window's per-device still.fail runtime+model choice for a workspace ("" the current), kept on the
+  // device: workspace, device_id, provider, model (newTaskChoice.ts `stillfailRuns`).
+  KeepNewTaskStillfailRun(String, String, String, String)
   // A coding session's repositories, their first page read again (new_task_reads.pion); their next page.
   ReadCodingRepos
   MoreCodingRepos
@@ -334,6 +415,10 @@ pub enum CoreCmd {
   Connector(ConnectorCmd)
   // --- The chat's files, search, mentions and Tasks together (chat_more.pion) ---
   ChatMore(ChatMoreCmd)
+  // --- Task cards' Worker steps (worker_steps.pion) ---
+  // The running Tasks whose Workers a list of Task cards follows now (at most 2, the first first; none: none).
+  FollowWorkers(ImmArray[WorkerAsk])
+  WatchActiveTaskWorker(String)
   // --- Sharing, Team Workspaces, a Task's sandbox and System Files (team.pion) ---
   Team(TeamCmd)
   // --- The Task Feed (task_feed.pion) ---
@@ -344,11 +429,13 @@ pub enum CoreCmd {
   ReadWorkspaceKeepalive(String)
   ReleaseWorkspaceKeepalive(String)
   // --- Onboarding Router rename (onboarding_guest.pion) ---
-  RenameRouter(String)
+  RenameRouter(Int, String)
   // --- Web Guest mode (P2-207) ---
   CheckGuestAvailability
   StartGuestSession
   BeginGuestSignUp
+  // --- Desktop Voice Call (voice_call.pion) ---
+  VoiceCall(VoiceCallCmd)
 }
 
 // What the host tells the core about itself at construction.

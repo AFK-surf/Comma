@@ -1506,6 +1506,72 @@ describe("manual recording start (startManual)", () => {
     await t.settle();
     expect(t.server.tasks.values().next().value?.meeting.phase).toBe("recording");
   });
+
+  it("carries occurrenceKey only on accepted card-started manual recordings and guards manualOnly against detected or concurrent starts", async () => {
+    // 1. Positive path: card-started manual recording keeps occurrenceKey through starting -> recording, then clears on stop.
+    const pos = setup({ initial: [] });
+    await pos.settle();
+    const releaseStart = pos.main.hold("start");
+    const cardStart = pos.client.call("meetingRecorder.startManual", {
+      generation: pos.state().generation,
+      manualOnly: true,
+      occurrenceKey: "occ-b",
+    });
+    await pos.time.pass(50);
+    expect(pos.state().phase).toBe("starting");
+    expect(pos.state().occurrenceKey).toBe("occ-b");
+    releaseStart();
+    await pos.time.pass(100);
+    await cardStart;
+    expect(pos.state().phase).toBe("recording");
+    expect(pos.state().occurrenceKey).toBe("occ-b");
+    await pos.act("stop", pos.state().meeting!.key);
+    await pos.settle(1_000);
+    expect(pos.state().phase).toBe("idle");
+    expect(pos.state().occurrenceKey).toBeUndefined();
+
+    // 2. Detected meeting guard: manualOnly refuses to start detected A and does not taint a later independent manual start.
+    const det = setup();
+    await det.settle();
+    expect(det.state().phase).toBe("detected");
+    const refused = det.client.call("meetingRecorder.startManual", {
+      generation: det.state().generation,
+      manualOnly: true,
+      occurrenceKey: "occ-b",
+    });
+    await det.time.pass(100);
+    await refused;
+    expect(det.state().phase).toBe("detected");
+    expect(det.state().occurrenceKey).toBeUndefined();
+    expect(det.main.seen("start")).toHaveLength(0);
+    await det.act("dismiss", meeting.key);
+    await det.settle();
+    await startManual(det);
+    expect(det.state().phase).toBe("recording");
+    expect(det.state().occurrenceKey).toBeUndefined();
+
+    // 3. Concurrent race: independent startManual arrives before card B's startManual; B must not claim ownership.
+    const race = setup({ initial: [] });
+    await race.settle();
+    const holdRace = race.main.hold("start");
+    const gen = race.state().generation;
+    const extCall = race.client.call("meetingRecorder.startManual", {
+      generation: gen,
+    });
+    await race.time.pass(10);
+    const cardCall = race.client.call("meetingRecorder.startManual", {
+      generation: gen,
+      manualOnly: true,
+      occurrenceKey: "occ-b",
+    });
+    await race.time.pass(50);
+    holdRace();
+    await race.time.pass(100);
+    await Promise.all([extCall, cardCall]);
+    expect(race.main.seen("start")).toHaveLength(1);
+    expect(race.state().phase).toBe("recording");
+    expect(race.state().occurrenceKey).toBeUndefined();
+  });
 });
 
 describe("a run of the meeting recorder, recorded", () => {

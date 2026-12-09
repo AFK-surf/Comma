@@ -110,6 +110,8 @@ import { useRouterDisplayName } from "../router-identity/RouterIdentityProvider"
 import { useCommaClientSettings } from "../commaClientSettings";
 import { needsDesktopApp, requestDesktopApp } from "../DesktopAppPrompt";
 import { StillfailPreviewPanel } from "./StillfailPreviewPanel";
+import { DockedAgentBrowser } from "../chat/conversation/browser/DockedAgentBrowser";
+import { setAgentBrowserPlace } from "../chat/conversation/browser/agentBrowserPlace";
 import { MailPreviewPanel } from "./MailPreviewPanel";
 import { LinkProviderIcon, providerFromHref } from "../links/linkPreviewCards";
 import { isMailPreviewLink, isStillfailChatLink } from "../links/useLinkPreview";
@@ -127,6 +129,7 @@ const screenTabPrefix = "screen:";
 const appTabPrefix = "app:";
 const historyTabPrefix = "history:";
 const stillfailTabPrefix = "stillfail:";
+const agentBrowserTabPrefix = "agent-browser:";
 const stillfailTabId = (previewId: string) => `${stillfailTabPrefix}${previewId}`;
 const mailTabPrefix = "mail:";
 const mailTabId = (previewId: string) => `${mailTabPrefix}${previewId}`;
@@ -240,6 +243,7 @@ export function ChatSidebarSurface({
     closeAppPage,
     closeStillfailPreview,
     closeMailPreview,
+    closeAgentBrowser,
     duplicateBrowserPage,
     getNativeBrowserCapacityBlockedEpoch,
     isOpen,
@@ -260,6 +264,7 @@ export function ChatSidebarSurface({
     selectAppPage,
     selectStillfailPreview,
     selectMailPreview,
+    selectAgentBrowser,
     setTabPinned,
     trailingRef,
     updateBrowserPage,
@@ -469,6 +474,10 @@ export function ChatSidebarSurface({
     mailPreviews.find(
       (preview) => preview.id === displayedSession?.activeMailPreviewId
     ) ?? mailPreviews[0];
+  const agentBrowsers = displayedSession?.agentBrowsers ?? [];
+  const activeAgentBrowser =
+    agentBrowsers.find((page) => page.id === displayedSession?.activeAgentBrowserId) ??
+    agentBrowsers[0];
   const activeBrowserPageId = displayedSession?.activeBrowserPageId;
   const activeBrowserPage =
     browserPages.find((page) => page.id === activeBrowserPageId) ?? browserPages[0];
@@ -490,12 +499,14 @@ export function ChatSidebarSurface({
     app: appPages.length > 0,
     stillfail: stillfailPreviews.length > 0,
     mail: mailPreviews.length > 0,
+    agentBrowser: agentBrowsers.length > 0,
   };
   const activeSurface = availableSurfaces[requestedSurface]
     ? requestedSurface
     : ((
         [
           "chat",
+          "agentBrowser",
           "stillfail",
           "mail",
           "app",
@@ -514,21 +525,23 @@ export function ChatSidebarSurface({
         ? activeChat
           ? chatTabId(activeChat)
           : ""
-        : activeSurface === "stillfail"
-          ? stillfailTabId(activeStillfailPreview?.id ?? "")
-          : activeSurface === "mail"
-            ? mailTabId(activeMailPreview?.id ?? "")
-            : activeSurface === "app"
-              ? `${appTabPrefix}${activeAppPage?.id ?? ""}`
-              : activeSurface === "screen"
-                ? `${screenTabPrefix}${activeScreenPage?.id ?? ""}`
-                : activeSurface === "history"
-                  ? historyTabId(activeHistoryPage?.id ?? "")
-                  : activeSurface === "changes"
-                    ? changesTabId(activeChangesPage?.id ?? "")
-                    : activeSurface === "drive"
-                      ? driveTabId(activeDrivePreview?.id ?? "")
-                      : (activeBrowserPage?.id ?? browserPages[0]?.id ?? "");
+        : activeSurface === "agentBrowser"
+          ? `${agentBrowserTabPrefix}${activeAgentBrowser?.id ?? ""}`
+          : activeSurface === "stillfail"
+            ? stillfailTabId(activeStillfailPreview?.id ?? "")
+            : activeSurface === "mail"
+              ? mailTabId(activeMailPreview?.id ?? "")
+              : activeSurface === "app"
+                ? `${appTabPrefix}${activeAppPage?.id ?? ""}`
+                : activeSurface === "screen"
+                  ? `${screenTabPrefix}${activeScreenPage?.id ?? ""}`
+                  : activeSurface === "history"
+                    ? historyTabId(activeHistoryPage?.id ?? "")
+                    : activeSurface === "changes"
+                      ? changesTabId(activeChangesPage?.id ?? "")
+                      : activeSurface === "drive"
+                        ? driveTabId(activeDrivePreview?.id ?? "")
+                        : (activeBrowserPage?.id ?? browserPages[0]?.id ?? "");
 
   const expandChat = () => {
     if (!activeChat) return;
@@ -557,6 +570,13 @@ export function ChatSidebarSurface({
       id: chatTabId(chat),
       label: chat.title?.trim() || messages.chat_ref_task(),
       panelId: "chat-sidebar-chat-panel",
+    })),
+    ...agentBrowsers.map((page) => ({
+      closable: true,
+      icon: <GlobeIcon className="size-5" />,
+      id: `${agentBrowserTabPrefix}${page.id}`,
+      label: messages.chat_browser_panel(),
+      panelId: `chat-sidebar-agent-browser-panel-${page.id}`,
     })),
     ...filePreviews.map((preview) => ({
       closable: true,
@@ -671,6 +691,10 @@ export function ChatSidebarSurface({
   ];
   const handleTabChange = (tabId: string) => {
     if (!displayedHost) return;
+    if (tabId.startsWith(agentBrowserTabPrefix)) {
+      selectAgentBrowser(displayedHost, tabId.slice(agentBrowserTabPrefix.length));
+      return;
+    }
     if (tabId.startsWith(fileTabPrefix)) {
       selectFilePreview(displayedHost, tabId.slice(fileTabPrefix.length));
       return;
@@ -713,6 +737,13 @@ export function ChatSidebarSurface({
   const handleTabClose = (tabId: string) => {
     if (!displayedHost) return;
     if (pinnedTabIds.includes(tabId)) setTabPinned(displayedHost, tabId, false);
+    if (tabId.startsWith(agentBrowserTabPrefix)) {
+      const id = tabId.slice(agentBrowserTabPrefix.length);
+      // Closing the tab hides the browser; it keeps running for the agent.
+      setAgentBrowserPlace(id, "closed");
+      closeAgentBrowser(displayedHost, id);
+      return;
+    }
     if (tabId.startsWith(fileTabPrefix)) {
       closeFilePreview(displayedHost, tabId.slice(fileTabPrefix.length));
       return;
@@ -1055,6 +1086,25 @@ export function ChatSidebarSurface({
                 />
               </section>
             );
+          })}
+          {agentBrowsers.map((page) => {
+            const shown =
+              activeSurface === "agentBrowser" && activeAgentBrowser?.id === page.id;
+            // Only the tab shown streams its browser.
+            return shown && open ? (
+              <section
+                key={page.id}
+                role="tabpanel"
+                id={`chat-sidebar-agent-browser-panel-${page.id}`}
+                aria-label={messages.chat_browser_panel()}
+                className="flex min-h-0 min-w-0 flex-1 flex-col"
+              >
+                <DockedAgentBrowser
+                  page={page}
+                  onClose={() => closeAgentBrowser(displayedHost, page.id)}
+                />
+              </section>
+            ) : null;
           })}
           {mailPreviews.map((preview) => {
             const shown =

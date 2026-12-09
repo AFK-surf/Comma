@@ -5,7 +5,7 @@ import type {
   TaskRequestIncoming,
   TaskRequestSent,
 } from "@comma/core-client";
-import { flush } from "@comma/test-utils/fake-clock";
+import { advance, flush } from "@comma/test-utils/fake-clock";
 import { fireEvent, render, screen } from "@comma/test-utils/render";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import { Toaster } from "@comma/ui/components/toast";
@@ -417,5 +417,169 @@ describe("PersonTasks", () => {
 
     expect(screen.getByTestId("sidebar-chats")).toHaveTextContent("cnv_side");
     expect(router.state.location.pathname).toBe("/");
+  });
+
+  it("archives a hosted collaborative task via right-click context menu", async () => {
+    const { core } = renderPersonTasks([], {
+      tasks: [
+        hostedTask({
+          conversationId: "cnv_host_1",
+          title: "Weather check",
+          status: "completed",
+          archiveVersion: 1_790_000_000_000,
+          archiveAvailability: { allowed: true, reason: null },
+        }),
+      ],
+    });
+    await flush();
+
+    fireEvent.contextMenu(screen.getByTestId("person-task"));
+    await flush();
+    await user().click(screen.getByRole("menuitem", { name: "Archive task" }));
+    await flush();
+
+    expect(core.sent).toContainEqual([
+      "tasks.archive",
+      {
+        group: "g_me",
+        conversation: "cnv_host_1",
+        action: "archive",
+        version: 1_790_000_000_000,
+      },
+    ]);
+  });
+
+  it("archives an accepted incoming request task without bouncing it back to in progress", async () => {
+    const liveTask = hostedTask({
+      conversationId: "cnv_req",
+      title: "Accepted request task",
+      status: "completed",
+      archiveVersion: 1_790_000_010_000,
+      archiveAvailability: { allowed: true, reason: null },
+      together: [],
+    });
+    const received = [
+      receivedRequest({
+        id: "trq_in_live",
+        title: "Accepted request task",
+        status: "accepted",
+        task: { id: "cnv_req", group_id: "g_me" },
+        task_status: "completed",
+      }),
+      receivedRequest({
+        id: "trq_in_already_archived",
+        title: "Already archived request task",
+        status: "accepted",
+        task: { id: "cnv_archived", group_id: "g_me" },
+        task_status: "archived",
+      }),
+    ];
+    const { core } = renderPersonTasks([], {
+      received,
+      tasks: [liveTask],
+    });
+    await flush();
+
+    expect(screen.queryByText("Already archived request task")).toBeNull();
+    const row = screen
+      .getByText("Accepted request task")
+      .closest("[data-testid='person-task']");
+    expect(row).toBeTruthy();
+
+    fireEvent.contextMenu(row!);
+    await flush();
+    await user().click(screen.getByRole("menuitem", { name: "Archive task" }));
+    await flush();
+
+    expect(core.sent).toContainEqual([
+      "tasks.archive",
+      {
+        group: "g_me",
+        conversation: "cnv_req",
+        action: "archive",
+        version: 1_790_000_010_000,
+      },
+    ]);
+
+    // Server removes the archived Task from the workspace's active Task list before
+    // the next taskRequests refresh lands: the row must stay hidden, not bounce to in_progress.
+    core.emit("tasks", { items: [], source: "live-sync", hasMore: false });
+    await flush();
+    expect(screen.queryByText("Accepted request task")).toBeNull();
+  });
+
+  it("archives an ended incoming request without a Task via archiveIncoming", async () => {
+    const { core } = renderPersonTasks([], {
+      received: [
+        receivedRequest({
+          id: "trq_in_declined",
+          title: "Declined incoming request",
+          status: "declined",
+          task: null,
+        }),
+      ],
+    });
+    await flush();
+
+    fireEvent.contextMenu(screen.getByTestId("person-task"));
+    await flush();
+    await user().click(screen.getByRole("menuitem", { name: "Archive" }));
+    await flush();
+
+    expect(core.sent).toContainEqual([
+      "taskRequests.archiveIncoming",
+      { workspace: "w_me", request: "trq_in_declined" },
+    ]);
+  });
+
+  it("marks done, cancels even after replied/done, and archives sent requests via right-click", async () => {
+    const { core } = renderPersonTasks([
+      sent({
+        id: "trq_replied",
+        title: "Weather report",
+        sender_status: "replied",
+        task_status: "completed",
+        reply: "Sunny",
+      }),
+      sent({
+        id: "trq_archived",
+        title: "Archived sent request",
+        sender_status: "archived",
+        sender_archived_at: 1_790_000_030,
+        task_status: "archived",
+      }),
+    ]);
+    await flush();
+
+    expect(screen.queryByText("Archived sent request")).toBeNull();
+
+    fireEvent.contextMenu(screen.getByTestId("person-task"));
+    await flush();
+    await user().click(screen.getByRole("menuitem", { name: "Cancel request" }));
+    await flush();
+    await advance(500);
+    expect(core.sent).toContainEqual([
+      "taskRequests.updateSent",
+      { request: "trq_replied", action: "cancel", workspace: "w_me" },
+    ]);
+
+    await user().click(screen.getByTestId("person-task-actions"));
+    await flush();
+    await user().click(screen.getByRole("menuitem", { name: "Mark as done" }));
+    await flush();
+    await advance(500);
+    expect(core.sent).toContainEqual([
+      "taskRequests.updateSent",
+      { request: "trq_replied", action: "complete", workspace: "w_me" },
+    ]);
+
+    await user().click(screen.getByTestId("person-task-actions"));
+    await flush();
+    await user().click(screen.getByRole("menuitem", { name: "Archive" }));
+    await flush();
+    expect(core.sent).toContainEqual([
+      "taskRequests.updateSent",
+      { request: "trq_replied", action: "archive", workspace: "w_me" },
+    ]);
   });
 });

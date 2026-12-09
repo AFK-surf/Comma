@@ -55,3 +55,20 @@ test "task_participant_statuses: each participant's status as the server words i
     Err(e) => debug_assert(false, e.to_string())
   }
 }
+
+test "decode_task_worker: reads bound_worker and active state even when participants omits a waiting Worker" {
+  debug_assert(task_participant_feed_path("g 1", "t/2", 30000) == "/v1/comma/groups/g%201/conversations/events?wait=30000&conversation_id=t%2F2", "feed path encodes group and conversation")
+  match decode_task_worker(tc_json("{\"type\":\"task_participant_statuses\",\"group_id\":\"g\",\"conversation_id\":\"t\",\"bound_worker\":null,\"participants\":[]}"), "$") {
+    Ok(w) => debug_assert(w == TaskWorker::{ group: "g", conversation: "t", participant: "", active: false }, "null bound_worker: none bound")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_task_worker(tc_json("{\"type\":\"task_participant_statuses\",\"group_id\":\"g\",\"conversation_id\":\"t\",\"bound_worker\":{\"participant_id\":\"w1\",\"name\":\"Kai\"},\"participants\":[]}"), "$") {
+    Ok(w) => debug_assert(w == TaskWorker::{ group: "g", conversation: "t", participant: "w1", active: false }, "bound_worker with empty participants: bound, waiting")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  match decode_task_worker(tc_json("{\"type\":\"task_participant_statuses\",\"group_id\":\"g\",\"conversation_id\":\"t\",\"bound_worker\":{\"participant_id\":\"w1\",\"name\":\"Kai\"},\"participants\":[{\"conversation_id\":\"t\",\"participant_id\":\"w1\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"working\",\"updated_at\":1}]}"), "$") {
+    Ok(w) => debug_assert(w == TaskWorker::{ group: "g", conversation: "t", participant: "w1", active: true }, "bound_worker listed active: working")
+    Err(e) => debug_assert(false, e.to_string())
+  }
+  debug_assert(decode_task_worker(tc_json("{\"type\":\"task_participant_statuses\",\"group_id\":\"g\",\"conversation_id\":\"t\",\"bound_worker\":{\"participant_id\":\"w1\"},\"participants\":[]}"), "$") is Err(_), "bound_worker requires name")
+}

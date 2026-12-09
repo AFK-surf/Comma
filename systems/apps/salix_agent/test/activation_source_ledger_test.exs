@@ -573,10 +573,21 @@ defmodule SalixAgent.ActivationSourceLedgerTest do
     end
 
     test "the Router's own Task and a Triage delegation need no person" do
-      for args <- [%{"own_work" => true}, %{"triage_delegation_ref" => "ref-1"}] do
-        call = %{name: "im_api.internal.task.create", args: Map.put(args, "title", "t")}
-        assert {:ok, _ctx} = ToolCallProvenance.bind_person(call, people_context())
-      end
+      own_work_call = %{
+        name: "im_api.internal.task.create",
+        args: %{"own_work" => true, "title" => "t"}
+      }
+
+      assert {:ok, own_work_ctx} = ToolCallProvenance.bind_person(own_work_call, people_context())
+      assert SalixStore.ActingPerson.get(own_work_ctx) == :none
+      assert SalixAgent.Principal.creator(own_work_ctx) == nil
+
+      triage_call = %{
+        name: "im_api.internal.task.create",
+        args: %{"triage_delegation_ref" => "ref-1", "title" => "t"}
+      }
+
+      assert {:ok, _ctx} = ToolCallProvenance.bind_person(triage_call, people_context())
 
       assert {:error, "acting_source_required"} =
                ToolCallProvenance.bind_person(
@@ -699,6 +710,34 @@ defmodule SalixAgent.ActivationSourceLedgerTest do
       assert required_guidance =~ "acting_source_required"
       assert required_guidance =~ src1
       assert required_guidance =~ src2
+      refute required_guidance =~ "own_work: true"
+
+      task_required_guidance =
+        ToolCallProvenance.acting_source_guidance(
+          "acting_source_required",
+          %{name: "im_api.internal.task.create", args: %{}},
+          ctx
+        )
+
+      assert task_required_guidance =~ "acting_source_required"
+      assert task_required_guidance =~ src1
+      assert task_required_guidance =~ src2
+      assert task_required_guidance =~ "own_work: true"
+
+      # Do not suggest own_work when proactive_handoff would reject it.
+      proactive_ctx =
+        Map.update!(ctx, :trusted_origins, fn origins ->
+          origins ++ [%{"proactive_handoff" => true, "source_actor_type" => "system"}]
+        end)
+
+      proactive_task_guidance =
+        ToolCallProvenance.acting_source_guidance(
+          "acting_source_required",
+          %{name: "im_api.internal.task.create", args: %{}},
+          proactive_ctx
+        )
+
+      refute proactive_task_guidance =~ "own_work: true"
 
       # When no person waits, unknown guidance does not claim several people wait.
       no_people_guidance =

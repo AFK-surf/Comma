@@ -134,6 +134,24 @@ def transitionEvents (transition sessionId hwm : Term) : KernelM (List Term) := 
     .map [(b "type", b "ack"), (b "session_id", sessionId), (b "last_ack_message_id", hwm)],
     .map [(b "type", b "status"), (b "session_id", sessionId), (b "status", b "idle")]]
 
+/-- A pure background activation that exhausts visible-reply repair settles
+quietly (marking repair `aborted` and logging an internal observability event)
+instead of surfacing `visible_reply_repair_exhausted` in the user's Home chat. -/
+def backgroundExhaustedEvents (attempts sessionId hwm : Term) : KernelM (List Term) := do
+  let now := i (integerValue (← observe (a "time")) / 1000)
+  let .binary sessionBytes ← stringChars sessionId | fail "badarg"
+  let .binary hwmBytes ← stringChars hwm | fail "badarg"
+  return [
+    .map [(b "type", b "visible_reply_repair"), (b "session_id", sessionId), (b "created_at", now),
+      (b "status", b "aborted"), (b "attempts", attempts), (b "diagnostic_hwm", hwm)],
+    .map [(b "type", b "session_event"), (b "session_id", sessionId),
+      (b "event_id", .binary ("background-visible-reply-repair-aborted:".toUTF8 ++ sessionBytes ++ ":".toUTF8 ++ hwmBytes)),
+      (b "kind", b "background_visible_reply_repair_aborted"), (b "source", b "internal_runtime"),
+      (b "event", .map [(b "issue", b "background_visible_reply_repair_aborted"), (b "attempts", attempts)]),
+      (b "created_at", now)],
+    .map [(b "type", b "ack"), (b "session_id", sessionId), (b "last_ack_message_id", hwm)],
+    .map [(b "type", b "status"), (b "session_id", sessionId), (b "status", b "idle")]]
+
 def preserveRequired (facts sessionId attempts diagnostic : Term) : KernelM (List Term) := do
   let hwm ← maximum (← maximum (facts.get (b "next_hwm")) (facts.get (b "repair_diagnostic_hwm"))) (nonNegInt diagnostic)
   let events ← transitionEvents (.tuple [a "required", attempts]) sessionId hwm
@@ -324,15 +342,32 @@ def backgroundOnlyActivation (state : Term) : KernelM Bool := do
     if origins.isEmpty then return false
     origins.allM backgroundOrigin)
 
+/-- True when the open activation is proven background-only work with no
+blocking reply obligations (no person waiting and no Task card owed). -/
+def backgroundSilentAllowed (state : Term) : KernelM Bool := do
+  let count ← ReplyQuery.blockingObligationCount state
+  if integerValue count > 0 then return false
+  backgroundOnlyActivation state
+
 /-- A deliberate silent `end_turn` (`outcome: done`, `no_reply: true`, no
 carried reply) in a proven background-only activation with no blocking provider
 reply obligation delivers nothing to people and cannot leak private
 diagnostics, so it settles cleanly instead of exhausting visible-reply repair. -/
 def silentBackgroundSettle (state : Term) (silent : Bool) : KernelM Bool := do
   if !silent then return false
-  let count ← ReplyQuery.blockingObligationCount state
-  if integerValue count > 0 then return false
-  backgroundOnlyActivation state
+  backgroundSilentAllowed state
+
+/-- Emit repair transition events, settling pure-background exhaustion quietly
+instead of surfacing `visible_reply_repair_exhausted` in the user's chat. -/
+def repairTransition (state decision sessionId hwm : Term) : KernelM (List Term × Bool) := do
+  match decision with
+  | .tuple [.atom "exhausted", attempts] =>
+    if ← backgroundSilentAllowed state then
+      return (← backgroundExhaustedEvents attempts sessionId hwm, true)
+    else
+      return (← transitionEvents decision sessionId hwm, false)
+  | _ =>
+    return (← transitionEvents decision sessionId hwm, false)
 
 /-- The person entries of an open ledger (not owed Task cards). -/
 def peopleOf (open_ : List Term) : List Term :=
@@ -454,9 +489,11 @@ def finishOutput (state args : Term) : KernelM Term := do
     return result events (a "completed") [] false
   let decision ← policy (.tuple [a "no_tool_transition", phase])
   let exhausted := match decision with | .tuple [.atom "exhausted", _] => true | _ => false
-  let events := base ++ (← transitionEvents decision sessionId hwm) ++ (if exhausted then [] else [idle])
-  let effects := if exhausted then [
-      Term.tuple [a "report", b "repair_failed"], .tuple [a "activity", a "llm_failed"], .tuple [a "activity", a "idle"]] else []
+  let extraPair ← repairTransition state decision sessionId hwm
+  let events := base ++ extraPair.1 ++ (if exhausted then [] else [idle])
+  let effects := if exhausted && !extraPair.2 then [
+      Term.tuple [a "report", b "repair_failed"], .tuple [a "activity", a "llm_failed"], .tuple [a "activity", a "idle"]]
+    else if exhausted then [.tuple [a "activity", a "idle"]] else []
   return result events (if exhausted then a "final" else a "round_boundary") effects false
 
 def outputCommitted (state args : Term) : KernelM Term := do
@@ -473,7 +510,7 @@ def finishToolBatch (state args : Term) : KernelM Term := do
   let results ← asList results
   let decision ← if checkpoint.truthy then pure checkpoint else transition (← ReplyQuery.phase state) results
   let sessionId ← field state "session_id"
-  let events := (← asList events) ++ (← transitionEvents decision sessionId hwm)
+  let events := (← asList events) ++ (← repairTransition state decision sessionId hwm).1
   let idle := Term.map [(b "type", b "status"), (b "session_id", sessionId), (b "status", b "idle")]
   let extra ← if ← containedFailure results then pure [
       .map [(b "type", b "ack"), (b "session_id", sessionId), (b "last_ack_message_id", hwm)], idle]

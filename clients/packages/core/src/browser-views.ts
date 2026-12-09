@@ -3,7 +3,8 @@
 // `browserView.reconnect`; a read that fails stops the view (the person reconnects). The selected tab is streamed while
 // shown: a stream that ends is opened again 250 ms later on the core's Clock, one that fails stops (the person
 // reconnects). A stream event older than the last control change applied cannot undo it. Input goes to the tab one
-// command at a time, in order, while this viewer controls the same tab; a failed one lets go of control.
+// command at a time, in order, while this viewer controls the same tab; a failed one lets go of control. An address
+// the person goes to is input too; the tabs are read again after it.
 //
 // Bounds: per shown view (one per open panel): one tabs read, one stream, one control command and one input command in
 // flight; at most 32 inputs waiting; only the newest frame is kept. Everything stops as soon as no window shows it.
@@ -57,6 +58,18 @@ const eventSchema = lazySchema(() =>
 const inputSchema = lazySchema(() =>
   z.union([
     z.object({ type: z.literal("text"), text: z.string().max(4096) }).strip(),
+    z
+      .object({
+        type: z.literal("navigate"),
+        url: z
+          .string()
+          .max(4096)
+          .refine(
+            (url) => /^https?:\/\/[^/?#\s]+/i.test(url),
+            "not an http(s) address"
+          ),
+      })
+      .strip(),
     z
       .object({
         type: z.enum(["keyDown", "keyUp"]),
@@ -402,16 +415,23 @@ export class BrowserViews {
       const tab = view.tab;
       while (view.controlling && view.target === target && view.queue.length > 0) {
         const next = view.queue.shift()!;
-        const sent = yield* this.#post(view, "input", {
-          tab_id: tab,
-          input: next,
-        }).pipe(Effect.result);
+        const sent = yield* (
+          next.type === "navigate"
+            ? this.#post(view, "navigate", { tab_id: tab, url: next.url })
+            : this.#post(view, "input", { tab_id: tab, input: next })
+        ).pipe(Effect.result);
         if (Result.isFailure(sent)) {
           this.#set(view, {
             controlling: false,
             error: "input" satisfies BrowserViewError,
           });
           break;
+        }
+        if (next.type === "navigate") {
+          // The tab is at a new address: the view names it. A failed read keeps the tabs it had.
+          const read = yield* this.#post(view, "tabs", {}).pipe(Effect.result);
+          if (Result.isSuccess(read) && view.target === target && read.success.tabs)
+            this.#set(view, { tabs: read.success.tabs });
         }
       }
     }).pipe(

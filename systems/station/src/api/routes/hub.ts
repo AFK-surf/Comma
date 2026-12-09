@@ -570,6 +570,9 @@ export const routes = ({ read, store, agents }: Tools): Route[] => {
         handle: (r, [rawId]) =>
           write(async (s, a) => {
             const t = thread(r, s, segment(rawId!));
+            if (method === "POST" && input(r).requireFinished === true && s.taskStatus(t.id) === "in_progress") {
+              throw new Refused(409, "Task cannot be archived: not_finished");
+            }
             await as(400, () => archiveChat(a.hub, t.id, method === "POST"));
             return threadView(r, t.id);
           }),

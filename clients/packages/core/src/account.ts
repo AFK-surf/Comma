@@ -526,6 +526,16 @@ export class Account {
       .map((row) => row[0] as string);
   }
 
+  /** The index revision of one kept station-hosted Task; null when absent or unversioned. */
+  stationTaskRev(station: string, thread: string): number | null {
+    if (this.#closed) return null;
+    const row = this.#sql.all(
+      "SELECT rev FROM station_task WHERE station = ? AND thread = ?",
+      [station, thread]
+    )[0];
+    return row && typeof row[0] === "number" ? row[0] : null;
+  }
+
   /** Changes fields of one station-hosted Task as kept (its value), until the next read gives it again. */
   patchStationTask(
     station: string,

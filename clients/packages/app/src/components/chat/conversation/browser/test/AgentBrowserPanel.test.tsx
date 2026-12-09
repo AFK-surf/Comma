@@ -1,10 +1,11 @@
 import { render, screen, waitFor, fireEvent, act } from "@comma/test-utils/render";
 import userEvent from "@testing-library/user-event";
 import { it, expect } from "vitest";
-import { renderHook } from "@testing-library/react";
+import { renderHook, within } from "@testing-library/react";
 import { CommaI18nProvider } from "@comma/i18n/react";
 import { initializeCommaI18n } from "@comma/i18n";
 import { AgentBrowserPanel, AgentBrowserTrigger } from "../AgentBrowserPanel";
+import { placeWindow } from "../FloatingAgentBrowser";
 import { useSessionBrowser } from "../useSessionBrowser";
 import { createScriptedCore } from "@comma/test-utils/scripted-core";
 import type { ReactNode } from "react";
@@ -49,7 +50,7 @@ it("offers text input only under takeover and stops its stream when unmounted", 
       />
     )
   );
-  await screen.findByText("Test page");
+  await screen.findByDisplayValue("example.com");
   expect(text()).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Take control" }));
   const [taken] = core.sentTo("browserView.command") as Record<string, unknown>[];
@@ -123,6 +124,7 @@ it("says why the browser cannot be shown and reconnects from there", async () =>
             frame: null,
           }
         : undefined,
+    calls: (name) => (name === "browserView.command" ? { closed: false } : null),
   });
   let refreshed = 0;
   render(
@@ -136,7 +138,7 @@ it("says why the browser cannot be shown and reconnects from there", async () =>
     )
   );
   await screen.findByText(
-    "The agent is still finishing a browser action. Try again when it's done."
+    "The agent's last browser action hasn't finished. Reconnect in a moment; if it stays stuck, close the browser and ask the agent to open it again."
   );
   expect(screen.queryByRole("status", { name: "Loading browser…" })).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Reconnect" }));
@@ -144,6 +146,73 @@ it("says why the browser cannot be shown and reconnects from there", async () =>
     expect.objectContaining({ agent: "agent", session: "session" }),
   ]);
   expect(refreshed).toBe(1);
+  // A browser left busy by an action whose outcome is unknown stays so until it is closed;
+  // closing stops whatever the agent still runs, so the reader confirms it first.
+  await userEvent.click(screen.getByRole("button", { name: "Close browser" }));
+  const confirm = await screen.findByRole("dialog");
+  expect(confirm).toHaveTextContent(
+    "stops the browser action the agent may still be running"
+  );
+  await userEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(core.sentTo("browserView.command")).toEqual([]);
+  await userEvent.click(screen.getByRole("button", { name: "Close browser" }));
+  const closing = await screen.findByRole("dialog");
+  await userEvent.click(within(closing).getByRole("button", { name: "Close browser" }));
+  expect(core.sentTo("browserView.command")).toEqual([
+    expect.objectContaining({ agent: "agent", session: "session", operation: "close" }),
+  ]);
+});
+
+it("shows the browser again once the agent's action ends and the reader reconnects", async () => {
+  const binding = {
+    agent_id: "agent",
+    session_id: "session",
+    status: "ready",
+    control: "agent" as const,
+    busy: false,
+    updated_at: "2026-09-28T00:00:00.000000Z",
+  };
+  let view: Record<string, unknown> = {
+    tabs: [],
+    tab: "",
+    status: "disconnected",
+    controlling: false,
+    error: "busy",
+    pending: false,
+    frame: null,
+  };
+  const core = createScriptedCore({
+    values: (topic) => (topic.topic === "browserView" ? view : undefined),
+  });
+  render(
+    core.wrap(
+      <AgentBrowserPanel
+        workspaceId="workspace"
+        id="browser-panel"
+        binding={binding}
+        onRefresh={() => {}}
+      />
+    )
+  );
+  await userEvent.click(await screen.findByRole("button", { name: "Reconnect" }));
+  // The agent's action has ended: the core reads the tabs and streams the first one.
+  act(() => {
+    view = {
+      tabs: [{ tab_id: "tab", title: "Test page", url: "https://example.com" }],
+      tab: "tab",
+      status: "agent",
+      controlling: false,
+      error: null,
+      pending: false,
+      frame: frame(1),
+    };
+    core.changed("browserView");
+  });
+  await screen.findByDisplayValue("example.com");
+  expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Close browser" })).toBeNull();
+  expect(core.sentTo("browserView.command")).toEqual([]);
 });
 
 it("keeps a live screen when the browser refuses a takeover as busy", async () => {
@@ -177,14 +246,14 @@ it("keeps a live screen when the browser refuses a takeover as busy", async () =
       />
     )
   );
-  await screen.findByText("Test page");
+  await screen.findByDisplayValue("example.com");
   // The core's take_control was refused: the agent's action still runs, and its stream goes on.
   act(() => {
     view = { ...view, error: "busy" };
     core.changed("browserView");
   });
   const notice =
-    "The agent is still finishing a browser action. Try again when it's done.";
+    "The agent's last browser action hasn't finished. Reconnect in a moment; if it stays stuck, close the browser and ask the agent to open it again.";
   await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(notice));
   act(() => {
     view = { ...view, frame: frame(2) };
@@ -192,7 +261,8 @@ it("keeps a live screen when the browser refuses a takeover as busy", async () =
   });
   await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(notice));
   expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
-  expect(screen.getByText("Agent controlling")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Close browser" })).toBeNull();
+  expect(screen.getByText("Agent controlling")).toBeInTheDocument();
 });
 
 it("shows only the current participant's browser after switching, and asks the core to read it again", async () => {
@@ -328,4 +398,102 @@ it("words the header trigger and the panel in the reader's language", () => {
   } finally {
     initializeCommaI18n(["en"]);
   }
+});
+
+it("goes to a typed address only while the reader controls the tab, and moves between floating and docked", async () => {
+  const binding = {
+    agent_id: "agent",
+    session_id: "session",
+    status: "ready",
+    control: "agent" as const,
+    busy: false,
+    updated_at: "2026-09-28T00:00:00.000000Z",
+  };
+  let view: Record<string, unknown> = {
+    tabs: [{ tab_id: "tab", title: "Blank", url: "about:blank" }],
+    tab: "tab",
+    status: "agent",
+    controlling: false,
+    error: null,
+    pending: false,
+    frame: frame(1),
+  };
+  const core = createScriptedCore({
+    values: (topic) => (topic.topic === "browserView" ? view : undefined),
+    calls: () => null,
+  });
+  const places: string[] = [];
+  render(
+    core.wrap(
+      <AgentBrowserPanel
+        workspaceId="workspace"
+        id="browser-panel"
+        binding={binding}
+        onRefresh={() => {}}
+        place="floating"
+        onPlace={(place) => places.push(place)}
+      />
+    )
+  );
+  const address = await screen.findByRole("textbox", { name: "Address" });
+  // A blank tab shows no address; the agent's tab takes none from the reader.
+  expect(address).toHaveValue("");
+  expect(address).toHaveAttribute("readonly");
+  expect(address).toHaveAttribute("placeholder", "Take control to enter an address");
+  // A browser on no page yet says so instead of a blank screen.
+  expect(screen.getByText("No page open yet")).toBeInTheDocument();
+  expect(
+    screen.getByText(
+      "The agent hasn't opened a page. Take control to open one yourself."
+    )
+  ).toBeInTheDocument();
+
+  act(() => {
+    view = { ...view, controlling: true, status: "human" };
+    core.changed("browserView");
+  });
+  await waitFor(() => expect(address).not.toHaveAttribute("readonly"));
+  // Taking control of it goes straight to its address bar.
+  await waitFor(() => expect(address).toHaveFocus());
+  expect(
+    screen.getByText("Enter an address above to open a page.")
+  ).toBeInTheDocument();
+  fireEvent.change(address, { target: { value: "javascript:alert(1)" } });
+  fireEvent.submit(address.closest("form")!);
+  await screen.findByText("Enter an http or https address.");
+  fireEvent.change(address, { target: { value: "docs.example.com/start" } });
+  fireEvent.submit(address.closest("form")!);
+  await waitFor(() =>
+    expect(core.sentTo("browserView.input")).toEqual([
+      expect.objectContaining({
+        input: { type: "navigate", url: "https://docs.example.com/start" },
+      }),
+    ])
+  );
+  expect(screen.queryByText("Enter an http or https address.")).toBeNull();
+
+  await userEvent.click(screen.getByRole("button", { name: "Dock to sidebar" }));
+  await userEvent.click(screen.getByRole("button", { name: "Hide browser" }));
+  expect(places).toEqual(["docked", "closed"]);
+});
+
+it("sizes the floating window to its content: as wide as asked, narrower where the chat is too short", () => {
+  const area = { width: 1400, height: 900, top: 44 };
+  const shape = { chrome: 100, ratio: 16 / 9 };
+  // Its height is its content's: what is not the screen, and the screen at the window's width.
+  expect(placeWindow({ x: 600, y: 0, width: 720 }, area, shape)).toEqual({
+    x: 600,
+    y: 60,
+    width: 720,
+    height: 505,
+  });
+  // Taller content (the reader took control) in a short chat: narrower, all of it inside, under the header.
+  const short = { ...area, height: 500 };
+  const placed = placeWindow({ x: 600, y: 200, width: 720 }, short, {
+    chrome: 200,
+    ratio: 16 / 9,
+  });
+  expect(placed.y).toBe(60);
+  expect(placed.y + placed.height).toBeCloseTo(short.height - 16);
+  expect(placed.width).toBeLessThan(720);
 });

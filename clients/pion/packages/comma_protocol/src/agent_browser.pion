@@ -1,0 +1,323 @@
+// Remote agent browser wire protocol, 1:1 with `clients/packages/core/src/session-browsers.ts`,
+// `clients/packages/core/src/browser-views.ts`, and `clients/packages/app/src/components/chat/conversation/browser/browserInput.ts`.
+
+import "json"
+
+pub let SESSION_BROWSER_POLL_MS : Int64 = 10000L
+pub let SESSION_BROWSER_TIMEOUT_MS : Int64 = 10000L
+pub let BROWSER_VIEW_RECONNECT_MS : Int64 = 250L
+pub let BROWSER_VIEW_MAX_QUEUED : Int = 32
+pub let BROWSER_VIEW_MAX_TABS : Int = 32
+
+// GET /v1/comma/workspaces/{workspace}/browsers?conversation_id=...&participant_id=...
+pub fn session_browsers_path(workspace : String, conversation : String, participant : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/browsers?conversation_id=" + enc(conversation) + "&participant_id=" + enc(participant)
+}
+
+// POST /v1/comma/workspaces/{workspace}/browsers/{agent}/{session}
+pub fn browser_view_path(workspace : String, agent : String, session : String) -> String {
+  "/v1/comma/workspaces/" + enc(workspace) + "/browsers/" + enc(agent) + "/" + enc(session)
+}
+
+// GET /v1/comma/workspaces/{workspace}/browsers/{agent}/{session}/events?tab_id=...&viewer_id=...
+pub fn browser_view_events_path(workspace : String, agent : String, session : String, tab_id : String, viewer_id : String) -> String {
+  browser_view_path(workspace, agent, session) + "/events?tab_id=" + enc(tab_id) + "&viewer_id=" + enc(viewer_id)
+}
+
+// `bindingSchema` (session-browsers.ts:18).
+#derive(Eq, Debug)
+pub struct SessionBrowserBinding {
+  pub agent_id : String
+  pub session_id : String
+  pub status : String
+  // agent | handoff_pending | human | disconnected
+  pub control : String
+  pub busy : Bool
+  pub shared_storage : Bool
+  pub storage_error : Option[String]
+  pub updated_at : String
+}
+
+// `BrowserViewTab` (contract.ts:3255).
+#derive(Eq, Debug)
+pub struct BrowserViewTab {
+  pub tab_id : String
+  pub title : String
+  pub url : String
+}
+
+// `eventSchema.frame` (browser-views.ts:46).
+#derive(Eq, Debug)
+pub struct BrowserViewFrame {
+  pub data : String
+  pub tab_id : String
+  pub width : Double
+  pub height : Double
+}
+
+// `eventSchema` (browser-views.ts:41).
+#derive(Eq, Debug)
+pub struct BrowserViewEvent {
+  pub browser : SessionBrowserBinding
+  pub can_control : Bool
+  pub frame : Option[BrowserViewFrame]
+}
+
+// `resultSchema` (browser-views.ts:29).
+#derive(Eq, Debug)
+pub struct BrowserViewCommandResult {
+  pub browser : SessionBrowserBinding
+  pub tabs : Option[Array[BrowserViewTab]]
+}
+
+// `BrowserViewInput` (contract.ts:3265, browser-views.ts:58).
+#derive(Eq, Debug)
+pub enum BrowserViewInput {
+  Text(String)
+  Navigate(String)
+  KeyDown(String, String, Int, Int)
+  KeyUp(String, String, Int, Int)
+  MousePressed(Double, Double, String, Int, Int, Int)
+  MouseReleased(Double, Double, String, Int, Int, Int)
+  MouseMoved(Double, Double, String, Int, Int, Int)
+  MouseWheel(Double, Double, Double, Double, Int)
+}
+
+pub fn decode_session_browser_binding(v : json::Json, path : String) -> Result[SessionBrowserBinding, DecodeError] {
+  let _ = obj_of(v, path)?
+  Ok(SessionBrowserBinding::{
+    agent_id: req_str(v, "agent_id", path)?,
+    session_id: req_str(v, "session_id", path)?,
+    status: req_str(v, "status", path)?,
+    control: req_enum(v, "control", path, ["agent", "handoff_pending", "human", "disconnected"])?,
+    busy: req_bool(v, "busy", path)?,
+    shared_storage: opt_bool(v, "shared_storage", path)?.unwrap_or(false),
+    storage_error: nullish_str(v, "storage_error", path)?,
+    updated_at: req_str(v, "updated_at", path)?,
+  })
+}
+
+pub fn decode_session_browsers(v : json::Json, path : String) -> Result[Array[SessionBrowserBinding], DecodeError] {
+  let _ = obj_of(v, path)?
+  let rows = req_array(v, "browsers", path)?
+  let out : Array[SessionBrowserBinding] = []
+  let limit = if rows.length() > 50 { 50 } else { rows.length() }
+  for i in 0..<limit {
+    out.push(decode_session_browser_binding(rows[i], path + ".browsers[" + i.to_string() + "]")?)
+  }
+  Ok(out)
+}
+
+pub fn decode_browser_command_result(v : json::Json, path : String) -> Result[BrowserViewCommandResult, DecodeError] {
+  let browser = decode_session_browser_binding(v, path)?
+  let tabs = match opt_array(v, "tabs", path)? {
+    Some(rows) => {
+      let out : Array[BrowserViewTab] = []
+      let limit = if rows.length() > BROWSER_VIEW_MAX_TABS { BROWSER_VIEW_MAX_TABS } else { rows.length() }
+      for i in 0..<limit {
+        let p = path + ".tabs[" + i.to_string() + "]"
+        let _ = obj_of(rows[i], p)?
+        out.push(BrowserViewTab::{
+          tab_id: req_str(rows[i], "tab_id", p)?,
+          title: req_str(rows[i], "title", p)?,
+          url: req_str(rows[i], "url", p)?,
+        })
+      }
+      Some(out)
+    }
+    None => None
+  }
+  Ok(BrowserViewCommandResult::{ browser, tabs })
+}
+
+pub fn decode_browser_event(v : json::Json, path : String) -> Result[BrowserViewEvent, DecodeError] {
+  let _ = obj_of(v, path)?
+  let raw_browser = match v.get("browser") {
+    Some(b) => b
+    None => return Err(DecodeError::new(path + ".browser", "expected object"))
+  }
+  let browser = decode_session_browser_binding(raw_browser, path + ".browser")?
+  let can_control = req_bool(v, "can_control", path)?
+  let frame = match v.get("frame") {
+    None => None
+    Some(f) =>
+      if f is json::Json::Null {
+        None
+      } else {
+        let fp = path + ".frame"
+        let _ = obj_of(f, fp)?
+        let data = req_str_bounded(f, "data", fp, 0, 1400000)?
+        let tab_id = req_str(f, "tab_id", fp)?
+        let meta = match f.get("metadata") {
+          Some(m) => m
+          None => return Err(DecodeError::new(fp + ".metadata", "expected object"))
+        }
+        let _ = obj_of(meta, fp + ".metadata")?
+        let width = req_num(meta, "deviceWidth", fp + ".metadata")?
+        let height = req_num(meta, "deviceHeight", fp + ".metadata")?
+        Some(BrowserViewFrame::{ data, tab_id, width, height })
+      }
+  }
+  Ok(BrowserViewEvent::{ browser, can_control, frame })
+}
+
+pub fn encode_browser_command(viewer_id : String, operation : String, args : json::Json) -> json::Json {
+  jobj([
+    ("viewer_id", jstr(viewer_id)),
+    ("operation", jstr(operation)),
+    ("args", args),
+  ])
+}
+
+pub fn encode_browser_input(input : BrowserViewInput) -> json::Json {
+  match input {
+    BrowserViewInput::Text(text) => jobj([("type", jstr("text")), ("text", jstr(text))])
+    BrowserViewInput::Navigate(url) => jobj([("type", jstr("navigate")), ("url", jstr(url))])
+    BrowserViewInput::KeyDown(key, code, key_code, modifiers) =>
+      jobj([
+        ("type", jstr("keyDown")),
+        ("key", jstr(key)),
+        ("code", jstr(code)),
+        ("keyCode", jint(key_code.to_int64())),
+        ("modifiers", jint(modifiers.to_int64())),
+      ])
+    BrowserViewInput::KeyUp(key, code, key_code, modifiers) =>
+      jobj([
+        ("type", jstr("keyUp")),
+        ("key", jstr(key)),
+        ("code", jstr(code)),
+        ("keyCode", jint(key_code.to_int64())),
+        ("modifiers", jint(modifiers.to_int64())),
+      ])
+    BrowserViewInput::MousePressed(x, y, button, click_count, buttons, modifiers) =>
+      jobj([
+        ("type", jstr("mousePressed")),
+        ("x", json::Json::Float(x)),
+        ("y", json::Json::Float(y)),
+        ("button", jstr(button)),
+        ("clickCount", jint(click_count.to_int64())),
+        ("buttons", jint(buttons.to_int64())),
+        ("modifiers", jint(modifiers.to_int64())),
+      ])
+    BrowserViewInput::MouseReleased(x, y, button, click_count, buttons, modifiers) =>
+      jobj([
+        ("type", jstr("mouseReleased")),
+        ("x", json::Json::Float(x)),
+        ("y", json::Json::Float(y)),
+        ("button", jstr(button)),
+        ("clickCount", jint(click_count.to_int64())),
+        ("buttons", jint(buttons.to_int64())),
+        ("modifiers", jint(modifiers.to_int64())),
+      ])
+    BrowserViewInput::MouseMoved(x, y, button, click_count, buttons, modifiers) =>
+      jobj([
+        ("type", jstr("mouseMoved")),
+        ("x", json::Json::Float(x)),
+        ("y", json::Json::Float(y)),
+        ("button", jstr(button)),
+        ("clickCount", jint(click_count.to_int64())),
+        ("buttons", jint(buttons.to_int64())),
+        ("modifiers", jint(modifiers.to_int64())),
+      ])
+    BrowserViewInput::MouseWheel(x, y, delta_x, delta_y, modifiers) =>
+      jobj([
+        ("type", jstr("mouseWheel")),
+        ("x", json::Json::Float(x)),
+        ("y", json::Json::Float(y)),
+        ("button", jstr("none")),
+        ("clickCount", jint(0L)),
+        ("deltaX", json::Json::Float(delta_x)),
+        ("deltaY", json::Json::Float(delta_y)),
+        ("modifiers", jint(modifiers.to_int64())),
+      ])
+  }
+}
+
+fn is_ascii_ws(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0C || c == 0x0B
+}
+
+fn is_scheme_lead(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+}
+
+fn is_scheme_char(c : Int) -> Bool {
+  is_scheme_lead(c) || (c >= 0x30 && c <= 0x39) || c == 0x2B || c == 0x2D || c == 0x2E
+}
+
+// `browser-views.ts:68`: `/^https?:\/\/[^/?#\s]+/i`
+pub fn is_http_url(url : String) -> Bool {
+  if url.length() > 4096 {
+    return false
+  }
+  let lower = ascii_lower(url)
+  let rest = if lower.starts_with("https://") {
+    url.slice(8, url.length())
+  } else if lower.starts_with("http://") {
+    url.slice(7, url.length())
+  } else {
+    return false
+  }
+  if rest.length() == 0 {
+    return false
+  }
+  let first = rest.code_unit_at(0)
+  if first == 0x2F || first == 0x3F || first == 0x23 || is_ascii_ws(first) {
+    return false
+  }
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if is_ascii_ws(c) {
+      return false
+    }
+  }
+  true
+}
+
+// `browserInput.ts` `addressInput(text)`: an http(s) address as typed, `https://` before a bare host (`host:port` is
+// a bare host, not a scheme); None for another scheme or text that is no address.
+pub fn browser_address_url(text : String) -> Option[String] {
+  let typed = text.trim()
+  if typed.length() == 0 || typed.length() > 4096 {
+    return None
+  }
+  for i in 0..<typed.length() {
+    if is_ascii_ws(typed.code_unit_at(i)) {
+      return None
+    }
+  }
+  // Check if `typed` starts with `<scheme>:` where after `:` is `//` or a non-digit (`host:port` is a bare host).
+  let mut has_scheme = false
+  if is_scheme_lead(typed.code_unit_at(0)) {
+    let mut i = 1
+    while i < typed.length() && is_scheme_char(typed.code_unit_at(i)) {
+      i += 1
+    }
+    if i < typed.length() && typed.code_unit_at(i) == 0x3A {
+      let after = i + 1
+      if after + 1 < typed.length() && typed.code_unit_at(after) == 0x2F && typed.code_unit_at(after + 1) == 0x2F {
+        has_scheme = true
+      } else if after < typed.length() {
+        let next = typed.code_unit_at(after)
+        if !(next >= 0x30 && next <= 0x39) {
+          has_scheme = true
+        }
+      } else {
+        has_scheme = true
+      }
+    }
+  }
+  let candidate = if has_scheme { typed } else { "https://" + typed }
+  if !is_http_url(candidate) {
+    return None
+  }
+  // Normalize scheme to lowercase (`HTTP://` -> `http://`, `HTTPS://` -> `https://`)
+  let lower = ascii_lower(candidate)
+  if lower.starts_with("https://") {
+    Some("https://" + candidate.slice(8, candidate.length()))
+  } else if lower.starts_with("http://") {
+    Some("http://" + candidate.slice(7, candidate.length()))
+  } else {
+    None
+  }
+}

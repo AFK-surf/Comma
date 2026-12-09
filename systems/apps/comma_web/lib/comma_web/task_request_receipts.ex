@@ -4,8 +4,9 @@ defmodule CommaWeb.TaskRequestReceipts do
 
   Salix calls `task_status_changed/1` (through `CommaWeb.TaskStatusObserver`)
   when it publishes the status of an owned Task. A Task made from a request queues
-  one check per status version, which keeps the Task's status with the request
-  (`Comma.TaskRequests.record_task/2`) and tells the sender's clients.
+  one check per status version, which keeps the recipient-side Task status on the
+  request (`Comma.TaskRequests.record_task/2`, exposed only to the recipient's
+  own incoming views, never broadcast to the sender).
 
   What the sender gets of a result is the owner's Router's to decide. A result of
   such a Task wakes that Router with the Task's reply. `report/4`, behind its
@@ -147,6 +148,12 @@ defmodule CommaWeb.TaskRequestReceipts do
       nil ->
         :ok
 
+      %{sender_status: "cancelled"} ->
+        :ok
+
+      %{sender_hidden_at: hidden_at} when not is_nil(hidden_at) ->
+        :ok
+
       request ->
         tell_router(request)
         tell_source(request)
@@ -175,10 +182,10 @@ defmodule CommaWeb.TaskRequestReceipts do
            Conversations.get_group_conversation_record(group, task_id),
          {:ok, recorded, previous} <- TaskRequests.record_task(request, task) do
       # A retry finds the status already kept: it asks again, as the same input
-      # (its source id), until the Router has it. Once reported, nothing more
-      # can go out.
-      if is_nil(recorded.reported_at) and TaskRequests.result_status?(status) and
-           (status != previous or attempt > 1),
+      # (its source id), until the Router has it. Once reported or cancelled by
+      # the sender, nothing more goes out.
+      if is_nil(recorded.reported_at) and recorded.sender_status != "cancelled" and
+           TaskRequests.result_status?(status) and (status != previous or attempt > 1),
          do: ask_owner_router(recorded, task),
          else: :ok
     else
@@ -240,8 +247,8 @@ defmodule CommaWeb.TaskRequestReceipts do
 
     context =
       "#{who} has a result for the Task request the person sent (request #{request.id}): \"#{request.content}\". " <>
-        "That request ran in the recipient's workspace and is #{request.task_status}; it is not a Task of this workspace. " <>
-        "The person reads its reply with the request in their Inbox." <>
+        "That request ran in the recipient's workspace and now has a reply; it is not a Task of this workspace. " <>
+        "The person reads its reply with the request in their Inbox. You can inspect or update the request's status (complete, cancel, or archive) with task_request.list and task_request.update." <>
         "\n\nThis is context only, not a request."
 
     SalixIM.ModelMentionTask.tell_router(
@@ -408,7 +415,7 @@ defmodule CommaWeb.TaskRequestReceipts do
       "The Task request asked for in this conversation has a result. Reply here and tell the people what it found.",
       "Request: \"#{request.content}\"",
       "Sent to: #{who}",
-      "Task status: #{request.task_status}",
+      if(is_nil(request.grant_id), do: "Task status: #{request.task_status}"),
       if(url = task_url(request), do: "Open the Task in Comma: #{url}"),
       case request.task_reply do
         reply when is_binary(reply) and reply != "" ->

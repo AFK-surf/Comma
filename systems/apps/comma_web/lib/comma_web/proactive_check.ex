@@ -83,6 +83,12 @@ defmodule CommaWeb.ProactiveCheck do
   # reserve-eligible cost. A handled matter stays handled for longer.
   @repeat_ms 24 * 60 * 60 * 1000
   @handled_repeat_ms 7 * 24 * 60 * 60 * 1000
+  @cross_mailbox_dedup_ms 10 * 60 * 1000
+  @code_max_age_ms 10 * 60 * 1000
+  @code_future_skew_ms 60 * 1000
+  @prep_min_lead_ms 5 * 60 * 1000
+  @wakeup_safety_margin_ms 2_000
+  @wakeup_min_delay_ms 5_000
   @levels_by_rank ~w(low normal ask high critical)
   @started_calendar_veto_reason "Calendar event has already started."
   @routine_calendar_reminder_veto_reason "Automated calendar reminder email; pre-meeting prep handles upcoming meetings."
@@ -168,6 +174,11 @@ defmodule CommaWeb.ProactiveCheck do
 
       case consume(workspace, ctx, home, profile) do
         {:ok, outcome} ->
+          if outcome != :off do
+            schedule_wakeup(profile.id)
+            maybe_enqueue_followup(profile.id)
+          end
+
           Logger.info(
             "proactive_check outcome=#{outcome} locale=#{Comma.Accounts.locale(profile.user_id)}"
           )
@@ -182,6 +193,56 @@ defmodule CommaWeb.ProactiveCheck do
       # A removed profile or an owner who left the workspace has nothing to tell.
       _ -> :ok
     end
+  end
+
+  @doc false
+  def schedule_wakeup(profile_id, now_ms \\ SystemsClock.system_time(:millisecond))
+      when is_binary(profile_id) and is_integer(now_ms) do
+    case MemberSourceItems.next_wakeup_at(profile_id, now_ms) do
+      wakeup_ms when is_integer(wakeup_ms) ->
+        scheduled_ms = max(wakeup_ms + @wakeup_safety_margin_ms, now_ms + @wakeup_min_delay_ms)
+
+        %{"profile_id" => profile_id, "wakeup" => true}
+        |> new(
+          scheduled_at: DateTime.from_unix!(scheduled_ms, :millisecond),
+          unique: [
+            period: :infinity,
+            fields: [:worker, :args],
+            states: [:available, :scheduled]
+          ],
+          replace: [scheduled: [:scheduled_at]]
+        )
+        |> then(&Oban.insert(Comma.Oban, &1))
+
+        :ok
+
+      nil ->
+        :ok
+    end
+  rescue
+    _ -> :ok
+  end
+
+  @doc false
+  def maybe_enqueue_followup(profile_id) when is_binary(profile_id) do
+    if not billing_cooldown_active?(profile_id) and
+         not provider_cooldown_active?(profile_id) and
+         MemberSourceItems.unscreened_pending?(profile_id) do
+      %{"profile_id" => profile_id}
+      |> new(
+        schedule_in: 1,
+        unique: [
+          period: :infinity,
+          fields: [:worker, :args],
+          states: [:available, :scheduled]
+        ]
+      )
+      |> then(&Oban.insert(Comma.Oban, &1))
+    end
+
+    :ok
+  rescue
+    _ -> :ok
   end
 
   @doc """
@@ -250,29 +311,144 @@ defmodule CommaWeb.ProactiveCheck do
             )
           end
 
-          if fresh == [] and prep_items == [] do
-            {:ok, :idle}
-          else
-            # A mail's attachments are read before its first judgment: the text
-            # often only points to them ("details in the attached file").
-            fresh = Enum.map(fresh, &with_attachments(ctx, &1))
+          {prep_items, prep_deferred?} = gate_prep_budget(conversation, owner, prep_items, now)
 
-            matters =
-              (fresh
-               |> CommaWeb.ProactiveMatters.group()
-               |> SalixStore.ProactiveKernel.coalesce_bursts()) ++ prep_items
+          cond do
+            fresh == [] and prep_items == [] and prep_deferred? ->
+              {:ok, :deferred}
 
-            screen_and_route(
-              workspace,
-              ctx,
-              home,
-              profile,
-              conversation,
-              matters,
-              now
-            )
+            fresh == [] and prep_items == [] ->
+              {:ok, :idle}
+
+            true ->
+              # A mail's attachments are read before its first judgment: the text
+              # often only points to them ("details in the attached file").
+              fresh = Enum.map(fresh, &with_attachments(ctx, &1))
+
+              matters =
+                (fresh
+                 |> CommaWeb.ProactiveMatters.group()
+                 |> SalixStore.ProactiveKernel.coalesce_bursts()) ++ prep_items
+
+              {remaining, fast_outcomes, conversation} =
+                route_otp_fast_pass(
+                  workspace,
+                  ctx,
+                  home,
+                  profile,
+                  conversation,
+                  matters,
+                  now
+                )
+
+              case Enum.find(fast_outcomes, &(elem(&1, 0) != :ok)) do
+                nil when remaining == [] ->
+                  {:ok, summary(fast_outcomes, [])}
+
+                nil ->
+                  case screen_and_route(
+                         workspace,
+                         ctx,
+                         home,
+                         profile,
+                         conversation,
+                         remaining,
+                         now
+                       ) do
+                    {:ok, rest_outcome} ->
+                      {:ok, merge_outcomes(summary(fast_outcomes, []), rest_outcome)}
+
+                    error ->
+                      error
+                  end
+
+                error ->
+                  error
+              end
           end
       end
+    end
+  end
+
+  defp route_otp_fast_pass(workspace, ctx, home, profile, conversation, matters, now) do
+    annotated =
+      Enum.map(matters, fn matter ->
+        {matter, CommaWeb.ProactiveOtpFastPath.candidate_code(matter, now)}
+      end)
+
+    if Enum.all?(annotated, &(elem(&1, 1) == :none)) do
+      {matters, [], conversation}
+    else
+      locale = Comma.Accounts.locale(profile.user_id)
+
+      classified =
+        annotated
+        |> SystemsClock.async_stream(
+          fn
+            {matter, {:ok, code}} ->
+              {matter,
+               CommaWeb.ProactiveOtpFastPath.classify_and_build(ctx, matter, code, locale)}
+
+            {matter, :none} ->
+              {matter, :escalate}
+          end,
+          max_concurrency: 4,
+          timeout: 3_000,
+          on_timeout: :kill_task,
+          ordered: true
+        )
+        |> Enum.zip(matters)
+        |> Enum.map(fn
+          {{:ok, result}, _matter} -> result
+          {{:exit, _reason}, matter} -> {matter, :escalate}
+        end)
+
+      {fast_hits, escalates} =
+        Enum.split_with(classified, fn
+          {_matter, {:fast_pass, _, _}} -> true
+          _ -> false
+        end)
+
+      {to_deliver, overflow} = Enum.split(fast_hits, @handoffs_per_check)
+
+      {outcomes, final_conv} =
+        Enum.map_reduce(to_deliver, conversation, fn {_matter, {:fast_pass, item, message}},
+                                                     conv ->
+          result =
+            dispose(workspace, ctx, home, profile, conv, item, message, now, :free)
+
+          Logger.info("proactive_check otp_fastpass outcome=#{inspect(elem(result, 1))}")
+
+          next_conv =
+            case {result, ctx} do
+              {{:ok, :routed}, %{group_id: group_id}} when is_binary(group_id) ->
+                case Conversations.get_group_conversation_record(group_id, home) do
+                  {:ok, %{} = refreshed} -> refreshed
+                  _ -> conv
+                end
+
+              _ ->
+                conv
+            end
+
+          {result, next_conv}
+        end)
+
+      remaining =
+        Enum.map(overflow, &elem(&1, 0)) ++ Enum.map(escalates, &elem(&1, 0))
+
+      {remaining, outcomes, final_conv}
+    end
+  end
+
+  defp merge_outcomes(a, b) do
+    cond do
+      :routed in [a, b] -> :routed
+      :off in [a, b] -> :off
+      :deferred in [a, b] -> :deferred
+      :withdrawn in [a, b] -> :withdrawn
+      :quiet in [a, b] -> :quiet
+      true -> :idle
     end
   end
 
@@ -961,10 +1137,20 @@ defmodule CommaWeb.ProactiveCheck do
             settle_screened(ctx, home, profile, conversation, matter, result, now)
           end)
 
-        {now_batch, _later} =
+        {deduped_handoffs, duplicate_handoffs} =
           handoffs
-          |> Enum.sort_by(fn {item, _message} -> {due_ms(item) || :infinity, arrived(item)} end)
-          |> Enum.split(@handoffs_per_check)
+          |> Enum.sort_by(fn {item, _message} ->
+            {handoff_deadline_ms(item), arrived(item)}
+          end)
+          |> dedupe_cross_mailbox_handoffs()
+
+        Enum.each(duplicate_handoffs, fn {dup_item, kept_key} ->
+          settle([dup_item], "duplicate", dup_item["urgency"], dup_item["assessment"],
+            of: kept_key
+          )
+        end)
+
+        {now_batch, _later} = Enum.split(deduped_handoffs, @handoffs_per_check)
 
         meeting_busy =
           if now_batch == [],
@@ -972,15 +1158,15 @@ defmodule CommaWeb.ProactiveCheck do
             else:
               SalixStore.ProactiveKernel.active_meeting_end_ms(calendar_events(profile.id), now)
 
-        outcomes =
-          Enum.map(now_batch, fn {item, message} ->
+        {outcomes, _latest_conv} =
+          Enum.map_reduce(now_batch, conversation, fn {item, message}, conv ->
             result =
               dispose(
                 workspace,
                 ctx,
                 home,
                 profile,
-                conversation,
+                conv,
                 item,
                 message,
                 now,
@@ -992,7 +1178,19 @@ defmodule CommaWeb.ProactiveCheck do
                 "outcome=#{inspect(elem(result, 1))}"
             )
 
-            result
+            next_conv =
+              case {result, ctx} do
+                {{:ok, :routed}, %{group_id: group_id}} when is_binary(group_id) ->
+                  case Conversations.get_group_conversation_record(group_id, home) do
+                    {:ok, %{} = refreshed} -> refreshed
+                    _ -> conv
+                  end
+
+                _ ->
+                  conv
+              end
+
+            {result, next_conv}
           end)
 
         case Enum.find(outcomes, &(elem(&1, 0) != :ok)) do
@@ -1007,6 +1205,113 @@ defmodule CommaWeb.ProactiveCheck do
         item <- items,
         event = ProactiveAttentionSource.calendar_event(item),
         do: event
+  end
+
+  defp handoff_deadline_ms(item), do: due_ms(item) || item["prep_start_ms"] || :infinity
+
+  defp gate_prep_budget(_conversation, _owner, [], _now_ms), do: {[], false}
+
+  defp gate_prep_budget(conversation, owner, prep_items, now_ms) do
+    handoff = MailInteraction.prep_budget(conversation, owner, :handoff, now_ms)
+    notify = MailInteraction.handoff_notification_budget(conversation, owner, :prep, now_ms)
+
+    case {handoff, notify} do
+      {{:open, _}, {:open, _}} ->
+        {prep_items, false}
+
+      _ ->
+        opens =
+          case {handoff, notify} do
+            {{:closed, a}, {:closed, b}} -> max(a, b)
+            {{:closed, a}, _} -> a
+            {_, {:closed, b}} -> b
+          end
+
+        Enum.each(prep_items, fn item ->
+          settle([item], "deferred", "normal", %{"role" => "reference", "prep" => true},
+            reason: "prep_budget",
+            next_at: opens,
+            pool: "prep"
+          )
+        end)
+
+        {[], true}
+    end
+  end
+
+  @doc false
+  def dedupe_cross_mailbox_handoffs(handoffs) when is_list(handoffs) do
+    {kept_rev, dup_rev, _seen} =
+      Enum.reduce(handoffs, {[], [], []}, fn {item, _message} = entry, {kept, dups, seen_mails} ->
+        case cross_mailbox_signature(item) do
+          nil ->
+            {[entry | kept], dups, seen_mails}
+
+          {source_id, subject, ts_ms} ->
+            match =
+              Enum.find(seen_mails, fn {kept_source, kept_subject, kept_ts, _kept_key} ->
+                kept_source != source_id and kept_subject == subject and
+                  abs(kept_ts - ts_ms) <= @cross_mailbox_dedup_ms
+              end)
+
+            case match do
+              {_kept_source, _kept_subject, _kept_ts, kept_key} ->
+                {kept, [{item, kept_key} | dups], seen_mails}
+
+              nil ->
+                {[entry | kept], dups, [{source_id, subject, ts_ms, item_key(item)} | seen_mails]}
+            end
+        end
+      end)
+
+    {Enum.reverse(kept_rev), Enum.reverse(dup_rev)}
+  end
+
+  defp cross_mailbox_signature(%{"toolkit" => toolkit} = item)
+       when toolkit in ~w(gmail outlook) do
+    if synthetic?(item) or code?(item) do
+      nil
+    else
+      subject = normalize_mail_subject(item["title"])
+      source_id = item["sourceId"]
+      ts_ms = mail_dedup_ms(item)
+
+      if is_binary(source_id) and source_id != "" and String.length(subject) >= 8 and
+           is_integer(ts_ms) do
+        {source_id, subject, ts_ms}
+      end
+    end
+  end
+
+  defp cross_mailbox_signature(_item), do: nil
+
+  defp normalize_mail_subject(title) when is_binary(title) do
+    title
+    |> String.trim()
+    |> strip_mail_subject_prefixes()
+    |> String.downcase()
+    |> String.replace(~r/\s+/u, " ")
+    |> String.trim()
+  end
+
+  defp normalize_mail_subject(_other), do: ""
+
+  defp strip_mail_subject_prefixes(text) do
+    stripped = Regex.replace(~r/^(?:(?:re|fwd?|回复|转发)\s*[:：]\s*)+/iu, text, "")
+    if stripped == text, do: text, else: strip_mail_subject_prefixes(String.trim(stripped))
+  end
+
+  defp mail_dedup_ms(item) do
+    case ProactiveAttentionSource.age_from(item) do
+      %DateTime{} = dt ->
+        DateTime.to_unix(dt, :millisecond)
+
+      _ ->
+        case item["arrivedAt"] do
+          %DateTime{} = dt -> DateTime.to_unix(dt, :millisecond)
+          _ -> nil
+        end
+    end
   end
 
   # One screened matter: settled now, or a handoff to dispose.
@@ -1587,6 +1892,7 @@ defmodule CommaWeb.ProactiveCheck do
     pool =
       cond do
         code?(item) -> "code"
+        prep?(item) -> "prep"
         signal?(item) -> "signal"
         reserve_eligible?(item, now) -> "reserve"
         true -> "ordinary"
@@ -1596,13 +1902,17 @@ defmodule CommaWeb.ProactiveCheck do
     item = Map.put(item, "pool", pool)
 
     busy_until_ms =
-      SalixStore.ProactiveKernel.effective_busy_until(
-        pool_atom(pool),
-        case meeting_busy do
-          {:busy, until_ms} -> until_ms
-          _ -> nil
-        end
-      )
+      if pool == "prep" do
+        nil
+      else
+        SalixStore.ProactiveKernel.effective_busy_until(
+          pool_atom(pool),
+          case meeting_busy do
+            {:busy, until_ms} -> until_ms
+            _ -> nil
+          end
+        )
+      end
 
     cond do
       not routable?(item) ->
@@ -1618,21 +1928,26 @@ defmodule CommaWeb.ProactiveCheck do
         settle([item], "duplicate", item["urgency"], item["assessment"], of: repeat)
         {:ok, :quiet}
 
+      pool == "code" and code_freshness(item, now_ms) == :expired ->
+        settle([item], "quiet", item["urgency"], item["assessment"],
+          pool: pool,
+          decision: item["decision"],
+          reason: "Verification code expired (> 10 minutes old)"
+        )
+
+        {:ok, :quiet}
+
       true ->
-        {handoff, notify} =
+        handoff =
           case pool do
-            "code" ->
-              {MailInteraction.code_budget(conversation, owner, :handoff, now_ms),
-               MailInteraction.code_budget(conversation, owner, :notification, now_ms)}
-
-            "signal" ->
-              {MailInteraction.signal_budget(conversation, owner, :handoff, now_ms),
-               MailInteraction.signal_budget(conversation, owner, :notification, now_ms)}
-
-            _ ->
-              {MailInteraction.automatic_budget(conversation, owner, now_ms, reserve),
-               MailInteraction.notification_budget(conversation, owner, now_ms, reserve)}
+            "code" -> MailInteraction.code_budget(conversation, owner, :handoff, now_ms)
+            "prep" -> MailInteraction.prep_budget(conversation, owner, :handoff, now_ms)
+            "signal" -> MailInteraction.signal_budget(conversation, owner, :handoff, now_ms)
+            _ -> MailInteraction.automatic_budget(conversation, owner, now_ms, reserve)
           end
+
+        notify =
+          MailInteraction.handoff_notification_budget(conversation, owner, pool, now_ms, key)
 
         case {handoff, notify, busy_until_ms} do
           {{:open, _}, {:open, _}, nil} ->
@@ -1723,36 +2038,59 @@ defmodule CommaWeb.ProactiveCheck do
     # were not read before the screening is read now; that read is evidence
     # the screening did not have (`linked_after_screening`), and the Router
     # may withhold the matter for it.
+    direct_code? = direct_code_eligible?(item, message, now_ms)
+
     evidence =
-      if Map.has_key?(item, "linked") do
-        %{"linked" => item["linked"]}
-      else
-        %{
-          "linked_after_screening" =>
-            CommaWeb.ProactiveEvidence.linked(
-              workspace,
-              profile.user_id,
-              profile.sources,
-              item
-            )
-        }
+      cond do
+        direct_code? ->
+          %{}
+
+        Map.has_key?(item, "linked") ->
+          %{"linked" => item["linked"]}
+
+        true ->
+          %{
+            "linked_after_screening" =>
+              CommaWeb.ProactiveEvidence.linked(
+                workspace,
+                profile.user_id,
+                profile.sources,
+                item
+              )
+          }
       end
 
     evidence =
-      if is_list(item["research"]) and item["research"] != [],
+      if not direct_code? and is_list(item["research"]) and item["research"] != [],
         do: Map.put(evidence, "research", item["research"]),
         else: evidence
 
     evidence =
-      case CommaWeb.ProactiveExecution.resolve(
-             workspace,
-             ctx.group_id,
-             profile.user_id,
-             item,
-             evidence
-           ) do
-        %{} = execution -> Map.put(evidence, "execution", execution)
-        nil -> evidence
+      if direct_code? do
+        evidence
+      else
+        case CommaWeb.ProactiveExecution.resolve(
+               workspace,
+               ctx.group_id,
+               profile.user_id,
+               item,
+               evidence
+             ) do
+          %{} = execution -> Map.put(evidence, "execution", execution)
+          nil -> evidence
+        end
+      end
+
+    evidence =
+      if direct_code? do
+        evidence
+      else
+        Map.put(evidence, "delivery", %{
+          "app_active" => Comma.Accounts.present?(profile.user_id),
+          "personal_targets" =>
+            CommaWeb.ProactiveDelivery.personal_targets(workspace, profile.user_id),
+          "notebook" => CommaWeb.ProactiveNotebook.locate(workspace, profile.user_id)
+        })
       end
 
     _ = CommaWeb.ProactiveUnreadFallback.ensure_read_baseline(workspace)
@@ -1769,7 +2107,9 @@ defmodule CommaWeb.ProactiveCheck do
 
         _ ->
           MemberSourceItems.while_pending(item["record"], fn ->
-            route(ctx, home, profile.user_id, conversation, item, message, evidence)
+            route(ctx, home, profile.user_id, conversation, item, message, evidence,
+              direct_code?: direct_code?
+            )
           end)
       end
 
@@ -1787,12 +2127,30 @@ defmodule CommaWeb.ProactiveCheck do
         # Nothing is sent. The other judged items wait for the next check.
         {:ok, :withdrawn}
 
-      {:error, :proactive_budget_exhausted} ->
-        # Another check spent the last handoff meanwhile: settle as deferred so
-        # the item waits for the budget to reopen instead of re-burning LLM calls.
+      {:error, reason}
+      when reason in [:proactive_budget_exhausted, :proactive_notification_budget_exhausted] ->
+        # Another check spent the last handoff or holds an in-flight notification
+        # slot meanwhile: settle as deferred so the item waits for the budget to
+        # reopen instead of burning a doomed handoff.
         pool = item["pool"] || "ordinary"
-        opens_at = budget_reopen_after_race(ctx, home, profile.user_id, pool, now_ms)
-        defer_handoff(item, pool, "handoff_budget", opens_at, busy_until_ms, now_ms)
+
+        {budget_kind, defer_reason} =
+          if reason == :proactive_budget_exhausted,
+            do: {:handoff, "handoff_budget"},
+            else: {:notification, "notification_budget"}
+
+        opens_at =
+          budget_reopen_after_race(
+            ctx,
+            home,
+            profile.user_id,
+            pool,
+            budget_kind,
+            item_key(item),
+            now_ms
+          )
+
+        defer_handoff(item, pool, defer_reason, opens_at, busy_until_ms, now_ms)
 
       {:error, :proactive_disabled} ->
         settle([item], "off")
@@ -1807,16 +2165,29 @@ defmodule CommaWeb.ProactiveCheck do
     end
   end
 
-  defp budget_reopen_after_race(ctx, home, owner, pool, now_ms) do
+  defp budget_reopen_after_race(ctx, home, owner, pool, budget_kind, key, now_ms) do
     fallback = now_ms + 30 * 60 * 1000
 
     with {:ok, fresh_conv} <- Conversations.get_group_conversation_record(ctx.group_id, home) do
       status =
-        case pool do
-          "code" -> MailInteraction.code_budget(fresh_conv, owner, :handoff, now_ms)
-          "signal" -> MailInteraction.signal_budget(fresh_conv, owner, :handoff, now_ms)
-          "reserve" -> MailInteraction.automatic_budget(fresh_conv, owner, now_ms, true)
-          _ -> MailInteraction.automatic_budget(fresh_conv, owner, now_ms, false)
+        case {budget_kind, pool} do
+          {:notification, _} ->
+            MailInteraction.handoff_notification_budget(fresh_conv, owner, pool, now_ms, key)
+
+          {:handoff, "code"} ->
+            MailInteraction.code_budget(fresh_conv, owner, :handoff, now_ms)
+
+          {:handoff, "prep"} ->
+            MailInteraction.prep_budget(fresh_conv, owner, :handoff, now_ms)
+
+          {:handoff, "signal"} ->
+            MailInteraction.signal_budget(fresh_conv, owner, :handoff, now_ms)
+
+          {:handoff, "reserve"} ->
+            MailInteraction.automatic_budget(fresh_conv, owner, now_ms, true)
+
+          {:handoff, _} ->
+            MailInteraction.automatic_budget(fresh_conv, owner, now_ms, false)
         end
 
       case status do
@@ -1868,7 +2239,34 @@ defmodule CommaWeb.ProactiveCheck do
   defp pool_atom(_ordinary), do: :ordinary
 
   defp code?(item), do: get_in(item, ["assessment", "code"]) == true
+  defp prep?(item), do: get_in(item, ["assessment", "prep"]) == true
   defp signal?(item), do: get_in(item, ["assessment", "signal"]) == true
+
+  defp direct_code_eligible?(item, message, now_ms) do
+    item["pool"] == "code" and
+      code?(item) and
+      item["decision"] == "interrupt" and
+      item["relationship"] != "in_your_junk_folder" and
+      not synthetic?(item) and
+      code_freshness(item, now_ms) == :fresh and
+      is_binary(message) and String.trim(message) != ""
+  end
+
+  defp code_freshness(item, now_ms) when is_integer(now_ms) do
+    case ProactiveAttentionSource.age_from(item) do
+      %DateTime{} = at ->
+        age_ms = now_ms - DateTime.to_unix(at, :millisecond)
+
+        cond do
+          age_ms > @code_max_age_ms -> :expired
+          age_ms < -@code_future_skew_ms -> :unknown
+          true -> :fresh
+        end
+
+      _ ->
+        :unknown
+    end
+  end
 
   defp outcome("waiting"), do: "waiting"
   defp outcome(_role), do: "quiet"
@@ -2071,7 +2469,13 @@ defmodule CommaWeb.ProactiveCheck do
       %{"meeting_prep" => true} = item ->
         if outcome == "deferred" do
           next_at = opts[:next_at] || now_ms + 300_000
-          CommaWeb.ProactiveMeetingPrep.mark_deferred(item, next_at, now_ms)
+          prep_cutoff = prep_window_cutoff(item)
+
+          if is_integer(prep_cutoff) and next_at > prep_cutoff do
+            CommaWeb.ProactiveMeetingPrep.mark_checked(item, now_ms)
+          else
+            CommaWeb.ProactiveMeetingPrep.mark_deferred(item, next_at, now_ms)
+          end
         else
           CommaWeb.ProactiveMeetingPrep.mark_checked(item, now_ms)
         end
@@ -2111,6 +2515,11 @@ defmodule CommaWeb.ProactiveCheck do
 
     :ok
   end
+
+  defp prep_window_cutoff(%{"prep_start_ms" => start_ms}) when is_integer(start_ms),
+    do: start_ms - @prep_min_lead_ms
+
+  defp prep_window_cutoff(_item), do: nil
 
   defp retry(items) do
     now = SystemsClock.system_time(:millisecond)
@@ -2412,6 +2821,9 @@ defmodule CommaWeb.ProactiveCheck do
       |> Map.put("role", role)
       |> then(&if(signal_only? or decision == "signal", do: Map.put(&1, "code", false), else: &1))
       |> then(&if(decision == "signal", do: Map.put(&1, "signal", true), else: &1))
+      |> then(
+        &if(synthetic?(matter) and decision == "signal", do: Map.put(&1, "prep", true), else: &1)
+      )
       |> then(
         &if(answer["link"] in RecommendationRenderer.attention_links(),
           do: Map.put(&1, "link", answer["link"]),
@@ -2948,10 +3360,12 @@ defmodule CommaWeb.ProactiveCheck do
 
   defp message_age_ms(_message, _now_ms), do: nil
 
-  defp route(ctx, home, owner, conversation, item, message, evidence) do
+  defp route(ctx, home, owner, conversation, item, message, evidence, opts \\ []) do
     ref = reference(item)
     key = MailInteraction.key(item["sourceId"], ref["source_ref"])
     current = MailInteraction.entries(conversation)[key]
+    text = CommaWeb.Proactive.message(message, item["title"], item["url"])
+    read_recipe = ref["live_read"] || ref["read"]
 
     command =
       %{
@@ -2982,14 +3396,15 @@ defmodule CommaWeb.ProactiveCheck do
         "message_id" => ref["observation_id"],
         "subject" => item["title"],
         "source_url" => item["url"],
-        "read" => ref["live_read"] || ref["read"],
-        "text" => CommaWeb.Proactive.message(message, item["title"], item["url"]),
+        "read" => read_recipe,
+        "text" => text,
         # What the matter's links said when it was screened, or, for a matter
         # whose links the screening did not read, when it was handed over.
         "linked" => evidence["linked"],
         "linked_after_screening" => evidence["linked_after_screening"],
         "research" => evidence["research"],
-        "execution" => evidence["execution"]
+        "execution" => evidence["execution"],
+        "delivery" => evidence["delivery"]
       }
       |> then(fn map ->
         case Comma.ProviderDisplay.channel_label(
@@ -2998,6 +3413,44 @@ defmodule CommaWeb.ProactiveCheck do
              ) do
           channel when is_binary(channel) -> Map.put(map, "channel", channel)
           _ -> map
+        end
+      end)
+      |> then(fn map ->
+        if Keyword.get(opts, :direct_code?, false) do
+          direct_meta =
+            %{
+              "proactive_direct" => true,
+              "proactive_pool" => "code",
+              "source_url" => item["url"]
+            }
+            |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+            |> Map.new()
+
+          router_ctx =
+            %{
+              "account_id" => item["sourceId"],
+              "toolkit" => item["toolkit"],
+              "url" => item["url"],
+              "read" => read_recipe,
+              "pool" => "code",
+              "text" => text
+            }
+            |> Enum.reject(fn {_k, v} -> v in [nil, ""] end)
+            |> Map.new()
+
+          Map.put(map, "direct_home", %{
+            "content" => [%{"type" => "text", "text" => text}],
+            "metadata" => direct_meta,
+            "kind" => "code",
+            "reason" => "direct_verification_code",
+            "client_request_prefix" => "proactive-code:",
+            "context_key_prefix" => "proactive-code-ctx:",
+            "event_type" => "proactive_code_notified",
+            "advise_router" => false,
+            "router_context" => router_ctx
+          })
+        else
+          map
         end
       end)
 

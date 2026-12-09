@@ -351,3 +351,49 @@ export const MicrosoftTeamsAppTileLogo = meetingAppTile(
   MicrosoftTeamsProviderLogo,
   "microsoft-teams"
 );
+
+/** Zoom's bare camera mark. */
+export function ZoomProviderLogo(props: ProviderBrandLogoProps) {
+  return (
+    <svg
+      height="24"
+      width="24"
+      {...props}
+      aria-hidden="true"
+      data-provider-logo="zoom"
+      fill="none"
+      focusable="false"
+      viewBox="0 0 24 24"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <path
+        fill="#2D8CFF"
+        d="M4.2 7.5h8.2c1.66 0 3 1.34 3 3v4.8c0 .66-.54 1.2-1.2 1.2H6c-1.66 0-3-1.34-3-3V8.7c0-.66.54-1.2 1.2-1.2zm12.3 2.55 3.65-2.55c.5-.35 1.15.01 1.15.62v7.76c0 .61-.65.97-1.15.62l-3.65-2.55v-3.9z"
+      />
+    </svg>
+  );
+}
+
+/** Zoom's rounded app tile, matching desktop meeting platform tiles. */
+export function ZoomAppTileLogo(props: ProviderBrandLogoProps) {
+  return (
+    <svg
+      height="24"
+      width="24"
+      {...props}
+      aria-hidden="true"
+      data-provider-logo="zoom"
+      data-app-tile=""
+      fill="none"
+      focusable="false"
+      viewBox="0 0 24 24"
+      xmlns="http://www.w3.org/2000/svg"
+    >
+      <rect x="0.5" y="0.5" width="23" height="23" rx="5.5" fill="#2D8CFF" />
+      <path
+        fill="#ffffff"
+        d="M5.4 8.5h6.9c1.38 0 2.5 1.12 2.5 2.5v3.9c0 .55-.45 1-1 1H6.9c-1.38 0-2.5-1.12-2.5-2.5V9.5c0-.55.45-1 1-1zm10.45 2.05 2.95-2.08c.41-.29.95.01.95.51v6.04c0 .5-.54.8-.95.51l-2.95-2.08v-2.9z"
+      />
+    </svg>
+  );
+}

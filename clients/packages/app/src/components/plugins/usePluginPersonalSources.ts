@@ -19,8 +19,13 @@ export interface PluginPersonalSources {
   confirmation: PluginAccountConfirmation | undefined;
   pending: PluginPersonalSourcesPending | undefined;
   retry: () => void;
-  prepare: (source: PluginConnectionSource, accountId: string) => Promise<void>;
+  prepare: (
+    source: PluginConnectionSource,
+    accountId: string,
+    mode?: "add" | "switch"
+  ) => Promise<void>;
   confirm: () => Promise<void>;
+  remove: (source: PluginConnectionSource, accountId: string) => Promise<void>;
   cancel: () => void;
 }
 
@@ -57,7 +62,9 @@ export function usePluginPersonalSources({
         ? messages.plugins_personal_source_not_personal()
         : value?.error === "confirm_failed"
           ? messages.plugins_personal_source_confirm_failed()
-          : undefined;
+          : value?.error === "remove_failed"
+            ? messages.plugins_personal_source_remove_failed()
+            : undefined;
 
   return {
     sources: value?.sources ?? undefined,
@@ -67,16 +74,25 @@ export function usePluginPersonalSources({
     retry: () => {
       if (target) void call("plugin.sources.refresh", target).catch(() => undefined);
     },
-    prepare: async (source, accountId) => {
+    prepare: async (source, accountId, mode) => {
       if (target)
         await call("plugin.sources.prepare", {
           ...target,
           account: accountId,
           toolkit: source.toolkit,
+          ...(mode ? { mode } : {}),
         }).catch(() => undefined);
     },
     confirm: async () => {
       if (target) await call("plugin.sources.confirm", target).catch(() => undefined);
+    },
+    remove: async (source, accountId) => {
+      if (target)
+        await call("plugin.sources.remove", {
+          ...target,
+          account: accountId,
+          toolkit: source.toolkit,
+        }).catch(() => undefined);
     },
     cancel: () => {
       if (target) void call("plugin.sources.cancel", target).catch(() => undefined);

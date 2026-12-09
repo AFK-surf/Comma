@@ -1,0 +1,100 @@
+// Structured station turn failure parsing and provider API error unwrapping
+// (`clients/packages/core/src/chat/model/turnFailure.ts`).
+
+import "json"
+
+fn tf_empty_msg() -> SalixMessage {
+  SalixMessage::{
+    message_id: "",
+    seq: None,
+    actor_type: "",
+    user_id: None,
+    agent_id: None,
+    role_label: None,
+    kind: "",
+    created_at: None,
+    client_request_id: None,
+    reply_to_message_id: None,
+    thread_root_message_id: None,
+    content: [],
+    raw: json::Json::Null,
+  }
+}
+
+fn tf_msg(raw_json : String) -> SalixMessage {
+  match json::parse(raw_json) {
+    Ok(v) =>
+      match decode_message(v, "$") {
+        Ok(m) => m
+        Err(e) => {
+          debug_assert(false, "decode_message failed: \{e.to_string()}")
+          tf_empty_msg()
+        }
+      }
+    Err(_) => {
+      debug_assert(false, "json parse failed")
+      tf_empty_msg()
+    }
+  }
+}
+
+test "turn failure: unwrap_provider_api_error extracts message and error_code from Claude Code API envelopes" {
+  let raw = "API Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your version of Claude Code does not support this model. Please run claude update.\",\"details\":{\"error_code\":\"claude_code_version_too_old\"}}}"
+  let (err, code) = unwrap_provider_api_error(raw)
+  debug_assert(err == "Your version of Claude Code does not support this model. Please run claude update.", "unwrapped error: \{err}")
+  debug_assert(code == "claude_code_version_too_old", "unwrapped code: \{code}")
+
+  let heuristic = "Your version of Claude Code does not support this model. Run claude update to upgrade."
+  let (err2, code2) = unwrap_provider_api_error(heuristic)
+  debug_assert(err2 == heuristic && code2 == "claude_code_version_too_old", "heuristic code: \{code2}")
+
+  let truncated = "API Error: 400 {\"type\":\"error\",\"error\":{\"message\":\"cut off"
+  let (err3, code3) = unwrap_provider_api_error(truncated)
+  debug_assert(err3 == truncated && code3 == "", "truncated json stays raw")
+}
+
+test "turn failure: parse_salix_turn_failure handles structured task_turn_failed metadata and unknown reasons" {
+  let tagged = tf_msg("{\"message_id\":\"m1\",\"conversation_id\":\"t1\",\"seq\":1,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"auth\",\"error\":\"Token expired\"}},\"content\":[{\"type\":\"text\",\"text\":\"⚠️ Auth failed; an admin needs to check the account: Token expired\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(tagged) == Some(TurnFailure::{ reason: "auth", error: "Token expired", code: "" }),
+    "tagged auth failure",
+  )
+
+  let unknown = tf_msg("{\"message_id\":\"m2\",\"conversation_id\":\"t1\",\"seq\":2,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"weird_reason\"}},\"content\":[{\"type\":\"text\",\"text\":\"⚠️ This turn failed: something went wrong\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(unknown) == Some(TurnFailure::{ reason: "other", error: "something went wrong", code: "" }),
+    "unknown reason normalizes to other",
+  )
+
+  let no_res = tf_msg("{\"message_id\":\"m3\",\"conversation_id\":\"t1\",\"seq\":3,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"no_result\"}},\"content\":[{\"type\":\"text\",\"text\":\"⚠️ 这一轮没有给出结果就停了，回复可继续\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(no_res) == Some(TurnFailure::{ reason: "no_result", error: "", code: "" }),
+    "no_result strips template to empty detail",
+  )
+}
+
+test "turn failure: parse_salix_turn_failure handles legacy untagged station_task warning notices and rejects non-failures" {
+  let legacy_zh = tf_msg("{\"message_id\":\"m4\",\"conversation_id\":\"t1\",\"seq\":4,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"kind\":\"station_task\"},\"content\":[{\"type\":\"text\",\"text\":\"⚠️ 触发额度或限流，换个账号或模型会接着做，稍后回复也可继续：429 Too Many Requests\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(legacy_zh) == Some(TurnFailure::{ reason: "rate_limit", error: "429 Too Many Requests", code: "" }),
+    "legacy zh rate_limit",
+  )
+
+  let legacy_oom_zh = tf_msg("{\"message_id\":\"m5\",\"conversation_id\":\"t1\",\"seq\":5,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"kind\":\"station_task\"},\"content\":[{\"type\":\"text\",\"text\":\"⚠️ agent 进程可能被沙箱 Linux OOM killer 终止（memory.current=2G），请降低并发或内存占用后回复重试：SIGKILL\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(legacy_oom_zh) == Some(TurnFailure::{ reason: "oom", error: "SIGKILL", code: "" }),
+    "legacy zh oom with parenthetical",
+  )
+
+  let legacy_oom_en = tf_msg("{\"message_id\":\"m6\",\"conversation_id\":\"t1\",\"seq\":6,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"kind\":\"station_task\"},\"content\":[{\"type\":\"text\",\"text\":\"⚠️ Agent process was likely terminated by the sandbox Linux OOM killer (2GB); reduce concurrency or memory usage and reply to retry: exit 137\"}]}")
+  debug_assert(
+    parse_salix_turn_failure(legacy_oom_en) == Some(TurnFailure::{ reason: "oom", error: "exit 137", code: "" }),
+    "legacy en oom",
+  )
+
+  let declared = tf_msg("{\"message_id\":\"m7\",\"conversation_id\":\"t1\",\"seq\":7,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"kind\":\"station_task\",\"declared\":true},\"content\":[{\"type\":\"text\",\"text\":\"⚠️ This turn failed: ignored\"}]}")
+  debug_assert(parse_salix_turn_failure(declared) is None, "declared message is not a legacy turn failure")
+
+  let ordinary = tf_msg("{\"message_id\":\"m8\",\"conversation_id\":\"t1\",\"seq\":8,\"actor_type\":\"agent\",\"actor_id\":\"ag1\",\"kind\":\"text\",\"metadata\":{\"kind\":\"station_task\"},\"content\":[{\"type\":\"text\",\"text\":\"All checks passed.\"}]}")
+  debug_assert(parse_salix_turn_failure(ordinary) is None, "ordinary assistant reply is not a turn failure")
+}

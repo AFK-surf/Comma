@@ -309,14 +309,30 @@ fn refusal_words(r : HttpResult) -> String {
 // --- The window's last choice, per workspace ----------------------------------------------------------------------
 
 let new_task_choices_kept : Int = 32
+let new_task_stillfail_runs_kept : Int = 32
 
-fn Core::new_task_choices(self : Core) -> Array[(String, String, String)] {
-  let out : Array[(String, String, String)] = []
+fn Core::new_task_choices(self : Core) -> Array[(String, String, String, Array[(String, String, String)])] {
+  let out : Array[(String, String, String, Array[(String, String, String)])] = []
   match self.kept_json("new_task_choice") {
     Some(json::Json::Array(xs)) => {
       for x in xs {
         match (x.get_str("workspace"), x.get_str("place"), x.get_str("model")) {
-          (Some(w), Some(p), Some(m)) => if w != "" { out.push((w, p, m)) }
+          (Some(w), Some(p), Some(m)) =>
+            if w != "" {
+              let runs : Array[(String, String, String)] = []
+              match x.get("stillfail_runs") {
+                Some(json::Json::Array(rs)) => {
+                  for r in rs {
+                    match (r.get_str("device"), r.get_str("provider"), r.get_str("model")) {
+                      (Some(dev), Some(prov), Some(mid)) => if dev != "" { runs.push((dev, prov, mid)) }
+                      _ => ()
+                    }
+                  }
+                }
+                _ => ()
+              }
+              out.push((w, p, m, runs))
+            }
           _ => ()
         }
       }
@@ -326,6 +342,36 @@ fn Core::new_task_choices(self : Core) -> Array[(String, String, String)] {
   out
 }
 
+fn Core::save_new_task_choices(self : Core, choices : Array[(String, String, String, Array[(String, String, String)])]) -> Unit {
+  let drop = if choices.length() > new_task_choices_kept { choices.length() - new_task_choices_kept } else { 0 }
+  let items : Array[json::Json] = []
+  for i, c in choices {
+    if i >= drop {
+      let pairs = [
+        ("workspace", comma_protocol::jstr(c.0)),
+        ("place", comma_protocol::jstr(c.1)),
+        ("model", comma_protocol::jstr(c.2)),
+      ]
+      if c.3.length() > 0 {
+        let rdrop = if c.3.length() > new_task_stillfail_runs_kept { c.3.length() - new_task_stillfail_runs_kept } else { 0 }
+        let rjson : Array[json::Json] = []
+        for j, r in c.3 {
+          if j >= rdrop {
+            rjson.push(comma_protocol::jobj([
+              ("device", comma_protocol::jstr(r.0)),
+              ("provider", comma_protocol::jstr(r.1)),
+              ("model", comma_protocol::jstr(r.2)),
+            ]))
+          }
+        }
+        pairs.push(("stillfail_runs", json::Json::Array(rjson)))
+      }
+      items.push(comma_protocol::jobj(pairs))
+    }
+  }
+  self.put_kept("new_task_choice", json::Json::Array(items))
+}
+
 ///|
 /// The New task window's place and model last chosen in `workspace` ("" the current one) on this device, as
 /// `KeepNewTaskChoice` kept them; None where nothing was chosen there.
@@ -333,10 +379,23 @@ pub fn Core::new_task_choice(self : Core, workspace : String) -> Option[(String,
   let ws = if workspace == "" { self.current_workspace.unwrap_or("") } else { workspace }
   for c in self.new_task_choices() {
     if c.0 == ws {
-      return Some((c.1, c.2))
+      return if c.1 == "" && c.2 == "" { None } else { Some((c.1, c.2)) }
     }
   }
   None
+}
+
+///|
+/// The New task window's per-device still.fail runtime+model choices `(device_id, provider, model)` last chosen in
+/// `workspace` ("" the current one) on this device (newTaskChoice.ts `stillfailRuns`).
+pub fn Core::new_task_stillfail_runs(self : Core, workspace : String) -> Array[(String, String, String)] {
+  let ws = if workspace == "" { self.current_workspace.unwrap_or("") } else { workspace }
+  for c in self.new_task_choices() {
+    if c.0 == ws {
+      return c.3
+    }
+  }
+  []
 }
 
 fn Core::keep_new_task_choice(self : Core, workspace : String, place : String, model : String) -> Unit {
@@ -344,21 +403,46 @@ fn Core::keep_new_task_choice(self : Core, workspace : String, place : String, m
   if ws == "" || ws.length() > 256 || place.length() > 1024 || model.length() > 256 {
     return
   }
-  let next : Array[(String, String, String)] = []
+  let next : Array[(String, String, String, Array[(String, String, String)])] = []
+  let mut runs : Array[(String, String, String)] = []
   for c in self.new_task_choices() {
     if c.0 != ws {
       next.push(c)
+    } else {
+      runs = c.3
     }
   }
-  next.push((ws, place, model))
-  let drop = if next.length() > new_task_choices_kept { next.length() - new_task_choices_kept } else { 0 }
-  let items : Array[json::Json] = []
-  for i, c in next {
-    if i >= drop {
-      items.push(comma_protocol::jobj([("workspace", comma_protocol::jstr(c.0)), ("place", comma_protocol::jstr(c.1)), ("model", comma_protocol::jstr(c.2))]))
+  next.push((ws, place, model, runs))
+  self.save_new_task_choices(next)
+}
+
+fn Core::keep_new_task_stillfail_run(self : Core, workspace : String, dev_id : String, provider : String, model : String) -> Unit {
+  let ws = if workspace == "" { self.current_workspace.unwrap_or("") } else { workspace }
+  if ws == "" || ws.length() > 256 || dev_id == "" || dev_id.length() > 256 || provider.length() > 128 || model.length() > 256 {
+    return
+  }
+  let next : Array[(String, String, String, Array[(String, String, String)])] = []
+  let mut place = ""
+  let mut cloud_model = ""
+  let mut runs : Array[(String, String, String)] = []
+  for c in self.new_task_choices() {
+    if c.0 != ws {
+      next.push(c)
+    } else {
+      place = c.1
+      cloud_model = c.2
+      runs = c.3
     }
   }
-  self.put_kept("new_task_choice", json::Json::Array(items))
+  let next_runs : Array[(String, String, String)] = []
+  for r in runs {
+    if r.0 != dev_id {
+      next_runs.push(r)
+    }
+  }
+  next_runs.push((dev_id, provider, model))
+  next.push((ws, place, cloud_model, next_runs))
+  self.save_new_task_choices(next)
 }
 
 // A new Task at `place` in `workspace` ("" the current one).
@@ -610,13 +694,38 @@ pub fn task_review_result_text(messages : Array[comma_protocol::SalixMessage]) -
   ""
 }
 
+fn Core::clear_task_previews(self : Core) -> Unit {
+  self.live.task_previews.clear()
+  self.live.task_preview_pages.clear()
+  self.live.task_preview_inflight.clear()
+  self.live.task_preview_ws_gen = self.live.task_preview_ws_gen + 1
+  self.live.ver_task_previews = self.live.ver_task_previews + 1
+}
+
+fn Core::is_current_workspace_group(self : Core, group : String) -> Bool {
+  match self.current_workspace {
+    Some(id) =>
+      match self.workspace(id) {
+        Some(w) => w.group_id == group
+        None => false
+      }
+    None => false
+  }
+}
+
 fn Core::load_task_preview(self : Core, group : String, conv : String) -> Unit {
-  if group == "" || conv == "" || comma_protocol::is_station_hosted_task_id(conv) {
+  if group == "" || conv == "" || comma_protocol::is_station_hosted_task_id(conv) || !self.is_current_workspace_group(group) {
     return
   }
-  match self.live.task_previews.get(conv) {
+  // Deduplicate concurrent requests independently of cached Ready status so background refetches
+  // cannot fan out duplicate GETs or let an older response overwrite a newer preview.
+  if self.live.task_preview_inflight.get(conv).is_some() {
+    return
+  }
+  let already_ready = match self.live.task_previews.get(conv) {
     Some(TaskPreviewStatus::Loading) => return
-    _ => ()
+    Some(TaskPreviewStatus::Ready(_)) => true
+    _ => false
   }
   // If the conversation is already loaded in memory, compute immediately without HTTP!
   match self.chats.get(conv) {
@@ -629,13 +738,28 @@ fn Core::load_task_preview(self : Core, group : String, conv : String) -> Unit {
       }
     None => ()
   }
-  if self.live_request("GET", comma_protocol::messages_path(group, conv, 20, None, None), None, LiveReq::TaskPreview(group, conv)) {
-    self.live.task_previews.set(conv, TaskPreviewStatus::Loading)
-    self.live.ver_task_previews = self.live.ver_task_previews + 1
+  let ws_gen = self.live.task_preview_ws_gen
+  let seq = self.live.task_preview_seq + 1
+  if self.live_request("GET", comma_protocol::messages_path(group, conv, 20, None, None), None, LiveReq::TaskPreview(group, conv, ws_gen, seq)) {
+    self.live.task_preview_seq = seq
+    self.live.task_preview_inflight.set(conv, seq)
+    // Keep already-loaded preview text visible while refreshing in background instead of flashing back to skeleton.
+    if !already_ready {
+      self.live.task_previews.set(conv, TaskPreviewStatus::Loading)
+      self.live.ver_task_previews = self.live.ver_task_previews + 1
+    }
   }
 }
 
-fn Core::on_task_preview(self : Core, gen : Int, _group : String, conv : String, r : HttpResult, timed_out : Bool) -> Unit {
+fn Core::on_task_preview(self : Core, gen : Int, group : String, conv : String, ws_gen : Int, seq : Int, r : HttpResult, timed_out : Bool) -> Unit {
+  // Drop stale responses from a previous workspace, closed lease, or superseded request.
+  if ws_gen != self.live.task_preview_ws_gen || !self.is_current_workspace_group(group) {
+    return
+  }
+  if self.live.task_preview_inflight.get(conv) != Some(seq) {
+    return
+  }
+  self.live.task_preview_inflight.remove(conv)
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     match comma_protocol::decode_message_page(v, "$") {
       Ok(page) => {
@@ -643,14 +767,23 @@ fn Core::on_task_preview(self : Core, gen : Int, _group : String, conv : String,
         self.keep_preview_page(conv, page.messages)
         self.live.ver_task_previews = self.live.ver_task_previews + 1
       }
-      Err(_) => {
+      Err(_) =>
+        match self.live.task_previews.get(conv) {
+          Some(TaskPreviewStatus::Ready(_)) => ()
+          _ => {
+            self.live.task_previews.set(conv, TaskPreviewStatus::Failed)
+            self.live.ver_task_previews = self.live.ver_task_previews + 1
+          }
+        }
+    }
+  }, fn(_e : comma_protocol::ApiError) {
+    match self.live.task_previews.get(conv) {
+      Some(TaskPreviewStatus::Ready(_)) => ()
+      _ => {
         self.live.task_previews.set(conv, TaskPreviewStatus::Failed)
         self.live.ver_task_previews = self.live.ver_task_previews + 1
       }
     }
-  }, fn(_e : comma_protocol::ApiError) {
-    self.live.task_previews.set(conv, TaskPreviewStatus::Failed)
-    self.live.ver_task_previews = self.live.ver_task_previews + 1
   })
 }
 
@@ -1031,7 +1164,34 @@ pub fn Core::task_run_blocked(self : Core, conv : String) -> Option[(String, Str
       }
       _ => ()
     }
-    if m.role_label == Some("worker") && m.text().trim(" ").to_string() != "" {
+    let is_worker = m.role_label == Some("worker") || (m.actor_type == "agent" && m.role_label != Some("delegator") && m.role_label != Some("router"))
+    if is_worker && m.text().trim(" ").to_string() != "" {
+      return None
+    }
+    i = i - 1
+  }
+  None
+}
+
+///|
+/// The `task_turn_failed` message that stands in Task `conv`'s conversation (`turnFailure.ts` `taskTurnFailedOf`):
+/// its id and structured failure, the last such message with no `task_run_switched`, no newer `task_run_blocked`,
+/// and no word of its Worker after it. None for any other.
+pub fn Core::task_turn_failed(self : Core, conv : String) -> Option[(String, comma_protocol::TurnFailure)] {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return None }
+  let mut i = c.messages.length() - 1
+  while i >= 0 {
+    let m = c.messages[i]
+    match comma_protocol::message_type(m) {
+      Some("task_run_switched") | Some("task_run_blocked") => return None
+      _ => ()
+    }
+    match comma_protocol::parse_salix_turn_failure(m) {
+      Some(tf) => return Some((m.message_id, tf))
+      None => ()
+    }
+    let is_worker = m.role_label == Some("worker") || (m.actor_type == "agent" && m.role_label != Some("delegator") && m.role_label != Some("router"))
+    if is_worker && m.text().trim(" ").to_string() != "" {
       return None
     }
     i = i - 1

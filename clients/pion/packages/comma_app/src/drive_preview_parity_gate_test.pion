@@ -76,6 +76,8 @@ fn dpp_writer(deleted : Array[String], made : Array[String]) -> Unit {
       }
     },
     new_folder: fn(space : String, path : Array[String], name : String) { made.push(space + ":" + path.join("/") + ":" + name) },
+    delete_with_etag: None,
+    can_new_folder: true,
   }))
 }
 

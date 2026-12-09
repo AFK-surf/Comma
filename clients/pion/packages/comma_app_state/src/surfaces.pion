@@ -2256,8 +2256,61 @@ pub struct PersonTaskRow {
   pub at_ms : Int64
   pub word : String
   pub action : String
+  pub actions : Array[String]
+  pub task_id : String
   pub request : String
   pub open : PersonOpen
+}
+
+///|
+/// Sender-owned lifecycle state of a sent request (`sentSenderStatus`, TaskRequestInbox.tsx),
+/// never exposing recipient internal Task status.
+pub fn sent_sender_status(r : SentRequestRow) -> String {
+  if r.sender_status != "" {
+    return r.sender_status
+  }
+  if r.status == "pending" || r.status == "declined" || r.status == "expired" {
+    return r.status
+  }
+  if r.status == "withdrawn" {
+    return "cancelled"
+  }
+  if r.task_status != "" {
+    let b = task_status_bucket_id(r.task_status)
+    if b == "archived" {
+      return "archived"
+    }
+    if b == "cancelled" {
+      return "cancelled"
+    }
+    if b == "done" {
+      return if r.reply != "" { "replied" } else { "completed" }
+    }
+  }
+  if r.reply != "" { "replied" } else { "accepted" }
+}
+
+///|
+/// Status bucket for a sent request's visual icon and grouping (`sentStatusBucket`, TaskRequestInbox.tsx).
+pub fn sent_status_bucket(r : SentRequestRow) -> Option[TaskState] {
+  match sent_sender_status(r) {
+    "pending" | "archived" => None
+    "accepted" => Some(TaskState::InProgress)
+    "replied" | "completed" => Some(TaskState::Done)
+    "cancelled" | "declined" | "expired" => Some(TaskState::Cancelled)
+    _ => Some(TaskState::InProgress)
+  }
+}
+
+///|
+/// Bucket id for Inbox status filtering of a sent request (`inboxFilters.ts`).
+pub fn sent_status_bucket_id(r : SentRequestRow) -> String {
+  match sent_sender_status(r) {
+    "replied" | "completed" => "done"
+    "cancelled" | "declined" | "expired" => "cancelled"
+    "archived" => "archived"
+    _ => "in_progress"
+  }
 }
 
 ///|
@@ -2290,30 +2343,56 @@ pub fn person_task_rows(id : String, tasks : Array[TaskItem], metas : Array[Task
     match task_meta(metas, t.id) {
       Some(x) =>
         if x.together.contains(id) {
-          out.push(PersonTaskRow::{ key: "host:" + t.id, together: true, title: t.title, bucket: Some(t.state), waiting: false, asked: false, at_ms: t.updated_ms, word: "", action: "", request: "", open: PersonOpen::PersonTask(t.id) })
+          let can_archive = t.state != TaskState::InProgress
+          out.push(PersonTaskRow::{ key: "host:" + t.id, together: true, title: t.title, bucket: Some(t.state), waiting: false, asked: false, at_ms: t.updated_ms, word: "", action: if can_archive { "archive_task" } else { "" }, actions: if can_archive { ["archive_task"] } else { [] }, task_id: t.id, request: "", open: PersonOpen::PersonTask(t.id) })
         }
       None => ()
     }
   }
   for c in collabs {
     if c.host == id || c.members.contains(id) {
-      out.push(PersonTaskRow::{ key: "member:" + c.id, together: true, title: c.title, bucket: None, waiting: c.invited, asked: false, at_ms: c.at_ms, word: "", action: "", request: "", open: if c.invited { PersonOpen::PersonInbox } else { PersonOpen::PersonTask(c.task) } })
+      out.push(PersonTaskRow::{ key: "member:" + c.id, together: true, title: c.title, bucket: None, waiting: c.invited, asked: false, at_ms: c.at_ms, word: "", action: "", actions: [], task_id: "", request: "", open: if c.invited { PersonOpen::PersonInbox } else { PersonOpen::PersonTask(c.task) } })
     }
   }
   for r in incoming {
     if r.sender_id != "" && r.sender_id == id {
       let task = if r.task == "" { None } else { task_of(r.task) }
+      if r.status == "accepted" && r.task != "" && task is None && r.task_status == "archived" {
+        continue
+      }
       let ended = r.status == "declined" || r.status == "withdrawn" || r.status == "expired"
+      let (action, actions, task_id) = if r.status == "pending" {
+        ("decline", ["decline"], "")
+      } else if r.status == "accepted" {
+        match task {
+          Some(t) =>
+            if t.state != TaskState::InProgress {
+              ("archive_task", ["archive_task"], r.task)
+            } else {
+              ("", [], r.task)
+            }
+          None => ("", [], r.task)
+        }
+      } else if ended {
+        ("archive_incoming", ["archive_incoming"], "")
+      } else {
+        ("", [], "")
+      }
       out.push(PersonTaskRow::{
         key: "from:" + r.id,
         together: false,
         title: r.title,
-        bucket: match task { Some(t) => Some(t.state); None => if ended { Some(TaskState::Cancelled) } else { None } },
+        bucket: match task {
+          Some(t) => Some(t.state)
+          None => if r.task_status != "" { Some(status_bucket(r.task_status)) } else if ended { Some(TaskState::Cancelled) } else { None }
+        },
         waiting: r.status == "pending",
         asked: false,
         at_ms: match task { Some(t) => t.updated_ms; None => r.created_ms },
         word: if ended { r.status } else { "" },
-        action: if r.status == "pending" { "decline" } else { "" },
+        action,
+        actions,
+        task_id,
         request: r.id,
         open: if r.task != "" { PersonOpen::PersonTask(r.task) } else { PersonOpen::PersonRequest(inbox_request_id(r.id)) },
       })
@@ -2321,17 +2400,36 @@ pub fn person_task_rows(id : String, tasks : Array[TaskItem], metas : Array[Task
   }
   for r in sent {
     if r.to_id != "" && r.to_id == id && r.status != "withdrawn" {
-      let ended = r.status == "declined" || r.status == "expired"
+      let ss = sent_sender_status(r)
+      if ss == "archived" {
+        continue
+      }
+      let actions : Array[String] = []
+      if r.status == "pending" {
+        actions.push("withdraw")
+      } else {
+        if r.status == "accepted" && (ss == "accepted" || ss == "replied" || ss == "cancelled") {
+          actions.push("complete")
+        }
+        if r.status == "accepted" && (ss == "accepted" || ss == "replied" || ss == "completed") {
+          actions.push("cancel")
+        }
+        actions.push("archive_sent")
+        actions.push("delete")
+      }
+      let word = if ss == "pending" || ss == "declined" || ss == "expired" { ss } else { "" }
       out.push(PersonTaskRow::{
         key: "to:" + r.id,
         together: false,
         title: r.title,
-        bucket: if r.task_status != "" { Some(status_bucket(r.task_status)) } else if ended { Some(TaskState::Cancelled) } else { None },
+        bucket: sent_status_bucket(r),
         waiting: false,
         asked: r.status == "pending",
         at_ms: r.updated_ms,
-        word: if ended || r.status == "pending" { r.status } else { "" },
+        word,
         action: if r.status == "pending" { "withdraw" } else { "delete" },
+        actions,
+        task_id: "",
         request: r.id,
         open: PersonOpen::PersonRequest(inbox_sent_id(r.id)),
       })
@@ -2836,7 +2934,7 @@ pub fn inbox_request_title(r : IncomingRequestRow) -> String {
 pub fn inbox_sent_rows(all : Array[SentRequestRow]) -> Array[SentRequestRow] {
   let out : Array[SentRequestRow] = []
   for r in all {
-    if r.status != "withdrawn" {
+    if r.status != "withdrawn" && sent_sender_status(r) != "archived" {
       out.push(r)
     }
   }

@@ -4,6 +4,7 @@ import { plainTextWithLinks } from "@comma/ui/components/markdown-stream/plainTe
 import { memo, useCallback, useContext, type Ref } from "react";
 import {
   QUICK_CHAT_MESSAGE_TYPE,
+  TASK_TURN_FAILED,
   type ResolvedConversationRef,
   type ChatImagePreviewRef,
   type ChatMessage,
@@ -43,6 +44,7 @@ import {
 } from "../../MessagePlatformBadge";
 import { MessageTaskCards } from "../../tasks/MessageTaskCards";
 import { TaskRunBlockedCard } from "../../tasks/TaskRunBlockedCard";
+import { TaskTurnFailedCard } from "../../tasks/TaskTurnFailedCard";
 import { TASK_RUN_BLOCKED } from "../../tasks/taskRunSwitch";
 
 /** The row a message renders as: every role but "assistant" draws the user row. */
@@ -174,6 +176,19 @@ export const MessageRow = memo(function MessageRow({
         data-source={message.source}
       >
         <TaskRunBlockedCard message={message} />
+      </article>
+    );
+
+  // A Task's station turn that failed: one notice card with the parsed reason and recovery actions.
+  if (message.messageType === TASK_TURN_FAILED && message.turnFailed)
+    return (
+      <article
+        ref={articleRef}
+        className="comma-task-run-blocked-row"
+        data-message-id={message.messageId}
+        data-source={message.source}
+      >
+        <TaskTurnFailedCard message={message} />
       </article>
     );
 

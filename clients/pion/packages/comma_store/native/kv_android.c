@@ -3,10 +3,12 @@
 // not need one: the core writes in order from one thread and reads everything once at start.
 //
 // The file: "CKV1", then records [op u8][key length u32][value length u32][key][value][crc32 u32] (little-endian; op
-// 1 put, 2 delete, 3 delete every key with the prefix `key`). Opening replays it into a sorted in-memory table and
-// cuts a torn or corrupt tail off at the last whole record (a write lost in a crash costs only what a cold start shows,
-// as a failed cache write does). When the file has grown past twice what it holds (and 1 MiB), it is rewritten whole
-// to a temporary file, synced and renamed over it. Handles are slots with a generation, as in comma_kv.c.
+// 1 put, 2 delete, 3 delete every key with the prefix `key`, 5 atomic batch frame with kn=0 and vn=payload containing
+// sequential [op u8][kn u32][vn u32][key][value] entries where op 4 is PutIfExists). Opening replays it into a sorted
+// in-memory table and cuts a torn or corrupt tail off at the last whole record (a truncated op=5 batch frame fails its
+// length or CRC-32 check and is dropped whole, never replaying half a batch). When the file has grown past twice what it
+// holds (and 1 MiB), it is rewritten whole to a temporary file, synced and renamed over it. Handles are slots with a
+// generation, as in comma_kv.c.
 // Keys and values are NUL-free UTF-8 (JSON text and ids).
 #include <errno.h>
 #include <fcntl.h>
@@ -241,6 +243,41 @@ static void db_free(kv_db *db) {
   free(db);
 }
 
+static int validate_batch_buf(const uint8_t *buf, size_t n) {
+  size_t at = 0;
+  while (at < n) {
+    if (n - at < 9) return -2;
+    uint8_t op = buf[at];
+    uint32_t kn = get_u32(buf + at + 1), vn = get_u32(buf + at + 5);
+    if (op < 1 || op > 4 || (size_t)kn > n - at - 9 || (size_t)vn > n - at - 9 - (size_t)kn) return -2;
+    at += 9 + (size_t)kn + (size_t)vn;
+  }
+  return 0;
+}
+
+static int apply_batch_mem(kv_db *db, const uint8_t *buf, size_t n) {
+  size_t at = 0;
+  while (at < n) {
+    uint8_t op = buf[at];
+    uint32_t kn = get_u32(buf + at + 1), vn = get_u32(buf + at + 5);
+    const char *k = (const char *)(buf + at + 9);
+    const char *v = (const char *)(buf + at + 9 + kn);
+    if (op == 1) {
+      if (mem_put(db, k, kn, v, vn) != 0) return -3;
+    } else if (op == 2) {
+      mem_delete(db, k, kn);
+    } else if (op == 3) {
+      mem_delete_prefix(db, k, kn);
+    } else {
+      int found = 0;
+      (void)find(db, k, kn, &found);
+      if (found && mem_put(db, k, kn, v, vn) != 0) return -3;
+    }
+    at += 9 + (size_t)kn + (size_t)vn;
+  }
+  return 0;
+}
+
 // Replays the log; returns the length of its whole records (where to cut a torn tail), or -1.
 static int64_t replay(kv_db *db, int fd) {
   struct stat st;
@@ -268,13 +305,17 @@ static int64_t replay(kv_db *db, int fd) {
   while (at + 13 <= got) {
     uint8_t op = b[at];
     uint32_t kn = get_u32(b + at + 1), vn = get_u32(b + at + 5);
-    if ((uint64_t)at + rec_bytes(kn, vn) > got || op < 1 || op > 3) break;
+    if ((uint64_t)at + rec_bytes(kn, vn) > got || (op != 1 && op != 2 && op != 3 && op != 5)) break;
     if (crc32_update(0, b + at, 9 + (size_t)kn + vn) != get_u32(b + at + 9 + kn + vn)) break;
     const char *k = (const char *)b + at + 9, *v = k + kn;
     int rc = 0;
     if (op == 1) rc = mem_put(db, k, kn, v, vn);
     else if (op == 2) mem_delete(db, k, kn);
-    else mem_delete_prefix(db, k, kn);
+    else if (op == 3) mem_delete_prefix(db, k, kn);
+    else {
+      if (kn != 0 || validate_batch_buf((const uint8_t *)v, vn) != 0) break;
+      rc = apply_batch_mem(db, (const uint8_t *)v, vn);
+    }
     if (rc != 0) { free(b); return -1; }
     at += (size_t)rec_bytes(kn, vn);
   }
@@ -354,6 +395,32 @@ static int32_t kv_write(int64_t h, uint8_t op, const char *k, const char *v) {
 int32_t comma_kv_put(int64_t h, const char *k, const char *v) { return v ? kv_write(h, 1, k, v) : -1; }
 int32_t comma_kv_delete(int64_t h, const char *k) { return kv_write(h, 2, k, NULL); }
 int32_t comma_kv_delete_prefix(int64_t h, const char *prefix) { return kv_write(h, 3, prefix, NULL); }
+
+// Runs a batch of [op u8][klen u32][vlen u32][key][value] records (1=put, 2=delete, 3=delete_prefix, 4=put_if_exists)
+// as ONE atomic op=5 log frame (single outer length + CRC-32): any write error or truncated replay drops the whole batch,
+// and in-memory + replay evaluation share `apply_batch_mem` so `PutIfExists` evaluates strictly sequentially within the batch.
+int32_t comma_kv_batch(int64_t h, const uint8_t *buf, int64_t len) {
+  if (len < 0) return -1;
+  if (len == 0) return 0;
+  if (!buf || (uint64_t)len > 0xffffffffull) return -2;
+  size_t n = (size_t)len;
+  if (validate_batch_buf(buf, n) != 0) return -2;
+  pthread_mutex_lock(&g_lock);
+  kv_db *db = db_of(h);
+  if (!db) { pthread_mutex_unlock(&g_lock); return -1; }
+  uint64_t orig_bytes = db->file_bytes;
+  if (append_rec(db->fd, 5, "", 0, (const char *)buf, (uint32_t)n) != 0) {
+    if (ftruncate(db->fd, (off_t)orig_bytes) != 0 || lseek(db->fd, (off_t)orig_bytes, SEEK_SET) < 0)
+      (void)compact(db);
+    pthread_mutex_unlock(&g_lock);
+    return -3;
+  }
+  db->file_bytes = orig_bytes + rec_bytes(0, (uint32_t)n);
+  int32_t rc = apply_batch_mem(db, buf, n);
+  maybe_compact(db);
+  pthread_mutex_unlock(&g_lock);
+  return rc;
+}
 
 // The value of `k`, malloc'ed (free with comma_kv_free), and its length in *out_len; NULL and -1 when absent.
 void *comma_kv_get(int64_t h, const char *k, int64_t *out_len) {

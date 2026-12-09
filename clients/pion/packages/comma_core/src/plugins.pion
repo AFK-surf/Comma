@@ -10,7 +10,7 @@
 // by a scan (Lark, Feishu) is that one sign-in: asked at its platform's interval (5 s unless it says, slower once it
 // says so) wherever the person is, until its code's end (10 minutes unless it says), its last check or 3 checks failed
 // in a row, and a code of its own for each step after (the member's sign-in), 10 at most; its Cancel ends it.
-// The catalog lists no Mac apps (`UNLISTED`, plugins.ts:87), and a Team Workspace's neither still.fail nor Blender
+// The catalog lists no Mac apps (`UNLISTED`, plugins.ts:87: `mac_apps_row` gives the row to the Mac's own page), and a Team Workspace's neither still.fail nor Blender
 // (`TEAM_UNLISTED`): they work through a station on the person's own computer.
 
 import "comma_protocol"
@@ -74,20 +74,7 @@ pub fn Core::plugins(self : Core) -> PluginsView {
     if unlisted(x.id, kind) {
       continue
     }
-    rows.push(PluginRow::{
-      plugin: x,
-      activity: match p.busy.get(x.id) {
-        Some((true, _)) => "installing"
-        Some((false, _)) => "uninstalling"
-        None =>
-        match p.sign_in {
-          Some(a) if a.plugin == x.id && a.scan is Some(_) => "scanning"
-          Some(a) if a.install && a.plugin == x.id => "authorizing"
-          _ => "idle"
-        }
-      },
-      error: p.errors.get(x.id),
-    })
+    rows.push(self.plugin_row(x))
   }
   PluginsView::{
     workspace_id: if p.workspace == "" { None } else { Some(p.workspace) },
@@ -102,6 +89,36 @@ pub fn Core::plugins(self : Core) -> PluginsView {
       None => None
     },
   }
+}
+
+fn Core::plugin_row(self : Core, x : comma_protocol::Plugin) -> PluginRow {
+  let p = self.live.plugins
+  PluginRow::{
+    plugin: x,
+    activity: match p.busy.get(x.id) {
+      Some((true, _)) => "installing"
+      Some((false, _)) => "uninstalling"
+      None =>
+      match p.sign_in {
+        Some(a) if a.plugin == x.id && a.scan is Some(_) => "scanning"
+        Some(a) if a.install && a.plugin == x.id => "authorizing"
+        _ => "idle"
+      }
+    },
+    error: p.errors.get(x.id),
+  }
+}
+
+///|
+/// The Mac apps plugin's row, kept off every list (`UNLISTED`): Comma on a Mac shows it itself (PluginsRoute.tsx:127
+/// `macAppsRow`, found in the catalog whatever the workspace's kind). None where the catalog has none.
+pub fn Core::mac_apps_row(self : Core) -> Option[PluginRow] {
+  for x in self.live.plugins.catalog {
+    if x.id == "mac-apps" {
+      return Some(self.plugin_row(x))
+    }
+  }
+  None
 }
 
 pub fn Core::version_plugins(self : Core) -> Int {
@@ -1051,7 +1068,14 @@ fn Core::on_plugin_personal_sources(self : Core, ws : String, plugin : String, r
 }
 
 // A reconnect (`plugin.reauthorize`, plugins.ts:1156): a confirmation open is let go first (PluginsRoute.tsx:298).
-fn Core::reauthorize_plugin_source(self : Core, plugin : String, connection_id : String, binding_id : Option[String]) -> Unit {
+fn Core::reauthorize_plugin_source(
+  self : Core,
+  plugin : String,
+  connection_id : String,
+  binding_id : Option[String],
+  mode : Option[String] = None,
+  account_id : Option[String] = None
+) -> Unit {
   let p = self.live.plugins
   let ws = match self.current_workspace {
     Some(w) => w
@@ -1066,7 +1090,7 @@ fn Core::reauthorize_plugin_source(self : Core, plugin : String, connection_id :
   self.cancel_plugin_source(plugin)
   self.stop_sign_in()
   self.live.plugins.away = false
-  if self.live_request("POST", comma_protocol::plugin_reauthorize_path(ws, plugin), Some(comma_protocol::plugin_reauthorize_body(connection_id, binding_id)), LiveReq::PluginReauthorize(ws, plugin, connection_id)) {
+  if self.live_request("POST", comma_protocol::plugin_reauthorize_path(ws, plugin), Some(comma_protocol::plugin_reauthorize_body(connection_id, binding_id, mode~, account_id~)), LiveReq::PluginReauthorize(ws, plugin, connection_id)) {
     self.live.plugins.sources_busy.set(plugin, connection_id)
   }
   self.bump_plugins()
@@ -1111,17 +1135,48 @@ fn Core::on_plugin_reauthorized(self : Core, ws : String, plugin : String, conne
 
 // --- Switching or checking a source's account (`#prepare`, `#confirm`, `#cancelConfirmation`, plugins.ts:1615-2144) ----
 
-fn Core::prepare_plugin_source(self : Core, plugin : String, toolkit : String, account : String) -> Unit {
+fn Core::prepare_plugin_source(self : Core, plugin : String, toolkit : String, account : String, mode : Option[String] = None) -> Unit {
   let p = self.live.plugins
   let ws = p.workspace
   if ws == "" || plugin == "" || account == "" || p.sources_pending.get(plugin).is_some() {
     return
   }
-  if self.live_request("POST", comma_protocol::plugin_sources_prepare_path(ws, plugin), Some(comma_protocol::plugin_sources_prepare_body(toolkit, account)), LiveReq::PluginSourcesPrepare(ws, plugin)) {
+  if self.live_request("POST", comma_protocol::plugin_sources_prepare_path(ws, plugin), Some(comma_protocol::plugin_sources_prepare_body(toolkit, account, mode~)), LiveReq::PluginSourcesPrepare(ws, plugin)) {
     p.sources_pending.set(plugin, ("prepare", account))
     p.sources_error.remove(plugin)
     self.bump_plugins()
   }
+}
+
+fn Core::remove_plugin_source_account(self : Core, plugin : String, toolkit : String, account : String) -> Unit {
+  let p = self.live.plugins
+  let ws = p.workspace
+  if ws == "" || plugin == "" || account == "" || p.sources_pending.get(plugin).is_some() {
+    return
+  }
+  self.cancel_plugin_source(plugin)
+  if self.live_request("DELETE", comma_protocol::plugin_sources_remove_path(ws, plugin, account, toolkit), None, LiveReq::PluginSourcesRemove(ws, plugin)) {
+    p.sources_pending.set(plugin, ("remove", account))
+    p.sources_error.remove(plugin)
+    self.bump_plugins()
+  }
+}
+
+fn Core::on_plugin_source_removed(self : Core, ws : String, plugin : String, refused : Option[String]) -> Unit {
+  let p = self.live.plugins
+  if ws != p.workspace || p.sources_pending.get(plugin).is_none() {
+    return
+  }
+  match refused {
+    None => {
+      let _ = self.live_request("GET", comma_protocol::plugin_personal_sources_path(ws, plugin), None, LiveReq::PluginPersonalSources(ws, plugin))
+    }
+    Some(_) => {
+      p.sources_pending.remove(plugin)
+      p.sources_error.set(plugin, "remove_failed")
+    }
+  }
+  self.bump_plugins()
 }
 
 fn sources_refusal(code : String) -> String {

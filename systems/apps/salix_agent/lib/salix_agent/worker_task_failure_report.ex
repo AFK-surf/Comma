@@ -31,36 +31,40 @@ defmodule SalixAgent.WorkerTaskFailureReport do
   Send the report for `reason` (`:model` or `:guard`) when the activation's
   input came from a Task Conversation. `source_ids` are the activation's
   source ids, read before the failure acknowledged them. `detail` is the model
-  failure metadata, or nil.
+  failure or guard metadata, or nil.
   """
   @spec maybe_send(term(), map() | nil, map(), [String.t()], :model | :guard, map() | nil) ::
           :sent | :skipped | :failed
   def maybe_send(session, config, runtime_context, source_ids, reason, detail \\ nil) do
     case task_origin(session, source_ids) do
       # A Router reads Task messages too; its failures stay with its own sources.
-      {source_id, %{"conversation_id" => conversation_id} = origin}
+      {source_id, origin_idx, %{"conversation_id" => conversation_id} = origin}
       when is_map(config) and config.role == "worker" ->
-        sent =
-          send_report(
-            session,
-            config,
-            runtime_context,
-            source_ids,
-            source_id,
-            origin,
-            conversation_id,
-            text(reason, detail, loop_state(origin, conversation_id))
-          )
+        if suppress_after_reply?(session, reason, detail, origin_idx, conversation_id) do
+          :skipped
+        else
+          sent =
+            send_report(
+              session,
+              config,
+              runtime_context,
+              source_ids,
+              source_id,
+              origin,
+              conversation_id,
+              text(reason, detail, loop_state(origin, conversation_id))
+            )
 
-        # Counted when the Task was told, as a station's and a sandbox's are.
-        if sent == :sent do
-          SystemsRuntime.Telemetry.execute([:salix, :task, :interrupted], %{count: 1}, %{
-            kind: :worker,
-            reason: interruption(reason, detail)
-          })
+          # Counted when the Task was told, as a station's and a sandbox's are.
+          if sent == :sent do
+            SystemsRuntime.Telemetry.execute([:salix, :task, :interrupted], %{count: 1}, %{
+              kind: :worker,
+              reason: interruption(reason, detail)
+            })
+          end
+
+          sent
         end
-
-        sent
 
       _ ->
         :skipped
@@ -115,11 +119,14 @@ defmodule SalixAgent.WorkerTaskFailureReport do
     session
     |> InternalSession.get(:messages)
     |> List.wrap()
-    |> Enum.filter(fn message ->
+    |> Enum.with_index()
+    |> Enum.filter(fn {message, _idx} ->
       field(message, :role) == "user" and field(message, :source_message_id) in source_ids
     end)
-    |> Enum.map(&{field(&1, :source_message_id), field(&1, :trusted_origin)})
-    |> Enum.filter(fn {_id, origin} ->
+    |> Enum.map(fn {message, idx} ->
+      {field(message, :source_message_id), idx, field(message, :trusted_origin)}
+    end)
+    |> Enum.filter(fn {_id, _idx, origin} ->
       is_map(origin) and origin["provider"] == "internal" and
         origin["conversation_kind"] == "agent_task" and is_binary(origin["conversation_id"]) and
         origin["conversation_id"] != ""
@@ -128,6 +135,166 @@ defmodule SalixAgent.WorkerTaskFailureReport do
   end
 
   defp task_origin(_session, _source_ids), do: nil
+
+  # A Worker that already sent a visible (non-milestone-only) reply to its Task
+  # after the triggering input and then stopped calling tools without `end_turn`
+  # (`runaway_guard_parked`) did not stop without a result. Tool-loop guards
+  # (`repeated_tool_result_parked`, `input_round_budget_parked`) and `:model`
+  # stops still report even after an interim progress update.
+  defp suppress_after_reply?(session, :guard, detail, origin_idx, conversation_id) do
+    runaway_guard?(detail) and
+      replied_to_task_since?(session, origin_idx, conversation_id)
+  end
+
+  defp suppress_after_reply?(_session, _reason, _detail, _origin_idx, _conversation_id),
+    do: false
+
+  defp runaway_guard?(nil), do: true
+  defp runaway_guard?(%{} = detail), do: field(detail, :guard) in [nil, "runaway_guard_parked"]
+  defp runaway_guard?(_detail), do: false
+
+  defp replied_to_task_since?(session, origin_idx, conversation_id) do
+    tail =
+      session
+      |> InternalSession.get(:messages)
+      |> List.wrap()
+      |> Enum.drop(origin_idx + 1)
+
+    completed_ids =
+      tail
+      |> Enum.map(&completed_tool_call_id/1)
+      |> Enum.reject(&is_nil/1)
+      |> MapSet.new()
+
+    if MapSet.size(completed_ids) == 0 do
+      false
+    else
+      Enum.any?(tail, fn message ->
+        field(message, :role) == "assistant" and
+          message
+          |> field(:tool_calls)
+          |> List.wrap()
+          |> Enum.any?(&completed_task_reply_call?(&1, completed_ids, conversation_id))
+      end)
+    end
+  end
+
+  # Recognizes both synchronous `role: "tool"` completions and async-window
+  # `role: "runtime"` `tool_call_completed` notifications.
+  defp completed_tool_call_id(message) do
+    case field(message, :role) do
+      "tool" ->
+        if successful_tool_fields?(message),
+          do: field(message, :tool_call_id) || field(message, :tool_use_id)
+
+      "runtime" ->
+        if field(message, :type) == "tool_call_completed" do
+          refs = decode_map(field(message, :source_refs)) || decode_map(field(message, :content))
+
+          if is_map(refs) and successful_tool_fields?(refs),
+            do: field(refs, :tool_call_id)
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp successful_tool_fields?(fields) do
+    field(fields, :error) != true and
+      field(fields, :status) in ["completed", "success"] and
+      blank?(field(fields, :error_class)) and
+      blank?(field(fields, :error_message)) and
+      blank?(field(fields, :guidance_reason))
+  end
+
+  defp completed_task_reply_call?(call, completed_ids, conversation_id) when is_map(call) do
+    call_id = field(call, :id)
+
+    is_binary(call_id) and MapSet.member?(completed_ids, call_id) and
+      case extract_send_params(call) do
+        {:ok, params} ->
+          field(params, :conversation_id) == conversation_id and
+            visible_task_content?(field(params, :content))
+
+        :error ->
+          false
+      end
+  end
+
+  defp completed_task_reply_call?(_call, _completed_ids, _conversation_id), do: false
+
+  defp extract_send_params(call) do
+    name = field(call, :name)
+    args = decode_map(field(call, :args))
+
+    cond do
+      name == @send and is_map(args) ->
+        {:ok, args}
+
+      name == "call" and is_map(args) and field(args, :tool) == @send ->
+        case decode_map(field(args, :params)) do
+          %{} = params -> {:ok, params}
+          _ -> :error
+        end
+
+      name == "end_turn" and is_map(args) ->
+        reply = decode_map(field(args, :reply))
+
+        if is_map(reply) and field(reply, :tool) == @send do
+          case decode_map(field(reply, :params)) do
+            %{} = params -> {:ok, params}
+            _ -> :error
+          end
+        else
+          :error
+        end
+
+      true ->
+        :error
+    end
+  end
+
+  defp visible_task_content?(content) when is_binary(content), do: String.trim(content) != ""
+
+  defp visible_task_content?(content) when is_list(content),
+    do: Enum.any?(content, &visible_content_block?/1)
+
+  defp visible_task_content?(_content), do: false
+
+  defp visible_content_block?(%{} = block) do
+    case field(block, :type) do
+      "milestone" ->
+        false
+
+      "text" ->
+        text = field(block, :text)
+        is_binary(text) and String.trim(text) != ""
+
+      type when is_binary(type) ->
+        String.trim(type) != ""
+
+      _ ->
+        false
+    end
+  end
+
+  defp visible_content_block?(_block), do: false
+
+  defp decode_map(%{} = map), do: map
+
+  defp decode_map(raw) when is_binary(raw) do
+    case Jason.decode(raw) do
+      {:ok, %{} = map} -> map
+      _ -> nil
+    end
+  end
+
+  defp decode_map(_other), do: nil
+
+  defp blank?(nil), do: true
+  defp blank?(value) when is_binary(value), do: String.trim(value) == ""
+  defp blank?(_value), do: false
 
   @billing_stops ~w(model_unavailable quota_exhausted provider_quota_exhausted
                     subscription_authentication_required
@@ -371,6 +538,13 @@ defmodule SalixAgent.WorkerTaskFailureReport do
 
   defp cause(_detail), do: ""
 
-  defp field(map, key) when is_map(map), do: Map.get(map, key) || Map.get(map, to_string(key))
+  defp field(map, key) when is_map(map) do
+    case Map.fetch(map, key) do
+      {:ok, nil} -> Map.get(map, to_string(key))
+      {:ok, value} -> value
+      :error -> Map.get(map, to_string(key))
+    end
+  end
+
   defp field(_map, _key), do: nil
 end

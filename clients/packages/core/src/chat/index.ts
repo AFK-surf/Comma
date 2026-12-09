@@ -1064,7 +1064,11 @@ export class Chat {
             workspaceId: z.string().min(1),
             key: z.string().min(8).max(128),
             model: z
-              .object({ id: z.string().min(1), name: z.string().min(1) })
+              .object({
+                id: z.string().min(1),
+                name: z.string().min(1),
+                effort: z.string().min(1).max(32).optional(),
+              })
               .nullable()
               .optional(),
             stillfail: z
@@ -1126,7 +1130,12 @@ export class Chat {
                     : i.model === null
                       ? { model: { kind: "platform" } }
                       : i.model
-                        ? { model: { id: i.model.id } }
+                        ? {
+                            model: {
+                              id: i.model.id,
+                              ...(i.model.effort ? { effort: i.model.effort } : {}),
+                            },
+                          }
                         : {}),
                 }
               )

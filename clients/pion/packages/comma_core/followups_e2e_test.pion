@@ -246,6 +246,123 @@ test "routines e2e: a refused refresh is explained after the read; failed reads 
   debug_assert(h.core.recommendations().envelope == None, "signed out: forgotten")
 }
 
+fn fu_envelope_4(state : String, generation : Int) -> String {
+  "{\"state\":\"" + state + "\"," + FU_SETTINGS + ",\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":" + generation.to_string() +
+  ",\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[{\"kind\":\"markdown\",\"text\":\"Four wait.\"}]," +
+  "\"cards\":[{\"id\":\"card_1\",\"title\":\"Replies\",\"template\":\"text-list@1\",\"fallbackText\":\"Replies\",\"sourceIds\":[\"conn_1\"],\"items\":[" +
+  "{\"id\":\"i1\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/t/1\",\"label\":\"One\",\"sourceId\":\"slack:1\"}}]}," +
+  "{\"id\":\"i2\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/t/2\",\"label\":\"Two\",\"sourceId\":\"slack:2\"}}]}," +
+  "{\"id\":\"i3\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/t/3\",\"label\":\"Three\",\"sourceId\":\"slack:3\"}}]}," +
+  "{\"id\":\"i4\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/t/4\",\"label\":\"Four\",\"sourceId\":\"slack:4\"}}]}" +
+  "]}]}}"
+}
+
+fn fu_host_two_ws() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  h.cmd(CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify asked")
+  debug_assert(h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile asked")
+  debug_assert(h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"WS B\",\"status\":\"ready\"}]}"), "workspaces asked")
+  debug_assert(h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\"}}"), "bootstrap asked")
+  h
+}
+
+test "routines e2e: revisit within 60s keeps cache with 0 HTTP; after 60s refreshes in background keeping cards; #6523 persists per account and workspace" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "initial read")
+  debug_assert(rec_rows(h) == "i1;i2;i3;i4;", "4 cards loaded")
+  debug_assert(h.store.get("acct:u_1:recommendations:ws_1") is Some(_), "#6523: envelope persisted per account and workspace")
+  // 1) Leave Home and return within 60s: 0 HTTP requests, envelope never None, all 4 cards preserved.
+  h.advance(5000L)
+  h.cmd(CoreCmd::CloseRecommendations)
+  debug_assert(rec_rows(h) == "i1;i2;i3;i4;", "close does not clear envelope")
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(!h.has_request("GET", REC_PATH), "no cold HTTP within 60s revisit window")
+  debug_assert(rec_rows(h) == "i1;i2;i3;i4;", "4 cards kept untouched")
+  // 2) Return after 60s: silent background GET runs while keeping the 4 old cards until response arrives.
+  h.advance(60000L)
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.has_request("GET", REC_PATH), "background revalidate after 60s")
+  debug_assert(rec_rows(h) == "i1;i2;i3;i4;", "old 4 cards preserved while background GET is in flight")
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 2)), "background read answered")
+  debug_assert(rec_rows(h) == "i1;i2;i3;i4;", "4 cards updated cleanly")
+  // 3) Dismiss right before leaving Home: response still updates envelope and persisted cache even while closed.
+  h.cmd(CoreCmd::DismissRecommendation("slack:4", "https://example.com/t/4"))
+  h.cmd(CoreCmd::CloseRecommendations)
+  debug_assert(h.respond("POST", REC_PATH + "/dismissals", 200, fu_envelope("fresh", 2)), "dismiss answered while closed")
+  debug_assert(rec_rows(h) == "i1;i2;", "updated while closed")
+  // 4) Cold restart for the same user u_1 hydrates immediately from store before GET answers.
+  let h2 = FakeHost::new(test_host_info())
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  for k in h.store.keys() {
+    match h.store.get(k) {
+      Some(v) => h2.store.set(k, v)
+      None => ()
+    }
+  }
+  h2.start()
+  debug_assert(h2.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "h2 profile")
+  debug_assert(h2.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\",\"status\":\"ready\"}]}"), "h2 workspaces")
+  h2.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(rec_rows(h2) == "i1;i2;", "cold restart hydrates persisted envelope before GET answers")
+  debug_assert(h2.has_request("GET", REC_PATH), "and revalidates in background")
+  // 5) Account isolation: another user u_2 sees nothing of u_1's persisted cache.
+  let h3 = FakeHost::new(test_host_info())
+  h3.seed_credential("bearer-2", "s_2", "u_2", "kai@example.com")
+  for k in h.store.keys() {
+    match h.store.get(k) {
+      Some(v) => h3.store.set(k, v)
+      None => ()
+    }
+  }
+  h3.start()
+  debug_assert(h3.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_2\",\"email\":\"kai@example.com\",\"name\":\"Kai\",\"locale\":\"en\"}"), "h3 profile")
+  debug_assert(h3.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\",\"status\":\"ready\"}]}"), "h3 workspaces")
+  h3.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(rec_rows(h3) == "none", "other account never sees u_1 cache")
+  // 6) Workspace switch: WS A -> WS B immediately clears WS A cards, never leaks; switching back to WS A hydrates from cache.
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(rec_rows(h) == "i1;i2;", "ws_1 active")
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(rec_rows(h) == "none", "switching workspace clears old workspace envelope immediately")
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_2/recommendations", 200, "{\"state\":\"empty\"," + FU_SETTINGS + "}"), "ws_2 empty")
+  debug_assert(rec_rows(h) == "no snapshot", "ws_2 has no snapshot")
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(rec_rows(h) == "i1;i2;", "switching back to ws_1 hydrates ws_1 from persisted cache immediately")
+}
+
+fn tp_status(h : FakeHost, id : String) -> Option[TaskPreviewStatus] {
+  for row in h.core.task_previews() {
+    if row.0 == id {
+      return Some(row.1)
+    }
+  }
+  None
+}
+
+test "task previews e2e: refetching a ready preview preserves Ready state on in-flight and failure; workspace switch clears previews" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_1"))
+  debug_assert(tp_status(h, "t_1") == Some(TaskPreviewStatus::Loading), "initial load shows loading")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_1/messages", 200, fu_page([fu_msg("m1", 1, "agent", "")])), "preview loaded")
+  debug_assert(tp_status(h, "t_1") == Some(TaskPreviewStatus::Ready("words m1")), "ready")
+  // Refetching an already-ready preview must NOT flash back to Loading or overwrite with Failed.
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_1"))
+  debug_assert(tp_status(h, "t_1") == Some(TaskPreviewStatus::Ready("words m1")), "stays Ready while refetching")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_1/messages", 500, "{\"error\":\"boom\"}"), "refetch fails")
+  debug_assert(tp_status(h, "t_1") == Some(TaskPreviewStatus::Ready("words m1")), "keeps Ready on refetch error")
+  // Switching workspaces clears task previews so WS A previews never leak into WS B.
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.core.task_previews().length() == 0, "workspace switch clears task previews")
+}
+
 fn fu_task(id : String, labels : String, origin : String, client : String) -> String {
   "{\"group_id\":\"g_1\",\"id\":\"" + id + "\",\"kind\":\"agent_task\",\"status\":\"active\",\"title\":\"T " + id + "\",\"labels\":[" + labels + "],\"origin\":\"" + origin + "\",\"client_platform\":\"" + client + "\",\"updated_at\":1}"
 }
@@ -273,7 +390,7 @@ test "tasks e2e: the next page once; facets narrow the list; a new Task on a sta
   debug_assert(o.labels == ["bug", "ui"] && o.origins == ["slack", "lark"] && o.client_platforms == ["macos", "ios"], "options")
   debug_assert(h.core.tasks_in(None).length() == 2, "the board's list unchanged")
   // (a new Task on a still.fail station, and one in a repository)
-  h.cmd(CoreCmd::StartTaskAt("key_station", "", "Fix it", comma_protocol::TaskPlace::StationPlace("dev_1", "st_2")))
+  h.cmd(CoreCmd::StartTaskAt("key_station", "", "Fix it", comma_protocol::TaskPlace::StationPlace("dev_1", "st_2", "", "")))
   match h.find("POST", "/v1/comma/workspaces/ws_1/tasks") {
     Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_1\",\"station\":\"st_2\"}"), "station body")
     None => debug_assert(false, "no start")
@@ -288,7 +405,7 @@ test "tasks e2e: the next page once; facets narrow the list; a new Task on a sta
     Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"repo\":{\"owner\":\"acme\",\"name\":\"app\",\"base_ref\":\"main\"}"), "repo body")
     None => debug_assert(false, "no coding start")
   }
-  h.cmd(CoreCmd::StartTaskAt("key_bad_12", "", "Fix it", comma_protocol::TaskPlace::StationPlace("", "")))
+  h.cmd(CoreCmd::StartTaskAt("key_bad_12", "", "Fix it", comma_protocol::TaskPlace::StationPlace("", "", "", "")))
   match h.core.started_task("key_bad_12") {
     Some(StartState::StartFailed(code, _)) => debug_assert(code == "invalid", "a device is required")
     _ => debug_assert(false, "not refused")
@@ -375,4 +492,351 @@ test "tasks e2e: the first page read again keeps the pages loaded after it" {
     Some(r) => debug_assert(r.req.path.contains("cursor=c3"), "the next page is still after the last one loaded")
     None => debug_assert(false, "no next page")
   }
+}
+
+test "task previews e2e: late response after workspace switch is dropped; concurrent refetches deduplicate while preserving Ready" {
+  let h = fu_host_two_ws()
+  // 1) Late WS A preview arriving after switching to WS B must never enter WS B's previews or pages.
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_1"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_1/messages", 200, fu_page([fu_msg("m1", 1, "agent", "")])), "late reply")
+  debug_assert(tp_status(h, "t_1") == None && h.core.task_preview_messages("t_1").length() == 0, "WS B must not receive WS A preview or messages")
+  // 2) Concurrent refetches while already Ready deduplicate to 1 in-flight GET.
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_2"))
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_2/messages", 200, fu_page([fu_msg("m1", 1, "agent", "")])), "initial preview")
+  debug_assert(tp_status(h, "t_2") == Some(TaskPreviewStatus::Ready("words m1")), "ready")
+  let before = h.sent.length()
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_2"))
+  h.cmd(CoreCmd::LoadTaskPreview("g_1", "t_2"))
+  let mut asks = 0
+  for i, s in h.sent {
+    if i >= before && s.req.method == "GET" && s.req.path.starts_with("/v1/comma/groups/g_1/conversations/t_2/messages") {
+      asks = asks + 1
+    }
+  }
+  debug_assert(asks == 1, "concurrent refetch deduplicated to 1 GET: \{asks}")
+  debug_assert(tp_status(h, "t_2") == Some(TaskPreviewStatus::Ready("words m1")), "stays Ready while deduplicated refetch is in flight")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_2/messages", 200, fu_page([fu_msg("m2", 2, "agent", "")])), "refetch reply")
+  debug_assert(tp_status(h, "t_2") == Some(TaskPreviewStatus::Ready("words m2")), "updated to newer preview")
+}
+
+test "routines e2e: leaving during an overdue background read must not strand stale data" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "first read")
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.advance(61000L)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.has_request("GET", REC_PATH), "overdue revalidation started")
+  h.cmd(CoreCmd::CloseRecommendations)
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 2)), "background reply after close")
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(rec_rows(h) == "i1;i2;" || h.has_request("GET", REC_PATH), "discarded fresh result must trigger a replacement request")
+}
+
+test "R5 independent: successful manual refresh completed off Home hydrates its acknowledged snapshot on restart" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "initial 4 cards")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  h.cmd(CoreCmd::CloseRecommendations)
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 200, "{\"envelope\":" + fu_envelope("fresh", 2) + "}"), "refresh acknowledged with 2 cards after leaving")
+  let h2 = FakeHost::new(test_host_info())
+  h2.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  for k in h.store.keys() {
+    match h.store.get(k) {
+      Some(v) => h2.store.set(k, v)
+      None => ()
+    }
+  }
+  h2.start()
+  debug_assert(h2.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(h2.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"WS A\",\"status\":\"ready\"}]}"), "workspaces")
+  h2.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h2.has_request("GET", REC_PATH), "revalidation in flight")
+  debug_assert(rec_rows(h2) == "i1;i2;", "cold restored " + rec_rows(h2) + " after two-card refresh response")
+}
+
+fn r6_restart_rows(h : FakeHost) -> String {
+  let cold = FakeHost::new(test_host_info())
+  cold.seed_credential("bearer-1", "s_1", "u_1", "lin@example.com")
+  for key in h.store.keys() {
+    match h.store.get(key) {
+      Some(value) => cold.store.set(key, value)
+      None => ()
+    }
+  }
+  cold.start()
+  debug_assert(cold.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(cold.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"A\",\"status\":\"ready\"}]}"), "workspaces")
+  cold.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(cold.has_request("GET", REC_PATH), "cold read outstanding")
+  rec_rows(cold)
+}
+
+test "R6 review: an old first-generation refresh reply cannot erase the first published snapshot" {
+  let h = fu_host_two_ws()
+  let pending = "{\"state\":\"refreshing\"," + FU_SETTINGS + ",\"snapshot\":null}"
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, "{\"state\":\"empty\"," + FU_SETTINGS + ",\"snapshot\":null}"), "no first briefing yet")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 1)), "reopened view reads published briefing")
+  debug_assert(rec_rows(h) == "i1;i2;", "two rows before delayed acknowledgment")
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 200, "{\"envelope\":" + pending + "}"), "earlier accepted run still had no snapshot")
+  let live = rec_rows(h)
+  let cold = r6_restart_rows(h)
+  debug_assert(live == "i1;i2;" && cold == "i1;i2;", "after late refresh, live=" + live + " cold=" + cold)
+}
+
+test "R6 review: returning during manual refresh follows the accepted run on the normal poll timer" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "four initial rows")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "GET processed before refresh starts")
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 200, "{\"envelope\":" + fu_envelope_4("refreshing", 1) + "}"), "run started")
+  h.advance(2000L)
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 2)), "missing two-second GET for accepted run")
+  debug_assert(rec_rows(h) == "i1;i2;", "finished run reaches the open view")
+}
+
+test "R6 review: the reopened GET cannot roll back a newer acknowledged refresh" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "four initial rows")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.has_request("GET", REC_PATH), "reopen read in flight")
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 200, "{\"envelope\":" + fu_envelope("refreshing", 2) + "}"), "new two-row generation acknowledged")
+  debug_assert(rec_rows(h) == "i1;i2;", "new generation adopted")
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "delayed earlier projection")
+  let live = rec_rows(h)
+  let cold = r6_restart_rows(h)
+  debug_assert(live == "i1;i2;" && cold == "i1;i2;", "after late GET, live=" + live + " cold=" + cold)
+}
+
+test "R6 review: a delayed refresh cannot restore a source after its settings change was acknowledged" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "initial four rows")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("refreshing", 1)), "read settings")
+  h.cmd(wx(ExtraCmd::SetBriefing("source:conn_1", "false")))
+  let body = wx_body(h, "PATCH", BRIEFING_PATH)
+  debug_assert(body.contains("\"connectionId\":\"conn_1\",\"enabled\":false"), "disabled the source")
+  let off = "{\"state\":\"empty\",\"snapshot\":null," + FU_SETTINGS.replace("\"sourceRevision\":2", "\"sourceRevision\":3").replace("\"conn_1\",\"enabled\":true", "\"conn_1\",\"enabled\":false") + "}"
+  debug_assert(h.respond("PATCH", BRIEFING_PATH, 200, off), "settings saved")
+  debug_assert(rec_rows(h) == "no snapshot", "withdrawn snapshot cleared")
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 200, "{\"envelope\":" + fu_envelope_4("refreshing", 1) + "}"), "old refresh reply")
+  let cold = r6_restart_rows(h)
+  debug_assert(cold == "no snapshot", "after disabling only source, cold=" + cold)
+}
+
+test "R7 review: replacing the source while Home is away withdraws the obsolete briefing and follows the replacement run" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "initial four rows")
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.advance(61000L)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  let settings = FU_SETTINGS.replace("\"sourceRevision\":2", "\"sourceRevision\":3").replace("conn_1", "conn_2")
+  let notice = "{\"state\":\"refreshing\"," + settings + ",\"snapshot\":null}"
+  debug_assert(h.respond("GET", REC_PATH, 200, notice), "current server read has a replacement source and no valid snapshot")
+  let live = rec_rows(h)
+  let cold = r6_restart_rows(h)
+  h.advance(2000L)
+  let polled = h.has_request("GET", REC_PATH)
+  debug_assert(live == "no snapshot" && cold == "no snapshot" && polled, "source changed: live=" + live + " cold=" + cold + " poll=" + polled.to_string())
+}
+
+test "R7 review: an earlier same-generation read delivered after the refresh acknowledgement cannot cancel the run" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "published first generation")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.has_request("GET", REC_PATH), "reopen GET outstanding")
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 200, "{\"envelope\":" + fu_envelope_4("refreshing", 1) + "}"), "server accepted run on top of generation one")
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "earlier read delivered later")
+  h.advance(2000L)
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 2)), "expected a follow-up read for the accepted run")
+  debug_assert(rec_rows(h) == "i1;i2;", "new run reached the open Home")
+}
+
+test "R7 review: home reopened after editing delivery time keeps a newer published generation when the PATCH receipt is delayed" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "initial four rows")
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.advance(61000L)
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "settings read")
+  h.cmd(wx(ExtraCmd::SetBriefing("time", "07:30")))
+  debug_assert(h.has_request("PATCH", BRIEFING_PATH), "delivery time PATCH in flight")
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  let at_new_time = fn(x : String) { x.replace("\"hour\":9,\"minute\":0", "\"hour\":7,\"minute\":30") }
+  debug_assert(h.respond("GET", REC_PATH, 200, at_new_time(fu_envelope("fresh", 2))), "GET reads the current delivery time and two new rows")
+  debug_assert(rec_rows(h) == "i1;i2;", "newer generation visible")
+  debug_assert(h.respond("PATCH", BRIEFING_PATH, 200, at_new_time(fu_envelope_4("fresh", 1))), "older settings receipt")
+  let live = rec_rows(h)
+  let cold = r6_restart_rows(h)
+  debug_assert(live == "i1;i2;" && cold == "i1;i2;", "after settings reply: live=" + live + " cold=" + cold)
+}
+
+test "R7 review: a pending settings receipt cannot discard a later GET already showing the new delivery time" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "initial four rows")
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.advance(61000L)
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "settings read")
+  h.cmd(wx(ExtraCmd::SetBriefing("time", "07:30")))
+  debug_assert(h.has_request("PATCH", BRIEFING_PATH), "delivery time PATCH in flight")
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  let at_new_time = fn(x : String) { x.replace("\"hour\":9,\"minute\":0", "\"hour\":7,\"minute\":30") }
+  debug_assert(h.has_request("GET", REC_PATH), "the reopen GET is pending")
+  debug_assert(h.respond("PATCH", BRIEFING_PATH, 200, at_new_time(fu_envelope_4("fresh", 1))), "settings processed before the GET")
+  debug_assert(h.respond("GET", REC_PATH, 200, at_new_time(fu_envelope("fresh", 2))), "later generation includes the new delivery time")
+  if h.has_request("GET", REC_PATH) {
+    debug_assert(h.respond("GET", REC_PATH, 200, at_new_time(fu_envelope("fresh", 2))), "replacement revalidation")
+  }
+  let live = rec_rows(h)
+  let cold = r6_restart_rows(h)
+  debug_assert(live == "i1;i2;" && cold == "i1;i2;", "after settings reply: live=" + live + " cold=" + cold)
+}
+
+test "R7 review: a dismissal discovering a server run follows it on Home" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "four entries")
+  h.cmd(CoreCmd::DismissRecommendation("slack:4", "https://example.com/t/4"))
+  let three = fu_envelope_4("refreshing", 1).split(",{\"id\":\"i4\"")[0] + "]}]}}"
+  debug_assert(h.respond("POST", REC_PATH + "/dismissals", 200, three), "server confirms dismissal and an active run")
+  match h.core.recommendations().envelope {
+    Some(e) => debug_assert(e.state == "refreshing" && rec_rows(h) == "i1;i2;i3;", "three rows while running")
+    None => debug_assert(false, "missing confirmed envelope")
+  }
+  h.advance(2000L)
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 2)), "poll for the generation reported by dismissal")
+  debug_assert(rec_rows(h) == "i1;i2;", "result reached Home")
+}
+
+test "R8 review: a delayed dismissal acknowledgement cannot cancel a subsequently confirmed refresh" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope_4("fresh", 1)), "initial four rows")
+  h.cmd(CoreCmd::DismissRecommendation("slack:4", "https://example.com/t/4"))
+  debug_assert(h.has_request("POST", REC_PATH + "/dismissals"), "dismissal sent first")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  let remaining = fn(state : String) { fu_envelope_4(state, 1).split(",{\"id\":\"i4\"")[0] + "]}]}}" }
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 200, "{\"envelope\":" + remaining("refreshing") + "}"), "subsequent run accepted after row removal")
+  debug_assert(h.respond("POST", REC_PATH + "/dismissals", 200, remaining("fresh")), "older receipt delivered last")
+  debug_assert(rec_rows(h) == "i1;i2;i3;", "dismissal retained")
+  h.advance(2000L)
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 2)), "missing poll for the newer run after late dismissal")
+  debug_assert(rec_rows(h) == "i1;i2;", "two newly published rows")
+  h.advance(2000L)
+  debug_assert(!h.has_request("GET", REC_PATH), "stops polling after publication")
+}
+
+test "R8 review: a delayed settings receipt from source revision zero cannot erase the first enabled source" {
+  let h = fu_host_two_ws()
+  let disabled = FU_SETTINGS.split(",\"sources\":[")[0].replace("\"sourceRevision\":2", "\"sourceRevision\":0") + ",\"sources\":[]}"
+  let empty = "{\"state\":\"empty\",\"snapshot\":null," + disabled + "}"
+  let updated_time = fn(x : String) { x.replace("\"hour\":9,\"minute\":0", "\"hour\":7,\"minute\":30") }
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, empty), "new profile with sources disabled at revision zero")
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.advance(61000L)
+  h.cmd(wx(ExtraCmd::Open("briefing")))
+  debug_assert(h.respond("GET", REC_PATH, 200, empty), "settings form")
+  h.cmd(wx(ExtraCmd::SetBriefing("time", "07:30")))
+  debug_assert(h.has_request("PATCH", BRIEFING_PATH), "save time at revision zero")
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  let published = updated_time(fu_envelope("fresh", 1).replace("\"sourceRevision\":2", "\"sourceRevision\":1"))
+  debug_assert(h.respond("GET", REC_PATH, 200, published), "now enabled and published at revision one")
+  debug_assert(rec_rows(h) == "i1;i2;", "first two entries")
+  debug_assert(h.respond("PATCH", BRIEFING_PATH, 200, updated_time(empty)), "delayed schedule receipt at revision zero")
+  let live = rec_rows(h)
+  let cold = r6_restart_rows(h)
+  debug_assert(live == "i1;i2;" && cold == "i1;i2;", "after revision zero receipt: live=" + live + " cold=" + cold)
+}
+
+test "R8 review: failure of a closed showing's refresh cannot release a newer refresh" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 1)), "initial rows")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  h.cmd(CoreCmd::SelectWorkspace("ws_2"))
+  h.cmd(CoreCmd::SelectWorkspace("ws_1"))
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 1)), "reopened")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  debug_assert(h.core.recommendations().refreshing, "current refresh pending")
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 500, "{\"error\":\"unavailable\"}"), "closed showing's request failed")
+  let busy = h.core.recommendations().refreshing
+  h.cmd(CoreCmd::RefreshRecommendations)
+  let mut posts = 0
+  for r in h.waiting() {
+    if r.req.method == "POST" && r.req.path == REC_PATH + "/refresh" {
+      posts = posts + 1
+    }
+  }
+  debug_assert(busy && posts == 1, "current refresh busy=" + busy.to_string() + " remaining POSTs=" + posts.to_string())
+}
+
+test "R9 review: after returning Home, a superseded empty GET cannot erase the first published snapshot" {
+  let h = fu_host_two_ws()
+  let empty = "{\"state\":\"empty\"," + FU_SETTINGS + ",\"snapshot\":null}"
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, empty), "before first publication")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.has_request("GET", REC_PATH), "return GET pending")
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 200, "{\"envelope\":" + fu_envelope("refreshing", 1) + "}"), "server has now published the first two rows and started a new run")
+  debug_assert(rec_rows(h) == "i1;i2;", "acknowledged two rows")
+  debug_assert(h.respond("GET", REC_PATH, 200, empty), "old GET from before first publication")
+  let live = rec_rows(h)
+  let cold = r6_restart_rows(h)
+  debug_assert(live == "i1;i2;" && cold == "i1;i2;", "after superseded GET live=" + live + " cold=" + cold)
+}
+
+test "R9 review: a current GET can withdraw the cached snapshot even with sources still enabled" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 1)), "published two rows")
+  h.advance(61000L)
+  h.cmd(CoreCmd::RevisitRecommendations)
+  let withdrawn = "{\"state\":\"empty\"," + FU_SETTINGS + ",\"snapshot\":null}"
+  debug_assert(h.respond("GET", REC_PATH, 200, withdrawn), "authoritative reread returned no snapshot")
+  let live = rec_rows(h)
+  let cold = r6_restart_rows(h)
+  debug_assert(live == "no snapshot" && cold == "no snapshot", "after authoritative read live=" + live + " cold=" + cold)
+}
+
+test "R9 review: a refused manual refresh explains rate limiting when the workspace is shown again before the refusal" {
+  let h = fu_host_two_ws()
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 1)), "first generation")
+  h.cmd(CoreCmd::RefreshRecommendations)
+  h.cmd(CoreCmd::CloseRecommendations)
+  h.cmd(CoreCmd::OpenRecommendations("", "Asia/Shanghai"))
+  debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 1)), "return read done")
+  debug_assert(h.respond("POST", REC_PATH + "/refresh", 429, "{\"error\":\"rate_limited\"}"), "original manual refresh rejected while Home is visible")
+  if h.has_request("GET", REC_PATH) {
+    debug_assert(h.respond("GET", REC_PATH, 200, fu_envelope("fresh", 1)), "reread after refusal")
+  }
+  let view = h.core.recommendations()
+  debug_assert(view.failure == Some("rate_limited") && !view.refreshing && rec_rows(h) == "i1;i2;", "visible refusal=" + view.failure.unwrap_or("none") + " rows=" + rec_rows(h))
 }

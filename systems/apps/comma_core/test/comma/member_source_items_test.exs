@@ -1315,4 +1315,338 @@ defmodule Comma.MemberSourceItemsTest do
     # The unjudged item with prep metadata must survive the 400-item cap!
     assert Repo.exists?(from(i in items(profile.id), where: i.item_key == "unjudged-with-prep"))
   end
+
+  test "off-page rolling-window deferred and due_at items recover within bounds while non-truncated mail withdraws immediately" do
+    {profile, _workspace} = profile_fixture!()
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    slack_msg = fn key, text ->
+      %{
+        "item_key" => key,
+        "toolkit" => "slack",
+        "app" => "Slack",
+        "url" => "https://team.slack.com/archives/C1/p" <> key,
+        "title" => "Slack " <> key,
+        "excerpt" => text,
+        "relationship" => "mentioned_you",
+        "facts" => %{},
+        "provider_ids" => %{}
+      }
+    end
+
+    {:ok, _} = collect(profile, "ca-slack", "slack", [], %{"truncated" => false}, now)
+
+    {:ok, %{new: 2}} =
+      collect(
+        profile,
+        "ca-slack",
+        "slack",
+        [slack_msg.("s-def", "Deferred Slack ask"), slack_msg.("s-due", "Due Slack ask")],
+        %{"truncated" => false},
+        DateTime.add(now, 60)
+      )
+
+    rows = Map.new(MemberSourceItems.pending(profile.id, 10), &{&1.item_key, &1})
+
+    :ok =
+      MemberSourceItems.settle([rows["s-def"]], %{
+        "outcome" => "deferred",
+        "next_at" => now_ms,
+        "rechecks" => 1
+      })
+
+    :ok =
+      MemberSourceItems.settle([rows["s-due"]], %{
+        "outcome" => "quiet",
+        "due_at" => now_ms - 60_000
+      })
+
+    # Newer Slack traffic pushes both items out of `current_keys`, yet both recover off-page.
+    {:ok, _} =
+      collect(
+        profile,
+        "ca-slack",
+        "slack",
+        [slack_msg.("s-new", "Newer chatter")],
+        %{"truncated" => false},
+        DateTime.add(now, 3_600)
+      )
+
+    pending_keys = MemberSourceItems.pending(profile.id, 10) |> Enum.map(& &1.item_key)
+    assert "s-def" in pending_keys
+    assert "s-due" in pending_keys
+
+    assert {:ok, :ok} = MemberSourceItems.while_pending(rows["s-def"], fn -> {:ok, :ok} end)
+
+    # Once 25 hours pass past changed_at, off-page budget-deferred stops recovering.
+    {:ok, _} =
+      collect(
+        profile,
+        "ca-slack",
+        "slack",
+        [slack_msg.("s-new-2", "Day later")],
+        %{"truncated" => false},
+        DateTime.add(now, 25 * 3_600)
+      )
+
+    pending_later = MemberSourceItems.pending(profile.id, 10) |> Enum.map(& &1.item_key)
+    refute "s-def" in pending_later
+
+    # Non-truncated Gmail deferred item withdraws immediately once absent from current_keys.
+    {:ok, _} = collect(profile, "ca-mail", "gmail", [], %{"truncated" => false}, now)
+
+    {:ok, %{new: 1}} =
+      collect(
+        profile,
+        "ca-mail",
+        "gmail",
+        [mail("m-def", "Deferred mail")],
+        %{"truncated" => false},
+        DateTime.add(now, 60)
+      )
+
+    [m_def] =
+      MemberSourceItems.pending(profile.id, 24)
+      |> Enum.filter(&(&1.item_key == "m-def"))
+
+    :ok =
+      MemberSourceItems.settle([m_def], %{
+        "outcome" => "deferred",
+        "next_at" => now_ms,
+        "rechecks" => 1
+      })
+
+    {:ok, _} =
+      collect(
+        profile,
+        "ca-mail",
+        "gmail",
+        [],
+        %{"truncated" => false},
+        DateTime.add(now, 120)
+      )
+
+    refute "m-def" in Enum.map(MemberSourceItems.pending(profile.id, 24), & &1.item_key)
+  end
+
+  test "pending/2 reserves bounded wakeup slots so new-arrival bursts cannot starve due deferred items" do
+    {profile, _workspace} = profile_fixture!()
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    {:ok, _} = collect(profile, "ca-gh", "github", [], nil, now)
+
+    {:ok, _} =
+      collect(
+        profile,
+        "ca-gh",
+        "github",
+        [
+          %{
+            "item_key" => "due-deferred",
+            "toolkit" => "github",
+            "app" => "GitHub",
+            "url" => "https://github.com/org/repo/pull/1",
+            "title" => "Deferred PR",
+            "relationship" => "review_requested_from_you"
+          }
+        ],
+        nil,
+        DateTime.add(now, 60)
+      )
+
+    [deferred_row] = MemberSourceItems.pending(profile.id, 24)
+
+    :ok =
+      MemberSourceItems.settle([deferred_row], %{
+        "outcome" => "deferred",
+        "next_at" => now_ms - 1_000,
+        "rechecks" => 1
+      })
+
+    # Flood 30 brand-new arrivals; the due deferred item must stay in the top 24.
+    flood =
+      for n <- 1..30 do
+        %{
+          "item_key" => "fresh-#{n}",
+          "toolkit" => "github",
+          "app" => "GitHub",
+          "url" => "https://github.com/org/repo/actions/runs/#{n}",
+          "title" => "CI run #{n}",
+          "relationship" => "failed_in_your_repo"
+        }
+      end
+
+    {:ok, _} = collect(profile, "ca-gh", "github", flood, nil, DateTime.add(now, 120))
+
+    pending = MemberSourceItems.pending(profile.id, 24)
+    assert length(pending) == 24
+    assert hd(pending).item_key == "due-deferred"
+  end
+
+  test "next_wakeup_at/2 picks the earliest eligible next_at, due_at, or recoverable prep_deferred_until within 24h" do
+    {profile, _workspace} = profile_fixture!()
+    now = SystemsClock.utc_now()
+    now_ms = DateTime.to_unix(now, :millisecond)
+
+    cal_item = %{
+      "item_key" => "cal-1",
+      "toolkit" => "googlecalendar",
+      "app" => "Calendar",
+      "url" => "https://calendar.google.com/event/1",
+      "title" => "Design Sync",
+      "relationship" => "your_recent_inbox_and_upcoming_events",
+      "facts" => %{}
+    }
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(
+      sources: [
+        %{"connectionId" => "ca-cal", "enabled" => true},
+        %{"connectionId" => "ca-gh", "enabled" => true}
+      ]
+    )
+    |> Repo.update!()
+
+    {:ok, _} =
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "ca-cal" => %{
+              "toolkit" => "googlecalendar",
+              "app" => "Calendar",
+              "items" => [cal_item]
+            },
+            "ca-gh" => %{"toolkit" => "github", "app" => "GitHub", "items" => []}
+          }
+        },
+        ["ca-cal", "ca-gh"],
+        now
+      )
+
+    {:ok, _} =
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "ca-gh" => %{
+              "toolkit" => "github",
+              "app" => "GitHub",
+              "items" => [run("gh-def"), run("gh-due")]
+            }
+          }
+        },
+        ["ca-cal", "ca-gh"],
+        DateTime.add(now, 60)
+      )
+
+    [cal_row] = Repo.all(from(i in items(profile.id), where: i.item_key == "cal-1"))
+    gh_rows = Map.new(MemberSourceItems.pending(profile.id, 10), &{&1.item_key, &1})
+
+    # Deferred budget item in 2h, due item in 1h, prep deferred in 5m (meeting in 20m -> recoverable!).
+    :ok =
+      MemberSourceItems.settle([gh_rows["gh-def"]], %{
+        "outcome" => "deferred",
+        "next_at" => now_ms + 2 * 3_600_000,
+        "rechecks" => 1
+      })
+
+    :ok =
+      MemberSourceItems.settle([gh_rows["gh-due"]], %{
+        "outcome" => "quiet",
+        "due_at" => now_ms + 3_600_000
+      })
+
+    prep_wake = now_ms + 5 * 60_000
+
+    :ok =
+      MemberSourceItems.merge_attention(cal_row, %{
+        "prep_deferred_start_ms" => now_ms + 20 * 60_000,
+        "prep_deferred_until" => prep_wake
+      })
+
+    assert MemberSourceItems.next_wakeup_at(profile.id, now_ms) == prep_wake
+
+    # If prep_deferred_until exceeds start_ms - 5m (unrecoverable), it is skipped and due_at wins.
+    :ok =
+      MemberSourceItems.merge_attention(cal_row, %{
+        "prep_deferred_start_ms" => now_ms + 10 * 60_000,
+        "prep_deferred_until" => now_ms + 6 * 60_000
+      })
+
+    assert MemberSourceItems.next_wakeup_at(profile.id, now_ms) == now_ms + 3_600_000
+  end
+
+  test "unscreened_pending?/1 is true only for current non-baseline items without an outcome" do
+    {profile, _workspace} = profile_fixture!()
+    now = ~U[2026-12-09 13:00:00.000000Z]
+
+    Repo.get!(RecommendationProfile, profile.id)
+    |> Ecto.Changeset.change(sources: [%{"connectionId" => "ca-mail", "enabled" => true}])
+    |> Repo.update!()
+
+    item = fn key ->
+      %{
+        "item_key" => key,
+        "toolkit" => "gmail",
+        "app" => "Gmail",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/" <> key,
+        "title" => "Mail " <> key,
+        "excerpt" => "Body " <> key,
+        "relationship" => "awaiting_your_reply",
+        "facts" => %{"messageTimestamp" => DateTime.to_iso8601(now)}
+      }
+    end
+
+    # Baseline items are never unscreened pending.
+    {:ok, _} =
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "ca-mail" => %{"toolkit" => "gmail", "app" => "Gmail", "items" => [item.("base-1")]}
+          }
+        },
+        ["ca-mail"],
+        now
+      )
+
+    refute MemberSourceItems.unscreened_pending?(profile.id)
+
+    # New arrival is unscreened pending.
+    {:ok, _} =
+      MemberSourceItems.record(
+        profile.id,
+        %{
+          collected: %{
+            "ca-mail" => %{
+              "toolkit" => "gmail",
+              "app" => "Gmail",
+              "items" => [item.("base-1"), item.("new-1")]
+            }
+          }
+        },
+        ["ca-mail"],
+        DateTime.add(now, 60)
+      )
+
+    assert MemberSourceItems.unscreened_pending?(profile.id)
+
+    # Settling as retry or deferred clears unscreened_pending?/1 even while pending?/1 stays true for retry.
+    [row] = MemberSourceItems.pending(profile.id, 10)
+    :ok = MemberSourceItems.settle([row], %{"outcome" => "retry", "attempts" => 1})
+    assert MemberSourceItems.pending?(profile.id)
+    refute MemberSourceItems.unscreened_pending?(profile.id)
+
+    :ok =
+      MemberSourceItems.settle([row], %{
+        "outcome" => "deferred",
+        "next_at" => DateTime.to_unix(now, :millisecond) + 600_000,
+        "rechecks" => 1
+      })
+
+    refute MemberSourceItems.unscreened_pending?(profile.id)
+  end
 end

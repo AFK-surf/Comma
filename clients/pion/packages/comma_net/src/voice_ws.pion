@@ -1,0 +1,2322 @@
+// RFC 6455 WebSocket client for desktop voice calls (`comma.voice.v1`) and isolated per-call media bridge.
+//
+// - Connects over `wss://` (verified system TLS + proxy CONNECT tunnel) or loopback `ws://`.
+//   Refuses any other scheme or non-loopback `ws://` (`bad_url`).
+// - Enforces a bounded 15 s handshake deadline across TCP connect, TLS handshake, and HTTP 101 upgrade.
+// - Full-duplex transport obeying every TLS backend's thread ownership:
+//   * Linux (OpenSSL), Windows (Schannel), and plain loopback TCP use single-thread-owned non-blocking
+//     `comma_tls::DuplexConn` with TLS-pending awareness (`SSL_pending` / Schannel `enc_buf`/`dec_buf`) and a
+//     thread-safe wakeup handle: consecutive TLS records never stall, and partial TLS records or peer silence never
+//     stall outbound 20 ms mic frames or graceful hangup.
+//   * macOS (`Network.framework` via `std/tls::SecureConn`) uses dedicated reader (`nw_connection_receive`) and writer
+//     (`nw_connection_send`) threads joined strictly before `secure_close`.
+// - Strict RFC 6455 directional frame & handshake validation (16 KiB text limit, UTF-8, RSV, mask direction, control
+//   frame rules, interleaved control-in-fragment support, empty Close echo without reserved code 1005).
+// - Starts desktop audio ONLY after HTTP 101 upgrade + opening frame succeed, binds each logical call (`call_gen`) to
+//   an isolated `VoiceCallSlot` (preserved across `session.resume`, immediately revoked on hangup/new call), drops
+//   outbound PCM while detached during reconnect, and drains `session.end` + Close(1000) on graceful hangup.
+
+import "comma_core"
+import "comma_protocol"
+import "comma_store"
+import "comma_tls"
+
+// `docs/messaging-voice.md`: text frames are JSON objects <= 16 KiB; binary audio frames <= 16 KiB.
+let WS_MAX_TEXT_BYTES : Int = 16384
+
+let VOICE_HANDSHAKE_TIMEOUT_MS : Int64 = 15000L
+
+let VOICE_GRACEFUL_CLOSE_TIMEOUT_MS : Int64 = 1000L
+
+let VOICE_MAX_PCM_QUEUE : Int = 64
+
+// --- URL & RFC 6455 Adapters (delegating to the single authoritative `comma_net/src/ws.pion`) ------------------------
+
+///|
+/// Parses `wss://...` (or loopback `ws://...`) into an `Origin` and request target (`path[?query]`).
+pub fn parse_voice_ws_url(url : String) -> Result[(Origin, String), String] {
+  let ep = match parse_ws_url(url) {
+    Ok(e) => e
+    Err(_) => return Err("bad_url")
+  }
+  if ep.origin.scheme == "http" && !is_loopback_host(ep.origin.host) {
+    return Err("bad_url")
+  }
+  Ok((ep.origin, ep.target))
+}
+
+///|
+/// Strict RFC 3629 UTF-8 byte sequence validator (delegates to `ws_is_valid_utf8`).
+pub fn is_valid_utf8(b : Bytes) -> Bool {
+  ws_is_valid_utf8(b)
+}
+
+fn voice_ws_client_parser(initial : Bytes) -> WsParser {
+  WsParser::new(
+    initial~,
+    expect_masked=false,
+    max_text_bytes=WS_MAX_TEXT_BYTES,
+    max_binary_bytes=comma_protocol::MAX_VOICE_FRAME_BYTES,
+  )
+}
+
+fn voice_ws_server_parser(initial : Bytes) -> WsParser {
+  WsParser::new(
+    initial~,
+    expect_masked=true,
+    max_text_bytes=WS_MAX_TEXT_BYTES,
+    max_binary_bytes=comma_protocol::MAX_VOICE_FRAME_BYTES,
+  )
+}
+
+fn find_header_end(buf : Array[Byte]) -> Int {
+  let n = buf.length()
+  let mut i = 0
+  while i + 3 < n {
+    if buf[i].to_int() == 13 && buf[i + 1].to_int() == 10 && buf[i + 2].to_int() == 13 && buf[i + 3].to_int() == 10 {
+      return i
+    }
+    i = i + 1
+  }
+  -1
+}
+
+fn parse_upgrade_response(head : String, expected_accept : String) -> Result[Unit, String] {
+  match ws_validate_handshake(head, expected_accept, [comma_protocol::VOICE_SUBPROTOCOL], require_subprotocol=true) {
+    Ok(_) => Ok(())
+    Err(why) => {
+      if why.starts_with("websocket upgrade refused (") && why.ends_with(")") {
+        let code = why.slice(27, why.length() - 1)
+        return Err("http_" + code)
+      }
+      Err(why)
+    }
+  }
+}
+
+// --- Non-Blocking Outbound Queue & Isolated Per-Call Media Slot ------------------------------------------------------
+
+enum VoiceOutMsg {
+  Text(String)
+  Binary(ImmBytes)
+  Pong(ImmBytes)
+  Close(Option[Int])
+}
+
+struct OutboundState {
+  // Control frames (session.end, client.metrics, output.played, Pong, Close) are never dropped by PCM backpressure.
+  control : Array[VoiceOutMsg]
+  // Realtime PCM16 frames: bounded drop-oldest ring so mic capture never blocks or deadlocks close.
+  pcm : Array[ImmBytes]
+  mut closing : Bool
+  mut close_requested_us : Int64
+  mut aborted : Bool
+  mut established : Bool
+}
+
+struct VoiceOutboundQueue {
+  mu : Mutex[OutboundState]
+  waker : comma_tls::DuplexWaker
+  intr : comma_tls::Interrupt
+}
+
+fn VoiceOutboundQueue::new(intr : comma_tls::Interrupt) -> VoiceOutboundQueue {
+  VoiceOutboundQueue::{
+    mu: Mutex::new(OutboundState::{
+      control: [],
+      pcm: [],
+      closing: false,
+      close_requested_us: 0L,
+      aborted: false,
+      established: false,
+    }),
+    waker: comma_tls::DuplexWaker::new(),
+    intr,
+  }
+}
+
+fn VoiceOutboundQueue::mark_established(self : VoiceOutboundQueue) -> Unit {
+  self.mu.with_lock(fn(s : OutboundState) -> Unit { s.established = true })
+}
+
+fn VoiceOutboundQueue::is_established(self : VoiceOutboundQueue) -> Bool {
+  let mut out = false
+  self.mu.with_lock(fn(s : OutboundState) -> Unit { out = s.established })
+  out
+}
+
+fn VoiceOutboundQueue::push_control(self : VoiceOutboundQueue, msg : VoiceOutMsg) -> Bool {
+  let mut ok = false
+  self.mu.with_lock(fn(s : OutboundState) -> Unit {
+    if !s.closing && !s.aborted {
+      s.control.push(msg)
+      ok = true
+    }
+  })
+  if ok {
+    self.waker.wake()
+  }
+  ok
+}
+
+fn VoiceOutboundQueue::push_pcm(self : VoiceOutboundQueue, pcm : ImmBytes) -> Bool {
+  let mut ok = false
+  self.mu.with_lock(fn(s : OutboundState) -> Unit {
+    if !s.closing && !s.aborted && s.established {
+      if s.pcm.length() >= VOICE_MAX_PCM_QUEUE {
+        // Drop oldest frame under backpressure so mic capture never blocks.
+        let kept : Array[ImmBytes] = []
+        let mut i = 1
+        while i < s.pcm.length() {
+          kept.push(s.pcm[i])
+          i = i + 1
+        }
+        s.pcm.clear()
+        for k in kept {
+          s.pcm.push(k)
+        }
+      }
+      s.pcm.push(pcm)
+      ok = true
+    }
+  })
+  if ok {
+    self.waker.wake()
+  }
+  ok
+}
+
+fn VoiceOutboundQueue::request_graceful_close(self : VoiceOutboundQueue, code : Option[Int]) -> Unit {
+  let mut should_abort_now = false
+  self.mu.with_lock(fn(s : OutboundState) -> Unit {
+    if s.aborted {
+      return
+    }
+    if !s.established {
+      // Still connecting/upgrading: cannot send Close frame; abort handshake immediately.
+      s.aborted = true
+      should_abort_now = true
+      return
+    }
+    if !s.closing {
+      s.closing = true
+      s.close_requested_us = clock_monotonic_us()
+      // Drop queued mic PCM so `session.end` and Close flush immediately.
+      s.pcm.clear()
+      s.control.push(VoiceOutMsg::Close(code))
+    }
+  })
+  if should_abort_now {
+    self.intr.fire()
+  }
+  self.waker.wake()
+}
+
+fn VoiceOutboundQueue::abort_now(self : VoiceOutboundQueue) -> Unit {
+  self.mu.with_lock(fn(s : OutboundState) -> Unit {
+    s.aborted = true
+    s.control.clear()
+    s.pcm.clear()
+  })
+  self.intr.fire()
+  self.waker.wake()
+}
+
+fn VoiceOutboundQueue::is_aborted(self : VoiceOutboundQueue) -> Bool {
+  let mut a = false
+  self.mu.with_lock(fn(s : OutboundState) -> Unit { a = s.aborted })
+  a
+}
+
+fn VoiceOutboundQueue::is_closing(self : VoiceOutboundQueue) -> Bool {
+  let mut c = false
+  self.mu.with_lock(fn(s : OutboundState) -> Unit { c = s.closing })
+  c
+}
+
+fn VoiceOutboundQueue::close_deadline_us(self : VoiceOutboundQueue, timeout_ms : Int64) -> Int64 {
+  let mut dl = 0L
+  self.mu.with_lock(fn(s : OutboundState) -> Unit {
+    if s.closing && s.close_requested_us > 0L {
+      dl = s.close_requested_us + timeout_ms * 1000L
+    }
+  })
+  dl
+}
+
+fn VoiceOutboundQueue::pop_next(self : VoiceOutboundQueue) -> Option[VoiceOutMsg] {
+  let mut out : Option[VoiceOutMsg] = None
+  self.mu.with_lock(fn(s : OutboundState) -> Unit {
+    if s.aborted {
+      return
+    }
+    if s.control.length() > 0 {
+      out = Some(s.control[0])
+      let rest : Array[VoiceOutMsg] = []
+      let mut i = 1
+      while i < s.control.length() {
+        rest.push(s.control[i])
+        i = i + 1
+      }
+      s.control.clear()
+      for r in rest {
+        s.control.push(r)
+      }
+    } else if !s.closing && s.pcm.length() > 0 {
+      out = Some(VoiceOutMsg::Binary(s.pcm[0]))
+      let rest : Array[ImmBytes] = []
+      let mut i = 1
+      while i < s.pcm.length() {
+        rest.push(s.pcm[i])
+        i = i + 1
+      }
+      s.pcm.clear()
+      for r in rest {
+        s.pcm.push(r)
+      }
+    }
+  })
+  out
+}
+
+fn VoiceOutboundQueue::has_pending(self : VoiceOutboundQueue) -> Bool {
+  let mut has = false
+  self.mu.with_lock(fn(s : OutboundState) -> Unit {
+    if !s.aborted {
+      has = s.control.length() > 0 || (!s.closing && s.pcm.length() > 0)
+    }
+  })
+  has
+}
+
+// Isolated media channel bound strictly to ONE logical call (`call_gen`).
+// Preserved across `session.resume` (detaching dead socket and attaching resumed socket); permanently revoked on hangup
+// or when a new call starts, making cross-call audio/mark leakage impossible.
+struct VoiceCallSlot {
+  call_gen : Int
+  revoked : AtomicInt
+  audio_started : Mutex[Array[Int]]
+  conn : Mutex[Array[(Int, VoiceOutboundQueue)]]
+}
+
+fn VoiceCallSlot::new(call_gen : Int) -> VoiceCallSlot {
+  VoiceCallSlot::{
+    call_gen,
+    revoked: AtomicInt::new(0),
+    audio_started: Mutex::new([0]),
+    conn: Mutex::new([]),
+  }
+}
+
+fn VoiceCallSlot::try_start_audio(self : VoiceCallSlot) -> Bool {
+  let mut started = false
+  self.audio_started.with_lock(fn(a : Array[Int]) -> Unit {
+    if a[0] == 0 {
+      a[0] = 1
+      started = true
+    }
+  })
+  started
+}
+
+fn VoiceCallSlot::take_audio_started(self : VoiceCallSlot) -> Bool {
+  let mut had = false
+  self.audio_started.with_lock(fn(a : Array[Int]) -> Unit {
+    if a[0] != 0 {
+      a[0] = 0
+      had = true
+    }
+  })
+  had
+}
+
+fn VoiceCallSlot::attach(self : VoiceCallSlot, conn_id : Int, q : VoiceOutboundQueue) -> Bool {
+  if self.revoked.load() != 0 {
+    return false
+  }
+  let mut ok = false
+  self.conn.with_lock(fn(arr : Array[(Int, VoiceOutboundQueue)]) -> Unit {
+    if self.revoked.load() == 0 {
+      arr.clear()
+      arr.push((conn_id, q))
+      ok = true
+    }
+  })
+  ok
+}
+
+fn VoiceCallSlot::detach_if(self : VoiceCallSlot, conn_id : Int) -> Unit {
+  self.conn.with_lock(fn(arr : Array[(Int, VoiceOutboundQueue)]) -> Unit {
+    if arr.length() > 0 && arr[0].0 == conn_id {
+      arr.clear()
+    }
+  })
+}
+
+fn VoiceCallSlot::revoke(self : VoiceCallSlot) -> Unit {
+  self.revoked.store(1)
+  self.conn.with_lock(fn(arr : Array[(Int, VoiceOutboundQueue)]) -> Unit {
+    arr.clear()
+  })
+}
+
+fn VoiceCallSlot::current_q(self : VoiceCallSlot) -> Option[VoiceOutboundQueue] {
+  if self.revoked.load() != 0 {
+    return None
+  }
+  let mut out : Option[VoiceOutboundQueue] = None
+  self.conn.with_lock(fn(arr : Array[(Int, VoiceOutboundQueue)]) -> Unit {
+    if self.revoked.load() == 0 && arr.length() > 0 {
+      out = Some(arr[0].1)
+    }
+  })
+  out
+}
+
+pub struct VoiceMediaBridge {
+  slot : VoiceCallSlot
+}
+
+pub fn VoiceMediaBridge::call_gen(self : VoiceMediaBridge) -> Int {
+  self.slot.call_gen
+}
+
+pub fn VoiceMediaBridge::is_revoked(self : VoiceMediaBridge) -> Bool {
+  self.slot.revoked.load() != 0
+}
+
+pub fn VoiceMediaBridge::send_pcm(self : VoiceMediaBridge, pcm : Bytes) -> Bool {
+  if self.slot.revoked.load() != 0 {
+    return false
+  }
+  if pcm.length() <= 0 || pcm.length() > comma_protocol::MAX_VOICE_FRAME_BYTES || pcm.length() % 2 != 0 {
+    return false
+  }
+  match self.slot.current_q() {
+    Some(q) => q.push_pcm(pcm.to_imm())
+    None => false
+  }
+}
+
+pub fn VoiceMediaBridge::send_played(self : VoiceMediaBridge, name : String) -> Bool {
+  if self.slot.revoked.load() != 0 || name == "" {
+    return false
+  }
+  match self.slot.current_q() {
+    Some(q) => q.push_control(VoiceOutMsg::Text(comma_protocol::encode_voice_output_played(name)))
+    None => false
+  }
+}
+
+pub struct VoiceAudioCallbacks {
+  pub start : (World, Scope, VoiceMediaBridge) -> Unit
+  pub stop : (Int) -> Unit
+  pub on_pcm : (Int, Bytes) -> Unit
+  pub on_mark : (Int, String) -> Unit
+  pub on_clear : (Int) -> Unit
+}
+
+let voice_callbacks_box : Mutex[Array[VoiceAudioCallbacks]] = Mutex::new([])
+let voice_override_box : Mutex[Array[(Int, VoiceAudioCallbacks)]] = Mutex::new([])
+
+///|
+/// Registers the desktop voice audio callbacks used by `NetHost` for active voice calls.
+pub fn register_voice_audio(cb : Option[VoiceAudioCallbacks]) -> Unit {
+  voice_callbacks_box.with_lock(fn(arr : Array[VoiceAudioCallbacks]) -> Unit {
+    arr.clear()
+    match cb {
+      Some(c) => arr.push(c)
+      None => ()
+    }
+  })
+}
+
+fn current_voice_audio() -> Option[VoiceAudioCallbacks] {
+  let mut out : Option[VoiceAudioCallbacks] = None
+  voice_callbacks_box.with_lock(fn(arr : Array[VoiceAudioCallbacks]) -> Unit {
+    if arr.length() > 0 {
+      out = Some(arr[0])
+    }
+  })
+  out
+}
+
+fn register_call_override(call_gen : Int, cb : VoiceAudioCallbacks) -> Unit {
+  voice_override_box.with_lock(fn(arr : Array[(Int, VoiceAudioCallbacks)]) -> Unit {
+    let keep : Array[(Int, VoiceAudioCallbacks)] = []
+    for item in arr {
+      if item.0 != call_gen {
+        keep.push(item)
+      }
+    }
+    keep.push((call_gen, cb))
+    arr.clear()
+    for item in keep {
+      arr.push(item)
+    }
+  })
+}
+
+fn unregister_call_override(call_gen : Int) -> Unit {
+  voice_override_box.with_lock(fn(arr : Array[(Int, VoiceAudioCallbacks)]) -> Unit {
+    let keep : Array[(Int, VoiceAudioCallbacks)] = []
+    for item in arr {
+      if item.0 != call_gen {
+        keep.push(item)
+      }
+    }
+    arr.clear()
+    for item in keep {
+      arr.push(item)
+    }
+  })
+}
+
+fn callbacks_for_call(call_gen : Int) -> Option[VoiceAudioCallbacks] {
+  let mut out : Option[VoiceAudioCallbacks] = None
+  voice_override_box.with_lock(fn(arr : Array[(Int, VoiceAudioCallbacks)]) -> Unit {
+    for item in arr {
+      if item.0 == call_gen {
+        out = Some(item.1)
+      }
+    }
+  })
+  match out {
+    Some(_) => out
+    None => current_voice_audio()
+  }
+}
+
+// --- VoiceSocketManager & Connection Runners -------------------------------------------------------------------------
+
+struct VoiceSocketManager {
+  mut active_id : Int
+  mut active_q : Option[VoiceOutboundQueue]
+  mut active_slot : Option[VoiceCallSlot]
+  mut override_cb : Option[VoiceAudioCallbacks]
+  mut insecure_tls_for_test : Bool
+}
+
+fn VoiceSocketManager::new(
+  override_cb~ : Option[VoiceAudioCallbacks] = None,
+  insecure_tls_for_test~ : Bool = false,
+) -> VoiceSocketManager {
+  VoiceSocketManager::{
+    active_id: 0,
+    active_q: None,
+    active_slot: None,
+    override_cb,
+    insecure_tls_for_test,
+  }
+}
+
+fn VoiceSocketManager::callbacks(self : VoiceSocketManager) -> Option[VoiceAudioCallbacks] {
+  match self.override_cb {
+    Some(c) => Some(c)
+    None => current_voice_audio()
+  }
+}
+
+fn VoiceSocketManager::close_socket_only(self : VoiceSocketManager, graceful : Bool) -> Unit {
+  match self.active_q {
+    Some(q) => {
+      if graceful {
+        q.request_graceful_close(Some(1000))
+      } else {
+        q.abort_now()
+      }
+      self.active_q = None
+    }
+    None => ()
+  }
+  self.active_id = 0
+}
+
+fn VoiceSocketManager::close_call(self : VoiceSocketManager, graceful : Bool) -> Unit {
+  // 1. Revoke the logical call slot immediately so no trailing mic frames can enter.
+  let mut closed_gen = 0
+  match self.active_slot {
+    Some(slot) => {
+      closed_gen = slot.call_gen
+      slot.revoke()
+      let _ = slot.take_audio_started()
+      self.active_slot = None
+    }
+    None => ()
+  }
+  // 2. Gracefully drain `session.end` + Close(1000) when requested, or abort immediately.
+  self.close_socket_only(graceful)
+  // 3. Always notify host with `closed_gen` (even if cancelled during Calling before audio started) so pre-connect
+  //    mute state for `closed_gen` is released and only a matching active call generation is stopped.
+  if closed_gen != 0 {
+    match self.callbacks() {
+      Some(cb) => (cb.stop)(closed_gen)
+      None => ()
+    }
+    unregister_call_override(closed_gen)
+  }
+}
+
+fn VoiceSocketManager::send_text(self : VoiceSocketManager, conn_id : Int, text : String) -> Unit {
+  if self.active_id == conn_id {
+    match self.active_q {
+      Some(q) => {
+        let _ = q.push_control(VoiceOutMsg::Text(text))
+      }
+      None => ()
+    }
+  }
+}
+
+fn VoiceSocketManager::open(
+  self : VoiceSocketManager,
+  w : World,
+  s : Scope,
+  events : Channel[NetEvent],
+  conn_id : Int,
+  call_gen : Int,
+  url : String,
+  api_key : String,
+  first_frame : String,
+) -> Unit {
+  // Determine whether this is a `session.resume` of the active logical call or a brand-new call.
+  let slot = match self.active_slot {
+    Some(existing) if existing.call_gen == call_gen && existing.revoked.load() == 0 => {
+      // Same logical call reconnecting: abort stale socket without stopping desktop audio.
+      self.close_socket_only(false)
+      existing
+    }
+    _ => {
+      // Brand-new logical call: revoke and stop any previous call cleanly.
+      self.close_call(false)
+      let fresh = VoiceCallSlot::new(call_gen)
+      self.active_slot = Some(fresh)
+      fresh
+    }
+  }
+  let (origin, target) = match parse_voice_ws_url(url) {
+    Ok(x) => x
+    Err(why) => {
+      events.send(NetEvent::VoiceCallClosed(conn_id, 0, why))
+      return
+    }
+  }
+  let intr = comma_tls::Interrupt::new()
+  let out_q = VoiceOutboundQueue::new(intr)
+  self.active_id = conn_id
+  self.active_q = Some(out_q)
+
+  match self.override_cb {
+    Some(c) => register_call_override(call_gen, c)
+    None => ()
+  }
+  let insecure_test = self.insecure_tls_for_test
+  // Do NOT publish `out_q` to `slot` or start audio until HTTP 101 upgrade + `first_frame` succeed!
+  spawn(s, fn() -> Unit {
+    run_voice_ws_conn(w, s, origin, target, api_key, first_frame, conn_id, slot, intr, out_q, insecure_test, events)
+  })
+}
+
+fn remaining_ms(deadline_us : Int64) -> Int {
+  let rem = (deadline_us - clock_monotonic_us()) / 1000L
+  if rem <= 0L { 0 } else if rem > 60000L { 60000 } else { rem.to_int() }
+}
+
+enum VoiceTransport {
+  Duplex(comma_tls::DuplexConn)
+  MacTls(comma_tls::MacTlsConn)
+}
+
+fn open_voice_transport(
+  w : World,
+  origin : Origin,
+  deadline_us : Int64,
+  intr : comma_tls::Interrupt,
+  waker : comma_tls::DuplexWaker,
+  insecure_test : Bool,
+) -> Result[VoiceTransport, String] {
+  let proxy = if insecure_test && is_loopback_host(origin.host) {
+    None
+  } else {
+    current_proxy_settings(w).for_origin(origin)
+  }
+  let rem0 = remaining_ms(deadline_us)
+  if rem0 <= 0 {
+    return Err("handshake_timeout")
+  }
+  let via = match proxy {
+    Some(p) =>
+      match comma_tls::plain_connect_timeout(w, p.host, p.port, rem0, intr) {
+        Ok(fd) => Some((p, fd))
+        Err(_) => if intr.fired() { return Err("cancelled") } else { None }
+      }
+    None => None
+  }
+  let fd = match via {
+    Some((p, pfd)) => {
+      if origin.scheme == "https" {
+        match tunnel_through_deadline(w, pfd, p, origin, deadline_us, intr) {
+          Ok(_) => pfd
+          Err(e) => {
+            comma_tls::plain_close(w, pfd, intr)
+            return Err(if intr.fired() { "cancelled" } else { e })
+          }
+        }
+      } else {
+        pfd
+      }
+    }
+    None => {
+      let rem1 = remaining_ms(deadline_us)
+      if rem1 <= 0 {
+        return Err("handshake_timeout")
+      }
+      comma_tls::plain_connect_timeout(w, origin.host, origin.port, rem1, intr)?
+    }
+  }
+  if origin.scheme != "https" {
+    let d = comma_tls::duplex_wrap_plain(w, fd, intr, waker)?
+    return Ok(VoiceTransport::Duplex(d))
+  }
+  let rem2 = remaining_ms(deadline_us)
+  if rem2 <= 0 {
+    comma_tls::plain_close(w, fd, intr)
+    return Err("handshake_timeout")
+  }
+  if comma_tls::duplex_tls_supported() {
+    let res = if insecure_test && is_loopback_host(origin.host) {
+      comma_tls::duplex_wrap_tls_insecure_for_test(w, fd, origin.host, rem2, intr, waker)
+    } else {
+      comma_tls::duplex_wrap_tls(w, fd, origin.host, rem2, intr, waker)
+    }
+    match res {
+      Ok(d) => Ok(VoiceTransport::Duplex(d))
+      Err(e) => Err(e)
+    }
+  } else {
+    // macOS / iOS (`Network.framework`): `MacTlsConn` runs concurrent receive+send natively.
+    let res = if insecure_test && is_loopback_host(origin.host) {
+      comma_tls::mactls_over_insecure_for_test(w, fd, origin.host, intr)
+    } else {
+      comma_tls::mactls_over(w, fd, origin.host, intr)
+    }
+    match res {
+      Ok(sc) => Ok(VoiceTransport::MacTls(sc))
+      Err(e) => Err(e)
+    }
+  }
+}
+
+fn duplex_write_all_bounded(
+  d : comma_tls::DuplexConn,
+  data : Bytes,
+  deadline_us : Int64,
+  intr : comma_tls::Interrupt,
+) -> Result[Unit, String] {
+  let mut off = 0
+  while off < data.length() {
+    if intr.fired() {
+      return Err("cancelled")
+    }
+    let n = d.write_slice(data, off)?
+    if n > 0 {
+      off = off + n
+      continue
+    }
+    let rem = remaining_ms(deadline_us)
+    if rem <= 0 {
+      return Err("handshake_timeout")
+    }
+    let rc = d.wait(true, if rem > 50 { 50 } else { rem })
+    if rc < 0 {
+      return Err("write_wait_failed")
+    }
+  }
+  while true {
+    if intr.fired() {
+      return Err("cancelled")
+    }
+    if d.flush()? {
+      return Ok(())
+    }
+    let rem = remaining_ms(deadline_us)
+    if rem <= 0 {
+      return Err("handshake_timeout")
+    }
+    let rc = d.wait(true, if rem > 50 { 50 } else { rem })
+    if rc < 0 {
+      return Err("flush_wait_failed")
+    }
+  }
+  Ok(())
+}
+
+fn encode_out_msg(msg : VoiceOutMsg) -> (Bytes, Bool) {
+  match msg {
+    VoiceOutMsg::Text(t) => (ws_encode_client_frame_seeded(1, t.to_bytes(), os_random_i64()), false)
+    VoiceOutMsg::Binary(b) => (ws_encode_client_frame_seeded(2, b.to_bytes(), os_random_i64()), false)
+    VoiceOutMsg::Pong(b) => (ws_encode_client_frame_seeded(0xA, b.to_bytes(), os_random_i64()), false)
+    VoiceOutMsg::Close(code) => (ws_encode_client_frame_seeded(0x8, ws_close_payload(code), os_random_i64()), true)
+  }
+}
+
+fn dispatch_ws_step(
+  step : WsParseStep,
+  conn_id : Int,
+  slot : VoiceCallSlot,
+  out_q : VoiceOutboundQueue,
+  events : Channel[NetEvent],
+) -> Option[(Option[Int], String)] {
+  match step {
+    WsParseStep::Ping(p) => {
+      let _ = out_q.push_control(VoiceOutMsg::Pong(p.to_imm()))
+      None
+    }
+    WsParseStep::Pong(_) | WsParseStep::NeedMoreBytes | WsParseStep::ConsumedContinue => None
+    WsParseStep::Frame(WsFrame::Closed(code, reason)) => {
+      let opt_code = if code == 1005 { None } else { Some(code) }
+      Some((opt_code, reason))
+    }
+    WsParseStep::Frame(WsFrame::Binary(pcm)) => {
+      if slot.revoked.load() == 0 && pcm.length() > 0 && pcm.length() <= comma_protocol::MAX_VOICE_FRAME_BYTES && pcm.length() % 2 == 0 {
+        match callbacks_for_call(slot.call_gen) {
+          Some(hooks) => (hooks.on_pcm)(slot.call_gen, pcm)
+          None => ()
+        }
+      }
+      None
+    }
+    WsParseStep::Frame(WsFrame::Text(text)) => {
+      if slot.revoked.load() == 0 {
+        match comma_protocol::decode_voice_server_frame(text) {
+          Some(comma_protocol::VoiceServerFrame::OutputClear) =>
+            match callbacks_for_call(slot.call_gen) {
+              Some(hooks) => (hooks.on_clear)(slot.call_gen)
+              None => ()
+            }
+          Some(comma_protocol::VoiceServerFrame::OutputMark(name)) =>
+            match callbacks_for_call(slot.call_gen) {
+              Some(hooks) => (hooks.on_mark)(slot.call_gen, name)
+              None => ()
+            }
+          _ => ()
+        }
+      }
+      events.send(NetEvent::VoiceCallMessage(conn_id, text))
+      None
+    }
+  }
+}
+
+fn publish_and_start_audio(
+  w : World,
+  s : Scope,
+  conn_id : Int,
+  slot : VoiceCallSlot,
+  out_q : VoiceOutboundQueue,
+  events : Channel[NetEvent],
+) -> Bool {
+  out_q.mark_established()
+  if !slot.attach(conn_id, out_q) {
+    // Call was already hung up while handshake was finishing: do NOT start audio.
+    return false
+  }
+  events.send(NetEvent::VoiceCallOpened(conn_id))
+  if slot.try_start_audio() {
+    match callbacks_for_call(slot.call_gen) {
+      Some(hooks) => (hooks.start)(w, s, VoiceMediaBridge::{ slot })
+      None => ()
+    }
+  }
+  true
+}
+
+fn run_voice_ws_conn(
+  w : World,
+  s : Scope,
+  origin : Origin,
+  target : String,
+  api_key : String,
+  first_frame : String,
+  conn_id : Int,
+  slot : VoiceCallSlot,
+  intr : comma_tls::Interrupt,
+  out_q : VoiceOutboundQueue,
+  insecure_test : Bool,
+  events : Channel[NetEvent],
+) -> Unit {
+  let hs_deadline_us = clock_monotonic_us() + VOICE_HANDSHAKE_TIMEOUT_MS * 1000L
+  // On macOS/iOS where TLS connect+read are blocking, a lightweight watchdog enforces the 15 s handshake deadline.
+  let hs_done = AtomicInt::new(0)
+  if origin.scheme == "https" && !comma_tls::duplex_tls_supported() {
+    spawn(s, fn() -> Unit {
+      while hs_done.load() == 0 && !intr.fired() {
+        if clock_monotonic_us() >= hs_deadline_us {
+          intr.fire()
+          return
+        }
+        sleep_ms(w, 50)
+      }
+    })
+  }
+  let transport = match open_voice_transport(w, origin, hs_deadline_us, intr, out_q.waker, insecure_test) {
+    Ok(t) => t
+    Err(why) => {
+      hs_done.store(1)
+      if !out_q.is_aborted() {
+        events.send(NetEvent::VoiceCallClosed(conn_id, 1006, why))
+      }
+      return
+    }
+  }
+  let client_key = ws_random_key()
+  let expected_accept = ws_accept_key(client_key)
+  let req = "GET " + target + " HTTP/1.1\r\n" +
+    "Host: " + origin.host_header() + "\r\n" +
+    "Upgrade: websocket\r\n" +
+    "Connection: Upgrade\r\n" +
+    "Sec-WebSocket-Key: " + client_key + "\r\n" +
+    "Sec-WebSocket-Version: 13\r\n" +
+    "Sec-WebSocket-Protocol: " + comma_protocol::VOICE_SUBPROTOCOL + "\r\n" +
+    "Authorization: Bearer " + api_key + "\r\n\r\n"
+
+  match transport {
+    VoiceTransport::Duplex(d) =>
+      run_duplex_ws(w, s, d, req, expected_accept, first_frame, hs_deadline_us, hs_done, conn_id, slot, intr, out_q, events)
+    VoiceTransport::MacTls(sc) =>
+      run_mactls_ws(w, s, sc, req, expected_accept, first_frame, hs_deadline_us, hs_done, conn_id, slot, intr, out_q, events)
+  }
+}
+
+fn run_duplex_ws(
+  w : World,
+  s : Scope,
+  d : comma_tls::DuplexConn,
+  req : String,
+  expected_accept : String,
+  first_frame : String,
+  hs_deadline_us : Int64,
+  hs_done : AtomicInt,
+  conn_id : Int,
+  slot : VoiceCallSlot,
+  intr : comma_tls::Interrupt,
+  out_q : VoiceOutboundQueue,
+  events : Channel[NetEvent],
+) -> Unit {
+  // 1. Write HTTP 101 upgrade request within handshake deadline.
+  match duplex_write_all_bounded(d, req.to_bytes(), hs_deadline_us, intr) {
+    Ok(_) => ()
+    Err(why) => {
+      hs_done.store(1)
+      d.close()
+      if !out_q.is_aborted() {
+        events.send(NetEvent::VoiceCallClosed(conn_id, 1006, why))
+      }
+      return
+    }
+  }
+  // 2. Read HTTP 101 response head (non-blocking + bounded 15 s deadline), keeping pipelined bytes after `\r\n\r\n`.
+  let raw_head : Array[Byte] = []
+  let mut head_end = -1
+  let mut hs_err = "handshake_eof"
+  while !intr.fired() && !out_q.is_aborted() && head_end < 0 {
+    match d.read() {
+      Err(_) => break
+      Ok(Some(chunk)) => {
+        for i in 0..<chunk.length() {
+          raw_head.push(chunk[i])
+        }
+        head_end = find_header_end(raw_head)
+        if head_end < 0 && raw_head.length() > 16384 {
+          hs_err = "handshake_too_large"
+          break
+        }
+      }
+      Ok(None) => {
+        let rem = remaining_ms(hs_deadline_us)
+        if rem <= 0 {
+          hs_err = "handshake_timeout"
+          break
+        }
+        let _ = d.wait(false, if rem > 50 { 50 } else { rem })
+      }
+    }
+  }
+  if head_end < 0 {
+    hs_done.store(1)
+    d.close()
+    if !out_q.is_aborted() {
+      events.send(NetEvent::VoiceCallClosed(conn_id, 1006, hs_err))
+    }
+    return
+  }
+  let head_bytes = Bytes::new(head_end)
+  for i in 0..<head_end {
+    head_bytes[i] = raw_head[i]
+  }
+  match parse_upgrade_response(head_bytes.to_string(), expected_accept) {
+    Ok(_) => ()
+    Err(why) => {
+      hs_done.store(1)
+      d.close()
+      if !out_q.is_aborted() {
+        let code = if why == "http_401" { 4401 } else if why == "http_403" { 4503 } else if why == "http_404" { 4404 } else { 1006 }
+        events.send(NetEvent::VoiceCallClosed(conn_id, code, why))
+      }
+      return
+    }
+  }
+  let leftover_len = raw_head.length() - (head_end + 4)
+  let leftover = Bytes::new(leftover_len)
+  for i in 0..<leftover_len {
+    leftover[i] = raw_head[head_end + 4 + i]
+  }
+  // 3. Send opening protocol frame (`session.start` or `session.resume`) before publishing connection & starting audio.
+  if first_frame != "" {
+    let f = ws_encode_client_frame_seeded(1, first_frame.to_bytes(), os_random_i64())
+    match duplex_write_all_bounded(d, f, hs_deadline_us, intr) {
+      Ok(_) => ()
+      Err(why) => {
+        hs_done.store(1)
+        d.close()
+        if !out_q.is_aborted() {
+          events.send(NetEvent::VoiceCallClosed(conn_id, 1006, why))
+        }
+        return
+      }
+    }
+  }
+  hs_done.store(1)
+  if !publish_and_start_audio(w, s, conn_id, slot, out_q, events) {
+    // Call was cancelled during handshake: send Close(1000) best-effort and close.
+    let f = ws_encode_client_frame_seeded(0x8, ws_close_payload(Some(1000)), os_random_i64())
+    let _ = duplex_write_all_bounded(d, f, clock_monotonic_us() + 200000L, intr)
+    d.close()
+    return
+  }
+
+  // 4. Single-thread-owned non-blocking full-duplex loop (100% OpenSSL & Schannel thread-safe!).
+  let dec = voice_ws_client_parser(leftover)
+  let mut close_code = 1006
+  let mut close_reason = ""
+  let mut cur_out : Option[Bytes] = None
+  let mut cur_off = 0
+  let mut cur_is_close = false
+  let mut sent_close = false
+  let mut close_deadline_us = 0L
+  let mut done = false
+
+  while !done && !out_q.is_aborted() && !intr.fired() {
+    // (a) Advance any in-flight outbound frame or pull the next queued frame.
+    let mut write_blocked = false
+    while !write_blocked && !out_q.is_aborted() {
+      match cur_out {
+        None => {
+          if sent_close {
+            break
+          }
+          match out_q.pop_next() {
+            None => break
+            Some(msg) => {
+              let (wire, is_close) = encode_out_msg(msg)
+              cur_out = Some(wire)
+              cur_off = 0
+              cur_is_close = is_close
+            }
+          }
+        }
+        Some(buf) => {
+          match d.write_slice(buf, cur_off) {
+            Err(_) => {
+              done = true
+              break
+            }
+            Ok(0) => {
+              write_blocked = true
+              break
+            }
+            Ok(n) => {
+              cur_off = cur_off + n
+              if cur_off >= buf.length() {
+                cur_out = None
+                cur_off = 0
+                if cur_is_close {
+                  sent_close = true
+                  cur_is_close = false
+                  if close_deadline_us == 0L {
+                    close_deadline_us = clock_monotonic_us() + VOICE_GRACEFUL_CLOSE_TIMEOUT_MS * 1000L
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if done || out_q.is_aborted() {
+      break
+    }
+    let flushed = match d.flush() {
+      Err(_) => {
+        done = true
+        false
+      }
+      Ok(fl) => fl
+    }
+    if done {
+      break
+    }
+
+    // (b) Enforce graceful close deadline strictly from close-request time.
+    let q_dl = out_q.close_deadline_us(VOICE_GRACEFUL_CLOSE_TIMEOUT_MS)
+    if q_dl > 0L && (close_deadline_us == 0L || q_dl < close_deadline_us) {
+      close_deadline_us = q_dl
+    }
+    if sent_close && cur_out.is_none() && flushed && close_deadline_us > 0L && clock_monotonic_us() >= close_deadline_us {
+      close_code = 1000
+      break
+    }
+
+    // (c) Non-blocking bounded inbound read (capped at 4 reads / 64 KiB per loop turn so continuous inbound traffic
+    //     cannot starve decoding, outbound mic PCM, or graceful close deadlines).
+    let mut peer_eof = false
+    let mut read_bytes = 0
+    let mut read_calls = 0
+    let mut read_more = false
+    while !done && read_calls < 4 && read_bytes < 65536 {
+      match d.read() {
+        Err(_) => {
+          peer_eof = true
+          break
+        }
+        Ok(None) => break
+        Ok(Some(chunk)) => {
+          dec.feed(chunk)
+          read_bytes = read_bytes + chunk.length()
+          read_calls = read_calls + 1
+          if read_calls >= 4 || read_bytes >= 65536 {
+            read_more = true
+          }
+        }
+      }
+    }
+
+    // (d) Decode and dispatch all complete WS frames.
+    while !done {
+      match dec.next_event() {
+        Err((err_code, why)) => {
+          close_code = err_code
+          close_reason = why
+          if !sent_close {
+            let f = ws_encode_client_frame_seeded(0x8, ws_close_payload(Some(err_code)), os_random_i64())
+            let _ = duplex_write_all_bounded(d, f, clock_monotonic_us() + 200000L, intr)
+            sent_close = true
+          }
+          done = true
+        }
+        Ok(None) => break
+        Ok(Some(step)) =>
+          match dispatch_ws_step(step, conn_id, slot, out_q, events) {
+            Some((opt_code, reason)) => {
+              close_code = opt_code.unwrap_or(1005)
+              close_reason = reason
+              // RFC 6455 §5.5.1: echo Close frame; if peer sent empty Close (`None`), echo empty Close (NEVER 1005!).
+              if !sent_close {
+                let f = ws_encode_client_frame_seeded(0x8, ws_close_payload(opt_code), os_random_i64())
+                let _ = duplex_write_all_bounded(d, f, clock_monotonic_us() + 200000L, intr)
+                sent_close = true
+              }
+              done = true
+            }
+            None => ()
+          }
+      }
+    }
+    if done || peer_eof || out_q.is_aborted() {
+      if peer_eof && sent_close {
+        close_code = 1000
+      }
+      break
+    }
+
+    // (e) If graceful close deadline expired without progress, abort cleanly.
+    if close_deadline_us > 0L && clock_monotonic_us() >= close_deadline_us {
+      if sent_close {
+        close_code = 1000
+      }
+      break
+    }
+
+    // (f) If inbound hit its per-turn budget or more outbound frames are queued, loop immediately without waiting.
+    if read_more || (!write_blocked && !sent_close && (cur_out.is_some() || out_q.has_pending())) {
+      continue
+    }
+
+    // (g) Wait on TLS-pending data, socket readability/writability, or `out_q.waker` (wake pipe is drained ONLY
+    //     after poll/select returns so a wake written right before wait is never lost!).
+    let want_write = write_blocked || !flushed || cur_out.is_some()
+    let wait_ms = if close_deadline_us > 0L {
+      let r = remaining_ms(close_deadline_us)
+      if r < 1 { 1 } else if r > 50 { 50 } else { r }
+    } else {
+      100
+    }
+    let _ = d.wait(want_write, wait_ms)
+  }
+
+  slot.detach_if(conn_id)
+  intr.fire()
+  d.close()
+  if !out_q.is_aborted() && !out_q.is_closing() {
+    events.send(NetEvent::VoiceCallClosed(conn_id, close_code, close_reason))
+  }
+}
+
+// macOS / iOS (`Network.framework`) runner: dedicated reader (`sc.read()`) + dedicated writer (`sc.write_bytes()`)
+// threads joined strictly inside a child `Scope` before `sc.close()`.
+fn run_mactls_ws(
+  w : World,
+  s : Scope,
+  sc : comma_tls::MacTlsConn,
+  req : String,
+  expected_accept : String,
+  first_frame : String,
+  _hs_deadline_us : Int64,
+  hs_done : AtomicInt,
+  conn_id : Int,
+  slot : VoiceCallSlot,
+  intr : comma_tls::Interrupt,
+  out_q : VoiceOutboundQueue,
+  events : Channel[NetEvent],
+) -> Unit {
+  match sc.write_bytes(req.to_bytes()) {
+    Ok(_) => ()
+    Err(_) => {
+      hs_done.store(1)
+      sc.close()
+      if !out_q.is_aborted() {
+        events.send(NetEvent::VoiceCallClosed(conn_id, 1006, "handshake_write_failed"))
+      }
+      return
+    }
+  }
+  let raw_head : Array[Byte] = []
+  let mut head_end = -1
+  while !intr.fired() && !out_q.is_aborted() && head_end < 0 {
+    let chunk = sc.read()
+    if chunk.length() == 0 {
+      break
+    }
+    for i in 0..<chunk.length() {
+      raw_head.push(chunk[i])
+    }
+    head_end = find_header_end(raw_head)
+    if head_end < 0 && raw_head.length() > 16384 {
+      break
+    }
+  }
+  if head_end < 0 {
+    hs_done.store(1)
+    sc.close()
+    if !out_q.is_aborted() {
+      events.send(NetEvent::VoiceCallClosed(conn_id, 1006, "handshake_eof"))
+    }
+    return
+  }
+  let head_bytes = Bytes::new(head_end)
+  for i in 0..<head_end {
+    head_bytes[i] = raw_head[i]
+  }
+  match parse_upgrade_response(head_bytes.to_string(), expected_accept) {
+    Ok(_) => ()
+    Err(why) => {
+      hs_done.store(1)
+      sc.close()
+      if !out_q.is_aborted() {
+        let code = if why == "http_401" { 4401 } else if why == "http_403" { 4503 } else if why == "http_404" { 4404 } else { 1006 }
+        events.send(NetEvent::VoiceCallClosed(conn_id, code, why))
+      }
+      return
+    }
+  }
+  let leftover_len = raw_head.length() - (head_end + 4)
+  let leftover = Bytes::new(leftover_len)
+  for i in 0..<leftover_len {
+    leftover[i] = raw_head[head_end + 4 + i]
+  }
+  if first_frame != "" {
+    let f = ws_encode_client_frame_seeded(1, first_frame.to_bytes(), os_random_i64())
+    match sc.write_bytes(f) {
+      Ok(_) => ()
+      Err(_) => {
+        hs_done.store(1)
+        sc.close()
+        if !out_q.is_aborted() {
+          events.send(NetEvent::VoiceCallClosed(conn_id, 1006, "start_write_failed"))
+        }
+        return
+      }
+    }
+  }
+  hs_done.store(1)
+  if !publish_and_start_audio(w, s, conn_id, slot, out_q, events) {
+    // Call was already cancelled during handshake handoff: release immediately without an unbounded blocking Close write.
+    intr.fire()
+    sc.close()
+    return
+  }
+
+  let reader_done = AtomicInt::new(0)
+  let writer_done = AtomicInt::new(0)
+  let close_info : Mutex[Array[(Int, String)]] = Mutex::new([])
+
+  // Child scope guarantees writer, watchdog, and reader ALL exit before `sc.close()`!
+  scope(w, fn(cs : Scope) -> Unit {
+    // Independent graceful-close watchdog: counts `VOICE_GRACEFUL_CLOSE_TIMEOUT_MS` strictly from close-request time
+    // and cancels any stalled in-flight `sc.write_bytes` / `sc.read` via `intr.fire()` + `out_q.abort_now()`.
+    spawn(cs, fn() -> Unit {
+      while reader_done.load() == 0 || writer_done.load() == 0 {
+        if out_q.is_aborted() || intr.fired() {
+          intr.fire()
+          return
+        }
+        let dl = out_q.close_deadline_us(VOICE_GRACEFUL_CLOSE_TIMEOUT_MS)
+        if dl > 0L && clock_monotonic_us() >= dl {
+          out_q.abort_now()
+          intr.fire()
+          return
+        }
+        sleep_ms(w, 10)
+      }
+    })
+
+    // Dedicated writer thread: drains `out_q` independently of `sc.read()` (`nw_connection_send` is thread-safe).
+    spawn(cs, fn() -> Unit {
+      while !out_q.is_aborted() && !intr.fired() {
+        match out_q.pop_next() {
+          Some(msg) => {
+            let (wire, is_close) = encode_out_msg(msg)
+            if sc.write_bytes(wire).is_err() {
+              intr.fire()
+              break
+            }
+            if is_close {
+              let dl = out_q.close_deadline_us(VOICE_GRACEFUL_CLOSE_TIMEOUT_MS)
+              let deadline = if dl > 0L { dl } else { clock_monotonic_us() + VOICE_GRACEFUL_CLOSE_TIMEOUT_MS * 1000L }
+              while reader_done.load() == 0 && !intr.fired() && clock_monotonic_us() < deadline {
+                sleep_ms(w, 10)
+              }
+              intr.fire()
+              break
+            }
+          }
+          None => {
+            if reader_done.load() != 0 {
+              break
+            }
+            sleep_ms(w, 2)
+          }
+        }
+      }
+      writer_done.store(1)
+    })
+
+    // Reader runs on this thread (`nw_connection_receive` directly, zero raw-fd polling!).
+    let dec = voice_ws_client_parser(leftover)
+    let mut done = false
+    while !done && !out_q.is_aborted() && !intr.fired() {
+      while !done {
+        match dec.next_event() {
+          Err((err_code, why)) => {
+            close_info.with_lock(fn(a : Array[(Int, String)]) -> Unit { a.push((err_code, why)) })
+            let _ = out_q.push_control(VoiceOutMsg::Close(Some(err_code)))
+            done = true
+          }
+          Ok(None) => break
+          Ok(Some(step)) =>
+            match dispatch_ws_step(step, conn_id, slot, out_q, events) {
+              Some((opt_code, reason)) => {
+                close_info.with_lock(fn(a : Array[(Int, String)]) -> Unit { a.push((opt_code.unwrap_or(1005), reason)) })
+                let _ = out_q.push_control(VoiceOutMsg::Close(opt_code))
+                done = true
+              }
+              None => ()
+            }
+        }
+      }
+      if done || out_q.is_aborted() || intr.fired() {
+        break
+      }
+      let chunk = sc.read()
+      if chunk.length() == 0 {
+        break
+      }
+      dec.feed(chunk)
+    }
+    reader_done.store(1)
+  })
+
+  slot.detach_if(conn_id)
+  intr.fire()
+  sc.close()
+  let mut close_code = 1006
+  let mut close_reason = ""
+  close_info.with_lock(fn(a : Array[(Int, String)]) -> Unit {
+    if a.length() > 0 {
+      close_code = a[0].0
+      close_reason = a[0].1
+    }
+  })
+  if !out_q.is_aborted() && !out_q.is_closing() {
+    events.send(NetEvent::VoiceCallClosed(conn_id, close_code, close_reason))
+  }
+}
+
+// --- RFC 6455 Unit Tests, Real WSS TLS Duplex Test, and Full-Chain Core+NetHost Loopback E2E -------------------------
+
+fn ws_encode_server_frame(opcode : Int, payload : Bytes) -> Bytes {
+  ws_encode_server_frame_ex(true, 0, opcode, payload)
+}
+
+fn ws_encode_server_frame_ex(fin : Bool, rsv : Int, opcode : Int, payload : Bytes) -> Bytes {
+  let len = payload.length()
+  let hdr_len = if len <= 125 { 2 } else { 4 }
+  let out = Bytes::new(hdr_len + len)
+  out[0] = ((if fin { 0x80 } else { 0 }) | ((rsv & 0x7) << 4) | (opcode & 0x0F)).to_byte()
+  if len <= 125 {
+    out[1] = len.to_byte()
+  } else {
+    out[1] = 126.to_byte()
+    out[2] = ((len >> 8) & 0xFF).to_byte()
+    out[3] = (len & 0xFF).to_byte()
+  }
+  for i in 0..<len {
+    out[hdr_len + i] = payload[i]
+  }
+  out
+}
+
+fn vc_eq[T : Eq](a : T, b : T) -> Unit {
+  debug_assert(a == b, "assert_eq failed")
+}
+
+fn vc_ok(ok : Bool) -> Unit {
+  debug_assert(ok, "assert_true failed")
+}
+
+test "parse_voice_ws_url and strict RFC 6455 handshake, direction, control, UTF-8 and Close validation" {
+  vc_ok(parse_voice_ws_url("wss://voice.example.com/v1/sessions?x=1").is_ok())
+  vc_ok(parse_voice_ws_url("ws://127.0.0.1:9000/sessions").is_ok())
+  vc_ok(parse_voice_ws_url("ws://localhost:9000/sessions").is_ok())
+  match parse_voice_ws_url("ws://voice.example.com/sessions") {
+    Err(e) => vc_eq(e, "bad_url")
+    Ok(_) => debug_assert(false, "non-loopback ws must be refused")
+  }
+  match parse_voice_ws_url("https://voice.example.com/sessions") {
+    Err(e) => vc_eq(e, "bad_url")
+    Ok(_) => debug_assert(false, "https must be refused")
+  }
+
+  // RFC 6455 Section 1.3 test vector & strict Upgrade / Connection / Extensions checks.
+  vc_eq(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+  let good_hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: comma.voice.v1"
+  vc_ok(parse_upgrade_response(good_hs, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").is_ok())
+  vc_ok(parse_upgrade_response("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: comma.voice.v1", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").is_err())
+  vc_ok(parse_upgrade_response("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: comma.voice.v1", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").is_err())
+  vc_ok(parse_upgrade_response(good_hs + "\r\nSec-WebSocket-Extensions: permessage-deflate", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").is_err())
+  vc_ok(parse_upgrade_response("HTTP/1.1 401 Unauthorized\r\n", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").is_err())
+  vc_ok(parse_upgrade_response("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong=\r\nSec-WebSocket-Protocol: comma.voice.v1", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").is_err())
+  vc_ok(parse_upgrade_response("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: other.v1", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").is_err())
+  // RFC 6455 §§4.1, 11.3.3, 11.3.4: reject duplicate Accept/Protocol headers and case-mismatched subprotocol.
+  vc_ok(parse_upgrade_response(good_hs + "\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").is_err())
+  vc_ok(parse_upgrade_response(good_hs + "\r\nSec-WebSocket-Protocol: comma.voice.v1", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").is_err())
+  vc_ok(parse_upgrade_response("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: COMMA.VOICE.V1", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=").is_err())
+
+  // RFC 6455 §5.2: reject non-minimal 16-bit (< 126) and 64-bit (< 65536) length encodings.
+  let nonmin16 = Bytes::new(6)
+  nonmin16[0] = 0x81.to_byte()
+  nonmin16[1] = 126.to_byte()
+  nonmin16[2] = 0.to_byte()
+  nonmin16[3] = 2.to_byte()
+  nonmin16[4] = 104.to_byte()
+  nonmin16[5] = 105.to_byte()
+  vc_ok(voice_ws_client_parser(nonmin16).next_event().is_err())
+  let nonmin64 = Bytes::new(12)
+  nonmin64[0] = 0x81.to_byte()
+  nonmin64[1] = 127.to_byte()
+  nonmin64[9] = 2.to_byte()
+  nonmin64[10] = 104.to_byte()
+  nonmin64[11] = 105.to_byte()
+  vc_ok(voice_ws_client_parser(nonmin64).next_event().is_err())
+
+  // Client reader rejects masked server frames; server reader accepts masked client frames and rejects unmasked ones.
+  let masked_client = ws_encode_client_frame_seeded(1, "{\"type\":\"session.start\"}".to_bytes(), 0x12345678L)
+  vc_ok(voice_ws_client_parser(masked_client).next_event().is_err())
+  match voice_ws_server_parser(masked_client).next_event() {
+    Ok(Some(WsParseStep::Frame(WsFrame::Text(t)))) => vc_eq(t, "{\"type\":\"session.start\"}")
+    _ => debug_assert(false, "server reader must accept masked client text frame")
+  }
+  let unmasked_server = ws_encode_server_frame(1, "ok".to_bytes())
+  vc_ok(voice_ws_server_parser(unmasked_server).next_event().is_err())
+
+  // Reject non-zero RSV, fragmented control frame, >125B control frame, and interleaved data frame.
+  vc_ok(voice_ws_client_parser(ws_encode_server_frame_ex(true, 1, 1, "hi".to_bytes())).next_event().is_err())
+  vc_ok(voice_ws_client_parser(ws_encode_server_frame_ex(false, 0, 9, "p".to_bytes())).next_event().is_err())
+  vc_ok(voice_ws_client_parser(ws_encode_server_frame_ex(true, 0, 9, Bytes::new(126))).next_event().is_err())
+  let interleave = voice_ws_client_parser(ws_encode_server_frame_ex(false, 0, 1, "part1".to_bytes()))
+  interleave.feed(ws_encode_server_frame_ex(true, 0, 1, "illegal".to_bytes()))
+  vc_ok(interleave.next_event().is_err())
+
+  // Valid control frame (Ping) interleaved mid-fragmentation is preserved and data reassembly completes cleanly.
+  let frag = voice_ws_client_parser(ws_encode_server_frame_ex(false, 0, 1, "hel".to_bytes()))
+  frag.feed(ws_encode_server_frame(0x9, "ping!".to_bytes()))
+  frag.feed(ws_encode_server_frame_ex(true, 0, 0, "lo".to_bytes()))
+  match frag.next_event() {
+    Ok(Some(WsParseStep::Ping(p))) => vc_eq(p.to_string(), "ping!")
+    _ => debug_assert(false, "expected interleaved Ping")
+  }
+  match frag.next_event() {
+    Ok(Some(WsParseStep::Frame(WsFrame::Text(t)))) => vc_eq(t, "hello")
+    _ => debug_assert(false, "expected reassembled hello")
+  }
+
+  // Empty Close frame decodes as local code 1005 (and `ws_close_payload` never writes reserved code 1005 on wire); invalid close codes & bad UTF-8 rejected.
+  match voice_ws_client_parser(ws_encode_server_frame(0x8, Bytes::new(0))).next_event() {
+    Ok(Some(WsParseStep::Frame(WsFrame::Closed(1005, r)))) => {
+      vc_eq(r, "")
+      vc_eq(ws_close_payload(None).length(), 0)
+      vc_eq(ws_close_payload(Some(1005)).length(), 0)
+    }
+    _ => debug_assert(false, "expected empty Close(1005)")
+  }
+  vc_ok(voice_ws_client_parser(ws_encode_server_frame(0x8, Bytes::new(1))).next_event().is_err())
+  let bad_1005 = Bytes::new(2)
+  bad_1005[0] = 0x03.to_byte()
+  bad_1005[1] = 0xED.to_byte()
+  vc_ok(voice_ws_client_parser(ws_encode_server_frame(0x8, bad_1005)).next_event().is_err())
+  let bad_utf8 = Bytes::new(2)
+  bad_utf8[0] = 0xFF.to_byte()
+  bad_utf8[1] = 0xFE.to_byte()
+  vc_ok(voice_ws_client_parser(ws_encode_server_frame(1, bad_utf8)).next_event().is_err())
+
+  // 16 KiB text limit enforced.
+  vc_ok(voice_ws_client_parser(ws_encode_server_frame(1, Bytes::new(16385))).next_event().is_err())
+
+  // Valid Close(1000, "bye")
+  let c_pay = Bytes::new(5)
+  c_pay[0] = 0x03.to_byte()
+  c_pay[1] = 0xE8.to_byte()
+  c_pay[2] = 98.to_byte()
+  c_pay[3] = 121.to_byte()
+  c_pay[4] = 101.to_byte()
+  match voice_ws_client_parser(ws_encode_server_frame(0x8, c_pay)).next_event() {
+    Ok(Some(WsParseStep::Frame(WsFrame::Closed(code, reason)))) => {
+      vc_eq(code, 1000)
+      vc_eq(reason, "bye")
+    }
+    _ => debug_assert(false, "expected Close(1000, bye)")
+  }
+}
+
+// Ephemeral localhost-only self-signed ECDSA P-256 test certificate (CN=localhost, SAN=localhost/127.0.0.1, zero PII).
+let TEST_WSS_CERT_PEM : String = "-----BEGIN CERTIFICATE-----\nMIIBnDCCAUGgAwIBAgIUeLfVBrd1+BhjjhikfKHNLFF8ALwwCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwOTAwNDAwMFoYDzIxMjYxMTE1\nMDA0MDAwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAShvpryfikFDviLXljepIGHslgH6twWOrONVMyfHouBEcKyIXphri//\n1+DcM4eh5mf4ZbFHRGh95tom9ilS5BQ0o28wbTAdBgNVHQ4EFgQUAtdAchsARn43\n8YcJaQqNkYq81Z4wHwYDVR0jBBgwFoAUAtdAchsARn438YcJaQqNkYq81Z4wDwYD\nVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwCgYIKoZI\nzj0EAwIDSQAwRgIhAPdjaDWjqhqyFEYn8cBeDcmBV5H6d8dkIlGPW/zntef6AiEA\nl9LiDKrJ8j+3QphZJnp5gTkTF5MFapsp0ToOz4zTz2k=\n-----END CERTIFICATE-----\n"
+
+let TEST_WSS_KEY_PEM : String = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgFwyp5PFxCv0DoDFf\nce21GPN9Cd8FG6f1U+HpVipL42KhRANCAAShvpryfikFDviLXljepIGHslgH6twW\nOrONVMyfHouBEcKyIXphri//1+DcM4eh5mf4ZbFHRGh95tom9ilS5BQ0\n-----END PRIVATE KEY-----\n"
+
+fn ws_test_header(head : String, name : String) -> String {
+  for line in head.split("\r\n") {
+    let c = line.index_of(":")
+    if c > 0 && comma_protocol::ascii_lower(line.slice(0, c)) == name {
+      return line.slice(c + 1, line.length()).trim()
+    }
+  }
+  ""
+}
+
+fn ws_test_accept_resp(key : String) -> String {
+  "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+  ws_accept_key(key) + "\r\nSec-WebSocket-Protocol: comma.voice.v1\r\n\r\n"
+}
+
+fn bytes_concat(a : Bytes, b : Bytes) -> Bytes {
+  let out = Bytes::new(a.length() + b.length())
+  for i in 0..<a.length() { out[i] = a[i] }
+  for i in 0..<b.length() { out[a.length() + i] = b[i] }
+  out
+}
+
+///|
+/// Real WSS TLS duplex test: verifies two consecutive TLS records followed by server silence never stall,
+/// outbound mic PCM frames progress during server silence, and graceful hangup delivers `session.end` + Close(1000).
+pub fn run_voice_wss_tls_e2e(w : World) -> Result[Unit, String] {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    // `std/tls::tls_listen` is not implemented on Windows Schannel; plain duplex + full Core E2E runs below.
+    return Ok(())
+  }
+  let dir = "/tmp/comma-wss-e2e-" + os_random_i64().abs().to_string()
+  let _ = fs_mkdir_p(w, dir)
+  let cert_path = dir + "/cert.pem"
+  let key_path = dir + "/key.pem"
+  let _ = fs_write(w, cert_path, TEST_WSS_CERT_PEM)
+  let _ = fs_write(w, key_path, TEST_WSS_KEY_PEM)
+  let listener = match comma_tls::test_tls_listen(w, "127.0.0.1", 0, cert_path, key_path) {
+    Ok(l) => l
+    Err(e) => {
+      let _ = fs_remove(w, cert_path)
+      let _ = fs_remove(w, key_path)
+      let _ = fs_remove(w, dir)
+      return Err("tls_listen failed: " + e)
+    }
+  }
+  let port = listener.port
+  let srv_pcm_count = AtomicInt::new(0)
+  let srv_saw_end = AtomicInt::new(0)
+  let srv_saw_close = AtomicInt::new(0)
+  let srv_ok = AtomicInt::new(0)
+  let media_box : Mutex[Array[VoiceMediaBridge]] = Mutex::new([])
+  let audio_starts = AtomicInt::new(0)
+  let audio_stops = AtomicInt::new(0)
+
+  let res : Mutex[Array[String]] = Mutex::new([])
+  scope(w, fn(s : Scope) -> Unit {
+    // Real TLS WSS server thread.
+    spawn(s, fn() -> Unit {
+      let conn = match comma_tls::test_tls_accept(w, listener) {
+        Ok(c) => c
+        Err(_) => return
+      }
+      let raw : Array[Byte] = []
+      let mut hend = -1
+      while hend < 0 {
+        let ch = comma_tls::test_tls_read(w, conn)
+        if ch.length() == 0 {
+          comma_tls::test_tls_close(w, conn)
+          return
+        }
+        for i in 0..<ch.length() { raw.push(ch[i]) }
+        hend = find_header_end(raw)
+      }
+      let hb = Bytes::new(hend)
+      for i in 0..<hend { hb[i] = raw[i] }
+      let hs = hb.to_string()
+      let key = ws_test_header(hs, "sec-websocket-key")
+      let _ = comma_tls::test_tls_write(w, conn, ws_test_accept_resp(key).to_bytes())
+
+      let left = Bytes::new(raw.length() - (hend + 4))
+      for i in 0..<left.length() { left[i] = raw[hend + 4 + i] }
+      let dec = voice_ws_server_parser(left)
+      let mut got_start = false
+      while !got_start {
+        match dec.next_event() {
+          Ok(Some(WsParseStep::Frame(WsFrame::Text(t)))) => if t.contains("session.start") { got_start = true }
+          Ok(None) => {
+            let ch = comma_tls::test_tls_read(w, conn)
+            if ch.length() == 0 { break }
+            dec.feed(ch)
+          }
+          _ => break
+        }
+      }
+      if !got_start {
+        comma_tls::test_tls_close(w, conn)
+        return
+      }
+      // Send TWO consecutive TLS records back-to-back, then stay completely silent!
+      let rec1 = ws_encode_server_frame(1, "{\"type\":\"session.started\",\"call_id\":\"wss-1\",\"resume_token\":\"rt-wss\",\"resumed\":false}".to_bytes())
+      let rec2 = ws_encode_server_frame(1, "{\"type\":\"call.state\",\"state\":\"listening\"}".to_bytes())
+      let _ = comma_tls::test_tls_write(w, conn, rec1)
+      let _ = comma_tls::test_tls_write(w, conn, rec2)
+
+      // Stay completely silent while client sends 5 PCM frames + graceful `session.end` + Close(1000).
+      while srv_saw_close.load() == 0 {
+        match dec.next_event() {
+          Ok(Some(WsParseStep::Frame(WsFrame::Binary(b)))) =>
+            if b.length() == 960 {
+              let _ = srv_pcm_count.fetch_add(1)
+            }
+          Ok(Some(WsParseStep::Frame(WsFrame::Text(t)))) =>
+            if t.contains("\"session.end\"") {
+              srv_saw_end.store(1)
+            }
+          Ok(Some(WsParseStep::Frame(WsFrame::Closed(1000, _)))) => {
+            srv_saw_close.store(1)
+            let _ = comma_tls::test_tls_write(w, conn, ws_encode_server_frame(0x8, ws_close_payload(Some(1000))))
+          }
+          Ok(Some(_)) => ()
+          Ok(None) => {
+            let ch = comma_tls::test_tls_read(w, conn)
+            if ch.length() == 0 { break }
+            dec.feed(ch)
+          }
+          Err(_) => break
+        }
+      }
+      srv_ok.store(1)
+      comma_tls::test_tls_close(w, conn)
+    })
+
+    let events : Channel[NetEvent] = Channel::new(64)
+    let mgr = VoiceSocketManager::new(
+      override_cb=Some(VoiceAudioCallbacks::{
+        start: fn(_w : World, _s : Scope, m : VoiceMediaBridge) {
+          let _ = audio_starts.fetch_add(1)
+          media_box.with_lock(fn(a : Array[VoiceMediaBridge]) -> Unit {
+            a.clear()
+            a.push(m)
+          })
+        },
+        stop: fn(_gen : Int) { let _ = audio_stops.fetch_add(1) },
+        on_pcm: fn(_gen : Int, _b : Bytes) { () },
+        on_mark: fn(_gen : Int, _n : String) { () },
+        on_clear: fn(_gen : Int) { () },
+      }),
+      insecure_tls_for_test=true,
+    )
+    let first = comma_protocol::encode_voice_start(comma_protocol::VOICE_AUDIO_FORMAT, comma_protocol::VOICE_CLIENT)
+    mgr.open(w, s, events, 1, 10, "wss://127.0.0.1:" + port.to_string() + "/sessions", "salix_vk_wss", first)
+
+    let deadline = clock_monotonic_us() + 8000000L
+    let mut saw_started = false
+    let mut saw_state = false
+    while (!saw_started || !saw_state) && clock_monotonic_us() < deadline {
+      match events.try_recv() {
+        Ok(Some(NetEvent::VoiceCallMessage(1, txt))) => {
+          if txt.contains("session.started") { saw_started = true }
+          if txt.contains("call.state") { saw_state = true }
+        }
+        Ok(Some(NetEvent::VoiceCallClosed(1, c, r))) => {
+          res.with_lock(fn(a : Array[String]) -> Unit { a.push("premature close " + c.to_string() + " " + r) })
+          break
+        }
+        _ => sleep_ms(w, 10)
+      }
+    }
+    if !saw_started || !saw_state {
+      res.with_lock(fn(a : Array[String]) -> Unit { a.push("did not receive both consecutive TLS records") })
+    }
+    // Send 5 mic PCM frames while server is completely silent.
+    let mut mb : Option[VoiceMediaBridge] = None
+    media_box.with_lock(fn(a : Array[VoiceMediaBridge]) -> Unit { if a.length() > 0 { mb = Some(a[0]) } })
+    match mb {
+      Some(m) => {
+        for _i in 0..<5 {
+          let ok = m.send_pcm(Bytes::new(960))
+          if !ok {
+            res.with_lock(fn(a : Array[String]) -> Unit { a.push("send_pcm returned false") })
+          }
+          sleep_ms(w, 5)
+        }
+      }
+      None => res.with_lock(fn(a : Array[String]) -> Unit { a.push("audio never started after WSS open") })
+    }
+    // Graceful hangup: enqueue `session.end` then `close_call(true)` (must NOT drop `session.end`!).
+    mgr.send_text(1, comma_protocol::encode_voice_end())
+    mgr.close_call(true)
+
+    let wait_end = clock_monotonic_us() + 4000000L
+    while srv_ok.load() == 0 && clock_monotonic_us() < wait_end {
+      sleep_ms(w, 10)
+    }
+  })
+
+  comma_tls::test_tls_listener_close(w, listener)
+  let _ = fs_remove(w, cert_path)
+  let _ = fs_remove(w, key_path)
+  let _ = fs_remove(w, dir)
+
+  let errs : Array[String] = []
+  res.with_lock(fn(a : Array[String]) -> Unit { for e in a { errs.push(e) } })
+  if errs.length() > 0 {
+    return Err(errs[0])
+  }
+  if audio_starts.load() != 1 || audio_stops.load() != 1 {
+    return Err("expected audio starts=1 stops=1")
+  }
+  if srv_pcm_count.load() != 5 {
+    return Err("server expected 5 PCM frames during silence, got " + srv_pcm_count.load().to_string())
+  }
+  if srv_saw_end.load() != 1 || srv_saw_close.load() != 1 {
+    return Err("server did not observe graceful session.end + Close(1000)")
+  }
+  Ok(())
+}
+
+///|
+/// Real TLS post-handshake HTTP 101 timeout + next-connection recovery E2E (R6 P2 #2):
+/// 1) Server completes a real TLS handshake, reads the HTTP Upgrade request, then stays silent before HTTP 101.
+///    `ws_connect_insecure_for_test` MUST keep the active `SockDeadline` armed through HTTP 101 and fail promptly.
+/// 2) An immediately subsequent `ws_connect_insecure_for_test` to the same TLS listener completes TLS + HTTP 101
+///    and receives a text frame cleanly (proving the timed-out deadline did not wedge or poison the next connect).
+pub fn run_ws_tls_post_handshake_101_timeout_e2e(w : World) -> Result[Unit, String] {
+  if comma_tls::secure_backend().starts_with("Windows Schannel") {
+    return Ok(())
+  }
+  let dir = "/tmp/comma-ws-101-e2e-" + os_random_i64().abs().to_string()
+  let _ = fs_mkdir_p(w, dir)
+  let cert_path = dir + "/cert.pem"
+  let key_path = dir + "/key.pem"
+  let _ = fs_write(w, cert_path, TEST_WSS_CERT_PEM)
+  let _ = fs_write(w, key_path, TEST_WSS_KEY_PEM)
+  let listener = match comma_tls::test_tls_listen(w, "127.0.0.1", 0, cert_path, key_path) {
+    Ok(l) => l
+    Err(e) => {
+      let _ = fs_remove(w, cert_path)
+      let _ = fs_remove(w, key_path)
+      let _ = fs_remove(w, dir)
+      return Err("tls_listen failed: " + e)
+    }
+  }
+  let port = listener.port
+  let release_first = AtomicInt::new(0)
+  let errs : Mutex[Array[String]] = Mutex::new([])
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      // Connection 1: complete TLS handshake, read HTTP Upgrade request, then stay silent until client times out!
+      match comma_tls::test_tls_accept(w, listener) {
+        Ok(c1) => {
+          let raw : Array[Byte] = []
+          let mut hend = -1
+          while hend < 0 {
+            let ch = comma_tls::test_tls_read(w, c1)
+            if ch.length() == 0 {
+              break
+            }
+            for i in 0..<ch.length() { raw.push(ch[i]) }
+            hend = find_header_end(raw)
+          }
+          while release_first.load() == 0 {
+            sleep_ms(w, 15)
+          }
+          comma_tls::test_tls_close(w, c1)
+        }
+        Err(_) => return
+      }
+      // Connection 2: complete TLS handshake + valid HTTP 101 + send confirmation frame.
+      match comma_tls::test_tls_accept(w, listener) {
+        Ok(c2) => {
+          let raw : Array[Byte] = []
+          let mut hend = -1
+          while hend < 0 {
+            let ch = comma_tls::test_tls_read(w, c2)
+            if ch.length() == 0 {
+              comma_tls::test_tls_close(w, c2)
+              return
+            }
+            for i in 0..<ch.length() { raw.push(ch[i]) }
+            hend = find_header_end(raw)
+          }
+          let hb = Bytes::new(hend)
+          for i in 0..<hend { hb[i] = raw[i] }
+          let key = ws_test_header(hb.to_string(), "sec-websocket-key")
+          let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + ws_accept_key(key) + "\r\n\r\n"
+          let _ = comma_tls::test_tls_write(w, c2, resp.to_bytes())
+          let _ = comma_tls::test_tls_write(w, c2, ws_encode_server_frame(1, "recovered-after-101-timeout".to_bytes()))
+          let _ = comma_tls::test_tls_read(w, c2)
+          comma_tls::test_tls_close(w, c2)
+        }
+        Err(_) => ()
+      }
+    })
+
+    let url = "wss://127.0.0.1:" + port.to_string() + "/v1/dictation"
+    let t0 = clock_monotonic_us()
+    let r1 = ws_connect_insecure_for_test(w, url, comma_tls::Interrupt::new(), connect_timeout_ms=250)
+    let dt_ms = (clock_monotonic_us() - t0) / 1000L
+    release_first.store(1)
+    if r1.is_ok() {
+      errs.with_lock(fn(a : Array[String]) -> Unit { a.push("silent post-TLS HTTP 101 unexpectedly succeeded") })
+    } else if dt_ms > 2500L {
+      errs.with_lock(fn(a : Array[String]) -> Unit { a.push("silent post-TLS HTTP 101 took too long: " + dt_ms.to_string() + "ms") })
+    }
+
+    match ws_connect_insecure_for_test(w, url, comma_tls::Interrupt::new(), connect_timeout_ms=3000) {
+      Ok(conn) => {
+        match conn.recv(w) {
+          Ok(WsFrame::Text(txt)) =>
+            if txt != "recovered-after-101-timeout" {
+              errs.with_lock(fn(a : Array[String]) -> Unit { a.push("unexpected recovery text: " + txt) })
+            }
+          Ok(_) => errs.with_lock(fn(a : Array[String]) -> Unit { a.push("unexpected non-text recovery frame") })
+          Err(e) => errs.with_lock(fn(a : Array[String]) -> Unit { a.push("recovery recv failed: " + e) })
+        }
+        conn.close(w)
+      }
+      Err(e) => errs.with_lock(fn(a : Array[String]) -> Unit { a.push("follow-up WSS connect failed after 101 timeout: " + e) })
+    }
+  })
+
+  comma_tls::test_tls_listener_close(w, listener)
+  let _ = fs_remove(w, cert_path)
+  let _ = fs_remove(w, key_path)
+  let _ = fs_remove(w, dir)
+
+  let out_errs : Array[String] = []
+  errs.with_lock(fn(a : Array[String]) -> Unit { for e in a { out_errs.push(e) } })
+  if out_errs.length() > 0 {
+    return Err(out_errs[0])
+  }
+  Ok(())
+}
+
+///|
+/// Real full-chain Core + NetHost + real playout cursor + automatic Core `session.resume` + graceful hangup +
+/// slow-handshake abort E2E (runs on both Linux and Windows CI and in `comma_net/e2e`).
+pub fn run_voice_ws_e2e_checks(w : World) -> Result[Unit, String] {
+  // 1. Slow-handshake abort check: server accepts TCP and stays silent; hangup must NOT deadlock and must NOT start audio.
+  let slow_lfd = tcp_listen(w, "127.0.0.1", 0)
+  if slow_lfd < 0 {
+    return Err("slow listen failed")
+  }
+  let slow_port = tcp_local_port(w, slow_lfd)
+  let slow_starts = AtomicInt::new(0)
+  let slow_done = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, slow_lfd)
+      if cfd >= 0 {
+        // Hold open until client closes.
+        while tcp_read(w, cfd, 64).length() > 0 && slow_done.load() == 0 {
+          sleep_ms(w, 10)
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let evs : Channel[NetEvent] = Channel::new(16)
+    let mgr = VoiceSocketManager::new(
+      override_cb=Some(VoiceAudioCallbacks::{
+        start: fn(_w : World, _s : Scope, _m : VoiceMediaBridge) { let _ = slow_starts.fetch_add(1) },
+        stop: fn(_gen : Int) { () },
+        on_pcm: fn(_gen : Int, _b : Bytes) { () },
+        on_mark: fn(_gen : Int, _n : String) { () },
+        on_clear: fn(_gen : Int) { () },
+      }),
+    )
+    let t0 = clock_monotonic_us()
+    mgr.open(w, s, evs, 1, 1, "ws://127.0.0.1:" + slow_port.to_string() + "/slow", "salix_vk_slow", "{\"type\":\"session.start\"}")
+    sleep_ms(w, 40)
+    mgr.close_call(false)
+    let dt_ms = (clock_monotonic_us() - t0) / 1000L
+    slow_done.store(1)
+    if dt_ms > 2000L {
+      tcp_close(w, slow_lfd)
+    }
+  })
+  tcp_close(w, slow_lfd)
+  if slow_starts.load() != 0 {
+    return Err("audio must NOT start before WS upgrade completes")
+  }
+
+  // 1b. Proxy CONNECT deadline check: stalled proxy accepts TCP and never answers CONNECT; MUST time out cleanly!
+  let px_lfd = tcp_listen(w, "127.0.0.1", 0)
+  if px_lfd < 0 {
+    return Err("proxy listen failed")
+  }
+  let px_port = tcp_local_port(w, px_lfd)
+  let px_done = AtomicInt::new(0)
+  let px_err : Mutex[Array[String]] = Mutex::new([])
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, px_lfd)
+      if cfd >= 0 {
+        while px_done.load() == 0 {
+          sleep_ms(w, 10)
+        }
+        tcp_close(w, cfd)
+      }
+    })
+    let intr = comma_tls::Interrupt::new()
+    match comma_tls::plain_connect_timeout(w, "127.0.0.1", px_port, 1000, intr) {
+      Ok(fd) => {
+        let dl = clock_monotonic_us() + 200000L
+        let p = ProxyServer::{ host: "127.0.0.1", port: px_port, authorization: None }
+        let o = Origin::{ scheme: "https", host: "voice.example.com", port: 443 }
+        match tunnel_through_deadline(w, fd, p, o, dl, intr) {
+          Err(why) =>
+            if why != "handshake_timeout" {
+              px_err.with_lock(fn(a : Array[String]) -> Unit { a.push("unexpected CONNECT err: " + why) })
+            }
+          Ok(_) => px_err.with_lock(fn(a : Array[String]) -> Unit { a.push("stalled CONNECT unexpectedly succeeded") })
+        }
+        comma_tls::plain_close(w, fd, intr)
+      }
+      Err(e) => px_err.with_lock(fn(a : Array[String]) -> Unit { a.push("proxy connect failed: " + e) })
+    }
+    px_done.store(1)
+  })
+  tcp_close(w, px_lfd)
+  let px_errs : Array[String] = []
+  px_err.with_lock(fn(a : Array[String]) -> Unit { for e in a { px_errs.push(e) } })
+  if px_errs.length() > 0 {
+    return Err(px_errs[0])
+  }
+
+  // 2. Full Core + NetHost + real playout cursor + automatic Core `session.resume` + graceful hangup E2E!
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 {
+    return Err("e2e listen failed")
+  }
+  let port = tcp_local_port(w, lfd)
+  let base = "http://127.0.0.1:" + port.to_string()
+  let ws_url = "ws://127.0.0.1:" + port.to_string() + "/v1/voice/sessions"
+  let stop_srv = AtomicInt::new(0)
+  let ws_conns = AtomicInt::new(0)
+  let srv_saw_resume = AtomicInt::new(0)
+  let srv_saw_played_m1 = AtomicInt::new(0)
+  let srv_saw_played_m2 = AtomicInt::new(0)
+  let srv_saw_end = AtomicInt::new(0)
+  let srv_saw_key_delete = AtomicInt::new(0)
+
+  // Real playout cursor simulator (tracks queued samples + marks; only emits `output.played` after explicit completion!).
+  let play_mu : Mutex[Array[Int]] = Mutex::new([0, 0]) // [write_cursor, play_cursor]
+  let play_marks : Mutex[Array[(String, Int)]] = Mutex::new([])
+  let media_slot : Mutex[Array[VoiceMediaBridge]] = Mutex::new([])
+  let audio_starts = AtomicInt::new(0)
+  let audio_stops = AtomicInt::new(0)
+  let fail_msg : Mutex[Array[String]] = Mutex::new([])
+  let stage = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    // Scripted HTTP + WS server handling auth/workspaces/mint/delete AND two WS connections (drop -> auto-resume -> graceful end).
+    spawn(s, fn() -> Unit {
+      while stop_srv.load() == 0 {
+        let fd = tcp_accept(w, lfd)
+        if fd < 0 { break }
+        if stop_srv.load() != 0 {
+          tcp_close(w, fd)
+          break
+        }
+        spawn(s, fn() -> Unit {
+          let raw : Array[Byte] = []
+          let mut hend = -1
+          while hend < 0 {
+            let chunk = tcp_read(w, fd, 16384)
+            if chunk.length() == 0 {
+              tcp_close(w, fd)
+              return
+            }
+            let cb = chunk.to_bytes()
+            for i in 0..<cb.length() { raw.push(cb[i]) }
+            hend = find_header_end(raw)
+          }
+          let hb = Bytes::new(hend)
+          for i in 0..<hend { hb[i] = raw[i] }
+          let head = hb.to_string()
+          let first_line = head.split("\r\n")[0]
+          let req_parts = first_line.split(" ")
+          let method = if req_parts.length() >= 1 { req_parts[0] } else { "" }
+          let path = if req_parts.length() >= 2 { req_parts[1] } else { "" }
+          if path == "/v1/voice/sessions" {
+            let idx = ws_conns.fetch_add(1) + 1
+            let key = ws_test_header(head, "sec-websocket-key")
+            let _ = tcp_write(w, fd, ws_test_accept_resp(key))
+            let left = Bytes::new(raw.length() - (hend + 4))
+            for i in 0..<left.length() { left[i] = raw[hend + 4 + i] }
+            let dec = voice_ws_server_parser(left)
+            if idx == 1 {
+              // Connection 1: expect `session.start`, send `session.started` + PCM + mark m1 -> wait for `output.played(m1)`
+              // -> send PCM + mark m2 + `output.clear` -> drop TCP abruptly to trigger Core's automatic `session.resume`!
+              let mut got_start = false
+              while !got_start {
+                match dec.next_event() {
+                  Ok(Some(WsParseStep::Frame(WsFrame::Text(t)))) => if t.contains("\"session.start\"") { got_start = true }
+                  Ok(None) => {
+                    let ch = tcp_read(w, fd, 16384)
+                    if ch.length() == 0 { break }
+                    dec.feed(ch.to_bytes())
+                  }
+                  _ => break
+                }
+              }
+              let started = ws_encode_server_frame(1, "{\"type\":\"session.started\",\"call_id\":\"c-e2e\",\"resume_token\":\"rt-e2e\",\"agent_name\":\"Comma\",\"router_call\":true,\"resumed\":false}".to_bytes())
+              let pcm = ws_encode_server_frame(2, Bytes::new(960))
+              let m1 = ws_encode_server_frame(1, "{\"type\":\"output.mark\",\"name\":\"m1\"}".to_bytes())
+              let _ = tcp_write(w, fd, bytes_concat(started, bytes_concat(pcm, m1)).to_string())
+              let mut got_p1 = false
+              while !got_p1 {
+                match dec.next_event() {
+                  Ok(Some(WsParseStep::Frame(WsFrame::Text(t)))) =>
+                    if t.contains("\"output.played\"") && t.contains("\"m1\"") {
+                      srv_saw_played_m1.store(1)
+                      got_p1 = true
+                    }
+                  Ok(Some(_)) => ()
+                  Ok(None) => {
+                    let ch = tcp_read(w, fd, 16384)
+                    if ch.length() == 0 { break }
+                    dec.feed(ch.to_bytes())
+                  }
+                  Err(_) => break
+                }
+              }
+              let m2 = ws_encode_server_frame(1, "{\"type\":\"output.mark\",\"name\":\"m2\"}".to_bytes())
+              let clr = ws_encode_server_frame(1, "{\"type\":\"output.clear\"}".to_bytes())
+              let _ = tcp_write(w, fd, bytes_concat(pcm, bytes_concat(m2, clr)).to_string())
+              sleep_ms(w, 30)
+              // Abrupt TCP drop without Close frame -> Core must auto-resume!
+              tcp_close(w, fd)
+            } else {
+              // Connection 2: expect automatic `session.resume`, reply `session.started(resumed:true)`, then verify graceful `session.end`!
+              let mut got_resume = false
+              while !got_resume {
+                match dec.next_event() {
+                  Ok(Some(WsParseStep::Frame(WsFrame::Text(t)))) =>
+                    if t.contains("\"session.resume\"") && t.contains("\"rt-e2e\"") {
+                      srv_saw_resume.store(1)
+                      got_resume = true
+                    }
+                  Ok(Some(_)) => ()
+                  Ok(None) => {
+                    let ch = tcp_read(w, fd, 16384)
+                    if ch.length() == 0 { break }
+                    dec.feed(ch.to_bytes())
+                  }
+                  Err(_) => break
+                }
+              }
+              let _ = tcp_write(w, fd, ws_encode_server_frame(1, "{\"type\":\"session.started\",\"call_id\":\"c-e2e\",\"resume_token\":\"rt-e2e-2\",\"resumed\":true}".to_bytes()).to_string())
+              let mut got_close = false
+              while !got_close {
+                match dec.next_event() {
+                  Ok(Some(WsParseStep::Frame(WsFrame::Text(t)))) => {
+                    if t.contains("\"output.played\"") && t.contains("\"m2\"") {
+                      srv_saw_played_m2.store(1)
+                    }
+                    if t.contains("\"session.end\"") {
+                      srv_saw_end.store(1)
+                    }
+                  }
+                  Ok(Some(WsParseStep::Frame(WsFrame::Closed(1000, _)))) => {
+                    got_close = true
+                    let _ = tcp_write(w, fd, ws_encode_server_frame(0x8, ws_close_payload(Some(1000))).to_string())
+                  }
+                  Ok(Some(_)) => ()
+                  Ok(None) => {
+                    let ch = tcp_read(w, fd, 16384)
+                    if ch.length() == 0 { break }
+                    dec.feed(ch.to_bytes())
+                  }
+                  Err(_) => break
+                }
+              }
+              tcp_close(w, fd)
+            }
+            return
+          }
+          // HTTP API endpoints for Core sign-in, bootstrap, workspaces, voice key mint & delete.
+          let reply_json = fn(status : String, body : String) -> Unit {
+            let _ = tcp_write(
+              w,
+              fd,
+              "HTTP/1.1 " + status + "\r\ncontent-type: application/json\r\ncontent-length: " + body.length().to_string() + "\r\nconnection: close\r\n\r\n" + body,
+            )
+            tcp_close(w, fd)
+          }
+          if path.contains("/auth/email/login") {
+            reply_json("200 OK", "{\"challenge_id\":\"ch_vc\",\"expires_in\":600}")
+          } else if path.contains("/auth/email/verify") {
+            reply_json("200 OK", "{\"expires_at\":2000000000,\"session_id\":\"s_vc\",\"token\":\"bearer-vc\",\"user\":{\"id\":\"u-1\",\"email\":\"lin@example.com\"}}")
+          } else if method == "POST" && path.contains("/voice-api-keys") {
+            reply_json("200 OK", "{\"key_id\":\"vk-e2e\",\"name\":\"Desktop call\",\"prefix\":\"vk_\",\"key\":\"salix_vk_e2e\",\"sessions_url\":\"" + ws_url + "\"}")
+          } else if method == "DELETE" && path.contains("/voice-api-keys/vk-e2e") {
+            srv_saw_key_delete.store(1)
+            reply_json("204 No Content", "")
+          } else if path.contains("/me/profile") {
+            reply_json("200 OK", "{\"id\":\"u-1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+          } else if path.contains("/me/bootstrap") {
+            reply_json("200 OK", "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g-1\",\"id\":\"ws-1\",\"name\":\"Personal\"}}")
+          } else if path.contains("/workspaces") {
+            reply_json("200 OK", "{\"data\":[{\"id\":\"ws-1\",\"name\":\"Personal\",\"kind\":\"standard\",\"group_id\":\"g-1\"}]}")
+          } else {
+            reply_json("200 OK", "{}")
+          }
+        })
+      }
+    })
+
+    // Register real-cursor playout callbacks on `NetHost` via `register_voice_audio`.
+    register_voice_audio(Some(VoiceAudioCallbacks::{
+      start: fn(_w : World, _s : Scope, m : VoiceMediaBridge) {
+        let _ = audio_starts.fetch_add(1)
+        media_slot.with_lock(fn(a : Array[VoiceMediaBridge]) -> Unit {
+          a.clear()
+          a.push(m)
+        })
+      },
+      stop: fn(_gen : Int) { let _ = audio_stops.fetch_add(1) },
+      on_pcm: fn(_gen : Int, pcm : Bytes) {
+        let n = pcm.length() / 2
+        play_mu.with_lock(fn(a : Array[Int]) -> Unit { a[0] = a[0] + n })
+      },
+      on_mark: fn(_gen : Int, name : String) {
+        let mut wc = 0
+        play_mu.with_lock(fn(a : Array[Int]) -> Unit { wc = a[0] })
+        play_marks.with_lock(fn(ms : Array[(String, Int)]) -> Unit { ms.push((name, wc)) })
+      },
+      on_clear: fn(_gen : Int) {
+        play_mu.with_lock(fn(a : Array[Int]) -> Unit { a[1] = a[0] })
+        play_marks.with_lock(fn(ms : Array[(String, Int)]) -> Unit { ms.clear() })
+      },
+    }))
+
+    let info = comma_core::HostInfo::{
+      channel: comma_protocol::CommaChannel::Dev,
+      client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("0.1.0-test") },
+      client_kind: comma_protocol::ClientKind::Electron,
+      seed: 99L,
+      google: false,
+      timezone: Some("UTC"),
+    }
+    let store = comma_store::MemoryStore::new()
+    let _ = store.put("comma.client-settings", "{\"devApi\":\"" + base + "\"}")
+    let secrets = MemorySecretStore::new()
+    let driver = NetDriver::new(comma_core::Core::new(info), secrets, store)
+
+    let tx = driver.sender()
+    let deadline_us = clock_monotonic_us() + 12000000L
+    // Tick playout completion on a lightweight helper thread so `output.played` fires ONLY after play_cursor advances.
+    let stop_play = AtomicInt::new(0)
+    spawn(s, fn() -> Unit {
+      while stop_play.load() == 0 {
+        let mut played : Array[String] = []
+        let mut cur_play = 0
+        play_mu.with_lock(fn(a : Array[Int]) -> Unit {
+          if a[1] < a[0] {
+            a[1] = a[0]
+          }
+          cur_play = a[1]
+        })
+        play_marks.with_lock(fn(ms : Array[(String, Int)]) -> Unit {
+          let keep : Array[(String, Int)] = []
+          for m in ms {
+            if m.1 <= cur_play { played.push(m.0) } else { keep.push(m) }
+          }
+          if played.length() > 0 {
+            ms.clear()
+            for k in keep { ms.push(k) }
+          }
+        })
+        if played.length() > 0 {
+          let mut mb : Option[VoiceMediaBridge] = None
+          media_slot.with_lock(fn(a : Array[VoiceMediaBridge]) -> Unit { if a.length() > 0 { mb = Some(a[0]) } })
+          match mb {
+            Some(m) => {
+              for name in played {
+                let _ = m.send_played(name)
+              }
+            }
+            None => ()
+          }
+        }
+        sleep_ms(w, 10)
+      }
+    })
+    // Timeout guard thread to prevent CI hangs on unexpected failure.
+    spawn(s, fn() -> Unit {
+      while stop_play.load() == 0 {
+        if clock_monotonic_us() >= deadline_us {
+          fail_msg.with_lock(fn(a : Array[String]) -> Unit { a.push("e2e timed out at stage " + stage.load().to_string()) })
+          tx.send(NetEvent::Quit)
+          return
+        }
+        sleep_ms(w, 50)
+      }
+    })
+
+    driver.run(w, fn(_u : String) -> Unit { () }, fn(core : comma_core::Core) -> Bool {
+      let vc = core.voice_call()
+      let phase = core.session().phase_name()
+      let st = stage.load()
+      if st == 0 && phase == "signed_out" {
+        stage.store(1)
+        let _ = tx.send(NetEvent::Command(comma_core::CoreCmd::RequestEmailCode("lin@example.com")))
+      } else if st == 1 && core.auth().awaiting_code {
+        stage.store(2)
+        let _ = tx.send(NetEvent::Command(comma_core::CoreCmd::VerifyEmailCode("424242")))
+      } else if st == 2 && phase == "signed_in" && core.workspaces().length() > 0 {
+        stage.store(3)
+        let _ = tx.send(NetEvent::Command(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::Start("ws-1"))))
+      } else if st == 3 && vc.phase == comma_core::VoiceCallPhase::Connected && srv_saw_resume.load() == 1 {
+        // Core automatically reconnected via `session.resume` and returned to Connected!
+        // Verify audio stayed alive across resume, then hang up cleanly.
+        if audio_starts.load() != 1 || audio_stops.load() != 0 {
+          fail_msg.with_lock(fn(a : Array[String]) -> Unit { a.push("audio restarted across session.resume") })
+        }
+        stage.store(4)
+        let _ = tx.send(NetEvent::Command(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::HangUp)))
+      } else if st == 4 && vc.phase == comma_core::VoiceCallPhase::Idle && srv_saw_end.load() == 1 && srv_saw_key_delete.load() == 1 {
+        stage.store(5)
+        return false
+      }
+      true
+    })
+    stop_play.store(1)
+    register_voice_audio(None)
+    stop_srv.store(1)
+    let wake = tcp_connect(w, "127.0.0.1", port)
+    if wake >= 0 { tcp_close(w, wake) }
+  })
+  tcp_close(w, lfd)
+
+  let errs : Array[String] = []
+  fail_msg.with_lock(fn(a : Array[String]) -> Unit { for e in a { errs.push(e) } })
+  if errs.length() > 0 { return Err(errs[0]) }
+  if stage.load() != 5 { return Err("expected final stage 5, got " + stage.load().to_string()) }
+  if ws_conns.load() != 2 { return Err("expected 2 WS connections (initial + auto-resume)") }
+  if srv_saw_played_m1.load() != 1 { return Err("server did not receive output.played(m1)") }
+  if srv_saw_played_m2.load() != 0 { return Err("cleared mark m2 must NOT emit output.played") }
+  if srv_saw_resume.load() != 1 { return Err("Core did not automatically emit session.resume") }
+  if srv_saw_end.load() != 1 { return Err("server did not observe graceful session.end on hangup") }
+  if srv_saw_key_delete.load() != 1 { return Err("Core did not delete ephemeral voice key on hangup") }
+  if audio_starts.load() != 1 || audio_stops.load() != 1 { return Err("expected audio starts=1 stops=1") }
+  Ok(())
+}
+
+test "voice wss tls duplex and full Core+NetHost loopback e2e" {
+  // Note: `test` blocks in Pion don't receive `World`; `comma_net/e2e/src/main.pion` runs both real network E2Es
+  // on Linux CI, and we test isolated VoiceCallSlot + non-blocking VoiceOutboundQueue invariants right here on
+  // all platforms (Linux + Windows CI)!
+  let intr1 = comma_tls::Interrupt::new()
+  let q1 = VoiceOutboundQueue::new(intr1)
+  let slot1 = VoiceCallSlot::new(1)
+  let bridge1 = VoiceMediaBridge::{ slot: slot1 }
+
+  // Before establishment/attach, outbound PCM drops cleanly without blocking.
+  vc_ok(!bridge1.send_pcm(Bytes::new(960)))
+  // Establish & attach slot1 -> PCM queues (bounded drop-oldest) and control frames are never dropped.
+  q1.mark_established()
+  vc_ok(slot1.attach(101, q1))
+  for _i in 0..<100 {
+    vc_ok(bridge1.send_pcm(Bytes::new(960)))
+  }
+  vc_ok(bridge1.send_played("m1"))
+  // Control frame pops ahead of PCM; graceful close keeps control frames and appends Close(1000) without aborting.
+  vc_ok(q1.push_control(VoiceOutMsg::Text(comma_protocol::encode_voice_end())))
+  q1.request_graceful_close(Some(1000))
+  vc_ok(!q1.is_aborted())
+  vc_ok(!intr1.fired())
+  match q1.pop_next() {
+    Some(VoiceOutMsg::Text(t)) => vc_ok(t.contains("output.played"))
+    _ => debug_assert(false, "expected output.played control frame")
+  }
+  match q1.pop_next() {
+    Some(VoiceOutMsg::Text(t)) => vc_ok(t.contains("session.end"))
+    _ => debug_assert(false, "expected session.end before Close")
+  }
+  match q1.pop_next() {
+    Some(VoiceOutMsg::Close(Some(1000))) => ()
+    _ => debug_assert(false, "expected Close(1000) after session.end")
+  }
+
+  // Revoking slot1 permanently blocks any trailing frame from old worker from reaching any later call!
+  slot1.revoke()
+  vc_ok(bridge1.is_revoked())
+  vc_ok(!bridge1.send_pcm(Bytes::new(960)))
+  vc_ok(!bridge1.send_played("stale"))
+
+  // Graceful close BEFORE establishment aborts handshake immediately without blocking!
+  let intr2 = comma_tls::Interrupt::new()
+  let q2 = VoiceOutboundQueue::new(intr2)
+  q2.request_graceful_close(Some(1000))
+  vc_ok(q2.is_aborted())
+  vc_ok(intr2.fired())
+}

@@ -35,10 +35,43 @@ pub fn layer_node(parent : view::View, layer : Layer) -> Unit {
 }
 
 ///|
+/// Scoped overlay host provided by a retained route/view surface so all floating holders anchored to its
+/// descendants (`Layer::holder`) live under a single `laid_nowhere` + `quiet_cycles` container (O(1) signal fan-out).
+let surface_layer : ui::Context[Option[view::View]] = ui::Context::new(fn() { None })
+
+///|
+/// Create and provide a single scoped overlay container on `self` for a retained surface `owner` driven by `active`,
+/// so every tooltip, menu, and popover anchored inside `owner` hides and silences cycles in O(1) when `active` is false.
+pub fn Layer::scope_surface(self : Layer, owner : view::View, active : () -> Bool) -> Unit {
+  match self.at.v {
+    Some(l) => {
+      // Keep `lives_with(owner)` on the outer wrapper because `View::lives_with` binds `Prop::Nowhere` on itself;
+      // the inner `host` binds `!active()` without colliding with `lives_with`.
+      let outer = l.box(fn(o : view::View) -> Unit { let _ = o.over(view::Live::Is(true)) }).lives_with(owner)
+      let host = outer.box(fn(g : view::View) -> Unit {
+        let _ = g
+          .over(view::Live::Is(true))
+          .laid_nowhere(view::Live::By(fn() { !active() }))
+          .quiet_cycles(view::Live::By(fn() { !active() }))
+      })
+      surface_layer.provide(owner, view::Live::Is(Some(host)))
+      surface_layer.provide(host, view::Live::Is(Some(host)))
+    }
+    None => halt::saying("comma_ui: a floating part made before its layer (layer_node)")
+  }
+}
+
+///|
 /// A holder for one floating part of `owner`: over all of the layer, living with `owner`.
 pub fn Layer::holder(self : Layer, owner : view::View) -> view::View {
   match self.at.v {
-    Some(l) => l.box(fn(h : view::View) -> Unit { let _ = h.over(view::Live::Is(true)) }).lives_with(owner)
+    Some(l) => {
+      let host = match signals::untracked(fn() { surface_layer.get(owner) }) {
+        Some(scoped) if scoped.alive() => scoped
+        _ => l
+      }
+      host.box(fn(h : view::View) -> Unit { let _ = h.over(view::Live::Is(true)) }).lives_with(owner)
+    }
     None => halt::saying("comma_ui: a floating part made before its layer (layer_node)")
   }
 }
@@ -107,7 +140,7 @@ pub fn closes_outside(h : view::View, close : () -> Unit, label : String) -> Uni
 /// Escape in `h`, while `open`, closes it.
 pub fn escape_closes(h : view::View, open : () -> Bool, close : () -> Unit) -> Unit {
   let _ = h.on_key(fn(k : view::Key) -> Bool {
-    if k.code == ui::key_escape && signals::untracked(open) {
+    if k.code == ui::key_escape && !h.shown_nowhere() && signals::untracked(open) {
       close()
       true
     } else {

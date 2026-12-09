@@ -22,6 +22,8 @@ struct HomeView: View {
     /// The cloud meeting bot of this workspace, followed while Home shows; its session in progress floats over
     /// the switcher.
     @State private var meetings: PhonePersonalMeetingsModel?
+    /// Upcoming calendar meetings from bound calendar plugins, shown when due.
+    @State private var upcomingMeetings: PhoneUpcomingMeetingsModel?
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.homeTaskColumn) private var wide
     @Environment(\.usesVerticalToolbar) private var verticalBar
@@ -65,13 +67,14 @@ struct HomeView: View {
         }
         .sheet(isPresented: $navigation.newTaskOpen) {
             if let workspace = store.workspace {
-                NavigationStack { PhoneNewTaskView(model: PhoneNewTaskModel(store: store, workspace: workspace)) }.commaSheet([.medium, .large])
+                NavigationStack { PhoneNewTaskView(model: PhoneNewTaskModel(store: store, workspace: workspace, choiceStore: .standard)) }.commaSheet([.medium, .large])
             }
         }
         .onChange(of: store.workspace?.id) { _, _ in navigation.newTaskOpen = false }
         .onChange(of: store.boundaryToken) { _, _ in navigation.newTaskOpen = false }
         .preTaskSheet($routineSheet, store: store)
         .modifier(PhoneActiveMeetingFollow(store: store, model: $meetings))
+        .modifier(PhoneUpcomingMeetingsFollow(store: store, model: $upcomingMeetings))
         // A tapped status's rows wait beside the old ones for an update, then slide in.
         .onChange(of: pager.turns) { _, _ in pager.turn() }
         // The list takes the status the strip came to rest on, while nothing moves.
@@ -87,7 +90,11 @@ struct HomeView: View {
         // since the app card ends over it; a raised Task's sheet covers it. It steps aside while the keyboard is up.
         let switcherShown = !keyboardVisible
         let actionsInToolbar = wide || verticalBar
-        let activeMeeting = switcherShown ? meetings?.activeMeeting : nil
+        let showUpcomingCard = upcomingMeetings?.dueMeetings.isEmpty == false
+        let rawActiveMeeting = switcherShown ? meetings?.activeMeeting : nil
+        let activeMeeting = rawActiveMeeting.flatMap { active in
+            showUpcomingCard && upcomingMeetings?.coversActiveBot(active) == true ? nil : active
+        }
         // The last rows scroll clear of the switcher, and of the meeting bar over it.
         let footer = switcherShown ? TaskStatusSwitcher.height + Self.switcherGap
             + (activeMeeting != nil ? PhoneActiveMeetingBar.height + Self.meetingGap : 0) : 0
@@ -100,9 +107,18 @@ struct HomeView: View {
                             .commaListRow()
                             .id(Self.top)
                         // Clear of the greeting, so the cards read as their own group.
+                        if let upcomingMeetings, !upcomingMeetings.dueMeetings.isEmpty {
+                            PhoneUpcomingMeetingCard(model: upcomingMeetings, botModel: meetings)
+                                .padding(.top, 10).padding(.bottom, 4)
+                                .commaListRow()
+                        }
                         PlatformCarousel(store: store) { routineSheet = .platform($0) }
                             .padding(.top, 12).padding(.bottom, 8)
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measureRowAbove(1, $0) }
+                            .commaListRow()
+                    } else if let upcomingMeetings, !upcomingMeetings.dueMeetings.isEmpty {
+                        PhoneUpcomingMeetingCard(model: upcomingMeetings, botModel: meetings)
+                            .padding(.top, 10).padding(.bottom, 4)
                             .commaListRow()
                     }
                     HomeTaskHeader(query: query, pager: pager, openFilters: { filtersOpen = true },

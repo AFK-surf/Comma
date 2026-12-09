@@ -234,7 +234,7 @@ defmodule CommaWeb.ProactiveResearch do
   never repeats `AgentWorkspace` or `StationTaskIndex` reads.
   """
   def snapshot(workspace, ctx, profile, now \\ SystemsClock.utc_now()) do
-    personal? = ProactiveOwner.personal_workspace_owner?(workspace, profile.user_id)
+    personal? = ProactiveOwner.single_owner_workspace?(workspace, profile.user_id)
     agent = workspace["router_agent_id"]
     today = DateTime.to_date(now)
 

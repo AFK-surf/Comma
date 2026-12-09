@@ -1,0 +1,1775 @@
+// Pure Invar Quick Chat desktop host tests:
+// - Full-screen transparent click-through NameDrop overlay spec + non-activating MBPanel spec + excludeFromCapture
+// - Display backdrop capture -> dual overlay open -> DismissOverlay -> exit completion -> zero GPU/window leaks
+// - External OS window close (`handle_external_close`), logout, and `quickChatEnabled` off cleanup
+// - Live dictation ticket -> seamless fallback to clip transcription & clean mic/worker teardown
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+import "ui"
+
+test "quick chat desktop: overlay specs set excludeFromCapture, ignoresMouseEvents, and non-activating MBPanel" {
+  let fx = quick_chat_fx_spec((0.0, 0.0, 1920.0, 1080.0))
+  debug_assert(fx.contains("\"what\":\"quick-chat-fx:main\""), "fx what")
+  debug_assert(fx.contains("\"panel\":true"), "fx panel")
+  debug_assert(fx.contains("\"borderless\":true"), "fx borderless")
+  debug_assert(fx.contains("\"clear\":true"), "fx transparent")
+  debug_assert(fx.contains("\"noActivate\":true"), "fx non-activating")
+  debug_assert(fx.contains("\"ignoresMouseEvents\":true"), "fx click-through")
+  debug_assert(fx.contains("\"excludeFromCapture\":true"), "fx excluded from capture")
+  debug_assert(fx.contains("\"level\":\"status\""), "fx status level")
+
+  let panel = quick_chat_panel_spec((0.0, 24.0, 1920.0, 1056.0))
+  debug_assert(panel.contains("\"what\":\"quick-chat:main\""), "panel what")
+  debug_assert(panel.contains("\"panel\":true"), "panel MBPanel")
+  debug_assert(panel.contains("\"clear\":true"), "panel clear")
+  debug_assert(panel.contains("\"noActivate\":true"), "panel opens non-activating before window_focus_no_activate")
+  debug_assert(panel.contains("\"ignoresMouseEvents\":false"), "panel takes clicks")
+  debug_assert(panel.contains("\"excludeFromCapture\":true"), "panel excluded from capture")
+}
+
+test "quick chat desktop: dual-window display capture, exit cleanup, external close, and quickChatEnabled off leave zero leaks" {
+  ui::shader_clear_all()
+  let b = signed_in_bridge()
+  let opened_book : Array[String] = []
+  let closed_book : Array[Int] = []
+  let q = install_quick_chat(b, script_book(opened_book, closed_book), Some(default_quick_chat_shortcut(true)))
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::QuickChat(fx) => q.effect(fx)
+      _ => ()
+    }
+  })
+
+  let specs : Array[String] = []
+  let closed_wids : Array[Int] = []
+  let ignored_log : Array[(Int, Bool)] = []
+  let moved_wids : Array[Int] = []
+  let focused_no_act : Array[Int] = []
+  let mut captures = 0
+  let mut next_wid = 100
+  q.set_ports(QuickChatOverlayPorts::{
+    open: fn(spec : String) {
+      specs.push(spec)
+      next_wid = next_wid + 1
+      next_wid
+    },
+    close: fn(wid : Int) { closed_wids.push(wid) },
+    is_open: fn(wid : Int) { !closed_wids.contains(wid) },
+    full: fn(_wid : Int) { (0.0, 0.0, 1920.0, 1080.0) },
+    work: fn(_wid : Int) { (0.0, 25.0, 1920.0, 1015.0) },
+    full_at_cursor: fn() { (0.0, 0.0, 1920.0, 1080.0) },
+    work_at_cursor: fn() { (0.0, 25.0, 1920.0, 1015.0) },
+    move_to_cursor: fn(wid : Int) {
+      moved_wids.push(wid)
+      true
+    },
+    set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+    ignores_mouse: fn(wid : Int, on : Bool) { ignored_log.push((wid, on)) },
+    focus_no_activate: fn(wid : Int) {
+      focused_no_act.push(wid)
+      true
+    },
+    capture_display: fn(_wid : Int, _target : ui::ShaderTarget, _max_dim : Int) {
+      captures = captures + 1
+      captures
+    },
+    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) {
+      captures = captures + 1
+      captures
+    },
+    supports_fx: true,
+  })
+
+  // Open Quick Chat -> captures display into live ShaderTarget & opens both fx and panel windows.
+  q.open()
+  debug_assert(captures == 1 && q.capture_req_id == 1, "display capture started once")
+  debug_assert(specs.length() == 2 && specs[0].contains("quick-chat-fx:main") && specs[1].contains("quick-chat:main"), "dual overlay windows opened")
+  debug_assert(q.fx_wid == 101 && q.panel_wid == 102, "window ids tracked")
+  debug_assert(moved_wids.contains(101) && moved_wids.contains(102), "both overlay windows moved onto cursor screen before DPI frame")
+  debug_assert(ignored_log.contains((101, true)) && ignored_log.contains((102, false)), "fx click-through persisted, panel interactive")
+  debug_assert(focused_no_act.length() == 1 && focused_no_act[0] == 102, "panel focused via window_focus_no_activate")
+  debug_assert(ui::shader_target_live_count() == 1, "one live display capture target")
+
+  // Dismiss closes interactive panel immediately (with ignores_mouse=true) while keeping fx window for exit wave.
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
+  debug_assert(q.panel_wid == 0 && closed_wids.contains(102), "panel closed on dismiss")
+  debug_assert(q.fx_wid == 101, "fx overlay kept open during exit wave")
+
+  // Exit wave finishes -> close_now tears down fx window & destroys GPU target (zero leaks).
+  q.close_now()
+  debug_assert(q.fx_wid == 0 && closed_wids.contains(101), "fx window closed on exit completion")
+  debug_assert(ui::shader_target_live_count() == 0, "zero leaked shader targets after close")
+  debug_assert(!signals::untracked(fn() { b.model.quick_chat.state.get().is_open() }), "state closed")
+
+  // External OS close of panel window tears down sibling fx window & GPU target immediately.
+  q.open()
+  debug_assert(q.fx_wid != 0 && q.panel_wid != 0 && ui::shader_target_live_count() == 1, "reopened cleanly")
+  let pwid = q.panel_wid
+  let fwid = q.fx_wid
+  q.handle_external_close(pwid)
+  debug_assert(q.fx_wid == 0 && q.panel_wid == 0 && closed_wids.contains(fwid), "external close tore down sibling overlay")
+  debug_assert(ui::shader_target_live_count() == 0, "zero leaked targets after external close")
+
+  // Disabling quickChatEnabled closes open Quick Chat and clears shortcut; re-enabling restores it.
+  q.open()
+  debug_assert(q.fx_wid != 0 && ui::shader_target_live_count() == 1, "open before disable")
+  let _ = q.set_enabled(false, "", true)
+  debug_assert(q.fx_wid == 0 && q.panel_wid == 0 && ui::shader_target_live_count() == 0, "disable closed overlay with zero leaks")
+  debug_assert(q.shortcut is None && !q.held_global, "disable released shortcut")
+  let _ = q.set_enabled(true, "", true)
+  debug_assert(q.shortcut == Some(default_quick_chat_shortcut(true)), "re-enable restored default shortcut")
+
+  // Logout (ResetSession effect) tears down open Quick Chat with zero leaks.
+  q.open()
+  debug_assert(q.fx_wid != 0 && ui::shader_target_live_count() == 1, "open before logout")
+  b.sign_out()
+  debug_assert(q.fx_wid == 0 && q.panel_wid == 0 && ui::shader_target_live_count() == 0, "logout tore down Quick Chat with zero leaks")
+  q.shutdown()
+}
+
+test "quick chat desktop R7 P1-1, P1-2, P2-4 & R5 P2-3: O(1) chunked PCM queue, 62s proactive handoff (never drops 'do not'), 5-clip FIFO queue (never drops clip 4), real clip error fail-closed, all Astra R5 counterexamples & Windows mixed-DPI x=2240" {
+  // 1. P2-4: Chunked O(1) `QcPcmQueue` correctness + 50-frame steady-state benchmark at 1.92 MB cap.
+  let seg_a_bytes = 32000
+  let seg_b_bytes = 160000
+  let q_pcm = QcPcmQueue::new()
+  let arr_a : Array[Byte] = []
+  for _ in 0..<seg_a_bytes { arr_a.push(0x11.to_byte()) }
+  let arr_b : Array[Byte] = []
+  for _ in 0..<seg_b_bytes { arr_b.push(0x22.to_byte()) }
+  q_pcm.push_arr(arr_a)
+  q_pcm.push_arr(arr_b)
+  debug_assert(q_pcm.len() == seg_a_bytes + seg_b_bytes && q_pcm.start_byte() == 0, "6s audio intact at start_byte=0")
+  debug_assert(!qc_live_should_handoff(q_pcm.len()), "6s below 60s handoff cap")
+  let rolled_start = q_pcm.roll_to_cap(max_bytes=160000)
+  debug_assert(rolled_start == 32000 && q_pcm.len() == 160000, "O(1) roll advances start_byte monotonically")
+  let head_slice = q_pcm.take_prefix(64000)
+  debug_assert(head_slice.length() == 64000 && head_slice[0] == 0x22.to_byte() && head_slice[63999] == 0x22.to_byte(), "take_prefix across 32KB chunk boundaries preserves exact bytes")
+  debug_assert(q_pcm.len() == 96000 && q_pcm.start_byte() == 96000, "take_prefix updates len and start_byte accurately")
+
+  // Steady-state 50-frame (1s) rolling cost at 1.92 MB cap MUST stay O(1) (well under 25ms vs old 135ms linear copy).
+  let q_bench = QcPcmQueue::new()
+  let one_sec : Array[Byte] = []
+  for _ in 0..<32000 { one_sec.push(0x33.to_byte()) }
+  for _ in 0..<60 { q_bench.push_arr(one_sec) }
+  debug_assert(q_bench.len() == QC_LIVE_FALLBACK_MAX_BYTES, "filled to full 60s 1.92MB cap")
+  let frame_640 : Array[Byte] = []
+  for _ in 0..<640 { frame_640.push(0x44.to_byte()) }
+  let t0_us = clock_monotonic_us()
+  for _ in 0..<50 {
+    q_bench.push_arr(frame_640)
+    let _ = q_bench.roll_to_cap(max_bytes=QC_LIVE_FALLBACK_MAX_BYTES)
+  }
+  let elapsed_us = clock_monotonic_us() - t0_us
+  debug_assert(q_bench.start_byte() == 32000 && q_bench.len() == QC_LIVE_FALLBACK_MAX_BYTES, "50-frame O(1) roll exact accounting")
+  debug_assert(elapsed_us < 25000L, "P2-4: 50-frame steady-state 1.92MB roll must be O(1) (<25ms), took \{elapsed_us}us")
+
+  // 2. Real QuickChatDictation -> Bridge -> Core -> POST /messages verification!
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 9L), fn(_s) { () })
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::QuickChatDictationTicket(_)
+        | comma_core::CoreCmd::TranscribeQuickChatClip(_, _, _)
+        | comma_core::CoreCmd::QuickChatSend(_, _, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let (worker, _ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
+  let dict = QuickChatDictation::new(b, worker, api_base="https://api.example.com", scripted=0)
+  let opened_book : Array[String] = []
+  let closed_book : Array[Int] = []
+  let q = install_quick_chat(b, script_book(opened_book, closed_book), Some(default_quick_chat_shortcut(true)))
+  q.attach_dictation(dict)
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::QuickChat(fx) => q.effect(fx)
+      _ => ()
+    }
+  })
+
+  let pcm = Bytes::new(800)
+  let m4a = match comma_protocol::m4a_of_pcm16(pcm, 16000, 1) {
+    Some(bytes) => bytes
+    None => Bytes::new(0)
+  }
+
+  let expect_sent_exact = fn(expected : String, label : String) {
+    match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+      Some(req) => {
+        let body = req.req.body.unwrap_or("")
+        let want = "\"text\":\"" + expected + "\""
+        debug_assert(body.contains(want), "\{label}: expected exact \{want}, got \{body}")
+        let _ = app.host.respond("POST", req.req.path, 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_ok\"}")
+        let _ = app.signals.apply(app.host.core)
+        b.sync()
+      }
+      None => debug_assert(false, "\{label}: expected POST /messages")
+    }
+  }
+
+  // R7 P1-1 (Astra R6 62-second late-final counterexample):
+  // First 1s [0..32,000) is tagged 0xA1 ("do not"); its LiveFinal arrives at 3s (98,304 B).
+  // Recording runs 62s: at 60.0s (1,920,000 B), `qc_live_should_handoff` fires BEFORE evicting byte 0 (`start_byte == 0`),
+  // slicing [0..1,920,000) into 5 full 12s clips (clip 1 STILL begins with byte 0 = 0xA1!) and clip 6 covers [60s..62s].
+  // All 6 clips dispatch cleanly through the bounded-concurrency queue and send exact "do not release until the owner signs off today"!
+  let q62 = QcPcmQueue::new()
+  let s0 : Array[Byte] = []
+  for _ in 0..<32000 { s0.push(0xA1.to_byte()) }
+  let s_mid : Array[Byte] = []
+  for _ in 0..<32000 { s_mid.push(0xB2.to_byte()) }
+  let s_tail : Array[Byte] = []
+  for _ in 0..<32000 { s_tail.push(0xF6.to_byte()) }
+  let handoff_clips : Array[Bytes] = []
+  let mut handed_off = false
+  let mut handoff_at_sec = -1
+  for sec in 0..<62 {
+    if sec == 0 {
+      q62.push_arr(s0)
+    } else if sec < 60 {
+      q62.push_arr(s_mid)
+    } else {
+      q62.push_arr(s_tail)
+    }
+    if !handed_off && qc_live_should_handoff(q62.len()) {
+      debug_assert(q62.start_byte() == 0, "P1-1: proactive handoff happens BEFORE evicting byte 0")
+      handed_off = true
+      handoff_at_sec = sec
+      while q62.len() >= QC_CLIP_MAX_BYTES {
+        handoff_clips.push(q62.take_prefix(QC_CLIP_MAX_BYTES))
+      }
+    }
+  }
+  let tail62 = q62.take_prefix(q62.len())
+  debug_assert(handed_off && handoff_at_sec == 59 && handoff_clips.length() == 5, "60s proactive handoff emitted 5 full 12s clips")
+  debug_assert(handoff_clips[0][0] == 0xA1.to_byte() && handoff_clips[0][31999] == 0xA1.to_byte(), "P1-1: clip 1 retains exact byte [0..32000) ('do not') intact")
+  debug_assert(tail62.length() == 64000 && tail62[0] == 0xF6.to_byte(), "60s..62s tail clip retains final 2s ('today') intact")
+
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid62 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen62 = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid62, gen62))
+  dict.handle_ev(QcDictEv::LiveFinal(sid62, gen62, 0, "do not"))
+  dict.handle_ev(QcDictEv::ModeClips(sid62, gen62))
+  // Handoff emits all 5 clips synchronously at t=60s, then user submits at t=62s emitting clip 6!
+  for seq in 1..<6 {
+    dict.handle_ev(QcDictEv::ClipReady(sid62, gen62, seq, qc_bytes_to_imm(m4a), false))
+  }
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::ClipReady(sid62, gen62, 6, qc_bytes_to_imm(m4a), true))
+  for words in ["do not release", "until", "the owner", "signs off", "", "today"] {
+    debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"" + words + "\",\"duration_seconds\":2,\"chunks\":[]}}\n\n"), "62s clip answered")
+    let _ = app.signals.apply(app.host.core)
+    b.sync()
+  }
+  expect_sent_exact("do not release until the owner signs off today", "R7 P1-1 62s proactive handoff preserves 'do not'")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // R7 P1-2a (Astra R6 49-second exact fixture: 4 simultaneous non-final clips + Submit + tail clip 5):
+  // Clip 4 MUST queue behind Core's 3-slot limit (NEVER dropped `busy`), enter Core as Transcribing when a slot frees,
+  // and send exact "one two three four five"!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid49 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen49 = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid49, gen49))
+  dict.handle_ev(QcDictEv::LiveFinal(sid49, gen49, 0, "one two three four five"))
+  dict.handle_ev(QcDictEv::ModeClips(sid49, gen49))
+  for seq in 1..<5 {
+    dict.handle_ev(QcDictEv::ClipReady(sid49, gen49, seq, qc_bytes_to_imm(m4a), false))
+  }
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::ClipReady(sid49, gen49, 5, qc_bytes_to_imm(m4a), true))
+  debug_assert(dict.pending_clip_count() == 5, "all 5 clips tracked without dropping clip 4")
+  for words in ["one", "two", "three"] {
+    debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"" + words + "\",\"duration_seconds\":2,\"chunks\":[]}}\n\n"), "clip 1..3")
+    let _ = app.signals.apply(app.host.core)
+    b.sync()
+  }
+  let clip4_key = "qc-clip-" + sid49.to_string() + "-" + gen49.to_string() + "-4"
+  debug_assert(app.host.core.dictation_transcript(clip4_key) == Some(comma_core::DictationTranscript::Transcribing), "P1-2: clip 4 dispatched to Core once slot freed (never dropped busy)")
+  for words in ["four", "five"] {
+    debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"" + words + "\",\"duration_seconds\":2,\"chunks\":[]}}\n\n"), "clip 4..5")
+    let _ = app.signals.apply(app.host.core)
+    b.sync()
+  }
+  expect_sent_exact("one two three four five", "R7 P1-2 49s 5-clip batch preserves clip 4")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // R7 P1-2b: External Core busy contention (2 external slots occupied) -> Quick Chat clip retries with wait_for_slot=true!
+  app.host.cmd(comma_core::CoreCmd::TranscribeQuickChatClip("ext-dict-1", qc_bytes_to_imm(m4a), false))
+  app.host.cmd(comma_core::CoreCmd::TranscribeQuickChatClip("ext-dict-2", qc_bytes_to_imm(m4a), false))
+  let _ = app.signals.apply(app.host.core)
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid_ext = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen_ext = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeClips(sid_ext, gen_ext))
+  dict.handle_ev(QcDictEv::ClipReady(sid_ext, gen_ext, 1, qc_bytes_to_imm(m4a), false))
+  dict.handle_ev(QcDictEv::ClipReady(sid_ext, gen_ext, 2, qc_bytes_to_imm(m4a), false)) // hits Core busy -> auto wait_for_slot retry!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::LiveDone(sid_ext, gen_ext))
+  // Answer ext-1, ext-2, then qc clip 1, then retried qc clip 2!
+  for words in ["ext1", "ext2", "alpha", "beta"] {
+    debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"" + words + "\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "ext contention clip")
+    let _ = app.signals.apply(app.host.core)
+    b.sync()
+  }
+  expect_sent_exact("alpha beta", "R7 P1-2 external Core busy contention retries clip without loss")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // R7 P1-2c: Unrecoverable clip HTTP 500 failure -> MUST refuse partial send, stay in QcEditing with preserved draft + error banner!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid_err = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen_err = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeClips(sid_err, gen_err))
+  dict.handle_ev(QcDictEv::ClipReady(sid_err, gen_err, 1, qc_bytes_to_imm(m4a), false))
+  dict.handle_ev(QcDictEv::ClipReady(sid_err, gen_err, 2, qc_bytes_to_imm(m4a), false))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::ClipReady(sid_err, gen_err, 3, qc_bytes_to_imm(m4a), true))
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"part one\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "err clip 1 ok")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 500, "{\"error\":\"boom\"}"), "err clip 2 fails 500")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"part three\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "err clip 3 ok")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "R7 P1-2: unrecoverable clip error MUST NOT silently send incomplete message")
+  let st_err = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(st_err.phase == comma_app_state::QuickChatOverlayPhase::QcEditing && st_err.error_banner == "quick_chat_send_failed" && st_err.kept_draft == "part one part three", "R7 P1-2: unrecoverable clip error preserves draft and surfaces failure banner")
+  debug_assert(app.host.core.quick_chat_send_count() == 0, "R7 P1-2: failed clip leaves zero orphan send in Core")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // Counterexample 1 (R5): Out-of-order seg 0 = Partial("do not"), seg 1 = Final("release") -> ModeClips
+  // -> fallback clip transcribes full buffered [0..total] = "do not release" -> sends exact "do not release"!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid1 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen1 = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid1, gen1))
+  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "do not"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 1, "release"))
+  debug_assert(dict.compose_text() == "do not release", "live renders strict ascending seg_id order")
+  dict.handle_ev(QcDictEv::ModeClips(sid1, gen1))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::ClipReady(sid1, gen1, 1, qc_bytes_to_imm(m4a), true))
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"do not release\",\"duration_seconds\":2,\"chunks\":[]}}\n\n"), "ce1 clip")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  expect_sent_exact("do not release", "R5 P1 CE1 out-of-order seg 0/1")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // Counterexample 2 (R5): CJK overlap without spaces: LiveFinal(0, "不要发布") -> ModeClips
+  // -> fallback clip owns [0..total] = "不要发布明天的版本" -> sends exact "不要发布明天的版本"!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid2 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen2 = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid2, gen2))
+  dict.handle_ev(QcDictEv::LiveFinal(sid2, gen2, 0, "不要发布"))
+  dict.handle_ev(QcDictEv::ModeClips(sid2, gen2))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::ClipReady(sid2, gen2, 1, qc_bytes_to_imm(m4a), true))
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"不要发布明天的版本\",\"duration_seconds\":2,\"chunks\":[]}}\n\n"), "ce2 clip")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  expect_sent_exact("不要发布明天的版本", "R5 P1 CE2 CJK handoff")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // Counterexample 4 (R5): Permanently isolated `typed_prefix`:
+  // User typed "five", started mic, live emitted empty LiveFinal(0, ""), fell back to clips with clip "five"
+  // -> sends exact "five five" (typed draft NEVER deduped against dictation)!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic)) // stop initial mic
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("five")))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic)) // restart mic with typed_prefix="five"
+  let sid4 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen4 = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid4, gen4))
+  dict.handle_ev(QcDictEv::LiveFinal(sid4, gen4, 0, ""))
+  dict.handle_ev(QcDictEv::ModeClips(sid4, gen4))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::ClipReady(sid4, gen4, 1, qc_bytes_to_imm(m4a), true))
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"five\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "ce4 clip")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  expect_sent_exact("five five", "R5 P1 CE4 typed_prefix + empty LiveFinal + clip")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // Case 5: Two disjoint clips ("the code is five" + "five") -> sends exact "the code is five five".
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid5 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen5 = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeClips(sid5, gen5))
+  dict.handle_ev(QcDictEv::ClipReady(sid5, gen5, 1, qc_bytes_to_imm(m4a), false))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::ClipReady(sid5, gen5, 2, qc_bytes_to_imm(m4a), true))
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"the code is five\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "clip 1")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"five\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "clip 2")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  expect_sent_exact("the code is five five", "R5 P1 disjoint clips repeated digit")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // 3. Astra R5 P2-3: Convergent monitor alignment (`A -> B`, `A -> B -> A` return crossing, continuous oscillation)
+  // AND Windows mixed-DPI geometry check (Monitor A = 100%, Monitor B = 200% -> physical x=2240, w=1280).
+  let run_monitor_probe = fn(cursor_seq : Array[Int]) -> (Int, Option[Int], Option[Int], Option[Int], Option[Int], Int) {
+    let win_mon : Map[Int, Int] = Map::new()
+    let phys_x : Map[Int, Int] = Map::new()
+    let phys_w : Map[Int, Int] = Map::new()
+    let mut wid_seq = 500
+    let mut step = 0
+    let mut captures = 0
+    let scale_of = fn(mon : Int) -> Double { if mon == 2 { 2.0 } else { 1.0 } }
+    let dip_bounds = fn(mon : Int) -> (Double, Double, Double, Double) {
+      if mon == 2 { (960.0, 0.0, 960.0, 540.0) } else { (0.0, 0.0, 1920.0, 1080.0) }
+    }
+    let cur_mon = fn() -> Int {
+      if cursor_seq.length() == 0 {
+        1
+      } else {
+        let idx = if step < cursor_seq.length() { step } else { cursor_seq.length() - 1 }
+        cursor_seq[idx]
+      }
+    }
+    q.set_ports(QuickChatOverlayPorts::{
+      open: fn(_spec : String) {
+        wid_seq = wid_seq + 1
+        win_mon.set(wid_seq, 1)
+        wid_seq
+      },
+      close: fn(_wid : Int) { () },
+      is_open: fn(_wid : Int) { true },
+      full: fn(wid : Int) { dip_bounds(win_mon.get(wid).unwrap_or(1)) },
+      work: fn(wid : Int) { dip_bounds(win_mon.get(wid).unwrap_or(1)) },
+      full_at_cursor: fn() { dip_bounds(cur_mon()) },
+      work_at_cursor: fn() { dip_bounds(cur_mon()) },
+      move_to_cursor: fn(wid : Int) {
+        let m = cur_mon()
+        step = step + 1
+        win_mon.set(wid, m)
+        true
+      },
+      set_frame: fn(wid : Int, x : Double, _y : Double, w : Double, _h : Double) {
+        let k = scale_of(win_mon.get(wid).unwrap_or(1))
+        let px = (x * k).to_int()
+        let pw = (w * k).to_int()
+        phys_x.set(wid, px)
+        phys_w.set(wid, pw)
+        win_mon.set(wid, if px + pw / 2 >= 1920 { 2 } else { 1 })
+      },
+      ignores_mouse: fn(_wid : Int, _on : Bool) { () },
+      focus_no_activate: fn(_wid : Int) { true },
+      capture_display: fn(_wid : Int, _t : ui::ShaderTarget, _m : Int) {
+        captures = captures + 1
+        captures
+      },
+      capture_at_cursor: fn(_t : ui::ShaderTarget, _m : Int) {
+        captures = captures + 1
+        captures
+      },
+      supports_fx: true,
+    })
+    q.open()
+    let fx = q.fx_wid
+    let fx_m = if fx != 0 { win_mon.get(fx) } else { None }
+    let p_m = win_mon.get(q.panel_wid)
+    let px = phys_x.get(q.panel_wid)
+    let pw = phys_w.get(q.panel_wid)
+    q.close_now()
+    (fx, fx_m, p_m, px, pw, captures)
+  }
+
+  // 3a. Stationary on 200% Monitor B: both FX and panel land on B, physical x=2240, w=1280.
+  let (fx_b, fxm_b, pm_b, px_b, pw_b, cap_b) = run_monitor_probe([2, 2])
+  debug_assert(fx_b != 0 && fxm_b == Some(2) && pm_b == Some(2) && cap_b == 1, "stationary B converged cleanly")
+  debug_assert(px_b == Some(2240) && pw_b == Some(1280), "Windows mixed-DPI panel framed at physical x=2240, w=1280 on 200% Monitor B")
+
+  // 3b. Single crossing A -> B: converges on B in 3 moves.
+  let (fx_ab, fxm_ab, pm_ab, px_ab, pw_ab, cap_ab) = run_monitor_probe([1, 2, 2])
+  debug_assert(fx_ab != 0 && fxm_ab == Some(2) && pm_ab == Some(2) && px_ab == Some(2240) && pw_ab == Some(1280) && cap_ab == 1, "A->B crossing converged on B")
+
+  // 3c. Return crossing A -> B -> A (Astra R5 P2 #3 counterexample!): converges cleanly on A in 4 moves, ZERO split!
+  let (fx_aba, fxm_aba, pm_aba, px_aba, pw_aba, cap_aba) = run_monitor_probe([1, 2, 1, 1])
+  debug_assert(fx_aba != 0 && fxm_aba == Some(1) && pm_aba == Some(1) && px_aba == Some(640) && pw_aba == Some(640) && cap_aba == 1, "A->B->A return crossing converged on A with zero split")
+
+  // 3d. Continuous oscillation A <-> B: refuses to split FX and panel across two monitors (closes FX, 0 captures, panel stays usable).
+  let (fx_osc, _fxm_osc, pm_osc, _px_osc, _pw_osc, cap_osc) = run_monitor_probe([1, 2, 1, 2, 1, 2])
+  debug_assert(fx_osc == 0 && cap_osc == 0 && pm_osc is Some(_), "continuous oscillation closes FX rather than splitting across monitors")
+
+  q.shutdown()
+}
+
+test "quick chat desktop: dictation controller handles live partial/final and seamless clip fallback" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::QuickChatDictationTicket(_)
+        | comma_core::CoreCmd::TranscribeQuickChatClip(_, _, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let (worker, _ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
+  let dict = QuickChatDictation::new(b, worker, api_base="https://api.example.com", scripted=0)
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+
+  // Start dictation: ticket fails (503) -> controller records clip fallback.
+  dict.start(sid)
+  debug_assert(app.host.respond("POST", "/v1/comma/me/dictation/tickets", 503, "{\"error\":\"down\"}"), "ticket failed")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(dict.clip_fallbacks == 1 && dict.live_connects == 0, "ticket failure triggered clip fallback")
+
+  // Live partial + final events compose cleanly in segment order (including out-of-order & same-segment updates).
+  let gen = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid, gen))
+  dict.handle_ev(QcDictEv::LivePartial(sid, gen, 1, "latency"))
+  dict.handle_ev(QcDictEv::LivePartial(sid, gen, 0, "um Hello team check"))
+  let seg_txt = signals::untracked(fn() { b.model.quick_chat.state.get().text })
+  debug_assert(seg_txt == "Hello team check latency", "out-of-order segments sorted ascending: '\{seg_txt}'")
+  dict.handle_ev(QcDictEv::LiveFinal(sid, gen, 0, "um Hello team check"))
+  dict.handle_ev(QcDictEv::LiveFinal(sid, gen, 1, "latency now"))
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().text }) == "Hello team check latency now", "in-place segment update composed cleanly")
+
+  // Mid-stream drop -> ModeClips clears transient live segments so clips exclusively own `[0..total_pcm_bytes]`
+  // and strictly compose in ascending clip_seq order without duplicating live words.
+  dict.handle_ev(QcDictEv::ModeClips(sid, gen))
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().mic_status }) == comma_app_state::QuickChatMicStatus::QcMicClips, "mic status switched to clips")
+  let pcm = Bytes::new(800)
+  for i in 0..<800 {
+    pcm[i] = (i % 256).to_byte()
+  }
+  let m4a = match comma_protocol::m4a_of_pcm16(pcm, 16000, 1) {
+    Some(b) => b
+    None => {
+      debug_assert(false, "m4a_of_pcm16 failed")
+      Bytes::new(0)
+    }
+  }
+  dict.handle_ev(QcDictEv::ClipReady(sid, gen, 3, qc_bytes_to_imm(m4a), false))
+  dict.handle_ev(QcDictEv::ClipReady(sid, gen, 2, qc_bytes_to_imm(m4a), false))
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"third clip\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "clip 3 answered first")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"second clip\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "clip 2 answered second")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  let after_clips = signals::untracked(fn() { b.model.quick_chat.state.get().text })
+  debug_assert(after_clips == "second clip third clip", "out-of-order clips sorted cleanly without duplicating transient live words: '\{after_clips}'")
+
+  dict.shutdown()
+  debug_assert(dict.stops == 1 && dict.active_sid == 0, "dictation cleanly stopped")
+}
+
+test "quick chat desktop P1-2, P1-5, P1-6, P1-8, P2-5: Enter prepare->final->send, blur/30s silence, Linux no-FX, tray disable, slow-WS reopen" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::QuickChatDictationTicket(_)
+        | comma_core::CoreCmd::TranscribeQuickChatClip(_, _, _)
+        | comma_core::CoreCmd::QuickChatSend(_, _, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let (worker, _ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
+  let (ws_w, _ws_ctx) : (ui::Worker[QcWsCmd, QcDictEv], ui::WorkerCtx[QcWsCmd, QcDictEv]) = ui::Worker::pair()
+  let dict = QuickChatDictation::new(b, worker, ws_worker=Some(ws_w), api_base="https://api.example.com", scripted=0)
+  let opened_book : Array[String] = []
+  let closed_book : Array[Int] = []
+  let book = script_book(opened_book, closed_book)
+  let q = install_quick_chat(b, book, Some(default_quick_chat_shortcut(false)))
+  q.attach_dictation(dict)
+
+  let (updates, _uctx) : (ui::Worker[UpdateCmd, UpdateEv], ui::WorkerCtx[UpdateCmd, UpdateEv]) = ui::Worker::pair()
+  let (desk_w, _dctx) : (ui::Worker[DeskCmd, DeskEv], ui::WorkerCtx[DeskCmd, DeskEv]) = ui::Worker::pair()
+  let mini = comma_host::install_mini_app_host(b, windows=false)
+  let sh = install_shell(b, comma_protocol::CommaChannel::Staging, "", updates, mini)
+  sh.attach(desk=DeskHost::new(b, desk_w, "", book), quick=q)
+  b.on_shell(fn(e : comma_app_state::Effect) { sh.effect(e) })
+
+  // P1-6: Linux does NOT support transparent click-through FX window -> opens ONLY interactive panel (0 FX, 0 captures).
+  debug_assert(!quick_chat_supports_fx_overlay(DesktopOs::Linux), "Linux lacks transparent click-through FX support")
+  debug_assert(quick_chat_supports_fx_overlay(DesktopOs::MacOS) && quick_chat_supports_fx_overlay(DesktopOs::Windows), "macOS/Windows support FX overlay")
+  let linux_specs : Array[String] = []
+  let linux_closed : Array[Int] = []
+  let mut linux_captures = 0
+  let mut next_wid = 200
+  q.set_ports(QuickChatOverlayPorts::{
+    open: fn(spec : String) {
+      linux_specs.push(spec)
+      next_wid = next_wid + 1
+      next_wid
+    },
+    close: fn(wid : Int) { linux_closed.push(wid) },
+    is_open: fn(wid : Int) { !linux_closed.contains(wid) },
+    full: fn(_wid : Int) { (0.0, 0.0, 1920.0, 1080.0) },
+    work: fn(_wid : Int) { (0.0, 24.0, 1920.0, 1056.0) },
+    full_at_cursor: fn() { (0.0, 0.0, 1920.0, 1080.0) },
+    work_at_cursor: fn() { (0.0, 24.0, 1920.0, 1056.0) },
+    move_to_cursor: fn(_wid : Int) { false },
+    set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+    ignores_mouse: fn(_wid : Int, _on : Bool) { () },
+    focus_no_activate: fn(_wid : Int) { true },
+    capture_display: fn(_wid : Int, _target : ui::ShaderTarget, _max_dim : Int) {
+      linux_captures = linux_captures + 1
+      linux_captures
+    },
+    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) {
+      linux_captures = linux_captures + 1
+      linux_captures
+    },
+    supports_fx: false,
+  })
+
+  // P1-8: Disabling quickChatEnabled hides tray menu item AND blocks tray action from opening window or starting mic.
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("quickChatEnabled", "false"))))
+  sh.say_menus()
+  debug_assert(!sh.menus_said.contains("\"quick_chat\""), "disabled quickChatEnabled hides tray menu entry")
+  sh.menu("quick_chat")
+  debug_assert(q.opened == 0 && linux_specs.length() == 0 && dict.starts == 0, "disabled tray trigger neither opens window nor starts mic")
+
+  // Re-enable and open on Linux capability profile -> only interactive panel opened, 0 FX windows, 0 captures.
+  b.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref("quickChatEnabled", "true"))))
+  sh.say_menus()
+  debug_assert(sh.menus_said.contains("\"quick_chat\""), "enabled quickChatEnabled shows tray menu entry")
+  q.open()
+  debug_assert(linux_captures == 0 && q.fx_wid == 0 && q.panel_wid != 0 && linux_specs.length() == 1 && linux_specs[0].contains("quick-chat:main"), "Linux opens panel only with 0 FX windows")
+
+  // P1-2: Voice Submit (Enter/Send while listening) goes through PrepareSend -> FinishMic -> delayed live final -> SendMessage with SAME crid & workspace!
+  let sid1 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen1 = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid1, gen1))
+  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "Ship release"))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let st_sending = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(st_sending.phase == comma_app_state::QuickChatOverlayPhase::QcSending, "voice Submit enters QcSending instead of dropping tail words")
+  let prep_crid = st_sending.active_request_id
+  debug_assert(prep_crid != "" && dict.finishing_sid == sid1 && dict.active_sid == sid1, "sid kept alive during finish_for_send")
+  // No POST /messages yet while waiting for delayed live final + done.
+  debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "message waits for delayed live final before wire send")
+  // Delayed live final arrives with trailing words, then LiveDone settles the submission.
+  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 0, "Ship release v2 tonight"))
+  dict.handle_ev(QcDictEv::LiveDone(sid1, gen1))
+  match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(req) => {
+      let body = req.req.body.unwrap_or("")
+      debug_assert(body.contains("Ship release v2 tonight"), "delayed tail words included in wire send: \{body}")
+      debug_assert(body.contains(prep_crid), "wire send reuses exact prepared client_request_id")
+      let _ = app.host.respond("POST", req.req.path, 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_qc_fin\"}")
+      let _ = app.signals.apply(app.host.core)
+      b.sync()
+    }
+    None => debug_assert(false, "expected POST /messages after LiveDone")
+  }
+  q.close_now()
+
+  // P1-5: Panel blur stops mic, preserves current draft, and closes overlay.
+  q.open()
+  let sid2 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen2 = dict.active_gen
+  dict.handle_ev(QcDictEv::LivePartial(sid2, gen2, 0, "Draft before blur"))
+  q.handle_panel_blur()
+  debug_assert(dict.active_sid == 0 && q.panel_wid == 0, "blur stopped mic and closed panel")
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().kept_draft }) == "Draft before blur", "blur preserved draft")
+  // Discard draft for clean silence test.
+  q.open()
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  q.close_now()
+
+  // P1-5: 30s per-session silence deadline cancels listening and stops capture; new words reset the timer.
+  q.open()
+  let sid3 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  q.arm_silence(sid3, 1000.0)
+  debug_assert(!q.poll_silence(30500.0), "29.5s silence does not cancel yet")
+  debug_assert(q.poll_silence(31001.0), "30s silence cancels listening")
+  debug_assert(dict.active_sid == 0 && q.panel_wid == 0, "30s silence stopped mic and closed panel")
+
+  // P2-5: Slow/pending WS connect canceled -> immediately interrupts socket and allows immediate reopen cleanly.
+  q.open()
+  let sid4 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  debug_assert(app.host.respond("POST", "/v1/comma/me/dictation/tickets", 200, "{\"url\":\"wss://slow.example.com/dictation\",\"ticket\":\"tk-slow\",\"expires_at\":1900000000}"), "slow ticket answered")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  let intr4 = dict.active_intr
+  q.close_now()
+  match intr4 {
+    Some(i) => debug_assert(i.fired(), "slow WS connect interrupt fired immediately on close")
+    None => debug_assert(false, "expected interrupt")
+  }
+  q.open()
+  let sid5 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  debug_assert(sid5 > sid4 && dict.active_sid == sid5, "reopen after slow WS cancel immediately starts fresh session")
+
+  q.shutdown()
+  updates.close()
+  desk_w.close()
+}
+
+test "quick chat desktop P1-3, P1-4, P2-6: multi-monitor cursor display bounds/migration/capture and non-activating panel focus" {
+  ui::shader_clear_all()
+  let b = signed_in_bridge()
+  let opened_book : Array[String] = []
+  let closed_book : Array[Int] = []
+  let q = install_quick_chat(b, script_book(opened_book, closed_book), Some(default_quick_chat_shortcut(true)))
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::QuickChat(fx) => q.effect(fx)
+      _ => ()
+    }
+  })
+
+  // Main window 0 lives on Monitor A (1920x1080 at 0,0); cursor starts on Monitor B (2560x1440 at 1920,-360, stacked/mixed DPI).
+  let mon_a_full = (0.0, 0.0, 1920.0, 1080.0)
+  let mon_a_work = (0.0, 25.0, 1920.0, 1015.0)
+  let mon_b_full = (1920.0, -360.0, 2560.0, 1440.0)
+  let mon_b_work = (1920.0, -335.0, 2560.0, 1380.0)
+  let mon_c_full = (0.0, -1080.0, 1440.0, 1080.0)
+  let mon_c_work = (0.0, -1055.0, 1440.0, 1020.0)
+
+  let cursor_mon = signals::ref_new(1) // 1 = B, 2 = C
+  let win_mon : Map[Int, Int] = Map::new()
+  let specs : Array[String] = []
+  let frames : Array[(Int, Double, Double, Double, Double)] = []
+  let moved : Array[Int] = []
+  let cap_wids : Array[Int] = []
+  let focus_no_act : Array[Int] = []
+  let ignores : Array[(Int, Bool)] = []
+  let mut next_wid = 300
+
+  let bounds_for = fn(mon : Int, work : Bool) -> (Double, Double, Double, Double) {
+    if mon == 1 {
+      if work { mon_b_work } else { mon_b_full }
+    } else if mon == 2 {
+      if work { mon_c_work } else { mon_c_full }
+    } else {
+      if work { mon_a_work } else { mon_a_full }
+    }
+  }
+
+  q.set_ports(QuickChatOverlayPorts::{
+    open: fn(spec : String) {
+      specs.push(spec)
+      next_wid = next_wid + 1
+      win_mon.set(next_wid, 0) // Simulate OS initially creating window on primary monitor A until move_to_cursor runs
+      next_wid
+    },
+    close: fn(_wid : Int) { () },
+    is_open: fn(_wid : Int) { true },
+    full: fn(wid : Int) { bounds_for(win_mon.get(wid).unwrap_or(0), false) },
+    work: fn(wid : Int) { bounds_for(win_mon.get(wid).unwrap_or(0), true) },
+    full_at_cursor: fn() { bounds_for(cursor_mon.v, false) },
+    work_at_cursor: fn() { bounds_for(cursor_mon.v, true) },
+    move_to_cursor: fn(wid : Int) {
+      moved.push(wid)
+      win_mon.set(wid, cursor_mon.v)
+      true
+    },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { frames.push((wid, x, y, w, h)) },
+    ignores_mouse: fn(wid : Int, on : Bool) { ignores.push((wid, on)) },
+    focus_no_activate: fn(wid : Int) {
+      focus_no_act.push(wid)
+      true
+    },
+    capture_display: fn(wid : Int, _target : ui::ShaderTarget, _max_dim : Int) {
+      cap_wids.push(wid)
+      cap_wids.length()
+    },
+    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) {
+      cap_wids.push(-1)
+      cap_wids.length()
+    },
+    supports_fx: true,
+  })
+
+  // Open on Monitor B while main window 0 stays on Monitor A.
+  // Also simulate mixed-DPI cursor jump to Monitor C *between* `move_to_cursor(fx_wid)` and `move_to_cursor(panel_wid)`:
+  // QuickChat detects `fx_work != panel_work` and re-aligns `fx_wid` onto Monitor C BEFORE framing or display capture,
+  // so FX, display capture, and panel ALL land consistently on Monitor C with Monitor C's exact DPI!
+  let shift_after_fx = signals::ref_new(true)
+  q.set_ports(QuickChatOverlayPorts::{
+    open: fn(spec : String) {
+      specs.push(spec)
+      next_wid = next_wid + 1
+      // Simulate Windows `win_app.c`: initial HWND creation starts on primary Monitor A (100% DPI) until move_to_cursor runs!
+      win_mon.set(next_wid, 0)
+      next_wid
+    },
+    close: fn(_wid : Int) { () },
+    is_open: fn(_wid : Int) { true },
+    full: fn(wid : Int) { bounds_for(win_mon.get(wid).unwrap_or(0), false) },
+    work: fn(wid : Int) { bounds_for(win_mon.get(wid).unwrap_or(0), true) },
+    full_at_cursor: fn() { bounds_for(cursor_mon.v, false) },
+    work_at_cursor: fn() { bounds_for(cursor_mon.v, true) },
+    move_to_cursor: fn(wid : Int) {
+      moved.push(wid)
+      win_mon.set(wid, cursor_mon.v)
+      if shift_after_fx.v {
+        // Cursor crosses monitor boundary between fx_wid and panel_wid moves!
+        cursor_mon.v = 2
+        shift_after_fx.v = false
+      }
+      true
+    },
+    set_frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { frames.push((wid, x, y, w, h)) },
+    ignores_mouse: fn(wid : Int, on : Bool) { ignores.push((wid, on)) },
+    focus_no_activate: fn(wid : Int) {
+      focus_no_act.push(wid)
+      true
+    },
+    capture_display: fn(wid : Int, _target : ui::ShaderTarget, _max_dim : Int) {
+      cap_wids.push(wid)
+      cap_wids.length()
+    },
+    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) {
+      cap_wids.push(-1)
+      cap_wids.length()
+    },
+    supports_fx: true,
+  })
+  q.open()
+  debug_assert(q.fx_wid == 301 && q.panel_wid == 302, "fx and panel opened")
+  debug_assert(specs[0].contains("\"x\":1920") && specs[0].contains("\"y\":-360") && specs[0].contains("\"w\":2560"), "fx spec targets cursor Monitor B, not main Monitor A")
+  debug_assert(win_mon.get(301) == Some(2) && win_mon.get(302) == Some(2), "R5 P2 #2: fx_wid re-aligned to panel_wid's Monitor C after mid-open cursor jump")
+  debug_assert(frames.contains((301, 0.0, -1080.0, 1440.0, 1080.0)), "fx framed to Monitor C exact bounds")
+  let (epx, epy, epw, eph) = quick_chat_panel_rect(mon_c_work)
+  debug_assert(frames.contains((302, epx, epy, epw, eph)), "panel framed to Monitor C exact work area with matching DPI")
+  debug_assert(cap_wids.length() == 1 && cap_wids[0] == 301, "display capture targeted re-aligned fx_wid (never capture_at_cursor)")
+  debug_assert(ignores.contains((301, true)) && ignores.contains((302, false)), "fx click-through + panel interactive")
+  debug_assert(focus_no_act.length() == 1 && focus_no_act[0] == 302, "panel acquired keyboard focus via non-activating path")
+  let target_b = match q.current_screen_target() {
+    Some(t) => t
+    None => {
+      debug_assert(false, "expected live screen target")
+      ui::ShaderTarget::new(1, 1, float16=false)
+    }
+  }
+  let tid_b = target_b.texture_id()
+
+  // P2 #3: Simulate hanging capture on Monitor C, move cursor back to Monitor B, and rapidly reopen while fx_wid is
+  // still alive -> target_b MUST be destroyed and a BRAND-NEW target allocated!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
+  debug_assert(q.panel_wid == 0 && q.fx_wid == 301, "panel closed while fx_wid stays alive during exit")
+  cursor_mon.v = 1
+  q.open()
+  debug_assert(q.fx_wid == 301, "existing fx_wid reused cleanly across monitors")
+  debug_assert(frames.contains((301, 1920.0, -360.0, 2560.0, 1440.0)), "reused fx_wid migrated and resized to Monitor B")
+  let (cpx, cpy, cpw, cph) = quick_chat_panel_rect(mon_b_work)
+  debug_assert(frames.contains((q.panel_wid, cpx, cpy, cpw, cph)) && win_mon.get(q.panel_wid) == Some(1), "reopened panel moved to Monitor B before framing")
+  debug_assert(cap_wids.length() == 2 && cap_wids[1] == 301 && win_mon.get(301) == Some(1), "second capture targeted Monitor B")
+  debug_assert(!target_b.is_alive(), "hanging Monitor B capture target destroyed before capturing Monitor C")
+  match q.current_screen_target() {
+    Some(target_c) =>
+      debug_assert(target_c.is_alive() && target_c.texture_id() != tid_b, "Monitor C uses fresh generational ShaderTarget isolated from Monitor B")
+    None => debug_assert(false, "expected fresh live screen target on Monitor C")
+  }
+  debug_assert(ui::shader_target_live_count() == 1, "still exactly one live ShaderTarget after cross-monitor reopen")
+
+  q.shutdown()
+  debug_assert(ui::shader_target_live_count() == 0, "zero leaked GPU targets on shutdown")
+}
+
+test "quick chat desktop R3 P1-4 & P2-1: 12s endLimit delivers 5s final, MicDenied in QcSending settles draft, capture_gen isolates same-sid restart, and out-of-order final clip settles on last clip" {
+  debug_assert(QC_SEND_FINISH_DEADLINE_MS == 12000.0, "upstream 12s endLimit")
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 7L), fn(_s) { () })
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::QuickChatDictationTicket(_)
+        | comma_core::CoreCmd::TranscribeQuickChatClip(_, _, _)
+        | comma_core::CoreCmd::QuickChatSend(_, _, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let (worker, _ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
+  let (ws_w, _ws_ctx) : (ui::Worker[QcWsCmd, QcDictEv], ui::WorkerCtx[QcWsCmd, QcDictEv]) = ui::Worker::pair()
+  let dict = QuickChatDictation::new(b, worker, ws_worker=Some(ws_w), api_base="https://api.example.com", scripted=0)
+  let opened_book : Array[String] = []
+  let closed_book : Array[Int] = []
+  let q = install_quick_chat(b, script_book(opened_book, closed_book), Some(default_quick_chat_shortcut(true)))
+  q.attach_dictation(dict)
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::QuickChat(fx) => q.effect(fx)
+      _ => ()
+    }
+  })
+
+  // P1 #4a: 5-second delayed LiveFinal arrives within 12s endLimit and is sent cleanly (not truncated at 4s).
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid1 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen1 = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid1, gen1))
+  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "Deploy staging"))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  // Pin finish clock at t=1000ms and advance to t=6000ms (5s elapsed > old 4s cutoff, < 12s endLimit).
+  dict.finish_for_send(sid1, now_ms=1000.0)
+  dict.poll_deadline(6000.0)
+  debug_assert(dict.finishing_sid == sid1 && app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "5s elapsed still waits for real final under 12s endLimit")
+  dict.handle_ev(QcDictEv::LiveFinal(sid1, gen1, 0, "Deploy staging with zero tail loss"))
+  dict.handle_ev(QcDictEv::LiveDone(sid1, gen1))
+  debug_assert(!dict.last_finish_timed_out, "settled by real final, not timeout")
+  match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(req) => {
+      debug_assert(req.req.body.unwrap_or("").contains("Deploy staging with zero tail loss"), "5s final sentence sent intact")
+      let _ = app.host.respond("POST", req.req.path, 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_5s\"}")
+      let _ = app.signals.apply(app.host.core)
+      b.sync()
+    }
+    None => debug_assert(false, "expected POST /messages after 5s LiveFinal + LiveDone")
+  }
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // P1 #4b: MicDenied arriving AFTER FinishMic during QcSending settles existing draft immediately (never hangs).
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Existing draft before deny")))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  let sid_d = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen_d = dict.active_gen
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcSending, "in QcSending")
+  dict.handle_ev(QcDictEv::MicDenied(sid_d, gen_d))
+  let ph_after_den = signals::untracked(fn() { b.model.quick_chat.state.get().phase })
+  debug_assert(ph_after_den == comma_app_state::QuickChatOverlayPhase::QcLeaving(true) || ph_after_den == comma_app_state::QuickChatOverlayPhase::QcClosed, "MicDenied during QcSending settled draft cleanly")
+  match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(req) => {
+      debug_assert(req.req.body.unwrap_or("").contains("Existing draft before deny"), "existing draft sent on MicDenied during QcSending")
+      let _ = app.host.respond("POST", req.req.path, 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_den\"}")
+      let _ = app.signals.apply(app.host.core)
+      b.sync()
+    }
+    None => debug_assert(false, "expected POST /messages on MicDenied settlement")
+  }
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // P2 #1a: Same overlay session_id stops mic and restarts mic -> capture_gen isolates stale events from old capture.
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid_g = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let g_first = dict.active_gen
+  dict.handle_ev(QcDictEv::LiveFinal(sid_g, g_first, 0, "Round one"))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic)) // stop mic
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic)) // restart mic (same sid!)
+  let g_second = dict.active_gen
+  debug_assert(g_second > g_first && signals::untracked(fn() { b.model.quick_chat.state.get().session_id }) == sid_g, "capture_gen incremented within same sid")
+  // Stale events from g_first MUST be ignored!
+  dict.handle_ev(QcDictEv::LivePartial(sid_g, g_first, 1, "STALE_GHOST_WORDS"))
+  dict.handle_ev(QcDictEv::MicDenied(sid_g, g_first))
+  debug_assert(dict.active_gen == g_second && !signals::untracked(fn() { b.model.quick_chat.state.get().text }).contains("STALE_GHOST_WORDS"), "stale gen1 events ignored cleanly")
+
+  // P2 #1b: Mid-stream drop with uncommitted trailing partial + out-of-order final clip arriving BEFORE earlier clip!
+  dict.handle_ev(QcDictEv::LiveFinal(sid_g, g_second, 0, "Committed prefix"))
+  dict.handle_ev(QcDictEv::LivePartial(sid_g, g_second, 1, "uncommitted partial"))
+  dict.handle_ev(QcDictEv::ModeClips(sid_g, g_second))
+  let pcm = Bytes::new(800)
+  let m4a = match comma_protocol::m4a_of_pcm16(pcm, 16000, 1) {
+    Some(bytes) => bytes
+    None => Bytes::new(0)
+  }
+  // Emit normal clip #1 (is_final=false) then submit and emit final clip #2 (is_final=true).
+  dict.handle_ev(QcDictEv::ClipReady(sid_g, g_second, 1, qc_bytes_to_imm(m4a), false))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::ClipReady(sid_g, g_second, 2, qc_bytes_to_imm(m4a), true))
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"Committed prefix part one\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "clip 1 answered")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"part two\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "clip 2 answered")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(req) => {
+      let body = req.req.body.unwrap_or("")
+      debug_assert(body.contains("Round one Committed prefix part one part two"), "typed_prefix + full clips merged cleanly: \{body}")
+      let _ = app.host.respond("POST", req.req.path, 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_ooo\"}")
+      let _ = app.signals.apply(app.host.core)
+      b.sync()
+    }
+    None => debug_assert(false, "expected POST /messages after all clips drained")
+  }
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // P2 #1c: Explicit final-clip-answers-BEFORE-earlier-normal-clip settlement test!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid_f = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let g_f = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeClips(sid_f, g_f))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  // Emit final clip #2 FIRST (so it sits at front of host queue and answers FIRST), then normal clip #1 SECOND!
+  dict.handle_ev(QcDictEv::ClipReady(sid_f, g_f, 2, qc_bytes_to_imm(m4a), true))
+  dict.handle_ev(QcDictEv::ClipReady(sid_f, g_f, 1, qc_bytes_to_imm(m4a), false))
+  // Answer final clip #2 FIRST: pending_clips drops 2 -> 1 -> MUST NOT send yet!
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"second tail\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "final clip #2 answered first")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(dict.finishing_sid == sid_f && app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "final clip arriving first waits for remaining normal clip")
+  // Answer normal clip #1 SECOND: pending_clips drops 1 -> 0 with finish_stream_ended==true -> MUST settle immediately in seq order!
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"first head\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "normal clip #1 answered second")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(req) => {
+      let body = req.req.body.unwrap_or("")
+      debug_assert(body.contains("first head second tail"), "final-first clip response settled when earlier normal clip drained: \{body}")
+    }
+    None => debug_assert(false, "expected POST /messages immediately when pending_clips reached 0 after final-first response")
+  }
+
+  q.shutdown()
+}
+
+test "quick chat desktop R8 P1-1, P1-2 & P2-3: stale gen callback never decrements fresh gen, live drop waits for clip tail or fails closed, and pre-fallback visible draft survives HTTP 500" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 9L), fn(_s) { () })
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::QuickChatDictationTicket(_)
+        | comma_core::CoreCmd::TranscribeQuickChatClip(_, _, _)
+        | comma_core::CoreCmd::QuickChatSend(_, _, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+
+  let (worker, _ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
+  let dict = QuickChatDictation::new(b, worker, api_base="https://api.example.com", scripted=0)
+  let opened_book : Array[String] = []
+  let closed_book : Array[Int] = []
+  let q = install_quick_chat(b, script_book(opened_book, closed_book), Some(default_quick_chat_shortcut(true)))
+  q.attach_dictation(dict)
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::QuickChat(fx) => q.effect(fx)
+      _ => ()
+    }
+  })
+
+  let pcm = Bytes::new(800)
+  let m4a = match comma_protocol::m4a_of_pcm16(pcm, 16000, 1) {
+    Some(bytes) => bytes
+    None => Bytes::new(0)
+  }
+
+  let expect_sent_exact = fn(expected : String, label : String) {
+    match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+      Some(req) => {
+        let body = req.req.body.unwrap_or("")
+        let want = "\"text\":\"" + expected + "\""
+        debug_assert(body.contains(want), "\{label}: expected exact \{want}, got \{body}")
+        let _ = app.host.respond("POST", req.req.path, 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_ok\"}")
+        let _ = app.signals.apply(app.host.core)
+        b.sync()
+      }
+      None => debug_assert(false, "\{label}: expected POST /messages")
+    }
+  }
+
+  // 1. Astra R7 P1 #1: Timed-out gen1 late callback MUST NOT decrement gen2's in-flight count or trigger early POST!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid1 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen1 = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid1, gen1))
+  dict.handle_ev(QcDictEv::LivePartial(sid1, gen1, 0, "please"))
+  dict.handle_ev(QcDictEv::ModeClips(sid1, gen1))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::ClipReady(sid1, gen1, 1, qc_bytes_to_imm(m4a), true))
+  dict.poll_deadline(dict.finish_deadline_ms + 1.0)
+  let st_rec = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(st_rec.phase == comma_app_state::QuickChatOverlayPhase::QcEditing && st_rec.error_banner != "" && st_rec.text == "please" && st_rec.kept_draft == "please", "timed-out gen1 recovered 'please' draft to editor")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  let gen2 = dict.active_gen
+  debug_assert(gen2 > gen1, "fresh capture gen2 started")
+  dict.handle_ev(QcDictEv::ModeClips(sid1, gen2))
+  dict.handle_ev(QcDictEv::ClipReady(sid1, gen2, 1, qc_bytes_to_imm(m4a), false))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::ClipReady(sid1, gen2, 2, qc_bytes_to_imm(m4a), true))
+  debug_assert(dict.pending_clip_count() == 2, "two fresh gen2 clips pending")
+  // Late gen1 response arrives FIRST -> MUST be ignored without touching gen2's inflight count!
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"obsolete\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "late gen1 response")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(dict.pending_clip_count() == 2, "stale gen1 response did NOT decrement gen2 pending count")
+  // gen2 clip 1 responds -> still 1 pending -> MUST NOT POST yet!
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"release\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "gen2 clip 1")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "gen2 final still pending -> zero early POST")
+  // gen2 clip 2 responds -> settles complete exact "please release tomorrow"!
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"tomorrow\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "gen2 clip 2")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  expect_sent_exact("please release tomorrow", "R8 P1-1 stale gen1 callback isolated from gen2")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // 2a. Astra R7 P1 #2 (drop before mic handoff): LiveDropped during QcSending MUST wait for ModeClips + tail clip!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid2 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen_d = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid2, gen_d))
+  dict.handle_ev(QcDictEv::LivePartial(sid2, gen_d, 0, "release"))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::LiveDropped(sid2, gen_d))
+  debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "R8 P1-2: LiveDropped MUST NOT send partial 'release' before mic handoff")
+  dict.handle_ev(QcDictEv::ModeClips(sid2, gen_d))
+  dict.handle_ev(QcDictEv::ClipReady(sid2, gen_d, 1, qc_bytes_to_imm(m4a), true))
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"do not release\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "tail clip")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  expect_sent_exact("do not release", "R8 P1-2 live drop recovered full tail clip")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // 2b. Astra R7 P1 #2 (unrecoverable drop after Finish -> Stopped without ModeClips): MUST fail closed to draft (zero POST)!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid2b = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  let gen_db = dict.active_gen
+  dict.handle_ev(QcDictEv::ModeLive(sid2b, gen_db))
+  dict.handle_ev(QcDictEv::LivePartial(sid2b, gen_db, 0, "partial only"))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::LiveDropped(sid2b, gen_db))
+  dict.handle_ev(QcDictEv::Stopped(sid2b, gen_db))
+  debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "R8 P1-2b: unrecoverable LiveDropped+Stopped MUST NOT auto-send partial")
+  let st_db = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(st_db.phase == comma_app_state::QuickChatOverlayPhase::QcEditing && st_db.error_banner != "" && st_db.text == "partial only" && st_db.kept_draft == "partial only", "R8 P1-2b: unrecoverable live drop restores draft to editor")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // 3. Astra R7 P2 #3: Full visible draft ("note do not release") survives failed clip re-transcription (HTTP 500)
+  // AND is never auto-sent!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid3 = signals::untracked(fn() { b.model.quick_chat.state.get().session_id })
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("note")))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  let gen3 = dict.active_gen
+  dict.handle_ev(QcDictEv::LiveFinal(sid3, gen3, 0, "do not release"))
+  let before = signals::untracked(fn() { b.model.quick_chat.state.get().text })
+  debug_assert(before == "note do not release", "visible text before fallback: '\{before}'")
+  dict.handle_ev(QcDictEv::ModeClips(sid3, gen3))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  dict.handle_ev(QcDictEv::ClipReady(sid3, gen3, 1, qc_bytes_to_imm(m4a), true))
+  debug_assert(app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 500, "{}"), "clip 500")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  debug_assert(app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") is None, "R8 P2-3: pre-fallback snapshot NEVER auto-sent on HTTP 500")
+  let after = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(after.phase == comma_app_state::QuickChatOverlayPhase::QcEditing && after.error_banner != "", "R8 P2-3: failed clip returns to editor")
+  debug_assert(after.text == before && after.kept_draft == before, "R8 P2-3: full visible draft restored ('\{before}'), got text='\{after.text}' kept='\{after.kept_draft}'")
+
+  q.shutdown()
+}
+
+test "quick chat desktop R9 P1-1, P1-2 & P2-3: pending-ACK text separated from kept_draft, late 403 preserves newer draft, and editing-state hotkey/modifier resumes mic with prefix intact" {
+  let app = comma_bridge::DemoApp::new(host_info(comma_protocol::CommaChannel::Staging, 11L), fn(_s) { () })
+  let ports = comma_bridge::BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::QuickChatDictationTicket(_)
+        | comma_core::CoreCmd::TranscribeQuickChatClip(_, _, _)
+        | comma_core::CoreCmd::QuickChatSend(_, _, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let opened_book : Array[String] = []
+  let closed_book : Array[Int] = []
+  let q = install_quick_chat(b, script_book(opened_book, closed_book), Some(default_quick_chat_shortcut(true)))
+  let mut captures = 0
+  let mut next_wid = 900
+  let closed_wids : Array[Int] = []
+  let focused_wids : Array[Int] = []
+  q.set_ports(QuickChatOverlayPorts::{
+    open: fn(_spec : String) {
+      next_wid = next_wid + 1
+      next_wid
+    },
+    close: fn(wid : Int) { closed_wids.push(wid) },
+    is_open: fn(wid : Int) { !closed_wids.contains(wid) },
+    full: fn(_wid : Int) { (0.0, 0.0, 1440.0, 900.0) },
+    work: fn(_wid : Int) { (0.0, 25.0, 1440.0, 875.0) },
+    full_at_cursor: fn() { (0.0, 0.0, 1440.0, 900.0) },
+    work_at_cursor: fn() { (0.0, 25.0, 1440.0, 875.0) },
+    move_to_cursor: fn(_wid : Int) { true },
+    set_frame: fn(_wid : Int, _x : Double, _y : Double, _w : Double, _h : Double) { () },
+    ignores_mouse: fn(_wid : Int, _on : Bool) { () },
+    focus_no_activate: fn(wid : Int) {
+      focused_wids.push(wid)
+      true
+    },
+    capture_display: fn(_wid : Int, _target : ui::ShaderTarget, _max_dim : Int) {
+      captures = captures + 1
+      captures
+    },
+    capture_at_cursor: fn(_target : ui::ShaderTarget, _max_dim : Int) {
+      captures = captures + 1
+      captures
+    },
+    supports_fx: true,
+  })
+  let (worker, _ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
+  let dict = QuickChatDictation::new(b, worker, api_base="https://api.example.com", scripted=0)
+  q.attach_dictation(dict)
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::QuickChat(fx) => q.effect(fx)
+      _ => ()
+    }
+  })
+
+  // --- R9 P1-1: Pending-ACK send body MUST NOT populate kept_draft or reopen into editor for duplicate POST ---
+  debug_assert(q.hotkey_said("{\"id\":\"quick-chat\"}"), "open 1")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("ship once")))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let post1 = match app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "expected first POST for 'ship once'")
+      abort("missing post1")
+    }
+  }
+  debug_assert(post1.req.body.unwrap_or("").contains("ship once"), "first POST body is 'ship once'")
+  // Leave first POST pending ACK on the wire and close overlay.
+  q.close_now()
+  let after_submit = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(after_submit.kept_draft == "", "R9 P1-1: pending-ACK body NOT stored in kept_draft, got '\{after_submit.kept_draft}'")
+  // Reopen while first POST is still pending ACK -> MUST open blank (listening) and Return MUST NOT duplicate POST!
+  debug_assert(q.hotkey_said("{\"id\":\"quick-chat\"}"), "reopen while pending ACK")
+  let reopened = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(reopened.text == "" && reopened.phase == comma_app_state::QuickChatOverlayPhase::QcListening, "R9 P1-1: reopen opens clean blank session, got text='\{reopened.text}'")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let mut send_count = 0
+  for r in app.host.sent {
+    if r.req.method == "POST" && r.req.path.contains("/conversations/") {
+      send_count = send_count + 1
+    }
+  }
+  debug_assert(send_count == 1, "R9 P1-1: blank Return while first send pending MUST NOT duplicate POST, got \{send_count}")
+
+  // --- R9 P1-2: Late 403 on 'ship once' MUST NOT overwrite newer saved draft 'keep my newer note' ---
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("keep my newer note")))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
+  q.close_now()
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().kept_draft }) == "keep my newer note", "newer draft saved on dismiss")
+  // Fail the first pending POST ('ship once') with HTTP 403.
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/conversations/", 403, "{\"error\":{\"code\":\"refused\",\"message\":\"forbidden\"}}"), "deliver 403 for first send")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  let after_403 = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(after_403.kept_draft == "keep my newer note", "R9 P1-2: late 403 MUST NOT overwrite newer draft, got '\{after_403.kept_draft}'")
+  debug_assert(after_403.failed_request_id != "" && after_403.failed_text == "ship once", "R9 P1-2: failed send metadata still tracked separately")
+  debug_assert(after_403.error_banner == "", "R9 P1-2: old send error banner does not attach to unrelated newer draft")
+  // Reopen -> shows 'keep my newer note' cleanly!
+  debug_assert(q.hotkey_said("{\"id\":\"quick-chat\"}"), "reopen after late 403")
+  let reopen_after_403 = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(reopen_after_403.text == "keep my newer note" && reopen_after_403.phase == comma_app_state::QuickChatOverlayPhase::QcEditing, "R9 P1-2: reopen restores newer draft 'keep my newer note', got '\{reopen_after_403.text}'")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  q.close_now()
+
+  // Also verify: when no newer draft exists, a failed send DOES restore its body into kept_draft & error_banner.
+  debug_assert(q.hotkey_said("{\"id\":\"quick-chat\"}"), "open for normal fail check")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("retry me")))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  q.close_now()
+  debug_assert(app.host.respond("POST", "/v1/comma/groups/g_demo/conversations/", 403, "{\"error\":{\"code\":\"refused\",\"message\":\"forbidden\"}}"), "deliver 403 with no newer draft")
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  let after_normal_fail = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(after_normal_fail.kept_draft == "retry me" && after_normal_fail.error_banner == "quick_chat_task_refused", "normal failed send still restores kept_draft + error banner")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  q.close_now()
+
+  // --- R9 P2-3: Re-summoning via hotkey OR single modifier tap while QcEditing resumes dictation with prefix ---
+  debug_assert(q.hotkey_said("{\"id\":\"quick-chat\"}"), "open for P2-3")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("please")))
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcEditing, "editing after typing")
+  let starts_before = dict.starts
+  let captures_before = captures
+  // Re-invoke global shortcut while QcEditing -> resumes dictation without re-capturing display, keeping 'please'!
+  debug_assert(q.hotkey_said("{\"id\":\"quick-chat\"}"), "re-summon via hotkey in QcEditing")
+  let after_resume = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(after_resume.phase == comma_app_state::QuickChatOverlayPhase::QcListening && after_resume.mic_status == comma_app_state::QuickChatMicStatus::QcMicStarting, "R9 P2-3: hotkey in QcEditing enters QcListening")
+  debug_assert(after_resume.text == "please" && dict.compose_text() == "please", "R9 P2-3: existing text 'please' preserved as dictation prefix")
+  debug_assert(dict.starts == starts_before + 1, "R9 P2-3: real mic capture restarted once (got \{dict.starts} vs \{starts_before + 1})")
+  debug_assert(captures == captures_before, "R9 P2-3: resuming dictation does not tear down or recapture display")
+  // Re-invoking hotkey while already QcListening MUST NOT restart mic a second time.
+  debug_assert(q.hotkey_said("{\"id\":\"quick-chat\"}"), "hotkey while already listening")
+  debug_assert(dict.starts == starts_before + 1, "R9 P2-3: hotkey while already QcListening is a no-op")
+  // Switch back to QcEditing and test single-modifier tap (`⌘` down+up) vs modifier chord (`⌘+C`).
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcEditing, "back in QcEditing")
+  // Chord `⌘+C` (key input between down and up) MUST NOT resume dictation!
+  q.modifiers_now(ui::mod_cmd, 10.0, ui::mod_cmd)
+  q.input_at(10.05)
+  q.modifiers_now(0, 10.10, ui::mod_cmd)
+  debug_assert(signals::untracked(fn() { b.model.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcEditing && dict.starts == starts_before + 1, "R9 P2-3: modifier chord Cmd+C does not resume mic")
+  // Clean single `⌘` tap while QcEditing -> resumes dictation keeping 'please'!
+  q.modifiers_now(ui::mod_cmd, 11.0, ui::mod_cmd)
+  q.modifiers_now(0, 11.12, ui::mod_cmd)
+  let after_mod = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(after_mod.phase == comma_app_state::QuickChatOverlayPhase::QcListening && dict.starts == starts_before + 2 && after_mod.text == "please", "R9 P2-3: single modifier tap in QcEditing resumes dictation with 'please' intact")
+
+  q.shutdown()
+}
+
+test "quick chat desktop R10 P1-1: identical-text draft in workspace B never reroutes to workspace A or reuses A's failed crid after A returns 403" {
+  // Build a real 2-workspace Core + FakeHost + Bridge + QuickChat stack (`ws_a` -> `g_a`, `ws_b` -> `g_b`)
+  // without touching shared DemoApp single-workspace fixtures.
+  let host = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 12L))
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let dispatch = fn(c : comma_core::CoreCmd) {
+    host.cmd(c)
+    let _ = sigs.apply(host.core)
+  }
+  let ports = comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch,
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  // Sign in and seed two distinct workspaces (`ws_a` in `g_a`, `ws_b` in `g_b`) with distinct Router chats.
+  host.start()
+  let _ = sigs.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_r10\",\"expires_in\":600}"), "login")
+  let _ = sigs.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_r10\",\"token\":\"tok_r10\",\"user\":{\"id\":\"u_r10\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  let _ = sigs.apply(host.core)
+  b.sync()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_r10\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"Workspace A\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Workspace B\",\"status\":\"ready\"}]}"), "workspaces A & B")
+  let _ = sigs.apply(host.core)
+  b.sync()
+  let _ = host.respond("POST", "/v1/comma/groups/g_a/assistant-chat", 200, "{\"group_id\":\"g_a\",\"id\":\"r_a\",\"title\":\"Comma A\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  let _ = sigs.apply(host.core)
+  b.sync()
+
+  // 1. Send "Approved" to Workspace A and keep POST pending ACK on the wire.
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_a")))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Approved")))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let _ = host.respond("POST", "/v1/comma/groups/g_a/assistant-chat", 200, "{\"group_id\":\"g_a\",\"id\":\"r_a\",\"title\":\"Comma A\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  let _ = sigs.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let post_a = match host.find("POST", "/v1/comma/groups/g_a/conversations/r_a/messages") {
+    Some(r) => r
+    None => {
+      debug_assert(false, "expected POST to Workspace A")
+      abort("missing post_a")
+    }
+  }
+  let body_a = post_a.req.body.unwrap_or("")
+  let at_a = body_a.index_of("\"client_request_id\":\"")
+  debug_assert(at_a >= 0, "post A has client_request_id")
+  let rest_a = body_a.slice(at_a + 21, body_a.length())
+  let crid_a = rest_a.slice(0, rest_a.index_of("\""))
+
+  // 2. Reopen, explicitly switch to Workspace B, type identical text "Approved", and Dismiss to save draft in B.
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Approved")))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let kept_b = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(kept_b.kept_draft == "Approved" && kept_b.kept_draft_workspace_id == "ws_b" && kept_b.kept_draft_workspace_explicit && !kept_b.kept_draft_is_failed_retry, "independent draft owned by ws_b")
+
+  // 3. Workspace A's earlier send returns HTTP 403 -> MUST NOT hijack ws_b's draft or crid!
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_a/conversations/r_a/messages", 403, "{\"error\":{\"code\":\"refused\",\"message\":\"forbidden\"}}"), "A returns 403")
+  let _ = sigs.apply(host.core)
+  b.sync()
+  let after_403 = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(after_403.kept_draft == "Approved" && after_403.kept_draft_workspace_id == "ws_b" && !after_403.kept_draft_is_failed_retry, "late 403 from A did not flip ws_b draft ownership")
+
+  // 4. Reopen and press Return -> MUST stay on ws_b, POST to g_b (NOT g_a!), and allocate a brand-new crid != crid_a!
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let reopened = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(reopened.workspace_id == "ws_b" && reopened.workspace_explicit && reopened.text == "Approved", "R10 P1-1: reopen kept target ws_b, got ws='\{reopened.workspace_id}'")
+  b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let _ = host.respond("POST", "/v1/comma/groups/g_b/assistant-chat", 200, "{\"group_id\":\"g_b\",\"id\":\"r_b\",\"title\":\"Comma B\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  let _ = sigs.apply(host.core)
+  b.sync()
+  let post_b = match host.find("POST", "/v1/comma/groups/g_b/conversations/r_b/messages") {
+    Some(r) => r
+    None => {
+      let paths : Array[String] = []
+      for s in host.sent {
+        if s.req.method == "POST" {
+          paths.push(s.req.path)
+        }
+      }
+      debug_assert(false, "R10 P1-1: expected POST to g_b/r_b, saw POSTs: " + paths.join(" | "))
+      abort("missing post_b")
+    }
+  }
+  let body_b = post_b.req.body.unwrap_or("")
+  let at_b = body_b.index_of("\"client_request_id\":\"")
+  debug_assert(at_b >= 0, "post B has client_request_id")
+  let rest_b = body_b.slice(at_b + 21, body_b.length())
+  let crid_b = rest_b.slice(0, rest_b.index_of("\""))
+  debug_assert(crid_b != "" && crid_b != crid_a, "R10 P1-1: ws_b POST allocated fresh crid ('\{crid_b}') distinct from ws_a ('\{crid_a}')")
+  debug_assert(body_b.contains("\"text\":\"Approved\""), "ws_b POST body is Approved")
+}
+
+test "quick chat desktop R11 P1-1: second unrelated failure in workspace B never overwrites workspace A's recovered draft retry crid" {
+  let host = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 13L))
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let dispatch = fn(c : comma_core::CoreCmd) {
+    host.cmd(c)
+    let _ = sigs.apply(host.core)
+  }
+  let ports = comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch,
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: true,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  host.start()
+  let _ = sigs.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_r11\",\"expires_in\":600}"), "login")
+  let _ = sigs.apply(host.core)
+  b.sync()
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_r11\",\"token\":\"tok_r11\",\"user\":{\"id\":\"u_r11\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  let _ = sigs.apply(host.core)
+  b.sync()
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_r11\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"Workspace A\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Workspace B\",\"status\":\"ready\"}]}"), "workspaces A & B")
+  let _ = sigs.apply(host.core)
+  b.sync()
+  let _ = host.respond("POST", "/v1/comma/groups/g_a/assistant-chat", 200, "{\"group_id\":\"g_a\",\"id\":\"r_a\",\"title\":\"Comma A\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  let _ = sigs.apply(host.core)
+  b.sync()
+
+  let action = fn(a : comma_app_state::QuickChatAct) { b.act(comma_app_state::AppAction::QuickChat(a)) }
+  let send_words = fn(ws : String, words : String) {
+    action(comma_app_state::QuickChatAct::Open)
+    action(comma_app_state::QuickChatAct::SelectWorkspace(ws))
+    action(comma_app_state::QuickChatAct::SetText(words))
+    action(comma_app_state::QuickChatAct::Submit)
+    action(comma_app_state::QuickChatAct::FinishClose)
+  }
+  let sync = fn() {
+    let _ = sigs.apply(host.core)
+    b.sync()
+  }
+  let prefix_a = "/v1/comma/groups/g_a/conversations/r_a/messages"
+  let prefix_b = "/v1/comma/groups/g_b/conversations/r_b/messages"
+
+  // 1. Send "first task" in A, then "second task" in B.
+  send_words("ws_a", "first task")
+  let _ = host.respond("POST", "/v1/comma/groups/g_a/assistant-chat", 200, "{\"group_id\":\"g_a\",\"id\":\"r_a\",\"title\":\"Home A\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  sync()
+  let original_a = match host.find("POST", prefix_a) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => abort("no first POST A")
+  }
+  send_words("ws_b", "second task")
+  let _ = host.respond("POST", "/v1/comma/groups/g_b/assistant-chat", 200, "{\"group_id\":\"g_b\",\"id\":\"r_b\",\"title\":\"Home B\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  sync()
+  let _ = match host.find("POST", prefix_b) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => abort("no second POST B")
+  }
+
+  // 2. A fails initial POST + automatic retry -> A recovered as failed draft bound to its original crid (-1).
+  debug_assert(host.fail("POST", prefix_a, "connection lost"), "A initial response lost")
+  host.advance(1100L)
+  let auto_retry_a = match host.find("POST", prefix_a) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => abort("no automatic retry A")
+  }
+  debug_assert(auto_retry_a == original_a, "automatic retry preserved A's original crid")
+  debug_assert(host.fail("POST", prefix_a, "connection lost again"), "A retry response lost")
+  sync()
+  let saved_a = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(saved_a.kept_draft == "first task" && saved_a.kept_draft_retry_request_id != "", "A recovered with bound retry crid")
+
+  // 3. B's unrelated send fails with 403 -> MUST NOT clobber A's bound retry crid!
+  debug_assert(host.respond("POST", prefix_b, 403, "{\"error\":{\"code\":\"refused\",\"message\":\"forbidden\"}}"), "B late 403")
+  sync()
+  let after_b_fail = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(after_b_fail.kept_draft == "first task" && after_b_fail.kept_draft_retry_request_id == saved_a.kept_draft_retry_request_id, "R11 P1-1: B 403 preserved A's bound retry crid")
+
+  // 4. Reopen and manually retry A -> MUST reuse A's EXACT original crid (all 3 A POSTs identical)!
+  action(comma_app_state::QuickChatAct::Open)
+  let reopened_a = signals::untracked(fn() { b.model.quick_chat.state.get() })
+  debug_assert(reopened_a.text == "first task" && reopened_a.workspace_id == "ws_a", "reopen kept A text & workspace")
+  action(comma_app_state::QuickChatAct::Submit)
+  let manual_retry_a = match host.find("POST", prefix_a) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => abort("no manual retry A")
+  }
+  debug_assert(manual_retry_a == original_a, "R11 P1-1: manual retry A MUST reuse exact original crid! orig=\{original_a} manual=\{manual_retry_a}")
+}
+
+test "quick chat desktop R12 P1-1: retry_crid survives uninterrupted LiveDone, 12s FailClip timeout, and disable/re-enable during QcSending while clearing on text edit or workspace switch" {
+  let make_failed_stack = fn() -> (
+    comma_core::FakeHost,
+    comma_core::CoreSignals,
+    comma_bridge::Bridge,
+    QuickChat,
+    QuickChatDictation,
+    String,
+  ) {
+    let host = comma_core::FakeHost::new(host_info(comma_protocol::CommaChannel::Staging, 14L))
+    let sigs = comma_core::CoreSignals::new(host.core)
+    let dispatch = fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sigs.apply(host.core)
+    }
+    let ports = comma_bridge::BridgePorts::{
+      core: host.core,
+      signals: sigs,
+      dispatch,
+      open_url: fn(_u : String) { () },
+      platform: comma_app_state::Platform::MacOS,
+      traffic_lights: true,
+    }
+    let b = comma_bridge::Bridge::new(ports)
+    host.start()
+    let _ = sigs.apply(host.core)
+    b.sync()
+    b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+    b.act(comma_app_state::AppAction::SubmitEmail)
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_r12\",\"expires_in\":600}"), "login")
+    let _ = sigs.apply(host.core)
+    b.sync()
+    b.act(comma_app_state::AppAction::TypeCode("424242"))
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_r12\",\"token\":\"tok_r12\",\"user\":{\"id\":\"u_r12\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+    let _ = sigs.apply(host.core)
+    b.sync()
+    let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_r12\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+    debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"Workspace A\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"Workspace B\",\"status\":\"ready\"}]}"), "workspaces A & B")
+    let _ = sigs.apply(host.core)
+    b.sync()
+    let _ = host.respond("POST", "/v1/comma/groups/g_a/assistant-chat", 200, "{\"group_id\":\"g_a\",\"id\":\"r_a\",\"title\":\"Comma A\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+    let _ = sigs.apply(host.core)
+    b.sync()
+
+    let (worker, _ctx) : (ui::Worker[QcDictCmd, QcDictEv], ui::WorkerCtx[QcDictCmd, QcDictEv]) = ui::Worker::pair()
+    let dict = QuickChatDictation::new(b, worker, api_base="https://api.example.com", scripted=0)
+    let opened_book : Array[String] = []
+    let closed_book : Array[Int] = []
+    let q = install_quick_chat(b, script_book(opened_book, closed_book), Some(default_quick_chat_shortcut(true)))
+    q.attach_dictation(dict)
+    b.on_shell(fn(e : comma_app_state::Effect) {
+      match e {
+        comma_app_state::Effect::QuickChat(fx) => q.effect(fx)
+        _ => ()
+      }
+    })
+
+    let prefix_a = "/v1/comma/groups/g_a/conversations/r_a/messages"
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_a")))
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("first task")))
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+    b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+    let _ = host.respond("POST", "/v1/comma/groups/g_a/assistant-chat", 200, "{\"group_id\":\"g_a\",\"id\":\"r_a\",\"title\":\"Home A\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+    let _ = sigs.apply(host.core)
+    b.sync()
+    let original = match host.find("POST", prefix_a) {
+      Some(r) => r.req.body.unwrap_or("")
+      None => abort("no initial POST A")
+    }
+    debug_assert(host.fail("POST", prefix_a, "connection lost"), "A initial lost")
+    host.advance(1100L)
+    let auto_retry = match host.find("POST", prefix_a) {
+      Some(r) => r.req.body.unwrap_or("")
+      None => abort("no auto retry A")
+    }
+    debug_assert(auto_retry == original, "auto retry kept original crid")
+    debug_assert(host.fail("POST", prefix_a, "connection lost again"), "A retry lost")
+    let _ = sigs.apply(host.core)
+    b.sync()
+    let saved = signals::untracked(fn() { b.model.quick_chat.state.get() })
+    debug_assert(saved.kept_draft == "first task" && saved.kept_draft_retry_request_id != "", "A saved with bound retry_crid")
+    (host, sigs, b, q, dict, original)
+  }
+
+  let prefix_a = "/v1/comma/groups/g_a/conversations/r_a/messages"
+
+  // Branch 1: Reopen -> ToggleMic (Listening) -> Submit (QcSending) -> uninterrupted LiveDone -> MUST reuse original crid.
+  let (h1, _s1, b1, _q1, d1, orig1) = make_failed_stack()
+  b1.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  b1.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  let sid1 = signals::untracked(fn() { b1.model.quick_chat.state.get().session_id })
+  let gen1 = d1.active_gen
+  d1.handle_ev(QcDictEv::ModeLive(sid1, gen1))
+  b1.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  debug_assert(signals::untracked(fn() { b1.model.quick_chat.state.get().pending_prep.is_some() }) && h1.find("POST", prefix_a).is_none(), "branch 1 waits in QcSending")
+  d1.handle_ev(QcDictEv::LiveDone(sid1, gen1))
+  let body1 = match h1.find("POST", prefix_a) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => abort("branch 1 missing POST")
+  }
+  debug_assert(body1 == orig1, "R12 P1-1 branch 1 (LiveDone): expected \{orig1}, got \{body1}")
+
+  // Branch 2: Reopen -> ToggleMic -> Submit (QcSending) -> 12s deadline timeout (`FailClip`) -> manual Submit -> MUST reuse original crid!
+  let (h2, _s2, b2, _q2, d2, orig2) = make_failed_stack()
+  b2.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  b2.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  let sid2 = signals::untracked(fn() { b2.model.quick_chat.state.get().session_id })
+  let gen2 = d2.active_gen
+  d2.handle_ev(QcDictEv::ModeLive(sid2, gen2))
+  b2.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  debug_assert(signals::untracked(fn() { b2.model.quick_chat.state.get().pending_prep.is_some() }) && h2.find("POST", prefix_a).is_none(), "branch 2 waits in QcSending")
+  d2.poll_deadline(hostapi::now() + QC_SEND_FINISH_DEADLINE_MS + 100.0)
+  let timed_out = signals::untracked(fn() { b2.model.quick_chat.state.get() })
+  debug_assert(timed_out.phase == comma_app_state::QuickChatOverlayPhase::QcEditing && timed_out.text == "first task" && timed_out.error_banner == "quick_chat_send_failed" && timed_out.kept_draft_retry_request_id != "", "branch 2 preserved draft and retry_crid across 12s timeout")
+  b2.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let body2 = match h2.find("POST", prefix_a) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => abort("branch 2 missing POST")
+  }
+  debug_assert(body2 == orig2, "R12 P1-1 branch 2 (12s timeout): expected \{orig2}, got \{body2}")
+
+  // Branch 3: Reopen -> ToggleMic -> Submit (QcSending) -> disable & re-enable Quick Chat -> Reopen -> Submit -> MUST reuse original crid!
+  let (h3, _s3, b3, q3, d3, orig3) = make_failed_stack()
+  b3.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  b3.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  let sid3 = signals::untracked(fn() { b3.model.quick_chat.state.get().session_id })
+  let gen3 = d3.active_gen
+  d3.handle_ev(QcDictEv::ModeLive(sid3, gen3))
+  b3.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  debug_assert(signals::untracked(fn() { b3.model.quick_chat.state.get().pending_prep.is_some() }) && h3.find("POST", prefix_a).is_none(), "branch 3 waits in QcSending")
+  let _ = q3.set_enabled(false, "tap:meta", true)
+  let _ = q3.set_enabled(true, "tap:meta", true)
+  b3.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let reopened3 = signals::untracked(fn() { b3.model.quick_chat.state.get() })
+  debug_assert(reopened3.text == "first task" && reopened3.workspace_id == "ws_a" && reopened3.kept_draft_retry_request_id != "", "branch 3 preserved draft, workspace, and retry_crid across disable/re-enable")
+  b3.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let body3 = match h3.find("POST", prefix_a) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => abort("branch 3 missing POST")
+  }
+  debug_assert(body3 == orig3, "R12 P1-1 branch 3 (disable/re-enable): expected \{orig3}, got \{body3}")
+
+  // Branch 4: After interrupted prepare, editing text away from the failed body MUST clear retry_crid and allocate a fresh crid.
+  let (h4, _s4, b4, _q4, d4, orig4) = make_failed_stack()
+  b4.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  b4.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  let sid4 = signals::untracked(fn() { b4.model.quick_chat.state.get().session_id })
+  d4.handle_ev(QcDictEv::ModeLive(sid4, d4.active_gen))
+  b4.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  d4.poll_deadline(hostapi::now() + QC_SEND_FINISH_DEADLINE_MS + 100.0)
+  b4.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("first task revised")))
+  debug_assert(signals::untracked(fn() { b4.model.quick_chat.state.get().kept_draft_retry_request_id }) == "", "branch 4 cleared retry_crid on text edit")
+  b4.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let body4 = match h4.find("POST", prefix_a) {
+    Some(r) => r.req.body.unwrap_or("")
+    None => abort("branch 4 missing POST")
+  }
+  debug_assert(body4 != orig4 && body4.contains("\"text\":\"first task revised\""), "branch 4 allocated fresh crid after text edit")
+}

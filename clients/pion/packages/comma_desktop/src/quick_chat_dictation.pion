@@ -1,0 +1,1439 @@
+// Pure Pion Quick Chat voice dictation controller + workers:
+// - Mic worker (`qc_dict_step`) captures 16 kHz mono s16le PCM via `comma_audio_*`, releasing the hardware
+//   immediately on cancel/finish without ever waiting on a slow/blocked WebSocket connection
+// - WS actor (`qc_ws_step`) runs `comma_net::ws_connect` on its own single thread (end-to-end connect/write
+//   deadlines, stale-generation fast skip, bounded queued PCM bytes, TLS-buffer-safe Ping/Pong drain)
+// - Independent `capture_gen` per start, permanent separate `typed_prefix`, O(1) chunked PCM queue (`QcPcmQueue`,
+//   32 KB chunks, proactive live->clip handoff at 60s cap BEFORE evicting byte 0 so clips always own 100% of
+//   `[0..total_pcm_bytes]` with zero boundary guessing and zero word-level dedup), bounded-concurrency FIFO clip
+//   dispatch queue (respecting Core's 3-slot limit with zero `busy` drops and fail-closed draft retention on real
+//   clip errors), and upstream 12s `endLimit` `finish_for_send` keeping `session_id` + `capture_gen` alive until
+//   live `done` or all queued clips settle
+
+import "comma_app_state"
+import "comma_bridge"
+import "comma_net"
+import "comma_protocol"
+import "comma_tls"
+import "hostapi"
+import "ui"
+
+let QC_WS_FRAME_BYTES : Int = 4096
+// Bound unsent PCM queued toward a slow/stalled WebSocket (~8 s at 16 kHz mono s16le = 256 KiB).
+let QC_WS_MAX_QUEUE_BYTES : Int = 262144
+// Minimum PCM bytes before emitting a speech-pause clip (~0.35 s at 16 kHz s16le = 11200 bytes).
+let QC_CLIP_MIN_BYTES : Int = 11200
+// Maximum single clip length (~12 s at 16 kHz s16le = 384000 bytes).
+let QC_CLIP_MAX_BYTES : Int = 384000
+// 60s live PCM fallback capacity (1,920,000 bytes at 16 kHz mono s16le) stored in O(1) 32 KB chunks (`QcPcmQueue`).
+// Live mode NEVER evicts byte 0 of unsealed audio: reaching this capacity while in live mode proactively switches
+// to clip mode BEFORE discarding any PCM, so every live->clip handoff exclusively owns 100% of `[0..total_pcm_bytes]`
+// with zero heuristic segment-boundary guessing and zero string/word deduplication.
+pub let QC_LIVE_FALLBACK_MAX_BYTES : Int = 1920000
+// Fixed chunk size (1s at 16 kHz mono s16le = 32,000 bytes) for O(1) chunked PCM queue operations.
+pub let QC_PCM_CHUNK_BYTES : Int = 32000
+// Max concurrent Quick Chat clip transcriptions dispatched into Core (matches `comma_core::DICTATIONS_IN_FLIGHT`).
+let QC_MAX_INFLIGHT_CLIPS : Int = 3
+// Maximum time to wait for live WS `done` or final M4A clip transcription on Enter/Send (upstream `LiveDictation.endLimit = 12s`).
+pub let QC_SEND_FINISH_DEADLINE_MS : Double = 12000.0
+let QC_WS_CONNECT_TIMEOUT_MS : Int = 5000
+let QC_WS_WRITE_TIMEOUT_MS : Int = 3000
+
+///|
+/// Chunked FIFO PCM queue with O(1) amortized append and O(1) front drop/slicing (fixed 32 KB chunks).
+/// Eliminates linear O(N) whole-buffer copies when buffering up to 60s (1.92 MB) of audio.
+pub struct QcPcmQueue {
+  chunks : Array[Bytes]
+  mut head_idx : Int
+  mut head_off : Int
+  tail : Array[Byte]
+  mut total_len : Int
+  mut start_byte_pos : Int
+  chunk_size : Int
+}
+
+pub fn QcPcmQueue::new(chunk_size~ : Int = QC_PCM_CHUNK_BYTES) -> QcPcmQueue {
+  let cs = if chunk_size > 0 { chunk_size } else { QC_PCM_CHUNK_BYTES }
+  QcPcmQueue::{
+    chunks: [],
+    head_idx: 0,
+    head_off: 0,
+    tail: [],
+    total_len: 0,
+    start_byte_pos: 0,
+    chunk_size: cs,
+  }
+}
+
+pub fn QcPcmQueue::len(self : QcPcmQueue) -> Int {
+  self.total_len
+}
+
+pub fn QcPcmQueue::start_byte(self : QcPcmQueue) -> Int {
+  self.start_byte_pos
+}
+
+fn QcPcmQueue::compact_heads(self : QcPcmQueue) -> Unit {
+  if self.head_idx >= self.chunks.length() {
+    self.chunks.clear()
+    self.head_idx = 0
+    self.head_off = 0
+    return
+  }
+  if self.head_idx >= 64 && self.head_idx * 2 >= self.chunks.length() {
+    let kept : Array[Bytes] = []
+    for i in self.head_idx..<self.chunks.length() {
+      kept.push(self.chunks[i])
+    }
+    self.chunks.clear()
+    for c in kept {
+      self.chunks.push(c)
+    }
+    self.head_idx = 0
+  }
+}
+
+fn QcPcmQueue::flush_tail_chunk(self : QcPcmQueue) -> Unit {
+  if self.tail.length() == 0 {
+    return
+  }
+  let n = self.tail.length()
+  let b = Bytes::new(n)
+  for i in 0..<n {
+    b[i] = self.tail[i]
+  }
+  self.chunks.push(b)
+  self.tail.clear()
+}
+
+pub fn QcPcmQueue::push_byte(self : QcPcmQueue, byte : Byte) -> Unit {
+  self.tail.push(byte)
+  self.total_len = self.total_len + 1
+  if self.tail.length() >= self.chunk_size {
+    self.flush_tail_chunk()
+  }
+}
+
+pub fn QcPcmQueue::push_arr(self : QcPcmQueue, src : Array[Byte], from~ : Int = 0) -> Unit {
+  let start = if from < 0 { 0 } else { from }
+  for i in start..<src.length() {
+    self.push_byte(src[i])
+  }
+}
+
+pub fn QcPcmQueue::drop_front(self : QcPcmQueue, n : Int) -> Unit {
+  if n <= 0 || self.total_len == 0 {
+    return
+  }
+  let dropped = if n > self.total_len { self.total_len } else { n }
+  let mut rem = dropped
+  while rem > 0 && self.head_idx < self.chunks.length() {
+    let avail = self.chunks[self.head_idx].length() - self.head_off
+    if rem >= avail {
+      rem = rem - avail
+      self.head_idx = self.head_idx + 1
+      self.head_off = 0
+    } else {
+      self.head_off = self.head_off + rem
+      rem = 0
+    }
+  }
+  if rem > 0 {
+    qc_trim_front_small(self.tail, rem)
+  }
+  self.total_len = self.total_len - dropped
+  self.start_byte_pos = self.start_byte_pos + dropped
+  self.compact_heads()
+}
+
+///|
+/// O(1) amortized rolling cap helper (advances `head_off`/`head_idx` without copying buffered chunks).
+pub fn QcPcmQueue::roll_to_cap(self : QcPcmQueue, max_bytes~ : Int = QC_LIVE_FALLBACK_MAX_BYTES) -> Int {
+  if self.total_len > max_bytes {
+    self.drop_front(self.total_len - max_bytes)
+  }
+  self.start_byte_pos
+}
+
+///|
+/// Pops exact `n` bytes from the front in O(n) without shifting remaining buffered chunks.
+pub fn QcPcmQueue::take_prefix(self : QcPcmQueue, n : Int) -> Bytes {
+  if n <= 0 || self.total_len == 0 {
+    return Bytes::new(0)
+  }
+  let take = if n > self.total_len { self.total_len } else { n }
+  let out = Bytes::new(take)
+  let mut written = 0
+  while written < take && self.head_idx < self.chunks.length() {
+    let ch = self.chunks[self.head_idx]
+    let avail = ch.length() - self.head_off
+    let want = take - written
+    let step = if avail < want { avail } else { want }
+    for i in 0..<step {
+      out[written + i] = ch[self.head_off + i]
+    }
+    written = written + step
+    self.head_off = self.head_off + step
+    if self.head_off >= ch.length() {
+      self.head_idx = self.head_idx + 1
+      self.head_off = 0
+    }
+  }
+  if written < take {
+    let rem = take - written
+    for i in 0..<rem {
+      out[written + i] = self.tail[i]
+    }
+    qc_trim_front_small(self.tail, rem)
+  }
+  self.total_len = self.total_len - take
+  self.start_byte_pos = self.start_byte_pos + take
+  self.compact_heads()
+  out
+}
+
+pub fn QcPcmQueue::clear(self : QcPcmQueue) -> Unit {
+  self.start_byte_pos = self.start_byte_pos + self.total_len
+  self.chunks.clear()
+  self.head_idx = 0
+  self.head_off = 0
+  self.tail.clear()
+  self.total_len = 0
+}
+
+///|
+/// True once live PCM reaches the fallback cap so the worker switches to clips BEFORE evicting byte 0.
+pub fn qc_live_should_handoff(buffered_bytes : Int, cap~ : Int = QC_LIVE_FALLBACK_MAX_BYTES) -> Bool {
+  buffered_bytes >= cap
+}
+
+///|
+/// Ticket admission resolution delivered from the render thread to the active Quick Chat mic worker.
+pub enum QcTicketSignal {
+  // Connect to live WebSocket URL (wss://... or loopback ws://...).
+  LiveUrl(String)
+  // Ticket failed or unavailable: switch immediately to clip transcription fallback.
+  UseClips
+}
+
+///|
+/// Outgoing control/audio messages from the mic worker to the detached single-thread WebSocket actor.
+pub enum QcWsOut {
+  Chunk(ImmArray[Byte])
+  Finish
+  Abort
+}
+
+///|
+/// Command sent to the dedicated WebSocket worker (`qc_ws_step`), decoupled from mic capture so slow TCP/TLS
+/// connect or teardown never delays releasing the microphone or reopening Quick Chat.
+pub enum QcWsCmd {
+  // (session_id, capture_gen, url, ws_out_q, queued_bytes, connected_flag, done_flag, dead_flag, latest_ws_gen, ws_intr)
+  Connect(
+    Int,
+    Int,
+    String,
+    ui::EventQueue[QcWsOut],
+    AtomicInt,
+    AtomicInt,
+    AtomicInt,
+    AtomicInt,
+    AtomicInt,
+    comma_tls::Interrupt,
+  )
+}
+
+///|
+/// Command sent to the Quick Chat microphone worker thread (`qc_dict_step`).
+pub enum QcDictCmd {
+  // (session_id, capture_gen, device_name, scripted_frames, ctl_atomic, ticket_queue, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, ws_intr)
+  // ctl: 0 = running, 2 = finish (flush final & release mic), 3 = cancel/abort immediately
+  Start(
+    Int,
+    Int,
+    String,
+    Int,
+    AtomicInt,
+    ui::EventQueue[QcTicketSignal],
+    ui::EventQueue[QcWsOut],
+    AtomicInt,
+    AtomicInt,
+    AtomicInt,
+    AtomicInt,
+    comma_tls::Interrupt,
+  )
+}
+
+///|
+/// Events emitted from mic/WS workers back to the render thread. Every event carries `(session_id, capture_gen)`
+/// so stale events from an earlier capture generation (even within the same overlay `session_id`) are ignored.
+pub enum QcDictEv {
+  ModeLive(Int, Int)
+  // Live->clip ownership handoff: always owns 100% of `[0..total_pcm_bytes]` (zero byte eviction in live mode).
+  ModeClips(Int, Int)
+  VoiceLevel(Int, Int, Double)
+  // (session_id, capture_gen, segment_index, words)
+  LivePartial(Int, Int, Int, String)
+  // (session_id, capture_gen, segment_index, words)
+  LiveFinal(Int, Int, Int, String)
+  LiveDone(Int, Int)
+  LiveDropped(Int, Int)
+  // (session_id, capture_gen, clip_seq, m4a_bytes, is_final)
+  ClipReady(Int, Int, Int, ImmArray[Byte], Bool)
+  MicDenied(Int, Int)
+  MicUnavailable(Int, Int)
+  MicReleased(Int, Int)
+  Stopped(Int, Int)
+}
+
+fn qc_bytes_to_imm(b : Bytes) -> ImmArray[Byte] {
+  let out : Array[Byte] = []
+  for i in 0..<b.length() {
+    out.push(b[i])
+  }
+  out.to_imm()
+}
+
+fn qc_imm_to_bytes(a : ImmArray[Byte]) -> Bytes {
+  let out = Bytes::new(a.length())
+  for i in 0..<a.length() {
+    out[i] = a[i]
+  }
+  out
+}
+
+fn qc_arr_to_bytes(a : Array[Byte]) -> Bytes {
+  let out = Bytes::new(a.length())
+  for i in 0..<a.length() {
+    out[i] = a[i]
+  }
+  out
+}
+
+///|
+/// Downsamples interleaved [-1, 1] frames at `(rate, channels)` to 16 kHz mono s16le PCM bytes appended to `dst`.
+fn qc_downsample_pcm16(frames : Array[Double], rate : Int, channels : Int, dst : Array[Byte]) -> Unit {
+  if rate <= 0 || channels <= 0 {
+    return
+  }
+  let n_frames = frames.length() / channels
+  if n_frames <= 0 {
+    return
+  }
+  let step = rate.to_double() / WAV_TARGET_RATE.to_double()
+  let mut pos = 0.0
+  while pos.to_int() < n_frames {
+    let idx = pos.to_int()
+    let mut sum = 0.0
+    for c in 0..<channels {
+      sum = sum + frames[idx * channels + c]
+    }
+    let mono = sum / channels.to_double()
+    let clamped = if mono < -1.0 { -1.0 } else if mono > 1.0 { 1.0 } else { mono }
+    let s16 = (clamped * 32767.0).to_int()
+    let u = if s16 < 0 { 65536 + s16 } else { s16 }
+    dst.push((u & 0xFF).to_byte())
+    dst.push(((u >> 8) & 0xFF).to_byte())
+    pos = pos + step
+  }
+}
+
+///|
+/// Detached single-thread WebSocket worker step (`qc_ws_step`).
+/// Owns `WsConn` from connect through close on one OS thread, skips stale queued generations immediately,
+/// enforces end-to-end connect/write deadlines, and drains TLS-buffered records safely.
+pub fn qc_ws_step(w : World, cmd : QcWsCmd, emit : (QcDictEv) -> Unit) -> Unit {
+  match cmd {
+    QcWsCmd::Connect(sid, gen, url, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, latest_ws_gen, ws_intr) => {
+      // Stale/expired session exits the WS worker queue immediately without blocking newer sessions.
+      if ws_intr.fired() || ws_dead.load() != 0 || gen < latest_ws_gen.load() {
+        ws_dead.store(1)
+        emit(QcDictEv::LiveDropped(sid, gen))
+        return
+      }
+      let conn = match comma_net::ws_connect(
+        w,
+        url,
+        ws_intr,
+        connect_timeout_ms=QC_WS_CONNECT_TIMEOUT_MS,
+        write_timeout_ms=QC_WS_WRITE_TIMEOUT_MS,
+      ) {
+        Ok(c) => c
+        Err(_) => {
+          ws_dead.store(1)
+          emit(QcDictEv::LiveDropped(sid, gen))
+          return
+        }
+      }
+      if ws_intr.fired() || ws_dead.load() != 0 || gen < latest_ws_gen.load() {
+        conn.close(w)
+        ws_dead.store(1)
+        emit(QcDictEv::LiveDropped(sid, gen))
+        return
+      }
+      // Only mark mode live AFTER ws_connect succeeds.
+      ws_connected.store(1)
+      emit(QcDictEv::ModeLive(sid, gen))
+
+      let mut done = false
+      let mut finishing = false
+      let mut finish_started_us = 0L
+      let mut ping_ticks = 0
+      let tls_buffered = conn.uses_tls_buffering()
+
+      let handle_frame = fn(frame : comma_net::WsFrame) -> Bool {
+        match frame {
+          comma_net::WsFrame::Text(txt) =>
+            match comma_protocol::parse_dictation_event(txt) {
+              Some(comma_protocol::DictationSocketEvent::Partial(seg, words)) => {
+                emit(QcDictEv::LivePartial(sid, gen, seg, words))
+                true
+              }
+              Some(comma_protocol::DictationSocketEvent::Final(seg, words)) => {
+                emit(QcDictEv::LiveFinal(sid, gen, seg, words))
+                true
+              }
+              Some(comma_protocol::DictationSocketEvent::Done) => {
+                ws_done.store(1)
+                done = true
+                emit(QcDictEv::LiveDone(sid, gen))
+                false
+              }
+              Some(comma_protocol::DictationSocketEvent::Unavailable) => {
+                ws_dead.store(1)
+                done = true
+                emit(QcDictEv::LiveDropped(sid, gen))
+                false
+              }
+              None => true
+            }
+          comma_net::WsFrame::Closed(_, _) => {
+            // Transport close without prior server `{"type":"done"}` is NEVER server completion.
+            ws_dead.store(1)
+            done = true
+            emit(QcDictEv::LiveDropped(sid, gen))
+            false
+          }
+          comma_net::WsFrame::Binary(_) => true
+        }
+      }
+
+      while !done && !ws_intr.fired() {
+        let mut send_err = false
+        let _ = ws_out_q.drain(fn(msg : QcWsOut) {
+          if send_err || done {
+            return
+          }
+          match msg {
+            QcWsOut::Chunk(imm) => {
+              let n = imm.length()
+              let _ = ws_queued_bytes.fetch_add(0 - n)
+              match conn.send_binary(w, qc_imm_to_bytes(imm)) {
+                Ok(_) => ()
+                Err(_) => send_err = true
+              }
+            }
+            QcWsOut::Finish => {
+              finishing = true
+              finish_started_us = clock_monotonic_us()
+              match conn.send_text(w, "{\"type\":\"end\"}") {
+                Ok(_) => ()
+                Err(_) => send_err = true
+              }
+            }
+            QcWsOut::Abort => done = true
+          }
+        })
+        if send_err {
+          ws_dead.store(1)
+          emit(QcDictEv::LiveDropped(sid, gen))
+          break
+        }
+        if done {
+          break
+        }
+        if finishing {
+          // Wait for server's explicit `{"type":"done"}` up to upstream 12s `QC_SEND_FINISH_DEADLINE_MS`.
+          // Any read failure or timeout is a transport drop (`LiveDropped`), NEVER server completion (`LiveDone`),
+          // allowing the mic worker (which already released OS audio) to hand off its full `[0..total]` PCM to clips.
+          let elapsed_ms = (clock_monotonic_us() - finish_started_us).to_double() / 1000.0
+          if elapsed_ms >= QC_SEND_FINISH_DEADLINE_MS {
+            ws_dead.store(1)
+            emit(QcDictEv::LiveDropped(sid, gen))
+            break
+          }
+          if !tls_buffered {
+            if conn.poll_readable(25) {
+              match conn.recv(w) {
+                Ok(f) => { let _ = handle_frame(f) }
+                Err(_) => {
+                  ws_dead.store(1)
+                  emit(QcDictEv::LiveDropped(sid, gen))
+                  break
+                }
+              }
+            }
+          } else {
+            match conn.recv(w) {
+              Ok(f) => { let _ = handle_frame(f) }
+              Err(_) => {
+                ws_dead.store(1)
+                emit(QcDictEv::LiveDropped(sid, gen))
+                break
+              }
+            }
+          }
+        } else if !tls_buffered {
+          if conn.poll_readable(15) {
+            let mut more = true
+            while more && !done && !ws_intr.fired() {
+              match conn.recv(w) {
+                Ok(f) => {
+                  if !handle_frame(f) {
+                    more = false
+                  } else {
+                    more = conn.poll_readable(0)
+                  }
+                }
+                Err(_) => {
+                  ws_dead.store(1)
+                  emit(QcDictEv::LiveDropped(sid, gen))
+                  done = true
+                  more = false
+                }
+              }
+            }
+          }
+        } else {
+          // Over TLS, never assume `poll_readable(fd) == false` means no record is buffered inside TLS
+          // (OpenSSL BIO / Windows Schannel `enc_buf` / macOS Network.framework relay). Drain via Ping/Pong
+          // on a short cadence AND immediately whenever the fd reports readable.
+          let fd_ready = conn.poll_readable(15)
+          ping_ticks = ping_ticks + 1
+          if fd_ready || ping_ticks >= 10 {
+            ping_ticks = 0
+            match conn.send_ping(w) {
+              Ok(_) =>
+                match conn.recv_until_pong(w, handle_frame) {
+                  Ok(_) => ()
+                  Err(_) => {
+                    ws_dead.store(1)
+                    emit(QcDictEv::LiveDropped(sid, gen))
+                    break
+                  }
+                }
+              Err(_) => {
+                ws_dead.store(1)
+                emit(QcDictEv::LiveDropped(sid, gen))
+                break
+              }
+            }
+          }
+        }
+      }
+      conn.close(w)
+    }
+  }
+}
+
+///|
+/// Mic worker step for Quick Chat dictation (`qc_dict_step`).
+/// Releases the OS microphone immediately when `ctl >= 2` without ever waiting on the detached WS worker.
+pub fn qc_dict_step(w : World, cmd : QcDictCmd, emit : (QcDictEv) -> Unit) -> Unit {
+  match cmd {
+    QcDictCmd::Start(sid, gen, device, scripted, ctl, ticket_q, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, ws_intr) =>
+      qc_run_dictation(w, sid, gen, device, scripted, ctl, ticket_q, ws_out_q, ws_queued_bytes, ws_connected, ws_done, ws_dead, ws_intr, emit)
+  }
+}
+
+fn qc_trim_front_small(buf : Array[Byte], drop : Int) -> Unit {
+  if drop <= 0 {
+    return
+  }
+  if drop >= buf.length() {
+    buf.clear()
+    return
+  }
+  let kept : Array[Byte] = []
+  for i in drop..<buf.length() {
+    kept.push(buf[i])
+  }
+  buf.clear()
+  for b in kept {
+    buf.push(b)
+  }
+}
+
+fn qc_run_dictation(
+  w : World,
+  sid : Int,
+  gen : Int,
+  device : String,
+  scripted : Int,
+  ctl : AtomicInt,
+  ticket_q : ui::EventQueue[QcTicketSignal],
+  ws_out_q : ui::EventQueue[QcWsOut],
+  ws_queued_bytes : AtomicInt,
+  ws_connected : AtomicInt,
+  ws_done : AtomicInt,
+  ws_dead : AtomicInt,
+  ws_intr : comma_tls::Interrupt,
+  emit : (QcDictEv) -> Unit,
+) -> Unit {
+  let mut h = if scripted > 0 { -1 } else { comma_audio_open(device.as_cstr(), 16000, 1) }
+  let _ = device.length()
+  if scripted <= 0 && h < 0 {
+    if h == -2 {
+      emit(QcDictEv::MicDenied(sid, gen))
+    } else {
+      emit(QcDictEv::MicUnavailable(sid, gen))
+    }
+    emit(QcDictEv::Stopped(sid, gen))
+    return
+  }
+  let cur_rate = if scripted > 0 { 48000 } else { comma_audio_rate(h) }
+  let cur_channels = if scripted > 0 { 2 } else { comma_audio_channels(h) }
+  let chunk_frames = if cur_rate >= 50 { cur_rate / 50 } else { 320 }
+  let buf_cap = chunk_frames * 8
+  let raw_buf = ptr_alloc((buf_cap * 2 + 16).to_int64())
+
+  // Mode: 0 = waiting/connecting, 1 = live WS confirmed connected, 2 = clip fallback
+  let mut mode = 0
+  let pending_ws : Array[ImmArray[Byte]] = []
+  let mut pending_ws_bytes = 0
+  let pcm_ws_acc : Array[Byte] = []
+  // Chunked O(1) PCM queue holding `[0 .. total_pcm_bytes]` during live mode (NEVER evicts byte 0 in live mode!).
+  // Reaching `QC_LIVE_FALLBACK_MAX_BYTES` proactively switches to clips BEFORE discarding a single byte of PCM.
+  let pcm_q = QcPcmQueue::new()
+  let mut clip_seq = 0
+  let pause = comma_protocol::SpeechPause::new()
+  let mut smooth_level = 0.0
+  let mut since_level_ms = 0.0
+  let mut fed = 0
+  let mut last_us = clock_monotonic_us()
+
+  let emit_clip_prefix = fn(chunk_len : Int, is_final : Bool) {
+    if chunk_len <= 0 || chunk_len > pcm_q.len() {
+      return
+    }
+    let raw_pcm = pcm_q.take_prefix(chunk_len)
+    match comma_protocol::m4a_of_pcm16(raw_pcm, WAV_TARGET_RATE, 1) {
+      Some(m4a) => {
+        clip_seq = clip_seq + 1
+        emit(QcDictEv::ClipReady(sid, gen, clip_seq, qc_bytes_to_imm(m4a), is_final))
+      }
+      None => ()
+    }
+  }
+
+  let emit_clip = fn(is_final : Bool) {
+    while pcm_q.len() > QC_CLIP_MAX_BYTES {
+      emit_clip_prefix(QC_CLIP_MAX_BYTES, false)
+    }
+    let n = pcm_q.len()
+    if n < (if is_final { 1600 } else { QC_CLIP_MIN_BYTES }) {
+      pcm_q.clear()
+      if is_final {
+        emit(QcDictEv::LiveDone(sid, gen))
+      }
+      return
+    }
+    emit_clip_prefix(n, is_final)
+  }
+
+  let switch_to_clips = fn() {
+    if mode == 2 {
+      return
+    }
+    mode = 2
+    ws_out_q.emit(QcWsOut::Abort)
+    ws_intr.fire()
+    pending_ws.clear()
+    pending_ws_bytes = 0
+    pcm_ws_acc.clear()
+    emit(QcDictEv::ModeClips(sid, gen))
+    // Split accumulated audio into non-overlapping <=12s clips in O(1) front pops.
+    while pcm_q.len() >= QC_CLIP_MAX_BYTES {
+      emit_clip_prefix(QC_CLIP_MAX_BYTES, false)
+    }
+  }
+
+  while true {
+    let c = ctl.load()
+    if c >= 2 {
+      break
+    }
+
+    // Check ticket/fallback signals from render thread.
+    if mode == 0 {
+      let mut sig : Option[QcTicketSignal] = None
+      let _ = ticket_q.drain(fn(x : QcTicketSignal) { sig = Some(x) })
+      match sig {
+        Some(QcTicketSignal::UseClips) => switch_to_clips()
+        _ => ()
+      }
+      if mode == 0 && ws_connected.load() != 0 {
+        mode = 1
+        for b in pending_ws {
+          let _ = ws_queued_bytes.fetch_add(b.length())
+          ws_out_q.emit(QcWsOut::Chunk(b))
+        }
+        pending_ws.clear()
+        pending_ws_bytes = 0
+      }
+    }
+
+    // If WS failed, died, or send queue exceeded its cap -> fall back to clips immediately.
+    if mode != 2 && (ws_dead.load() != 0 || ws_queued_bytes.load() > QC_WS_MAX_QUEUE_BYTES) {
+      switch_to_clips()
+    }
+
+    // Read audio frames from OS microphone or scripted test tone.
+    let frames : Array[Double] = if scripted > 0 {
+      if fed >= scripted {
+        sleep_ms(w, 15)
+        []
+      } else {
+        let n = if scripted - fed < chunk_frames { scripted - fed } else { chunk_frames }
+        let f = scripted_frames(fed, n)
+        fed = fed + n
+        sleep_ms(w, 10)
+        f
+      }
+    } else {
+      let max_f = buf_cap / (if cur_channels > 0 { cur_channels } else { 1 })
+      let got = comma_audio_read(h, raw_buf, max_f, 40)
+      if got < 0 {
+        break
+      }
+      let out : Array[Double] = []
+      let n_samp = got * cur_channels
+      for i in 0..<n_samp {
+        let lo = ptr_read_u8(raw_buf, (i * 2).to_int64()).to_int()
+        let hi = ptr_read_u8(raw_buf, (i * 2 + 1).to_int64()).to_int()
+        let u = lo | (hi << 8)
+        let signed = if u >= 32768 { u - 65536 } else { u }
+        out.push(signed.to_double() / 32768.0)
+      }
+      out
+    }
+
+    let now_us = clock_monotonic_us()
+    let dt_s = if now_us > last_us { (now_us - last_us).to_double() / 1000000.0 } else { 0.02 }
+    last_us = now_us
+
+    if frames.length() > 0 {
+      let raw_lvl = frame_level(frames)
+      let scaled = if raw_lvl * 3.2 > 1.0 { 1.0 } else { raw_lvl * 3.2 }
+      smooth_level = smooth_level * 0.65 + scaled * 0.35
+      since_level_ms = since_level_ms + dt_s * 1000.0
+      if since_level_ms >= 80.0 {
+        since_level_ms = 0.0
+        emit(QcDictEv::VoiceLevel(sid, gen, smooth_level))
+      }
+
+      let frame_pcm : Array[Byte] = []
+      qc_downsample_pcm16(frames, cur_rate, cur_channels, frame_pcm)
+      let added = frame_pcm.length()
+      if added > 0 {
+        pcm_q.push_arr(frame_pcm)
+      }
+
+      if mode == 0 || mode == 1 {
+        for b in frame_pcm {
+          pcm_ws_acc.push(b)
+        }
+        while pcm_ws_acc.length() >= QC_WS_FRAME_BYTES {
+          let chunk = Bytes::new(QC_WS_FRAME_BYTES)
+          for i in 0..<QC_WS_FRAME_BYTES {
+            chunk[i] = pcm_ws_acc[i]
+          }
+          qc_trim_front_small(pcm_ws_acc, QC_WS_FRAME_BYTES)
+          let imm = qc_bytes_to_imm(chunk)
+          if mode == 1 {
+            if ws_queued_bytes.load() + imm.length() > QC_WS_MAX_QUEUE_BYTES {
+              switch_to_clips()
+              break
+            }
+            let _ = ws_queued_bytes.fetch_add(imm.length())
+            ws_out_q.emit(QcWsOut::Chunk(imm))
+          } else {
+            if pending_ws_bytes + imm.length() > QC_WS_MAX_QUEUE_BYTES {
+              switch_to_clips()
+              break
+            }
+            pending_ws_bytes = pending_ws_bytes + imm.length()
+            pending_ws.push(imm)
+          }
+        }
+        // NEVER evict unsealed live audio: if the 60s chunked buffer reaches capacity in live mode,
+        // proactively hand off 100% of `[0..total_pcm_bytes]` to clips BEFORE discarding a single byte!
+        if mode != 2 && qc_live_should_handoff(pcm_q.len()) {
+          switch_to_clips()
+        }
+      } else if mode == 2 && added > 0 {
+        let db = if smooth_level <= 0.001 { -60.0 } else { -60.0 + smooth_level * 60.0 }
+        let paused = pause.hear(db, dt_s)
+        if (paused && pcm_q.len() >= QC_CLIP_MIN_BYTES) || pcm_q.len() >= QC_CLIP_MAX_BYTES {
+          emit_clip(false)
+        }
+      }
+    }
+  }
+
+  // Step 1: ALWAYS stop and release the OS microphone hardware FIRST — never wait on a slow/blocked WebSocket!
+  if h >= 0 {
+    comma_audio_close(h)
+    h = -1
+  }
+  ptr_free(raw_buf)
+  emit(QcDictEv::MicReleased(sid, gen))
+
+  // Step 2: Handle finish (ctl == 2) vs cancel (ctl == 3).
+  let end_ctl = ctl.load()
+  if end_ctl == 2 {
+    let mut need_clip_handoff = true
+    if mode == 1 && ws_dead.load() == 0 {
+      if pcm_ws_acc.length() > 0 {
+        let tail = qc_bytes_to_imm(qc_arr_to_bytes(pcm_ws_acc))
+        pcm_ws_acc.clear()
+        let _ = ws_queued_bytes.fetch_add(tail.length())
+        ws_out_q.emit(QcWsOut::Chunk(tail))
+      }
+      // Signal WS actor to send `{"type":"end"}` and wait (with OS mic already released) until either:
+      // - server genuinely sends `{"type":"done"}` (`ws_done != 0`), OR
+      // - WS drops mid-finish (`ws_dead != 0`), in which case we still hold 100% of `pcm_q` for clip handoff!
+      ws_out_q.emit(QcWsOut::Finish)
+      let wait_start = clock_monotonic_us()
+      while ws_done.load() == 0 && ws_dead.load() == 0 && ctl.load() != 3 {
+        let elapsed_ms = (clock_monotonic_us() - wait_start).to_double() / 1000.0
+        if elapsed_ms >= QC_SEND_FINISH_DEADLINE_MS {
+          break
+        }
+        sleep_ms(w, 15)
+      }
+      if ws_done.load() != 0 || ctl.load() == 3 {
+        need_clip_handoff = false
+      }
+    }
+    if need_clip_handoff && ctl.load() != 3 {
+      // Waiting/connecting, already in clip mode, or WS dropped before/after Finish:
+      // hand off 100% of `[0..total_pcm_bytes]` to clip transcription and emit final clip(s).
+      if mode != 2 {
+        mode = 2
+        ws_out_q.emit(QcWsOut::Abort)
+        ws_intr.fire()
+        emit(QcDictEv::ModeClips(sid, gen))
+      } else {
+        ws_out_q.emit(QcWsOut::Abort)
+        ws_intr.fire()
+      }
+      if pcm_q.len() >= 1600 {
+        emit_clip(true)
+      } else {
+        emit(QcDictEv::LiveDone(sid, gen))
+      }
+    }
+  } else {
+    ws_out_q.emit(QcWsOut::Abort)
+    ws_intr.fire()
+  }
+  emit(QcDictEv::Stopped(sid, gen))
+}
+
+fn qc_sorted_int_keys(m : Map[Int, String]) -> Array[Int] {
+  let keys = m.keys()
+  for i in 1..<keys.length() {
+    let k = keys[i]
+    let mut j = i - 1
+    while j >= 0 && keys[j] > k {
+      keys[j + 1] = keys[j]
+      j = j - 1
+    }
+    keys[j + 1] = k
+  }
+  keys
+}
+
+fn qc_insert_clip_word(list : Array[(Int, String)], seq : Int, words : String) -> Unit {
+  for i in 0..<list.length() {
+    if list[i].0 == seq {
+      list[i] = (seq, words)
+      return
+    }
+  }
+  list.push((seq, words))
+  let mut i = list.length() - 1
+  while i > 0 && list[i - 1].0 > list[i].0 {
+    let tmp = list[i - 1]
+    list[i - 1] = list[i]
+    list[i] = tmp
+    i = i - 1
+  }
+}
+
+///|
+/// Render-thread controller coordinating Quick Chat's decoupled mic worker + live WS worker + independent
+/// `capture_gen` + monotonic audio-interval single-ownership fallback + upstream 12s `finish_for_send`.
+pub struct QuickChatDictation {
+  bridge : comma_bridge::Bridge
+  worker : ui::Worker[QcDictCmd, QcDictEv]
+  ws_worker : Option[ui::Worker[QcWsCmd, QcDictEv]]
+  api_base : String
+  scripted : Int
+  mut on_new_words : () -> Unit
+  pub mut active_sid : Int
+  pub mut active_gen : Int
+  pub mut finishing_sid : Int
+  pub mut finishing_gen : Int
+  mut next_gen : Int
+  latest_ws_gen : AtomicInt
+  mut finish_deadline_ms : Double
+  mut finish_stream_ended : Bool
+  // Bounded-concurrency FIFO queue of clips awaiting Core's 3-slot dictation limiter (zero `busy` drops).
+  clip_queue : Array[(Int, Int, Int, Bytes, Bool)]
+  mut clip_queue_head : Int
+  // Per-generation in-flight clip keys (`global_seq = gen * 100000 + seq`): guarantees stale callbacks can NEVER
+  // decrement or complete a newer generation.
+  inflight_seqs : Map[Int, Bool]
+  // First unrecoverable clip transcription error in this capture generation (prevents silent partial sends).
+  mut clip_failed_err : String
+  // True if live WS reported transport termination (`LiveDropped`) without server `Done` and not yet recovered by clips.
+  mut live_transport_dropped : Bool
+  mut in_clip_mode : Bool
+  mut active_ctl : Option[AtomicInt]
+  mut active_intr : Option[comma_tls::Interrupt]
+  mut active_ticket_q : Option[ui::EventQueue[QcTicketSignal]]
+  mut active_ws_out_q : Option[ui::EventQueue[QcWsOut]]
+  mut active_ws_queued : Option[AtomicInt]
+  mut active_ws_connected : Option[AtomicInt]
+  mut active_ws_done : Option[AtomicInt]
+  mut active_ws_dead : Option[AtomicInt]
+  // Permanently separate manual typed draft prefix; never mixed with live/clip strings for dedup.
+  mut typed_prefix : String
+  // Snapshot of complete visible text right before `live -> clip` clears transient live segments; restored ONLY on
+  // failure/timeout recovery (`FailClip`) and NEVER auto-sent as a normal `SubmitClip`.
+  mut pre_fallback_visible_text : String
+  segments : Map[Int, String]
+  final_segs : Map[Int, Bool]
+  clip_words : Array[(Int, String)]
+  mut last_composed : String
+  mut ticket_seq : Int
+  // Observable counters & diagnostics for tests.
+  pub mut starts : Int
+  pub mut stops : Int
+  pub mut finishes : Int
+  pub mut live_connects : Int
+  pub mut clip_fallbacks : Int
+  pub mut mic_releases : Int
+  pub mut last_finish_timed_out : Bool
+}
+
+pub fn QuickChatDictation::new(
+  bridge : comma_bridge::Bridge,
+  worker : ui::Worker[QcDictCmd, QcDictEv],
+  ws_worker~ : Option[ui::Worker[QcWsCmd, QcDictEv]] = None,
+  api_base~ : String = "",
+  scripted~ : Int = 0,
+) -> QuickChatDictation {
+  QuickChatDictation::{
+    bridge,
+    worker,
+    ws_worker,
+    api_base,
+    scripted,
+    on_new_words: fn() { () },
+    active_sid: 0,
+    active_gen: 0,
+    finishing_sid: 0,
+    finishing_gen: 0,
+    next_gen: 0,
+    latest_ws_gen: AtomicInt::new(0),
+    finish_deadline_ms: 0.0,
+    finish_stream_ended: false,
+    clip_queue: [],
+    clip_queue_head: 0,
+    inflight_seqs: Map::new(),
+    clip_failed_err: "",
+    live_transport_dropped: false,
+    in_clip_mode: false,
+    active_ctl: None,
+    active_intr: None,
+    active_ticket_q: None,
+    active_ws_out_q: None,
+    active_ws_queued: None,
+    active_ws_connected: None,
+    active_ws_done: None,
+    active_ws_dead: None,
+    typed_prefix: "",
+    pre_fallback_visible_text: "",
+    segments: Map::new(),
+    final_segs: Map::new(),
+    clip_words: [],
+    last_composed: "",
+    ticket_seq: 0,
+    starts: 0,
+    stops: 0,
+    finishes: 0,
+    live_connects: 0,
+    clip_fallbacks: 0,
+    mic_releases: 0,
+    last_finish_timed_out: false,
+  }
+}
+
+///|
+/// Registers a callback invoked only when composed transcript text actually changes (for resetting the 30s silence timer).
+pub fn QuickChatDictation::set_on_new_words(self : QuickChatDictation, cb : () -> Unit) -> Unit {
+  self.on_new_words = cb
+}
+
+///|
+/// Deterministic composed transcript: `typed_prefix` + live segments sorted strictly by ascending `seg_id`
+/// + clip transcripts sorted by `(gen, clip_seq)`. Zero word-level deduplication: every audio interval has a
+/// single owner (either live WS or clip batch covering 100% of `[0..total_pcm_bytes]`).
+pub fn QuickChatDictation::compose_text(self : QuickChatDictation) -> String {
+  let mut acc = self.typed_prefix
+  for k in qc_sorted_int_keys(self.segments) {
+    match self.segments.get(k) {
+      Some(seg_words) => {
+        let clean = comma_protocol::speech_without_fillers(seg_words).trim().to_string()
+        if clean != "" {
+          acc = comma_protocol::speech_join(acc, clean)
+        }
+      }
+      None => ()
+    }
+  }
+  for c in self.clip_words {
+    let clean = comma_protocol::speech_without_fillers(c.1).trim().to_string()
+    if clean != "" {
+      acc = comma_protocol::speech_join(acc, clean)
+    }
+  }
+  comma_protocol::speech_normalize(acc)
+}
+
+///|
+/// Total unfinished clips for the active/finishing capture (in-flight in Core + queued locally in FIFO).
+pub fn QuickChatDictation::pending_clip_count(self : QuickChatDictation) -> Int {
+  self.inflight_seqs.length() + (self.clip_queue.length() - self.clip_queue_head)
+}
+
+fn QuickChatDictation::clear_clip_queue(self : QuickChatDictation) -> Unit {
+  self.clip_queue.clear()
+  self.clip_queue_head = 0
+  self.inflight_seqs.clear()
+  self.clip_failed_err = ""
+  self.live_transport_dropped = false
+}
+
+///|
+/// Best draft to restore to the editor when fallback transcription or live transport fails/times out.
+/// Restores `pre_fallback_visible_text` when clip re-transcription yielded less text (never auto-sent).
+fn QuickChatDictation::recoverable_draft(self : QuickChatDictation) -> String {
+  let composed = self.compose_text()
+  if self.pre_fallback_visible_text != "" && (self.clip_words.length() == 0 || self.pre_fallback_visible_text.length() > composed.length()) {
+    self.pre_fallback_visible_text
+  } else {
+    composed
+  }
+}
+
+fn QuickChatDictation::publish_text(self : QuickChatDictation, sid : Int) -> Unit {
+  let next = self.compose_text()
+  if next != self.last_composed {
+    self.last_composed = next
+    if next != "" {
+      self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(sid, next)))
+      (self.on_new_words)()
+    }
+  }
+}
+
+fn QuickChatDictation::clear_active_handles(self : QuickChatDictation) -> Unit {
+  match self.active_intr {
+    Some(i) => i.fire()
+    None => ()
+  }
+  self.active_ctl = None
+  self.active_intr = None
+  self.active_ticket_q = None
+  self.active_ws_out_q = None
+  self.active_ws_queued = None
+  self.active_ws_connected = None
+  self.active_ws_done = None
+  self.active_ws_dead = None
+}
+
+fn QuickChatDictation::complete_finish(self : QuickChatDictation, sid : Int, timed_out~ : Bool = false) -> Unit {
+  if self.finishing_sid != sid {
+    return
+  }
+  let incomplete = self.clip_failed_err != "" || self.live_transport_dropped || (timed_out && (self.pending_clip_count() > 0 || !self.finish_stream_ended))
+  let send_words = self.compose_text()
+  let recovery_words = self.recoverable_draft()
+  self.last_finish_timed_out = timed_out
+  self.finishing_sid = 0
+  self.finishing_gen = 0
+  self.finish_deadline_ms = 0.0
+  self.finish_stream_ended = false
+  self.clear_clip_queue()
+  self.pre_fallback_visible_text = ""
+  self.in_clip_mode = false
+  if self.active_sid == sid {
+    self.active_sid = 0
+    self.active_gen = 0
+  }
+  self.clear_active_handles()
+  if incomplete {
+    self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FailClip(sid, recovery_words, "quick_chat_send_failed")))
+  } else {
+    self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(sid, send_words)))
+  }
+}
+
+fn QuickChatDictation::maybe_complete_finish(self : QuickChatDictation, sid : Int, gen : Int) -> Unit {
+  if self.finishing_sid == sid && self.finishing_gen == gen && self.finish_stream_ended && self.pending_clip_count() == 0 {
+    self.complete_finish(sid, timed_out=false)
+  }
+}
+
+fn QuickChatDictation::dispatch_clip(
+  self : QuickChatDictation,
+  sid : Int,
+  gen : Int,
+  seq : Int,
+  m4a : Bytes,
+  is_final : Bool,
+  wait_for_slot : Bool,
+) -> Unit {
+  let global_seq = gen * 100000 + seq
+  self.inflight_seqs.set(global_seq, true)
+  let key = "qc-clip-" + sid.to_string() + "-" + gen.to_string() + "-" + seq.to_string()
+  self.bridge.transcribe_quick_chat_clip(key, m4a, wait_for_slot, fn(words_opt, err) {
+    // STRICT generation check BEFORE mutating any state, counter, queue, or finish settlement!
+    if (gen != self.active_gen && gen != self.finishing_gen) || (sid != self.active_sid && sid != self.finishing_sid) {
+      return
+    }
+    if !self.inflight_seqs.contains(global_seq) {
+      return
+    }
+    self.inflight_seqs.remove(global_seq)
+    match words_opt {
+      Some(words) => {
+        let clean = comma_protocol::speech_without_fillers(words).trim().to_string()
+        if clean != "" {
+          qc_insert_clip_word(self.clip_words, global_seq, clean)
+          self.publish_text(sid)
+        }
+      }
+      None =>
+        if err == "busy" {
+          // Another app dictation held a Core slot: never drop this clip — wait for a Core slot instead.
+          self.dispatch_clip(sid, gen, seq, m4a, is_final, true)
+          return
+        } else if self.clip_failed_err == "" {
+          self.clip_failed_err = if err == "" { "transcribe_failed" } else { err }
+        }
+    }
+    self.drain_clip_queue()
+    // Check completion on EVERY clip response (so final-clip-arrives-first still settles when earlier clips drain!).
+    self.maybe_complete_finish(sid, gen)
+  })
+}
+
+fn QuickChatDictation::drain_clip_queue(self : QuickChatDictation) -> Unit {
+  while self.inflight_seqs.length() < QC_MAX_INFLIGHT_CLIPS && self.clip_queue_head < self.clip_queue.length() {
+    let item = self.clip_queue[self.clip_queue_head]
+    self.clip_queue_head = self.clip_queue_head + 1
+    if self.clip_queue_head >= self.clip_queue.length() {
+      self.clip_queue.clear()
+      self.clip_queue_head = 0
+    }
+    let (sid, gen, seq, m4a, is_final) = item
+    if (gen != self.active_gen && gen != self.finishing_gen) || (sid != self.active_sid && sid != self.finishing_sid) {
+      continue
+    }
+    self.dispatch_clip(sid, gen, seq, m4a, is_final, is_final)
+  }
+}
+
+///|
+/// Starts live voice capture for Quick Chat session `sid` with a fresh `capture_gen`, requesting a live dictation
+/// ticket and seamlessly falling back to clip transcription if ticket or WebSocket is unavailable.
+pub fn QuickChatDictation::start(self : QuickChatDictation, sid : Int, existing_text~ : String = "") -> Unit {
+  self.stop(finish=false)
+  self.next_gen = self.next_gen + 1
+  let gen = self.next_gen
+  self.latest_ws_gen.store(gen)
+  let ctl = AtomicInt::new(0)
+  let intr = comma_tls::Interrupt::new()
+  let tq : ui::EventQueue[QcTicketSignal] = ui::EventQueue::new()
+  let ws_out_q : ui::EventQueue[QcWsOut] = ui::EventQueue::new()
+  let ws_queued = AtomicInt::new(0)
+  let ws_connected = AtomicInt::new(0)
+  let ws_done = AtomicInt::new(0)
+  let ws_dead = AtomicInt::new(0)
+  self.active_sid = sid
+  self.active_gen = gen
+  self.finishing_sid = 0
+  self.finishing_gen = 0
+  self.finish_deadline_ms = 0.0
+  self.finish_stream_ended = false
+  self.clear_clip_queue()
+  self.in_clip_mode = false
+  self.active_ctl = Some(ctl)
+  self.active_intr = Some(intr)
+  self.active_ticket_q = Some(tq)
+  self.active_ws_out_q = Some(ws_out_q)
+  self.active_ws_queued = Some(ws_queued)
+  self.active_ws_connected = Some(ws_connected)
+  self.active_ws_done = Some(ws_done)
+  self.active_ws_dead = Some(ws_dead)
+  self.typed_prefix = existing_text.trim().to_string()
+  self.pre_fallback_visible_text = ""
+  self.segments.clear()
+  self.final_segs.clear()
+  self.clip_words.clear()
+  self.last_composed = self.typed_prefix
+  self.last_finish_timed_out = false
+  self.starts = self.starts + 1
+
+  let dev = signals::untracked(fn() { self.bridge.model.pref("microphoneDevice", "") })
+  let safe_dev = if dev == "off" { "" } else { dev }
+  let _ = self.worker.send(QcDictCmd::Start(sid, gen, safe_dev, self.scripted, ctl, tq, ws_out_q, ws_queued, ws_connected, ws_done, ws_dead, intr))
+
+  // Priority 1: request live dictation WebSocket admission ticket (`quickChat.dictationTicket`).
+  self.ticket_seq = self.ticket_seq + 1
+  let req_id = "qc-ticket-" + sid.to_string() + "-" + gen.to_string() + "-" + self.ticket_seq.to_string()
+  let latest_ws_gen = self.latest_ws_gen
+  self.bridge.request_quick_chat_ticket(req_id, fn(ticket_opt, _err) {
+    if self.active_sid != sid || self.active_gen != gen || self.finishing_gen == gen {
+      return
+    }
+    match ticket_opt {
+      Some(ticket) => {
+        let url = comma_protocol::dictation_socket_url(ticket)
+        if url.starts_with("ws://") || url.starts_with("wss://") {
+          self.live_connects = self.live_connects + 1
+          match self.ws_worker {
+            Some(wsw) => {
+              let _ = wsw.send(QcWsCmd::Connect(sid, gen, url, ws_out_q, ws_queued, ws_connected, ws_done, ws_dead, latest_ws_gen, intr))
+            }
+            None => {
+              tq.emit(QcTicketSignal::LiveUrl(url))
+            }
+          }
+        } else {
+          self.clip_fallbacks = self.clip_fallbacks + 1
+          tq.emit(QcTicketSignal::UseClips)
+        }
+      }
+      None => {
+        self.clip_fallbacks = self.clip_fallbacks + 1
+        tq.emit(QcTicketSignal::UseClips)
+      }
+    }
+  })
+}
+
+///|
+/// Stops the microphone immediately and keeps `(sid, gen)` open until the server's final `done` or all pending
+/// clips (including the final clip) settle (bounded by upstream 12s `deadline_ms`), then dispatches `SubmitClip`.
+pub fn QuickChatDictation::finish_for_send(
+  self : QuickChatDictation,
+  sid : Int,
+  now_ms~ : Double = -1.0,
+  deadline_ms~ : Double = QC_SEND_FINISH_DEADLINE_MS,
+) -> Unit {
+  self.finishes = self.finishes + 1
+  if self.active_sid != sid || sid == 0 || self.active_gen == 0 {
+    // Mic already stopped: settle immediately with whatever text is composed.
+    let txt = self.compose_text()
+    self.last_finish_timed_out = false
+    self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(sid, txt)))
+    return
+  }
+  self.finishing_sid = sid
+  self.finishing_gen = self.active_gen
+  self.finish_stream_ended = false
+  let now = if now_ms >= 0.0 { now_ms } else { hostapi::now() }
+  self.finish_deadline_ms = now + deadline_ms
+  match self.active_ctl {
+    Some(c) => c.store(2)
+    None => ()
+  }
+}
+
+///|
+/// Checks whether an active `finish_for_send` has reached its 12s deadline and settles with the best words so far.
+pub fn QuickChatDictation::poll_deadline(self : QuickChatDictation, now_ms : Double) -> Unit {
+  if self.finishing_sid != 0 && self.finish_deadline_ms > 0.0 && now_ms >= self.finish_deadline_ms {
+    self.complete_finish(self.finishing_sid, timed_out=true)
+  }
+}
+
+///|
+/// Immediately cancels voice capture, releasing the microphone and interrupting any in-flight WebSocket.
+pub fn QuickChatDictation::stop(self : QuickChatDictation, finish~ : Bool = false) -> Unit {
+  if finish && self.active_sid != 0 {
+    self.finish_for_send(self.active_sid)
+    return
+  }
+  if self.active_sid == 0 && self.finishing_sid == 0 {
+    return
+  }
+  self.stops = self.stops + 1
+  self.next_gen = self.next_gen + 1
+  self.latest_ws_gen.store(self.next_gen)
+  self.active_sid = 0
+  self.active_gen = 0
+  self.finishing_sid = 0
+  self.finishing_gen = 0
+  self.finish_deadline_ms = 0.0
+  self.finish_stream_ended = false
+  self.clear_clip_queue()
+  self.pre_fallback_visible_text = ""
+  match self.active_ctl {
+    Some(c) => c.store(3)
+    None => ()
+  }
+  match self.active_ws_out_q {
+    Some(q) => q.emit(QcWsOut::Abort)
+    None => ()
+  }
+  self.bridge.cancel_quick_chat_dictation()
+  self.clear_active_handles()
+}
+
+///|
+/// Polls both mic and WS workers on the render thread and enforces any active finish deadline.
+pub fn QuickChatDictation::poll(self : QuickChatDictation) -> Unit {
+  let _ = self.worker.drain(fn(ev : QcDictEv) { self.handle_ev(ev) })
+  match self.ws_worker {
+    Some(wsw) => { let _ = wsw.drain(fn(ev : QcDictEv) { self.handle_ev(ev) }) }
+    None => ()
+  }
+  self.poll_deadline(hostapi::now())
+}
+
+fn QuickChatDictation::handle_ev(self : QuickChatDictation, ev : QcDictEv) -> Unit {
+  match ev {
+    QcDictEv::ModeLive(sid, gen) =>
+      if sid == self.active_sid && gen == self.active_gen && self.finishing_gen == 0 && !self.in_clip_mode {
+        self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicLive)))
+      }
+    QcDictEv::ModeClips(sid, gen) =>
+      if sid == self.active_sid && gen == self.active_gen && !self.in_clip_mode {
+        // Snapshot full visible text BEFORE clearing transient live segments so failure/timeout recovery never
+        // drops finalized/visible words back to `typed_prefix` (never auto-sent on normal SubmitClip).
+        let visible = self.compose_text()
+        if visible != "" {
+          self.pre_fallback_visible_text = visible
+        }
+        self.in_clip_mode = true
+        self.live_transport_dropped = false
+        self.segments.clear()
+        self.final_segs.clear()
+        if self.finishing_gen == 0 {
+          self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicClips)))
+        }
+      }
+    QcDictEv::VoiceLevel(sid, gen, lvl) =>
+      if sid == self.active_sid && gen == self.active_gen && self.finishing_gen == 0 {
+        self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetVoiceLevel(sid, lvl)))
+      }
+    QcDictEv::LivePartial(sid, gen, seg, words) =>
+      if sid == self.active_sid && gen == self.active_gen && !self.in_clip_mode {
+        self.segments.set(seg, words)
+        self.publish_text(sid)
+      }
+    QcDictEv::LiveFinal(sid, gen, seg, words) =>
+      if sid == self.active_sid && gen == self.active_gen && !self.in_clip_mode {
+        self.segments.set(seg, words)
+        self.final_segs.set(seg, true)
+        self.publish_text(sid)
+      }
+    QcDictEv::LiveDone(sid, gen) =>
+      if sid == self.finishing_sid && gen == self.finishing_gen {
+        self.live_transport_dropped = false
+        self.finish_stream_ended = true
+        self.maybe_complete_finish(sid, gen)
+      }
+    QcDictEv::LiveDropped(sid, gen) =>
+      if sid == self.active_sid && gen == self.active_gen && !self.in_clip_mode {
+        // Transport drop is NEVER server completion: wait for the mic worker's `ModeClips` + fallback clips
+        // (or fail-closed to editor draft if `Stopped` / deadline arrives without clip recovery).
+        self.live_transport_dropped = true
+      }
+    QcDictEv::ClipReady(sid, gen, seq, raw_imm, is_final) => {
+      if gen != self.active_gen && gen != self.finishing_gen {
+        return
+      }
+      if sid != self.active_sid && sid != self.finishing_sid {
+        return
+      }
+      if is_final && sid == self.finishing_sid && gen == self.finishing_gen {
+        self.finish_stream_ended = true
+      }
+      let m4a = Bytes::new(raw_imm.length())
+      for i in 0..<raw_imm.length() {
+        m4a[i] = raw_imm[i]
+      }
+      self.clip_queue.push((sid, gen, seq, m4a, is_final))
+      self.drain_clip_queue()
+    }
+    QcDictEv::MicDenied(sid, gen) =>
+      if sid == self.active_sid && gen == self.active_gen {
+        let was_finishing = self.finishing_sid == sid && self.finishing_gen == gen
+        if was_finishing {
+          self.publish_text(sid)
+        }
+        self.active_sid = 0
+        self.active_gen = 0
+        self.finishing_sid = 0
+        self.finishing_gen = 0
+        self.finish_deadline_ms = 0.0
+        self.finish_stream_ended = false
+        self.clear_clip_queue()
+        self.clear_active_handles()
+        // SetMicStatus in comma_app_state settles QcSending immediately (sends existing draft or FailPreparation).
+        self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicDenied)))
+      }
+    QcDictEv::MicUnavailable(sid, gen) =>
+      if sid == self.active_sid && gen == self.active_gen {
+        let was_finishing = self.finishing_sid == sid && self.finishing_gen == gen
+        if was_finishing {
+          self.publish_text(sid)
+        }
+        self.active_sid = 0
+        self.active_gen = 0
+        self.finishing_sid = 0
+        self.finishing_gen = 0
+        self.finish_deadline_ms = 0.0
+        self.finish_stream_ended = false
+        self.clear_clip_queue()
+        self.clear_active_handles()
+        self.bridge.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetMicStatus(sid, comma_app_state::QuickChatMicStatus::QcMicUnavailable)))
+      }
+    QcDictEv::MicReleased(_, _) => self.mic_releases = self.mic_releases + 1
+    QcDictEv::Stopped(sid, gen) =>
+      // If mic worker exited while finishing after an unrecovered live transport drop (no `ModeClips` handoff),
+      // fail closed to editor draft immediately rather than sending a partial or hanging until deadline.
+      if sid == self.finishing_sid && gen == self.finishing_gen && !self.in_clip_mode && self.live_transport_dropped {
+        self.complete_finish(sid, timed_out=false)
+      }
+  }
+}
+
+///|
+/// Stops active dictation and closes both dedicated worker threads cleanly.
+pub fn QuickChatDictation::shutdown(self : QuickChatDictation) -> Unit {
+  self.stop(finish=false)
+  self.worker.close()
+  match self.ws_worker {
+    Some(wsw) => wsw.close()
+    None => ()
+  }
+}

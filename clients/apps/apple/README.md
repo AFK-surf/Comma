@@ -516,7 +516,7 @@ Suggestions are read only while their chat is visible. They hide during a new tu
 The existing core caches at most 32 turns and reads once per turn and locale.
 
 The Task panel's plus button opens New task. Settings has no Task creation entry.
-The form offers Comma cloud, coding, available sandboxes, and Workspace computers. Offline computers cannot start Tasks.
+The form offers Cloud computer, coding, and (in personal workspaces) enrolled stations, own computers over device mesh, and connected Monoid workspaces (including per-station and runtime/model selection). Offline computers and disconnected Monoid workspaces cannot start Tasks.
 A glass capsule shows the selected environment between Close and the circular glass creation action in the sheet header.
 The capsule opens a native menu with the available environments and Workspace computers.
 The repository capsule opens a separate sheet with Close and Confirm actions. Selection stays local until Confirm.

@@ -181,7 +181,8 @@ defmodule SalixIM.ProviderConversationInput do
           "provider" => nonblank(attachment["provider"], "provider"),
           "path" => attachment["path"],
           "file_name" => attachment["file_name"],
-          "reason" => nonblank(attachment["stage_error"], "download_failed")
+          "reason" => nonblank(attachment["stage_error"], "download_failed"),
+          "exhaustion_scope" => attachment["stage_exhaustion_scope"]
         }
         |> strip_empty_values()
       end)

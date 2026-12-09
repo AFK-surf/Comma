@@ -186,6 +186,8 @@ defmodule SalixIM.ConversationStore do
 
   defp execute({:append_message, message, conversation_updates}, state) do
     with {:ok, previous, revision} <- ConversationPGStore.read(state.scope),
+         conversation_updates =
+           backfill_ended_seq_on_append(previous, conversation_updates),
          {:ok, pending} <-
            ConversationPGStore.prepare_append(
              state.scope,
@@ -217,6 +219,24 @@ defmodule SalixIM.ConversationStore do
       )
 
   defp execute(request, state), do: execute_cleanup(request, state)
+
+  defp backfill_ended_seq_on_append(
+         %{"kind" => "agent_task", "status" => status} = previous,
+         conversation_updates
+       )
+       when status != "active" and is_map(conversation_updates) do
+    if is_nil(previous["run_ended_seq"]) do
+      Map.put_new(
+        conversation_updates,
+        "run_ended_seq",
+        previous["message_tail_seq"] || previous["message_count"] || 0
+      )
+    else
+      conversation_updates
+    end
+  end
+
+  defp backfill_ended_seq_on_append(_previous, conversation_updates), do: conversation_updates
 
   defp execute_update(request, state, retries) do
     case execute_update_once(request, state) do
@@ -352,10 +372,27 @@ defmodule SalixIM.ConversationStore do
             (previous["provider_status_version"] || 0) + 1
           )
 
-    if record["kind"] == "agent_task" and record["status"] == "active" and
-         previous["status"] != "active",
-       do: Map.put(record, "run_started_at", SystemsClock.system_time(:millisecond)),
-       else: record
+    cond do
+      record["kind"] == "agent_task" and record["status"] == "active" and
+          previous["status"] != "active" ->
+        record
+        |> Map.put("run_started_at", SystemsClock.system_time(:millisecond))
+        |> Map.put_new(
+          "run_ended_seq",
+          record["message_tail_seq"] || record["message_count"] || 0
+        )
+
+      record["kind"] == "agent_task" and record["status"] != "active" and
+          previous["status"] == "active" ->
+        Map.put(
+          record,
+          "run_ended_seq",
+          record["message_tail_seq"] || record["message_count"] || 0
+        )
+
+      true ->
+        record
+    end
   end
 
   defp execute_cleanup({:list_participant_states_for_cleanup, limit}, state) do

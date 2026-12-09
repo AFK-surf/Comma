@@ -22,6 +22,16 @@ struct MediaAsk {
 
 let media_asks : Array[MediaAsk] = []
 
+// Per-tab origins that were granted microphone/camera access during this tab's lifetime (cleared on tab close).
+let media_granted_tabs : Map[Int, String] = Map::new()
+
+pub fn browser_tab_media_granted(tab : Int, origin : String) -> Bool {
+  match media_granted_tabs.get(tab) {
+    Some(o) => o == origin
+    None => false
+  }
+}
+
 // The dialog in the window's layer `node`: the ticket it asks for (0 none), whether the one before is still going, and
 // what it says (the site and the kinds).
 struct MediaPrompt {
@@ -72,7 +82,10 @@ fn media_asked(tab : Int, ask : Int, origin : String, main_frame : Bool, kinds :
   }
   let sites = browser_sites[0]
   match sites.request(tab, page, main_frame, origin, kinds) {
-    comma_host::SiteDecision::Granted => media_tell(a(0), true)
+    comma_host::SiteDecision::Granted => {
+      media_granted_tabs.set(tab, origin)
+      media_tell(a(0), true)
+    }
     comma_host::SiteDecision::Denied(_) => media_tell(a(0), false)
     comma_host::SiteDecision::Asking(ticket) =>
       if media_prompt() is Some(_) {
@@ -106,6 +119,7 @@ fn media_gone(tab : Int, ask : Int) -> Unit {
 ///|
 /// Tab `tab`'s web view closed, its asks refused by it.
 fn media_closed(tab : Int) -> Unit {
+  media_granted_tabs.remove(tab)
   media_withdraw(media_take(fn(a : MediaAsk) { a.tab == tab }))
 }
 
@@ -114,6 +128,16 @@ fn media_answer(ticket : Int, choice : comma_host::SiteChoice) -> Unit {
   for s in browser_sites {
     for d in s.answer(ticket, choice) {
       for a in media_take(fn(a : MediaAsk) { a.ticket == d.0 }) {
+        if d.1 {
+          match browser_view_of(a.tab) {
+            Some(v) =>
+              match comma_host::https_origin(signals::untracked(fn() { v.view.page_at() }).0) {
+                Some(orig) => media_granted_tabs.set(a.tab, orig)
+                None => ()
+              }
+            None => ()
+          }
+        }
         media_tell(a, d.1)
       }
     }

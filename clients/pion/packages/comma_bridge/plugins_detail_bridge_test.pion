@@ -181,8 +181,8 @@ test "plugins P1-133: Google's sources each a row; one missing a scope says so a
   debug_assert(pdt_shown(t, "Gmail") && pdt_shown(t, "Google Drive"), "two rows")
   debug_assert(pdt_shown(t, comma_app::msg("plugins_personal_source_missing_scopes", args=[("scopes", "x")])), "Gmail says what it lacks")
   let gmail = comma_app::msg("plugins_reconnect_named", args=[("name", "Gmail")])
-  let drive = comma_app::msg("plugins_reconnect_named", args=[("name", "Google Drive")])
-  debug_assert(pdt_edged(t, t.get(view::Role::Button, label=gmail).rect) && !pdt_edged(t, t.get(view::Role::Button, label=drive).rect), "Gmail's Reconnect secondary-gray, Drive's tertiary-gray")
+  let drive = comma_app::msg("plugins_reauthorize_named", args=[("name", "Google Drive")])
+  debug_assert(pdt_edged(t, t.get(view::Role::Button, label=gmail).rect) && !pdt_edged(t, t.get(view::Role::Button, label=drive).rect), "Gmail's Reconnect secondary-gray, Drive's Reauthorize tertiary-gray")
   pdt_click(r, t, view::Role::Button, gmail)
   debug_assert(pdt_body(r, "POST", PDT_GO + "/reauthorize").contains("\"connection_id\":\"c-gmail\""), "its connection: " + pdt_body(r, "POST", PDT_GO + "/reauthorize"))
   debug_assert(t.get(view::Role::Button, label=gmail).disabled, "waits")
@@ -328,5 +328,31 @@ test "plugins P2-345: Colab's Uninstall is asked first, with where its Google ac
   t.click(view::Role::Button, label=comma_app::msg("plugins_uninstall"), within=t.get(view::Role::Dialog, label=comma_app::msg("plugins_colab_uninstall_title")))
   pdt_frame(r, t)
   debug_assert(r.asks("DELETE", at) == 1, "then sent")
+  t.dispose()
+}
+
+test "plugins multi-account: per-account rows render email labels with Add account, Reconnect, and Remove" {
+  let multi = pdt_sources([
+    pdt_source(
+      "composio",
+      "gmail",
+      "gmail-composio",
+      "ready",
+      more=",\"selectedAccountId\":\"ca_work\",\"accountLabels\":[\"work@example.com\"],\"accounts\":[{\"id\":\"ca_work\",\"label\":\"work@example.com\",\"state\":\"ready\"},{\"id\":\"ca_personal\",\"label\":\"personal@example.com\",\"state\":\"needs_reauthorization\"}]"
+    ),
+  ])
+  let (r, t) = pdt_open(pdt_plugin("google", "Google", true), "google")
+  pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, multi)
+  debug_assert(pdt_shown(t, "work@example.com") && pdt_shown(t, "personal@example.com"), "both account labels shown")
+  let add_btn = comma_app::msg("plugins_add_account_named", args=[("name", "Gmail")])
+  pdt_click(r, t, view::Role::Button, add_btn)
+  debug_assert(pdt_body(r, "POST", PDT_GO + "/reauthorize").contains("\"mode\":\"add\""), "add mode sent: " + pdt_body(r, "POST", PDT_GO + "/reauthorize"))
+  pdt_answer(r, t, "POST", PDT_GO + "/reauthorize", 200, "{\"plugin\":" + pdt_plugin("google", "Google", true) + ",\"authorization\":null}")
+  pdt_answer(r, t, "GET", PDT_GO + "/personal-sources", 200, multi)
+  let rem_btn = comma_app::msg("plugins_remove_account_named", args=[("account", "personal@example.com")])
+  pdt_click(r, t, view::Role::Button, rem_btn)
+  debug_assert(r.asks("DELETE", PDT_GO + "/personal-sources/accounts/ca_personal?toolkit=gmail") == 1, "DELETE sent")
+  pdt_answer(r, t, "DELETE", PDT_GO + "/personal-sources/accounts/ca_personal?toolkit=gmail", 200, "{\"removed\":true,\"toolkit\":\"gmail\",\"accountId\":\"ca_personal\",\"remoteDeleted\":true}")
+  debug_assert(r.asks("GET", PDT_GO + "/personal-sources") == 3, "reloaded after remove")
   t.dispose()
 }

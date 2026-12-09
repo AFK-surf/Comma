@@ -240,7 +240,10 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
       },
       "event" => %{
         "sender" => %{
-          "sender_id" => %{"open_id" => Keyword.get(opts, :sender_open_id, @human)},
+          "sender_id" =>
+            Keyword.get(opts, :sender_id, %{
+              "open_id" => Keyword.get(opts, :sender_open_id, @human)
+            }),
           "sender_type" => Keyword.get(opts, :sender_type, "user")
         },
         "message" => message
@@ -554,6 +557,41 @@ defmodule SalixIM.LarkSuiteSwarmInteractionTest do
       assert origin["source_actor_type"] == "provider_system"
       assert origin["provider_context"]["app_authored"] == true
       refute Map.has_key?(origin, "principal_ref")
+    end
+
+    test "#{provider}: peer bot with app_id only (no open_id) delivers with sender_app_id attribution",
+         ctx do
+      connect = ctx.connects[@provider]
+
+      assert {:ok, _ack} =
+               deliver(
+                 @provider,
+                 connect,
+                 envelope("om_peer_app_only",
+                   sender_id: %{"app_id" => "cli_peer_bot"},
+                   sender_type: "app",
+                   text: "@_user_1 handoff status",
+                   mentions: [self_mention()]
+                 )
+               )
+
+      assert [input] = router_inputs(ctx.group_id, @provider, connect, "om_peer_app_only")
+      origin = get_in(input, ["agent_input", :trusted_origin])
+      assert origin["source_actor_type"] == "provider_system"
+      refute Map.has_key?(origin, "principal_ref")
+      assert origin["provider_context"]["app_authored"] == true
+      assert origin["provider_context"]["sender_app_id"] == "cli_peer_bot"
+
+      text =
+        input["content"]
+        |> List.wrap()
+        |> Enum.map_join("\n", fn
+          %{"text" => body} when is_binary(body) -> body
+          body when is_binary(body) -> body
+          _ -> ""
+        end)
+
+      assert text =~ "cli_peer_bot"
     end
 
     test "#{provider}: people of a group the bot created answer it without a mention, until it leaves",

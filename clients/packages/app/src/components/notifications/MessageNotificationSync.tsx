@@ -1,5 +1,5 @@
 import { getNativeBridge } from "@comma/native-bridge";
-import { useNavigate, useRouter } from "@tanstack/react-router";
+import { useNavigate, useRouter, useRouterState } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { useSelectWorkspace } from "../activeWorkspace";
 import { isSettingsPath } from "../productShellPaths";
@@ -19,6 +19,31 @@ export function MessageNotificationSync() {
   const selectWorkspace = useSelectWorkspace();
   const { closeSettings } = useCommaSettingsOverlay();
   const routerFloating = useOptionalRouterChatFloatingActions();
+  const routeRouter = useRouterState({
+    select: (state) => {
+      if (state.location.pathname !== "/") return undefined;
+      const routerParam = (state.location.search as { router?: unknown }).router;
+      return routerParam === "expanded" || routerParam === "open"
+        ? routerParam
+        : undefined;
+    },
+  });
+
+  useEffect(() => {
+    if (!routeRouter) return;
+    closeSettings();
+    if (routerFloating?.enabled) {
+      routerFloating.open({
+        expanded: routeRouter === "expanded",
+        focus: true,
+      });
+    }
+    void navigate({
+      replace: true,
+      search: (search) => ({ ...search, router: undefined }),
+      to: "/",
+    });
+  }, [closeSettings, navigate, routeRouter, routerFloating]);
 
   useEffect(() => {
     if (!isDesktop) return;
@@ -36,7 +61,7 @@ export function MessageNotificationSync() {
       selectWorkspace(event.target.workspaceId);
       if (routerFloating?.enabled) {
         if (onSettingsRoute) void navigate({ to: "/" });
-        routerFloating.open({ focus: true });
+        routerFloating.open({ expanded: true, focus: true });
       } else {
         void navigate({ to: "/" });
       }

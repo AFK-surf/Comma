@@ -1,0 +1,69 @@
+// Team Workspace Organization Drive in `comma_core` (`drive.pion`): org-named writable hosted space,
+// paginated `/drive/tree?cursor=...`, `PUT /drive/file` with 50 MiB limit, and `DELETE /drive/file` with `expected_etag`.
+
+test "core: hosted Organization Drive paginates tree, exposes writable space and etag, and supports PUT and DELETE" {
+  let h = signed_in_host()
+  // Mark workspace as team with org_name so hosted space is named after the organization.
+  h.core.ws_meta.set("ws_1", ("team", "Acme Corp", ""))
+  h.cmd(CoreCmd::OpenDrive)
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/groups/g_1/drive/tree",
+      200,
+      "{\"entries\":[{\"path\":\"docs/plan.md\",\"name\":\"plan.md\",\"kind\":\"file\",\"size\":12,\"modified_at\":100,\"etag\":\"etag-1\"}],\"next_cursor\":\"c2\",\"writable\":true,\"truncated\":false}",
+    ),
+    "first page of organization drive tree",
+  )
+  debug_assert(
+    h.respond(
+      "GET",
+      "/v1/comma/groups/g_1/drive/tree?cursor=c2",
+      200,
+      "{\"entries\":[{\"path\":\"notes.txt\",\"name\":\"notes.txt\",\"kind\":\"file\",\"size\":5,\"modified_at\":110,\"etag\":\"etag-2\"}],\"next_cursor\":null,\"writable\":true,\"truncated\":true}",
+    ),
+    "second page of organization drive tree",
+  )
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+
+  let v = h.core.drive()
+  debug_assert(v.spaces.length() >= 1 && v.spaces[0].name == "Acme Corp", "team workspace hosted space uses org name: " + v.spaces[0].name)
+  debug_assert(v.spaces[0].writable && v.spaces[0].truncated && v.truncated, "hosted space is writable and truncated")
+  debug_assert(v.files.length() == 2, "both paginated files loaded")
+  debug_assert(v.files[0].writable && v.files[0].etag == Some("etag-1"), "file carries writable flag and etag")
+
+  // Upload raw bytes via PUT /drive/file?path=...
+  let body : ImmArray[Byte] = ImmArray::from_array([(0x68).to_byte(), (0x69).to_byte()])
+  h.cmd(CoreCmd::UploadDriveFile("up-1", "docs/new.txt", body, None))
+  debug_assert(h.core.drive_write("up-1") == Some(DriveWriteState::Writing), "upload in flight")
+  debug_assert(
+    h.respond("PUT", "/v1/comma/groups/g_1/drive/file?path=docs%2Fnew.txt", 200, "{}"),
+    "PUT /drive/file answered",
+  )
+  debug_assert(h.core.drive_write("up-1") == Some(DriveWriteState::Written("synch:comma-drive:docs/new.txt")), "upload completed")
+  // Upload triggers refresh_drive; answer it so state stays clean.
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"docs/plan.md\",\"name\":\"plan.md\",\"kind\":\"file\",\"size\":12,\"modified_at\":100,\"etag\":\"etag-1\"}],\"writable\":true,\"truncated\":false}")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+
+  // Delete with automatic expected_etag and 409 conflict refresh.
+  h.cmd(CoreCmd::DeleteDriveFile("del-1", "synch:comma-drive:docs/plan.md", None))
+  debug_assert(
+    h.respond("DELETE", "/v1/comma/groups/g_1/drive/file?path=docs%2Fplan.md&expected_etag=etag-1", 409, "{\"error\":\"changed\"}"),
+    "DELETE sends cached expected_etag",
+  )
+  debug_assert(h.core.drive_write("del-1") == Some(DriveWriteState::WriteFailed("changed")), "409 conflict recorded")
+}
+
+test "core: read-only personal hosted Drive rejects upload and delete" {
+  let h = signed_in_host()
+  h.cmd(CoreCmd::OpenDrive)
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"a.txt\",\"name\":\"a.txt\",\"kind\":\"file\",\"size\":2,\"modified_at\":100}],\"writable\":false,\"truncated\":false}")
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":null}")
+  let v = h.core.drive()
+  debug_assert(v.spaces[0].name == "Drive" && !v.spaces[0].writable, "personal workspace hosted space is read-only Drive")
+  let body : ImmArray[Byte] = ImmArray::from_array([(0x61).to_byte()])
+  h.cmd(CoreCmd::UploadDriveFile("up-ro", "a.txt", body, None))
+  debug_assert(h.core.drive_write("up-ro") == Some(DriveWriteState::WriteFailed("read_only")), "upload rejected on read-only Drive")
+  h.cmd(CoreCmd::DeleteDriveFile("del-ro", "synch:comma-drive:a.txt", None))
+  debug_assert(h.core.drive_write("del-ro") == Some(DriveWriteState::WriteFailed("read_only")), "delete rejected on read-only Drive")
+}

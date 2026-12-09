@@ -1,0 +1,815 @@
+// Settings › Devices (devices/useDeviceSettingsCategory.tsx over components/settings/DeviceSettings.tsx): the person's
+// computers in the workspace as the core read them (the model's `devices`, comma_app_state devices_state.pion).
+//
+// - The list: one card, a row per computer (its mark, its name and what it is, how it stands, a chevron into its page),
+//   this computer and the others online first, then the Cloud VM, then the offline ones; while loading, a failed read
+//   or none, one notice above it; Load more under it while more pages follow.
+// - A computer's page (a Settings subpage, `SettingsSubpage::Device`): its head (back to Devices, its mark, name,
+//   state and what it is), what keeps it from Tasks, its Access (Off, Read, Full), its coding agents (with Check
+//   again where its last check failed), Manage (Rename; Delete device, or a still.fail station's Disconnect: never this
+//   computer's or the Cloud VM's) and its folded details.
+// - The rename and the removal each confirm in a dialog that cannot be put away while it is under way and says the
+//   server's refusal.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "signals"
+import "ui"
+import "view"
+
+// (a row's facts and state, as useDeviceSettingsCategory.tsx's `card` makes them)
+
+fn device_system(os : String) -> String {
+  match os {
+    "darwin" => "macOS"
+    "linux" => "Linux"
+    "windows" => "Windows"
+    _ => os
+  }
+}
+
+///|
+/// A device's id in a few characters, beside its name where another device has the same name (deviceShortId.ts:
+/// `ID` and the last four characters after a lower-case `kind_` prefix).
+pub fn device_short_id(id : String) -> String {
+  let mut cut = 0
+  for i in 0..<id.length() {
+    let c = id.code_unit_at(i)
+    if c == '_'.to_int() {
+      cut = if i > 0 { i + 1 } else { 0 }
+      break
+    }
+    if c < 'a'.to_int() || c > 'z'.to_int() {
+      break
+    }
+  }
+  let rest = id.slice(cut, id.length()).to_string()
+  "ID " + rest.slice(if rest.length() > 4 { rest.length() - 4 } else { 0 }, rest.length()).to_string()
+}
+
+fn device_is_local(feed : comma_app_state::DevicesFeed, r : comma_app_state::DeviceRow) -> Bool {
+  feed.local != "" && r.id == feed.local
+}
+
+// (what keeps it from Tasks, if anything: a computer below Full says no Tasks capability, whatever station it runs)
+fn device_tasks_blocker(r : comma_app_state::DeviceRow) -> String {
+  let t = r.tasks_readiness
+  if t == "" || t == "offline" || t == "ready" {
+    return ""
+  }
+  if r.access == "off" || r.access == "read" {
+    return msg("settings_devices_tasks_needs_access")
+  }
+  match t {
+    "device_needs_station" => msg("settings_devices_tasks_needs_station")
+    "station_outdated" => msg("settings_devices_tasks_outdated")
+    _ => msg("settings_devices_tasks_unavailable")
+  }
+}
+
+fn device_status(feed : comma_app_state::DevicesFeed, r : comma_app_state::DeviceRow) -> String {
+  if r.connected {
+    msg("settings_devices_online")
+  } else if !device_is_local(feed, r) || r.kind == "stillfail" {
+    msg("settings_devices_disconnected")
+  } else {
+    msg("settings_devices_connecting")
+  }
+}
+
+// (what the list row says needs the person: what keeps it from Tasks, or a failed check; none while offline)
+fn device_attention(feed : comma_app_state::DevicesFeed, r : comma_app_state::DeviceRow) -> String {
+  if !r.connected || r.kind == "stillfail" {
+    return ""
+  }
+  let b = device_tasks_blocker(r)
+  if b != "" {
+    b
+  } else if feed.check_of(r.id) == "failed" {
+    msg("settings_devices_check_failed")
+  } else {
+    ""
+  }
+}
+
+// (what it is, in words a person knows: a station's kind, the Cloud, this device, its system)
+fn device_detail(feed : comma_app_state::DevicesFeed, r : comma_app_state::DeviceRow) -> String {
+  if r.kind == "stillfail" {
+    return msg("settings_devices_stillfail_station")
+  }
+  let parts : Array[String] = []
+  if feed.is_cloud(r.id) {
+    parts.push(msg("compute_location_cloud"))
+  } else if device_is_local(feed, r) {
+    parts.push(msg("settings_devices_local_label"))
+  }
+  let sys = device_system(r.os)
+  if sys != "" {
+    parts.push(sys)
+  }
+  parts.join(" · ")
+}
+
+// (two devices of one name: each row adds a short form of its id, also where what needs the person takes the line)
+fn device_named_twice(feed : comma_app_state::DevicesFeed, r : comma_app_state::DeviceRow) -> Bool {
+  if device_is_local(feed, r) {
+    return false
+  }
+  let mut n = 0
+  for x in feed.rows {
+    if x.name == r.name {
+      n = n + 1
+    }
+  }
+  n >= 2
+}
+
+fn device_line(feed : comma_app_state::DevicesFeed, r : comma_app_state::DeviceRow) -> (String, Bool) {
+  let twice = device_named_twice(feed, r) && !feed.is_cloud(r.id)
+  let short = device_short_id(r.id)
+  let attention = device_attention(feed, r)
+  if attention != "" {
+    return (if twice { short + " · " + attention } else { attention }, true)
+  }
+  let d = device_detail(feed, r)
+  if twice {
+    ((if d == "" { short } else { d + " · " + short }), false)
+  } else {
+    (d, false)
+  }
+}
+
+///|
+/// A computer's coding agents as its page lists them (useDeviceSettingsCategory.tsx `agents`, DeviceSettings.tsx
+/// `agentRows`): one row per agent, the best of its installs; (provider, name, status ("" none), ready, its facts, what
+/// it said of itself).
+pub fn device_agents(feed : comma_app_state::DevicesFeed, r : comma_app_state::DeviceRow) -> Array[(String, String, String, Bool, String, String)] {
+  let out : Array[(String, String, String, Bool, String, String)] = []
+  let put = fn(a : (String, String, String, Bool, String, String)) {
+    for i, held in out {
+      if held.0 == a.0 {
+        if !held.3 && a.3 {
+          out[i] = a
+        }
+        return
+      }
+    }
+    out.push(a)
+  }
+  if r.kind == "stillfail" {
+    // (a still.fail station: the models it runs Tasks with, by runtime, nothing where it reports none)
+    for tm in r.task_models {
+      if tm.1.length() > 0 {
+        let name = match tm.0 { "codex" => "Codex"; "claude" => "Claude Code"; p => p }
+        put((tm.0, name, "", true, tm.1.join(", "), ""))
+      }
+    }
+    return out
+  }
+  let permits = r.access == "full"
+  for rt in r.runtimes {
+    let name = station_runtime_name(rt.provider)
+    if name == "" {
+      continue
+    }
+    let expired = !rt.fresh
+    // (installed is what this page says of an agent: one that waits for a sign-in is installed all the same)
+    let installed = rt.status == "ready" || rt.issue == "authentication_required"
+    let ready = r.connected && permits && !feed.failed && !expired && installed
+    let status = if !r.connected {
+      ""
+    } else if !permits || rt.issue == "permission_required" {
+      msg("settings_devices_permission_required")
+    } else if feed.failed {
+      msg("settings_devices_runtime_unknown")
+    } else if ready {
+      msg("settings_devices_agent_available")
+    } else if (expired && installed) || rt.status == "stale" {
+      msg("settings_devices_agent_stale")
+    } else if rt.status == "unavailable" {
+      msg("settings_devices_agent_unavailable")
+    } else {
+      msg("settings_devices_agent_found")
+    }
+    put((rt.provider, name, status, ready, rt.version, if r.connected && rt.message != "" && !installed { rt.message } else { "" }))
+  }
+  out
+}
+
+// (core taskRunOptions.ts STATION_RUNTIME_NAMES: "" a runtime the page does not list)
+fn station_runtime_name(provider : String) -> String {
+  match provider {
+    "claude" => "Claude Code"
+    "codex" => "Codex"
+    "agy" => "Antigravity CLI"
+    "grok" => "Grok Build"
+    "devin" => "Devin"
+    "hermes" => "Hermes Agent"
+    "kiro" => "Kiro"
+    "dsh" => "DeepSeek Harness"
+    "pi" => "Pi"
+    "cursor" => "Cursor"
+    "copilot" => "GitHub Copilot"
+    _ => ""
+  }
+}
+
+// (DeviceSettings.tsx:205 AgentIcon: runtime-specific brand mark, else CubeIcon)
+fn agent_mark(parent : view::View, provider : String, side : Double) -> Unit {
+  let logo = match provider {
+    "devin" => "DevinProviderLogo"
+    "hermes" => "HermesProviderLogo"
+    "kiro" => "KiroProviderLogo"
+    "pi" => "PiProviderLogo"
+    "cursor" => "CursorProviderLogo"
+    _ => ""
+  }
+  if logo != "" {
+    let _ = comma_ui::brand_logo_node(parent, logo, side, ink=fn() { comma_ui::colors().text_secondary })
+    return
+  }
+  let icon = match provider {
+    "codex" => "OpenAiIcon"
+    "claude" => "ClaudeAiIcon"
+    "agy" => "GeminiBrandIcon"
+    "grok" => "GrokBrandIcon"
+    "dsh" => "DeepSeekBrandIcon"
+    "copilot" => "CopilotBrandIcon"
+    _ => "CubeIcon"
+  }
+  let _ = comma_ui::icon_node(parent, ic(icon), side, fn() { comma_ui::colors().text_secondary })
+}
+
+// (DeviceSettings.tsx deviceIcon: a still.fail station's own mark, the cloud, a Comma device's cube, else a laptop)
+fn device_mark(parent : view::View, feed : comma_app_state::DevicesFeed, r : comma_app_state::DeviceRow, side : Double, ink : () -> Int64) -> Unit {
+  if r.kind == "stillfail" {
+    let _ = comma_ui::brand_logo_node(parent, "stillfail", side, ink~)
+    return
+  }
+  let icon = if feed.is_cloud(r.id) { "CloudIcon" } else if r.kind == "comma" { "CubeIcon" } else { "MacbookIcon" }
+  let _ = comma_ui::icon_node(parent, ic(icon), side, ink)
+}
+
+// (a state as the settings rows report it (SettingsStatusText): a dot in the state's colour and a quiet word; a
+// running one a spinner instead of its dot)
+fn device_state_words(parent : view::View, words : String, tone : String, pending~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).shrink(view::Live::Is(0.0))
+    if pending {
+      spins(comma_ui::icon_node(s, ic("LoadingCircleIcon"), comma_tokens::space_lg, fn() { comma_ui::colors().text_tertiary }, label=words))
+    } else if tone != "" {
+      let _ = s.box(fn(d : view::View) -> Unit {
+        let _ = d.width(view::Live::Is(Some(comma_tokens::space_sm))).height(view::Live::Is(Some(comma_tokens::space_sm))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() {
+          let c = comma_ui::colors()
+          match tone { "good" => c.fg_success_primary; "warning" => c.fg_warning_secondary; _ => c.fg_quaternary }
+        }))
+      })
+    }
+    let _ = words_node(s, fn() { words }, comma_tokens::type_mini, fn() { if tone == "warning" { comma_ui::colors().utility_warning_700 } else { comma_ui::colors().text_tertiary } })
+  })
+}
+
+// (a 0.5px border-primary rule along a card row's top: `.comma-devices__row + .comma-devices__row`)
+fn device_rule(r : view::View) -> Unit {
+  let _ = r.box(fn(rule : view::View) -> Unit {
+    let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(comma_tokens::border_width_0_5))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_primary }))
+  })
+}
+
+// (a card: `rounded-2xl border-[0.5px] border-primary bg-main-panel-item-bg`, its border taking its room)
+fn device_card(parent : view::View, rows : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    let _ = card.clips(view::Live::Is(true)).padding(view::Live::Is((comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5, comma_tokens::border_width_0_5)))
+    comma_ui::face(card, fn() { comma_tokens::radius_2xl }, fn() { comma_ui::colors().main_panel_item_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+    rows(card)
+  })
+}
+
+// (the settings list tile: 32px, hairline, a wash, its 16px mark; 40px with a 20px mark on a page's head)
+fn device_tile(parent : view::View, side : Double, corner : Double, mark : (view::View, () -> Int64) -> Unit, dim~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(t : view::View) -> Unit {
+    let _ = t.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(t, fn() { corner }, fn() { comma_ui::colors().bg_secondary }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
+    mark(t, fn() { if dim { comma_ui::colors().fg_quaternary } else { comma_ui::colors().fg_secondary } })
+  })
+}
+
+// --- The list ----------------------------------------------------------------------------------------------------
+
+// (a notice over the list: `px-xl text-xs text-tertiary`, an error's `text-error-primary`)
+fn devices_notice(parent : view::View, words : String, error~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(n : view::View) -> Unit {
+    let _ = n.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_md)))
+    let _ = words_node(n, fn() { words }, comma_tokens::type_mini, fn() { if error { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_tertiary } }, wrap=true)
+  })
+}
+
+// (DeviceSettings.tsx ListRow: `min-h-[calc(7xl+lg)] gap-xl p-xl`, hover `bg-secondary`; its mark's tile, its name
+// `font-medium` over its line `text-sm text-quaternary` (what needs the person `text-tertiary`), its state `text-xs`,
+// the chevron `text-fg-quaternary`; an offline one's mark and name dimmed)
+fn device_list_row(card : view::View, m : comma_app_state::AppModel, feed : comma_app_state::DevicesFeed, r : comma_app_state::DeviceRow, first : Bool) -> Unit {
+  let dim = !r.connected && !device_is_local(feed, r)
+  let (line, attention) = device_line(feed, r)
+  let id = r.id
+  let _ = plain_button(card, fn() { msg("settings_devices_open", args=[("name", r.name)]) }, fn() { settings_push_subpage(comma_app_state::SettingsTab::Devices, SettingsSubpage::Device(id)) }, fn(b : view::View) {
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).min_height(view::Live::Is(Some(comma_tokens::space_7xl + comma_tokens::space_lg))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+    if !first {
+      device_rule(b)
+    }
+    device_tile(b, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, ink : () -> Int64) { device_mark(t, feed, r, comma_tokens::space_xl, ink) }, dim~)
+    let _ = b.box(fn(idn : view::View) -> Unit {
+      let _ = idn.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(idn, fn() { r.name }, comma_tokens::type_small, fn() { if dim { comma_ui::colors().text_tertiary } else { comma_ui::colors().text_primary } }, weight=comma_tokens::weight_medium, wrap=true)
+      if line != "" {
+        let _ = words_node(idn, fn() { line }, comma_tokens::type_small, fn() { if attention { comma_ui::colors().text_tertiary } else { comma_ui::colors().text_quaternary } }, wrap=true)
+      }
+    })
+    if attention {
+      device_state_words(b, msg("settings_devices_needs_attention"), "warning")
+    } else {
+      device_state_words(b, device_status(feed, r), if r.connected { "good" } else { "neutral" })
+    }
+    let _ = comma_ui::icon_node(b, ic("ChevronRightSmallIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().fg_quaternary })
+  })
+}
+
+// (the page's one error line: the list's failed read, else a local Connector error or refused access change)
+fn devices_error(feed : comma_app_state::DevicesFeed) -> String {
+  if feed.failed {
+    msg("settings_devices_unavailable")
+  } else if feed.access_error != "" {
+    if feed.access_error == "local_connector_unavailable" {
+      msg("settings_devices_permission_failed")
+    } else {
+      feed.access_error
+    }
+  } else if feed.access_failed {
+    msg("settings_devices_permission_failed")
+  } else {
+    ""
+  }
+}
+
+fn devices_list(c : view::View, m : comma_app_state::AppModel, feed : comma_app_state::DevicesFeed) -> Unit {
+  let _ = c.box(fn(l : view::View) -> Unit {
+    // (this computer first, then the others online, the Cloud VM, and the offline ones last)
+    let rows : Array[comma_app_state::DeviceRow] = []
+    for r in feed.rows {
+      if device_is_local(feed, r) {
+        rows.push(r)
+      }
+    }
+    for r in feed.rows {
+      if r.connected && !device_is_local(feed, r) {
+        rows.push(r)
+      }
+    }
+    match feed.cloud {
+      Some(cv) => rows.push(cv)
+      None => ()
+    }
+    for r in feed.rows {
+      if !r.connected && !device_is_local(feed, r) {
+        rows.push(r)
+      }
+    }
+    // (a later page shows its progress at the end of the list)
+    if feed.loading && !feed.has_more && rows.length() == 0 {
+      devices_notice(l, msg("common_loading"))
+    }
+    let err = devices_error(feed)
+    if err != "" {
+      devices_notice(l, err, error=true)
+    }
+    if !feed.loading && err == "" && rows.length() == 0 {
+      devices_notice(l, msg("settings_devices_empty"))
+    }
+    if rows.length() > 0 {
+      device_card(l, fn(card : view::View) {
+        for i, r in rows {
+          device_list_row(card, m, feed, r, i == 0)
+        }
+      })
+    }
+    // (ScrollAreaLoadMore: while more pages follow, Load more; one on its way, its spinner)
+    if feed.has_more {
+      let _ = l.box(fn(p : view::View) -> Unit {
+        let _ = p.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 0.0))).row(view::Live::Is(true))
+        let _ = comma_ui::button_node(p, fn() { msg("common_load_more") }, fn() { act_do(m, comma_app_state::SettingsCmd::MoreDevices) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, disabled=fn() { feed.more_loading })
+      })
+    }
+  })
+}
+
+// --- A computer's page ---------------------------------------------------------------------------------------------
+
+// (DeviceSettingsSection: `mt-3xl`; its heading `min-h-3xl mb-md px-xl`, `text-sm font-medium text-quaternary`, an
+// action at its end)
+fn device_section(parent : view::View, title : String, action : (view::View) -> Unit, body : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.margin(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0)))
+    if title != "" {
+      let _ = s.box(fn(h : view::View) -> Unit {
+        let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg)).min_height(view::Live::Is(Some(comma_tokens::space_3xl))).margin(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_md))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+        let _ = h.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(w, fn() { title }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
+        })
+        action(h)
+      })
+    }
+    body(s)
+  })
+}
+
+// (an agent's row: `min-h-[calc(7xl+lg)] gap-xl p-xl`; its 32px mark, its name `text-sm font-medium` over its facts
+// `text-sm text-quaternary`, its status a dot and a word at its end)
+fn device_agent_row(card : view::View, a : (String, String, String, Bool, String, String), first : Bool) -> Unit {
+  let _ = card.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).min_height(view::Live::Is(Some(comma_tokens::space_7xl + comma_tokens::space_lg))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+    if !first {
+      device_rule(r)
+    }
+    device_tile(r, comma_tokens::space_4xl, comma_tokens::radius_md, fn(t : view::View, _ink : () -> Int64) { agent_mark(t, a.0, comma_tokens::space_xl) })
+    let _ = r.box(fn(idn : view::View) -> Unit {
+      let _ = idn.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(idn, fn() { a.1 }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+      if a.4 != "" {
+        let _ = words_node(idn, fn() { a.4 }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+      }
+      if a.5 != "" {
+        let _ = words_node(idn, fn() { a.5 }, comma_tokens::type_small, fn() { comma_ui::colors().text_quaternary }, wrap=true)
+      }
+    })
+    if a.2 != "" {
+      device_state_words(r, a.2, if a.3 { "good" } else { "neutral" })
+    }
+  })
+}
+
+// (Tailwind's `ease-out`: `--ease-out`, cubic-bezier(0, 0, 0.2, 1))
+let tw_ease_out : comma_tokens::Bezier = comma_tokens::Bezier::{ x1: 0.0, y1: 0.0, x2: 0.2, y2: 1.0 }
+
+// (the folded card of its facts (SettingsDisclosure): a 44px row with its title and a turning chevron, its facts under
+// a hairline, each label `text-tertiary` and its value at the end)
+fn device_facts(parent : view::View, facts : Array[(String, String)]) -> Unit {
+  let open = signals::signal(false)
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.margin(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0)))
+    device_card(s, fn(card : view::View) {
+      let _ = plain_button(card, fn() { msg("settings_devices_details") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
+        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_tokens::space_4xl + comma_tokens::space_lg))).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
+        let _ = b.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(w, fn() { msg("settings_devices_details") }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary })
+        })
+        // (`rotate-180` over `--motion-duration-disclosure-turn`, Tailwind's `ease-out`, none under reduced motion)
+        let chevron = comma_ui::icon_node(b, ic("ChevronDownIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().fg_quaternary })
+        let turned = comma_ui::eased_by(chevron, fn() { open.get() }, if signals::untracked(fn() { ui::reduced_motion() }) { 0.0 } else { comma_tokens::ms_disclosure_turn }, tw_ease_out)
+        let _ = chevron.turn(view::Live::By(fn() { 3.141592653589793 * turned.shown(chevron) }))
+      })
+      // (Collapse/CollapseContent: in from the collapse content's scale, offset and opacity over its duration, out the same way)
+      card.show(fn() { open.get() }, leave=comma_tokens::css_collapse_content_duration, fn(body : view::View) -> Unit {
+        let e = comma_ui::Eased::new(0.0)
+        body.reacts(fn() { open.get() }, fn(now : Bool) -> Unit { e.go(body, if now { 1.0 } else { 0.0 }, comma_tokens::css_collapse_content_duration, comma_ui::collapse_content_ease()) })
+        let _ = body
+        .alpha(view::Live::By(fn() { let s = e.shown(body); comma_tokens::css_collapse_content_opacity_hidden + (1.0 - comma_tokens::css_collapse_content_opacity_hidden) * s }))
+        .scale(view::Live::By(fn() { let s = e.shown(body); comma_tokens::css_collapse_content_scale_hidden + (1.0 - comma_tokens::css_collapse_content_scale_hidden) * s }))
+        .offset(view::Live::By(fn() { let s = e.shown(body); (0.0, comma_tokens::css_collapse_content_translate_y_hidden * (1.0 - s)) }))
+        device_rule(body)
+        for i, f in facts {
+          let _ = body.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
+            if i > 0 {
+              device_rule(row)
+            }
+            let _ = row.box(fn(k : view::View) -> Unit {
+              let _ = k.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = words_node(k, fn() { f.0 }, comma_tokens::type_small, fn() { comma_ui::colors().text_tertiary })
+            })
+            let _ = row.box(fn(v : view::View) -> Unit {
+              let _ = v.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lies_along(view::Live::Is(view::Lies::End))
+              let _ = words_node(v, fn() { f.1 }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, wrap=true)
+            })
+          })
+        }
+      })
+    })
+  })
+}
+
+// (what it reported of itself: source, host name where it differs from its name, chip, memory, system, its id, and when
+// it went offline)
+fn device_fact_rows(r : comma_app_state::DeviceRow) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let add = fn(label : String, value : String) { if value != "" { out.push((label, value)) } }
+  if r.kind == "stillfail" {
+    add(msg("settings_devices_device_id"), r.id)
+    if !r.connected && r.disconnected_at > 0L {
+      add(msg("settings_devices_disconnected_at"), date_time_of(r.disconnected_at))
+    }
+    return out
+  }
+  add(msg("settings_devices_fact_source"), match r.source { "comma_dev" => "Comma Dev"; "comma_staging" => "Comma Staging"; "comma" => "Comma"; "connector" => "Station"; _ => "" })
+  add(msg("settings_devices_fact_hostname"), if r.hostname != r.name { r.hostname } else { "" })
+  add(msg("settings_devices_fact_chip"), r.cpu_model)
+  add(msg("settings_devices_fact_memory"), if r.memory_gb > 0 { r.memory_gb.to_string() + " GB" } else { "" })
+  let sys : Array[String] = []
+  for p in [device_system(r.os), r.os_version] {
+    if p != "" {
+      sys.push(p)
+    }
+  }
+  add(msg("settings_devices_fact_system"), sys.join(" "))
+  add(msg("settings_devices_device_id"), r.id)
+  if !r.connected && r.disconnected_at > 0L {
+    add(msg("settings_devices_disconnected_at"), date_time_of(r.disconnected_at))
+  }
+  out
+}
+
+// (`toLocaleString()` of when it went offline: the date and the time)
+fn date_time_of(ms : Int64) -> String {
+  date_of(ms) + " " + time_hm_of(ms)
+}
+
+fn device_page(c : view::View, f : Frame, feed : comma_app_state::DevicesFeed, r : comma_app_state::DeviceRow) -> Unit {
+  let m = f.model
+  let local = device_is_local(feed, r)
+  let cloud = feed.is_cloud(r.id)
+  let station = r.kind == "stillfail"
+  let back = fn() { let _ = settings_pop_subpage() }
+  let _ = c.box(fn(page : view::View) -> Unit {
+    // (the head: the way back, then its mark, name, state and what it is (SettingsDetailHeader))
+    let _ = page.box(fn(h : view::View) -> Unit {
+      let _ = h.gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
+      let _ = h.box(fn(b : view::View) -> Unit {
+        let _ = b.row(view::Live::Is(true)).margin(view::Live::Is((-comma_tokens::space_xs, 0.0, 0.0, 0.0)))
+        let _ = comma_ui::button_node(b, fn() { msg("settings_devices") }, back, hierarchy=comma_ui::Hierarchy::LinkGray, size=comma_ui::Size::Sm, leading=ic("ChevronLeftSmallIcon"))
+      })
+      let _ = h.box(fn(t : view::View) -> Unit {
+        let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_lg))
+        device_tile(t, comma_tokens::space_5xl, comma_tokens::radius_lg, fn(v : view::View, ink : () -> Int64) { device_mark(v, feed, r, comma_ui::tw(5.0), ink) })
+        let _ = t.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+          let _ = w.box(fn(n : view::View) -> Unit {
+            let _ = n.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).wraps(view::Live::Is(Some(comma_tokens::space_xxs)))
+            // (`text-md leading-5 font-medium`)
+            let _ = words_node(n, fn() { r.name }, role_of(comma_tokens::type_scale_text_md.size, comma_tokens::type_small.line), fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+            device_state_words(n, device_status(feed, r), if r.connected { "good" } else { "neutral" }, pending=local && !r.connected)
+          })
+          // (what it is, once: its badge, then the list's line where that says more)
+          let sub : Array[String] = []
+          if station {
+            sub.push(msg("settings_devices_stillfail_station"))
+          } else {
+            let d = device_detail(feed, r)
+            if d != "" {
+              sub.push(d)
+            }
+          }
+          if sub.length() > 0 {
+            let _ = words_node(w, fn() { sub.join(" · ") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+          }
+        })
+      })
+    })
+    // (what keeps it from Tasks (SettingsBanner): the badge's warm wash and hairline, the warning's triangle)
+    let blocker = if r.connected && !station { device_tasks_blocker(r) } else { "" }
+    if blocker != "" {
+      let _ = page.box(fn(bn : view::View) -> Unit {
+        let _ = bn.margin(view::Live::Is((0.0, comma_tokens::space_3xl, 0.0, 0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_lg)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).says(view::Live::Is(Some(view::said(view::Role::Status, label=blocker))))
+        comma_ui::face(bn, fn() { comma_tokens::radius_2xl }, fn() { comma_tokens::css_comma_badge_warning_bg(comma_ui::is_dark()) }, edge=fn() { (comma_tokens::border_width_0_5, comma_tokens::css_comma_badge_warning_border(comma_ui::is_dark())) })
+        let _ = comma_ui::icon_node(bn, ic("ExclamationTriangleIcon"), comma_ui::tw(5.0), fn() { comma_ui::colors().fg_warning_primary })
+        let _ = bn.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = words_node(w, fn() { blocker }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+        })
+      })
+    }
+    // (Access: a still.fail station takes Tasks only and has none)
+    if !station {
+      device_section(page, "", fn(_a : view::View) { () }, fn(s : view::View) {
+        device_card(s, fn(card : view::View) {
+          let level = r.access
+          let words = fn(l : String) { msg("settings_devices_access_" + l) }
+          row_by(card, msg("settings_devices_access"), fn() { msg("settings_devices_access_" + level + "_description") }, fn(x : view::View) {
+            let busy = fn() { let d = m.devices.get(); d.access_busy.contains(r.id) || d.manage_busy != "" || (!local && !r.connected) }
+            let _ = choice(x, f.layer, r.name + " " + msg("settings_devices_access"), fn() { [("off", words("off")), ("read", words("read")), ("full", words("full"))] }, fn() { level }, fn(id : String) {
+              if id != level {
+                act_do(m, comma_app_state::SettingsCmd::SetDeviceAccess(r.id, id))
+              }
+            }, disabled=busy)
+          }, last=true)
+        })
+      })
+    }
+    // (its coding agents: one row each; a Comma device has none of its own; a still.fail station's section only where
+    // it reports models)
+    let agents = device_agents(feed, r)
+    let checkable = r.kind == "computer"
+    let check = if checkable { feed.check_of(r.id) } else { "" }
+    let check_off = !r.connected || r.access != "full"
+    if r.kind != "comma" && !(station && agents.length() == 0) {
+      device_section(page, msg("settings_devices_agents_label"), fn(a : view::View) {
+        if check == "pending" {
+          device_state_words(a, msg("settings_devices_checking"), "", pending=true)
+        } else if check == "failed" && !check_off {
+          let id = r.id
+          // (the header's 24px line: the 28px button hangs past it each way)
+          let _ = a.box(fn(bx : view::View) -> Unit {
+            let _ = bx.margin(view::Live::Is((0.0, -comma_tokens::space_xxs, 0.0, -comma_tokens::space_xxs)))
+            let _ = comma_ui::button_node(bx, fn() { msg("settings_devices_check_again") }, fn() { act_do(m, comma_app_state::SettingsCmd::CheckDevice(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, leading=ic("ReloadIcon"), compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+          })
+        }
+      }, fn(s : view::View) {
+        device_card(s, fn(card : view::View) {
+          let mut first = true
+          if check == "failed" {
+            first = false
+            let _ = card.box(fn(p : view::View) -> Unit {
+              let _ = p.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xl)).padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg))).says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("settings_devices_check_failed")))))
+              let _ = p.box(fn(t : view::View) -> Unit {
+                let _ = t.width(view::Live::Is(Some(comma_tokens::space_4xl))).height(view::Live::Is(Some(comma_tokens::space_4xl))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+                comma_ui::face(t, fn() { comma_tokens::radius_md }, fn() { comma_ui::colors().utility_error_50 }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().utility_error_200) })
+                let _ = comma_ui::icon_node(t, ic("ExclamationTriangleIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().text_error_primary })
+              })
+              let _ = p.box(fn(w : view::View) -> Unit {
+                let _ = w.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = words_node(w, fn() { msg("settings_devices_check_failed") }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+              })
+            })
+          }
+          if agents.length() == 0 && !station {
+            first = false
+            let _ = card.box(fn(e : view::View) -> Unit {
+              let _ = e.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl)))
+              let _ = words_node(e, fn() { if r.connected { msg("settings_devices_agents_empty") } else { device_status(feed, r) } }, comma_tokens::type_mini, fn() { comma_ui::colors().text_tertiary }, wrap=true)
+            })
+          }
+          for a in agents {
+            device_agent_row(card, a, first)
+            first = false
+          }
+        })
+      })
+    }
+    // (Manage: Rename, and Delete device (a still.fail station's Disconnect); this computer and the Cloud VM are not
+    // removed here)
+    let removable = feed.removable(r.id)
+    device_section(page, if station { msg("settings_devices_manage") } else { msg("settings_devices_manage") }, fn(_a : view::View) { () }, fn(s : view::View) {
+      device_card(s, fn(card : view::View) {
+        let id = r.id
+        if !station {
+          row(card, msg("settings_devices_rename"), msg("settings_devices_rename_description"), fn(x : view::View) {
+            let _ = comma_ui::button_node(x, fn() { msg("settings_devices_rename") }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RenameDevice(id)) }, hierarchy=comma_ui::Hierarchy::SecondaryGray, size=comma_ui::Size::Sm, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+          }, last=!removable)
+        }
+        if removable {
+          let (title, about) = if station { (msg("plugins_station_disconnect"), msg("plugins_station_disconnect_description")) } else { (msg("settings_devices_remove"), msg("settings_devices_remove_hint")) }
+          row(card, title, about, fn(x : view::View) {
+            let _ = comma_ui::button_node(x, fn() { title }, fn() { open_dialog(m, comma_app_state::SettingsDialog::RemoveDevice(id)) }, hierarchy=comma_ui::Hierarchy::Destructive, size=comma_ui::Size::Sm, compact=(comma_tokens::space_lg, comma_tokens::space_xs))
+          }, last=true)
+        }
+      })
+    })
+    let _ = local || cloud
+    let facts = device_fact_rows(r)
+    if facts.length() > 0 {
+      device_facts(page, facts)
+    }
+    let err = devices_error(feed)
+    if err != "" {
+      let _ = page.box(fn(e : view::View) -> Unit {
+        let _ = e.margin(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0))).padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Alert, label=err))))
+        let _ = words_node(e, fn() { err }, comma_tokens::type_small, fn() { comma_ui::colors().text_warning_primary }, wrap=true)
+      })
+    }
+  })
+}
+
+///|
+/// Settings › Devices' body: the list, or the page of the computer open (gone from the list: the list again).
+fn devices_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  // (another workspace: the page of a computer of the one before is put away)
+  let ws_seen = signals::signal(signals::untracked(fn() { m.devices.get().workspace }))
+  c.reacts(fn() { m.devices.get().workspace }, fn(ws : String) -> Unit {
+    let was = signals::untracked(fn() { ws_seen.get() })
+    if was != ws {
+      ws_seen.set(ws)
+      if was != "" && settings_subpage_now(comma_app_state::SettingsTab::Devices) != None {
+        let _ = settings_pop_subpage()
+      }
+    }
+  })
+  // (coming back to the window reads the computers again (`focus`): the model asks it while Devices shows)
+  let away = signals::signal(false)
+  c.reacts(fn() { ui::this_window_focused() }, fn(front : Bool) -> Unit {
+    if !front {
+      away.set(true)
+    } else if signals::untracked(fn() { away.get() }) {
+      away.set(false)
+      m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Refocused))
+    }
+  })
+  c.switch_by(fn() { (settings_subpage_now(comma_app_state::SettingsTab::Devices), m.devices.get(), locale()) }, fn(v : view::View, k : (Option[SettingsSubpage], comma_app_state::DevicesFeed, comma_i18n::Locale)) -> Unit {
+    let (sub, feed, _) = k
+    let opened = match sub {
+      Some(SettingsSubpage::Device(id)) => feed.row(id)
+      _ => None
+    }
+    match opened {
+      Some(r) => device_page(v, f, feed, r)
+      None => devices_list(v, m, feed)
+    }
+  })
+}
+
+///|
+/// The rename's and the removal's dialogs over Settings (useDeviceSettingsCategory.tsx's `management` Dialog): the
+/// rename's name (at most 80 characters, Save while it is not blank), the removal's confirmation in the words its kind
+/// takes; Cancel and the way out held while the request goes; the server's refusal said under it.
+fn devices_dialogs(f : Frame) -> Unit {
+  let m = f.model
+  let name = ui::Field::new()
+  let which = fn() -> (String, Bool) {
+    match m.settings_dialog.get() {
+      comma_app_state::SettingsDialog::RenameDevice(id) => (id, true)
+      comma_app_state::SettingsDialog::RemoveDevice(id) => (id, false)
+      _ => ("", false)
+    }
+  }
+  let open = signals::signal(false)
+  let pending = fn() { m.devices.get().manage_busy != "" }
+  let row_of = fn() -> Option[comma_app_state::DeviceRow] { m.devices.get().row(which().0) }
+  let named = fn() -> String { match row_of() { Some(r) => r.name; None => "" } }
+  let kind = fn() -> String { match row_of() { Some(r) => r.kind; None => "" } }
+  let _ = f.layer.node().reacts(fn() { which().0 != "" }, fn(on : Bool) -> Unit {
+    if on && !signals::untracked(fn() { open.get() }) {
+      let (_, rename) = signals::untracked(which)
+      if rename {
+        name.set(signals::untracked(named))
+      }
+    }
+    open.set(on)
+  })
+  let _ = f.layer.node().reacts(fn() { open.get() }, fn(on : Bool) -> Unit {
+    if !on && signals::untracked(which).0 != "" {
+      open_dialog(m, comma_app_state::SettingsDialog::NoDialog)
+    }
+  }, at_start=false)
+  // (the name: at most 80 characters, as its `maxLength`)
+  let _ = f.layer.node().reacts(fn() { name.text() }, fn(t : String) -> Unit {
+    if t.length() > 80 {
+      name.set(t.slice(0, 80).to_string())
+    }
+  }, at_start=false)
+  let save = fn() {
+    let (id, rename) = signals::untracked(which)
+    if id == "" || signals::untracked(pending) {
+      return
+    }
+    if rename {
+      let n = name.text().trim(" \t\r\n").to_string()
+      if n != "" {
+        act_do(m, comma_app_state::SettingsCmd::RenameDevice(id, n))
+      }
+    } else {
+      act_do(m, comma_app_state::SettingsCmd::RemoveDevice(id))
+    }
+  }
+  comma_ui::dialog_node(f.layer, open, fn() {
+    let (_, rename) = which()
+    if rename { msg("settings_devices_rename") } else if kind() == "stillfail" { msg("plugins_station_disconnect_title", args=[("name", named())]) } else { msg("settings_devices_remove") }
+  }, description=fn() {
+    let (_, rename) = which()
+    if rename {
+      ""
+    } else if kind() == "comma" {
+      msg("devices_remove_message", args=[("name", named())])
+    } else if kind() == "stillfail" {
+      msg("plugins_station_disconnect_description")
+    } else {
+      msg("settings_devices_remove_description", args=[("name", named())])
+    }
+  }, body=fn(b : view::View) {
+    b.show(fn() { which().1 }, fn(x : view::View) -> Unit {
+      let _ = comma_ui::input_node(x, name, label=msg("settings_devices_name"), disabled=pending, submitted=fn(_t : String) { save() })
+    })
+    b.show(fn() { m.devices.get().manage_error != "" }, fn(e : view::View) -> Unit {
+      let _ = e.says(view::Live::Is(Some(view::said(view::Role::Alert, label=msg("settings_devices_manage_failed")))))
+      let _ = words_node(e, fn() { if m.devices.get().manage_error == "device_stop_unconfirmed" { msg("settings_devices_remove_stop_unconfirmed") } else { msg("settings_devices_manage_failed") } }, comma_tokens::type_small, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+  }, actions=fn(a : view::View) {
+    let _ = comma_ui::dialog_action_node(a, fn() { msg("settings_profile_cancel") }, fn() { if !signals::untracked(pending) { open_dialog(m, comma_app_state::SettingsDialog::NoDialog) } }, disabled=pending)
+    a.switch_by(fn() { which().1 }, fn(x : view::View, rename : Bool) -> Unit {
+      let _ = comma_ui::dialog_action_node(x, fn() {
+        if rename { msg("settings_profile_save") } else if kind() == "stillfail" { msg("plugins_station_disconnect") } else { msg("settings_devices_remove") }
+      }, save, hierarchy=if rename { comma_ui::Hierarchy::Primary } else { comma_ui::Hierarchy::Destructive }, disabled=fn() { pending() || (rename && name.text().trim(" \t\r\n").to_string() == "") })
+    })
+  }, dismiss_while=fn() { !pending() })
+}

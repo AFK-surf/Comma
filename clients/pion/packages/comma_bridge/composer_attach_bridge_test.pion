@@ -19,9 +19,14 @@ fn attach_run() -> (Run, Array[String]) {
     core: app.host.core,
     signals: app.signals,
     dispatch: fn(c : comma_core::CoreCmd) {
-      cmds.push(cmd_name(c))
+      let label = match c {
+        comma_core::CoreCmd::UploadGroupFilePath(_, _, _, _, _) => "UploadGroupFilePath"
+        comma_core::CoreCmd::CancelGroupUpload(_) => "CancelGroupUpload"
+        _ => cmd_name(c)
+      }
+      cmds.push(label)
       match c {
-        comma_core::CoreCmd::UploadGroupFile(_, _, _) => {
+        comma_core::CoreCmd::UploadGroupFile(_, _, _) | comma_core::CoreCmd::UploadGroupFilePath(_, _, _, _, _) | comma_core::CoreCmd::CancelGroupUpload(_) => {
           app.host.cmd(c)
           let _ = app.signals.apply(app.host.core)
         }
@@ -133,4 +138,242 @@ test "bridge commands: `/compact` as the composer writes it is the Router chat's
     }
   }
   debug_assert(shown, "its bubble says /compact")
+}
+
+fn find_kept(xs : Array[KeptFile], key : String) -> Option[KeptFile] {
+  for k in xs {
+    if k.key == key {
+      return Some(k)
+    }
+  }
+  None
+}
+
+test "P1-301 bridge: local-path chunked upload streams without caching bytes, syncs progress, cancels, retries, and isolates threads" {
+  let (r, _) = attach_run()
+  let m = r.b.model
+  let size = 12582912L // 12 MiB
+  r.app.host.files.set("/tmp/archive.dmg", size)
+  // Explicit thread binding: attach to "c-other" while viewing "home"
+  r.b.attach_paths("c-other", [("path-1", "archive.dmg", "/tmp/archive.dmg", size)])
+  debug_assert(signals::untracked(fn() { m.pasted_for("home").items.length() }) == 0, "must not leak into home")
+  debug_assert(signals::untracked(fn() { m.pasted_for("c-other").items.length() }) == 1, "bound explicitly to c-other")
+  debug_assert(match find_kept(r.b.more.kept, "path-1") { Some(k) => k.path == "/tmp/archive.dmg" && k.bytes.length() == 0; None => false }, "zero bytes buffered in bridge for local path")
+  debug_assert(sent(r, "UploadGroupFilePath") == 1, "dispatched UploadGroupFilePath")
+
+  // Progress propagates from Core chunked upload into AppModel::attach_uploaded
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/uploads", 201, "{\"upload_id\":\"up_b\",\"part_size\":5242880}"), "uploads start")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  debug_assert(r.app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_b/parts/1", 200, "{\"etag\":\"e1\"}"), "part 1")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.attach_uploaded("path-1") }) == 5242880L, "part 1 progress synced to AppModel")
+
+  // Fail part 2 -> retry re-dispatches UploadGroupFilePath (not UploadGroupFile)
+  debug_assert(r.app.host.respond("PUT", "/v1/comma/groups/g_demo/uploads/up_b/parts/2", 503, "{\"error\":\"busy\"}"), "part 2 fails")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  debug_assert(signals::untracked(fn() { m.pasted_for("c-other").items[0].status }) is comma_app_state::AttachmentStatus::AttachFailed(_), "failed status shown")
+  attach_do(r, comma_app_state::MoreCmd::RetryAttachment("path-1"))
+  debug_assert(sent(r, "UploadGroupFilePath") == 2, "retry re-dispatches UploadGroupFilePath")
+
+  // RemoveAttachment dispatches CancelGroupUpload and aborts in-flight upload
+  attach_do(r, comma_app_state::MoreCmd::RemoveAttachment("path-1"))
+  debug_assert(sent(r, "CancelGroupUpload") == 1, "remove dispatches CancelGroupUpload")
+  debug_assert(r.app.host.core.group_uploads_active() == 0, "in-flight upload aborted")
+  debug_assert(find_kept(r.b.more.kept, "path-1") is None, "kept metadata cleared on cancel")
+
+  // 12 files attached at once on home: all 12 admitted in model, throttled to 4 active in core
+  let batch : Array[(String, String, String, Int64)] = []
+  for i in 0..<12 {
+    let p = "/tmp/f-" + i.to_string() + ".zip"
+    r.app.host.files.set(p, 4096L)
+    batch.push(("p12-" + i.to_string(), "f-" + i.to_string() + ".zip", p, 4096L))
+  }
+  r.b.attach_paths("home", batch)
+  debug_assert(signals::untracked(fn() { m.pasted_for("home").items.length() }) == 12, "all 12 files admitted onto home")
+  debug_assert(r.app.host.core.group_uploads_active() == 4 && r.app.host.core.group_uploads_queued() == 8, "core throttles 12 files to 4 active + 8 queued")
+
+  // Sign-out aborts all active/queued uploads and clears progress map
+  r.b.sign_out()
+  r.app.settle()
+  r.b.sync()
+  debug_assert(r.app.host.core.group_uploads_active() == 0 && r.app.host.core.group_uploads_queued() == 0, "sign-out clears core uploads")
+  debug_assert(signals::untracked(fn() { m.more.attach_progress.get() }).length() == 0, "sign-out clears progress map")
+}
+
+test "P1-301 bridge: non-image raw-byte buffers release promptly upon upload completion" {
+  let (r, _) = attach_run()
+  r.b.attach("home", [("raw-1", "notes.txt", "hello world".to_bytes())], false)
+  debug_assert(match find_kept(r.b.more.kept, "raw-1") { Some(k) => k.bytes.length() == 11; None => false }, "bytes kept while uploading for retry")
+  attach_answer(r, 201, "{\"path\":\"/uploads/notes.txt\",\"name\":\"notes.txt\",\"size\":11}")
+  debug_assert(match find_kept(r.b.more.kept, "raw-1") { Some(k) => k.bytes.length() == 0; None => false }, "non-image bytes released once Uploaded")
+}
+
+fn r5_home_failure() -> (Run, String, String) {
+  let (r, _) = attach_run()
+  let host = r.app.host
+  debug_assert(r.b.model.route.get() == comma_app_state::Route::Home, "on Home")
+  let conv = match host.core.home_chat().conversation_id { Some(c) => c; None => panic("Home not resolved") }
+  host.cmd(comma_core::CoreCmd::UploadGroupFilePath("unavailable", "", "report.txt", "", 3L))
+  host.cmd(comma_core::CoreCmd::SendAfterUploads("home", "recover this report", [("report.txt", "unavailable")].to_imm()))
+  let _ = r.app.signals.apply(host.core)
+  r.b.sync()
+  let v = match host.core.chat_view(conv) { Some(view) => view; None => panic("no Home chat") }
+  let mut id = ""
+  for row in v.rows {
+    match row {
+      comma_core::ChatRow::Outgoing(s) if s.text == "recover this report" => id = s.client_request_id
+      _ => ()
+    }
+  }
+  debug_assert(id != "" && host.core.missing_send_attachments(conv, id).length() == 1, "one missing on Home in Core")
+  (r, id, conv)
+}
+
+test "P1-301 R5: resolved Home publishes failed status and missing attachment through real Bridge" {
+  let (r, id, _) = r5_home_failure()
+  debug_assert(r.b.model.send_failed(id).is_some(), "Home failed notice published to model")
+  debug_assert(r.b.model.send_missing_attachments(id).length() == 1, "Home notice has real reattach action")
+}
+
+test "P1-301 R5: Home discard and rebind resolve logical home thread to real Home conversation" {
+  let (r, id, conv) = r5_home_failure()
+  attach_do(r, comma_app_state::MoreCmd::DiscardSend("home", id))
+  debug_assert(r.app.host.core.missing_send_attachments(conv, id).length() == 0, "Home discard cleared failed row in Core")
+  debug_assert(r.b.model.send_missing_attachments(id).length() == 0, "Home discard cleared missing attachments in model")
+}
+
+fn r7_review_app(saved : Map[String, String], workspaces : String) -> (comma_core::FakeHost, Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  for k in saved.keys() { host.store.set(k, saved.get(k).unwrap_or("")) }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, workspaces), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\"}}"), "bootstrap")
+  settle()
+  (host, b, settle)
+}
+
+test "P1-301 R8: cold recovery uses single draft:home:<ws> key, preserves prior draft across immediate edit restart, and respects pre-resolution clear" {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r7_review_app(Map::new(), ws)
+  b.act(comma_app_state::AppAction::SendTo("home", "returned words"))
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 500, "{}"), "resolution failure")
+  settle()
+  debug_assert(b.model.home_returned.get().1 == "returned words", "was returned")
+
+  // 1. Cold restart: Router resolves -> Core writes single key ("home:ws_1", "returned words") AND Bridge surfaces it in draft_for("home") with 0 POSTs
+  let (next, view, update) = r7_review_app(host.store, ws)
+  debug_assert(next.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "cold resolution")
+  update()
+  debug_assert(next.core.drafts().contains(("home:ws_1", "returned words")), "core recovered under single home:ws_1 key")
+  debug_assert(!next.core.drafts().contains(("r_1", "returned words")), "no duplicate draft:r_1 key")
+  debug_assert(view.model.draft_for("home") == "returned words", "visible Home field draft: [" + view.model.draft_for("home") + "]")
+  debug_assert(next.find("POST", "/v1/comma/groups/g_1/conversations/r_1/messages") is None, "0 auto-POSTs")
+
+  // 2. First edit inside the 500 ms debounce window must NEVER lose the previously persisted Home draft on immediate restart
+  view.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "returned words!"))))
+  update()
+  debug_assert(view.model.draft_for("home") == "returned words!", "first edit shown")
+  let (again, cold, flush) = r7_review_app(next.store, ws)
+  let _ = again.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}")
+  flush()
+  debug_assert(cold.model.draft_for("home").contains("returned words"), "previously saved draft preserved on immediate restart: " + cold.model.draft_for("home"))
+
+  // 3. Clearing returned Home words BEFORE Router resolves persists clear intent and never resurrects on cold resolution
+  let (h3, b3, s3) = r7_review_app(Map::new(), ws)
+  b3.act(comma_app_state::AppAction::SendTo("home", "returned words"))
+  s3()
+  debug_assert(h3.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 500, "{}"), "resolution failure 3")
+  s3()
+  let set_home3 = fn(words : String) {
+    b3.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", words))))
+    s3()
+  }
+  set_home3(b3.model.home_returned.get().1)
+  h3.advance(comma_core::DRAFT_FLUSH_MS)
+  set_home3("")
+  h3.advance(comma_core::DRAFT_FLUSH_MS)
+  debug_assert(b3.model.draft_for("home") == "", "user cleared the field")
+  let (next3, view3, update3) = r7_review_app(h3.store, ws)
+  debug_assert(next3.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "cold resolution 3")
+  update3()
+  debug_assert(view3.model.draft_for("home") == "", "cleared text must stay cleared after cold resolution: " + view3.model.draft_for("home"))
+
+  // 4. Existing non-empty user edit before cold resolution is preserved and never overwritten
+  let (next4, view4, update4) = r7_review_app(host.store, ws)
+  view4.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "fresh edit"))))
+  update4()
+  debug_assert(next4.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "cold resolution 4")
+  update4()
+  debug_assert(view4.model.draft_for("home") == "fresh edit", "existing user edit preserved over returned draft")
+}
+
+test "P1-301 R9: immediate Home router retry inside 500ms draft debounce persists current Home draft atomically with source delete" {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let answer = "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"
+
+  // 1. Immediate retry (< 500ms debounce): SetDraft("home", words) updated memory only; migration MUST commit draft:home:ws_1 with source delete
+  let (host, b, settle) = r7_review_app(Map::new(), ws)
+  b.act(comma_app_state::AppAction::SendTo("home", "returned words"))
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 500, "{}"), "resolution failure")
+  settle()
+  debug_assert(b.model.home_returned.get().1 == "returned words", "was returned")
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "returned words"))))
+  settle()
+  debug_assert(host.store.get("acct:u_1:home_sends:ws_1").unwrap_or("").contains("returned words"), "last saved source exists")
+  b.act(comma_app_state::AppAction::RetryHomeChat)
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, answer), "retry answered")
+  settle()
+  let (next, view, update) = r7_review_app(host.store, ws)
+  debug_assert(next.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, answer), "cold resolution")
+  update()
+  debug_assert(view.model.draft_for("home") == "returned words", "cold field preserved returned draft on immediate retry: [" + view.model.draft_for("home") + "]")
+
+  // 2. Immediate retry after user edited returned words inside 500ms debounce: preserves the user's edited draft
+  let (h2, b2, s2) = r7_review_app(Map::new(), ws)
+  b2.act(comma_app_state::AppAction::SendTo("home", "returned words"))
+  s2()
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 500, "{}"), "resolution failure 2")
+  s2()
+  b2.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::SetDraft("home", "returned words edited"))))
+  s2()
+  b2.act(comma_app_state::AppAction::RetryHomeChat)
+  s2()
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, answer), "retry answered 2")
+  s2()
+  let (next2, view2, update2) = r7_review_app(h2.store, ws)
+  debug_assert(next2.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, answer), "cold resolution 2")
+  update2()
+  debug_assert(view2.model.draft_for("home") == "returned words edited", "cold field preserved edited draft on immediate retry: [" + view2.model.draft_for("home") + "]")
 }

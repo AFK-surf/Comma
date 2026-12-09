@@ -92,6 +92,9 @@ fn Bridge::home_from_core(self : Bridge) -> Unit {
     self.model_do(comma_app_state::AppAction::HomeChatSaid(v.status))
     if v.status == "ready" {
       self.home_waiting.clear()
+      if signals::untracked(fn() { self.model.draft_for("home") }) == "" {
+        self.fed(comma_app_state::MoreFeed::Drafts(self.drafts_from_core()))
+      }
     } else if v.status == "failed" && self.home_waiting.length() > 0 {
       let words = self.home_waiting.join("\n\n")
       self.home_waiting.clear()
@@ -951,11 +954,34 @@ fn Bridge::drive_from_core(self : Bridge) -> Unit {
       }
     }
   }
+  let etags : Map[String, String] = Map::new()
+  for f in v.files {
+    match f.etag {
+      Some(e) if e != "" => etags.set(f.id, e)
+      _ => ()
+    }
+  }
+  comma_app::set_drive_etags(etags)
   let (spaces, files) = drive_listing(v, self.drive_text)
   self.model_do(comma_app_state::AppAction::DriveLoaded(spaces, files))
-  // (whether the listing is still read, why it failed, whether the server cut it short: the page says so, never an
-  // empty folder for what could not be read)
+  // (whether the listing is still read, why it failed, whether the hosted tree was truncated)
   self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: v.loading, error: v.error.unwrap_or(""), truncated: v.truncated })))
+  // Settle any in-flight hosted Drive uploads tracked in SurfaceLink.
+  let keep : Array[(String, Int)] = []
+  for pair in self.surf.drive_uploads {
+    let (key, tid) = pair
+    match core.drive_write(key) {
+      Some(comma_core::DriveWriteState::Written(path)) =>
+        self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, comma_app_state::TransferStage::Moved(path))))
+      Some(comma_core::DriveWriteState::WriteFailed(why)) =>
+        self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::TransferSaid(tid, comma_app_state::TransferStage::Refused(why))))
+      _ => keep.push(pair)
+    }
+  }
+  self.surf.drive_uploads.clear()
+  for pair in keep {
+    self.surf.drive_uploads.push(pair)
+  }
 }
 
 // A file previewed: a Markdown or code file's text read (once, until the listing says it changed), the bytes of one
@@ -1156,6 +1182,15 @@ fn Bridge::plugins_from_core(self : Bridge) -> Unit {
   self.plugins_ver = core.version_plugins()
   let v = core.plugins()
   self.model_do(comma_app_state::AppAction::PluginsFed(plugin_rows(v), plugins_feed(v)))
+  // (the Mac apps' row, kept off the lists: Comma on a Mac's own page shows it)
+  let mac_row = match core.mac_apps_row() {
+    Some(r) => {
+      let rows = plugin_rows(comma_core::PluginsView::{ ..v, plugins: [r] })
+      if rows.length() > 0 { Some((rows[0], r.activity)) } else { None }
+    }
+    None => None
+  }
+  self.model_do(comma_app_state::AppAction::MacApps(comma_app_state::MacAppsAct::MacRow(mac_row)))
   for n in core.take_plugin_notices() {
     let (title, words) = plugin_notice_words(n, v.plugins)
     let tone = if n.kind == "reauthorized" { comma_app_state::NoticeTone::NoticeDone } else { comma_app_state::NoticeTone::NoticeFailed }
@@ -1206,6 +1241,10 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
       Some((place, model)) => self.model_do(comma_app_state::AppAction::NewTaskRestore(place, model))
       None => ()
     }
+    let sf_runs = core.new_task_stillfail_runs("")
+    if sf_runs.length() > 0 {
+      self.model_do(comma_app_state::AppAction::NewTaskStillfailRunsRestore(sf_runs))
+    }
   } else if !open {
     self.new_task_open = false
   }
@@ -1214,7 +1253,7 @@ fn Bridge::new_task_from_core(self : Bridge) -> Unit {
     self.task_models_seen = models
     let rows : Array[comma_app_state::NewTaskModel] = []
     for x in models {
-      rows.push(comma_app_state::NewTaskModel::{ id: x.id, name: x.name, vendor: x.vendor, family: x.family, explicit: x.explicit, default: x.default })
+      rows.push(comma_app_state::NewTaskModel::{ id: x.id, name: x.name, vendor: x.vendor, family: x.family, efforts: x.efforts, explicit: x.explicit, default: x.default })
     }
     self.model_do(comma_app_state::AppAction::NewTaskModelsLoaded(rows))
   }

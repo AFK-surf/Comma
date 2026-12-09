@@ -895,6 +895,7 @@ defmodule SalixIM.LarkInbound do
         "sender_open_id" => text(sender_id["open_id"]),
         "sender_union_id" => text(sender_id["union_id"]),
         "sender_user_id" => text(sender_id["user_id"]),
+        "sender_app_id" => text(sender_id["app_id"]),
         "sender_type" => sender_type,
         "app_authored" => if(sender_type == "app", do: true),
         "bot_mentioned" => mentions_bot?(connect, message),
@@ -998,7 +999,7 @@ defmodule SalixIM.LarkInbound do
     command = command_text(connect, message, sender)
 
     name =
-      [sender_id["open_id"], sender_id["user_id"], sender["sender_type"]]
+      [sender_id["open_id"], sender_id["user_id"], sender_id["app_id"], sender["sender_type"]]
       |> Enum.map(&text/1)
       |> Enum.find("", &(&1 != ""))
 

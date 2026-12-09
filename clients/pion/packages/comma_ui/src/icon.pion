@@ -31,34 +31,131 @@ pub fn icon_stroke_default() -> Double {
   if p == 1 || p == 2 { 0.0 } else { comma_tokens::icon_stroke_width }
 }
 
-///|
-/// `icon`'s SVG drawn `side` across: with a `stroke` (> 0), each `stroke-width` of the glyph made the view box's width
-/// that draws `icon_stroke_on_screen` on the screen, as a non-scaling stroke does; with none, the glyph's own SVG.
-pub fn icon_svg(icon : comma_icons::Icon, side : Double, stroke~ : Double = comma_tokens::icon_stroke_width) -> String {
-  let attr = "stroke-width=\""
-  let parts = icon.svg.split(attr)
-  if parts.length() <= 1 || side <= 0.0 || stroke <= 0.0 {
-    return icon.svg
+// (scale every whitespace/comma-separated number in a `stroke-dasharray="..."` attribute by `factor`, matching CSS
+// `vector-effect: non-scaling-stroke` where dash lengths are in screen pixels rather than viewBox units)
+fn scale_dasharray_attr(svg : String, factor : Double) -> String {
+  let attr = "stroke-dasharray=\""
+  let parts = svg.split(attr)
+  if parts.length() <= 1 || factor == 1.0 {
+    return svg
   }
   let out = StringBuilder::new()
   out.write_string(parts[0])
   for i in 1..<parts.length() {
     let p = parts[i]
     let end = p.index_of("\"")
-    let width = if end > 0 { p.view(0, end).to_string().to_double() } else { None }
-    match width {
-      Some(w) => {
-        out.write_string(attr)
-        out.write_string((icon_stroke_on_screen(w, stroke=stroke) * icon.view / side).to_string())
-        out.write_string(p.view(end, p.length()).to_string())
+    out.write_string(attr)
+    if end > 0 {
+      let raw = p.view(0, end).to_string()
+      let nums = raw.split(" ")
+      let mut first = true
+      for tok in nums {
+        let trimmed = tok.trim(" \t\r\n").to_string()
+        if trimmed == "" {
+          continue
+        }
+        if !first {
+          out.write_char(' ')
+        }
+        first = false
+        match trimmed.to_double() {
+          Some(v) => out.write_string((v * factor).to_string())
+          None => out.write_string(trimmed)
+        }
       }
-      None => {
-        out.write_string(attr)
-        out.write_string(p)
-      }
+      out.write_string(p.view(end, p.length()).to_string())
+    } else {
+      out.write_string(p)
     }
   }
   out.to_string()
+}
+
+let icon_svg_cache : Map[String, Map[Int64, String]] = Map::new()
+let icon_svg_cache_count : Array[Int] = [0]
+let icon_svg_cache_max : Int = 2048
+
+fn icon_svg_cache_key(view : Double, side : Double, stroke : Double) -> Option[Int64] {
+  if view <= 0.0 || view > 1000.0 || side <= 0.0 || side > 1000.0 || stroke <= 0.0 || stroke > 100.0 {
+    return None
+  }
+  let qv = (view * 1000.0 + 0.5).to_int64()
+  let qs = (side * 1000.0 + 0.5).to_int64()
+  let qk = (stroke * 1000.0 + 0.5).to_int64()
+  if (qv.to_double() - view * 1000.0).abs() > 1.0e-6 ||
+    (qs.to_double() - side * 1000.0).abs() > 1.0e-6 ||
+    (qk.to_double() - stroke * 1000.0).abs() > 1.0e-6 {
+    return None
+  }
+  Some((qv << 37) | (qs << 17) | qk)
+}
+
+///|
+/// `icon`'s SVG drawn `side` across: with a `stroke` (> 0), each `stroke-width` and `stroke-dasharray` of the glyph is
+/// converted into view-box units that draw at screen pixels (`icon_stroke_on_screen` / `view / side`), as CSS
+/// `vector-effect: non-scaling-stroke` does; with none, the glyph's own SVG.
+pub fn icon_svg(icon : comma_icons::Icon, side : Double, stroke~ : Double = comma_tokens::icon_stroke_width) -> String {
+  if side <= 0.0 || stroke <= 0.0 {
+    return icon.svg
+  }
+  let cache_key = icon_svg_cache_key(icon.view, side, stroke)
+  match cache_key {
+    Some(k) =>
+      match icon_svg_cache.get(icon.svg) {
+        Some(inner) =>
+          match inner.get(k) {
+            Some(hit) => return hit
+            None => ()
+          }
+        None => ()
+      }
+    None => ()
+  }
+  let attr = "stroke-width=\""
+  let parts = icon.svg.split(attr)
+  let with_width = if parts.length() <= 1 {
+    icon.svg
+  } else {
+    let out = StringBuilder::new()
+    out.write_string(parts[0])
+    for i in 1..<parts.length() {
+      let p = parts[i]
+      let end = p.index_of("\"")
+      let width = if end > 0 { p.view(0, end).to_string().to_double() } else { None }
+      match width {
+        Some(w) => {
+          out.write_string(attr)
+          out.write_string((icon_stroke_on_screen(w, stroke=stroke) * icon.view / side).to_string())
+          out.write_string(p.view(end, p.length()).to_string())
+        }
+        None => {
+          out.write_string(attr)
+          out.write_string(p)
+        }
+      }
+    }
+    out.to_string()
+  }
+  let res = scale_dasharray_attr(with_width, icon.view / side)
+  match cache_key {
+    Some(k) =>
+      if icon_svg_cache_count[0] < icon_svg_cache_max {
+        match icon_svg_cache.get(icon.svg) {
+          Some(inner) => {
+            inner.set(k, res)
+            icon_svg_cache_count[0] = icon_svg_cache_count[0] + 1
+          }
+          None => {
+            let inner : Map[Int64, String] = Map::new()
+            inner.set(k, res)
+            icon_svg_cache.set(icon.svg, inner)
+            icon_svg_cache_count[0] = icon_svg_cache_count[0] + 1
+          }
+        }
+      }
+    None => ()
+  }
+  res
 }
 
 ///|
@@ -85,9 +182,95 @@ pub fn product_mark_node(parent : view::View, side~ : Double = comma_tokens::spa
 }
 
 ///|
+/// Format an opaque 0xRRGGBBAA colour as `#RRGGBB` for SVG fill/stroke substitution.
+fn svg_hex_color(c : Int64) -> String {
+  let digits = "0123456789ABCDEF"
+  let sb = StringBuilder::new()
+  sb.write_char('#')
+  let mut shift = 28
+  while shift >= 8 {
+    let d = ((c >> shift) & 0xFL).to_int()
+    sb.write_string(digits.view(d, d + 1).to_string())
+    shift -= 4
+  }
+  sb.to_string()
+}
+
+///|
+/// Replace every occurrence of `needle` in `s` with `rep`.
+fn svg_replace_all(s : String, needle : String, rep : String) -> String {
+  let parts = s.split(needle)
+  if parts.length() <= 1 {
+    return s
+  }
+  let sb = StringBuilder::new()
+  sb.write_string(parts[0])
+  for i in 1..<parts.length() {
+    sb.write_string(rep)
+    sb.write_string(parts[i])
+  }
+  sb.to_string()
+}
+
+///|
+/// Whether an SVG uses only `currentColor` (no explicit `#` hex or gradient paints),
+/// so GPU alpha-mask tinting preserves all its colours without flattening a colourful mark.
+fn is_pure_current_color_svg(svg : String) -> Bool {
+  svg.contains("currentColor") && !svg.contains("#") && !svg.contains("Gradient") && !svg.contains("@border_primary")
+}
+
+let invert_svg_bw_cache : Map[String, String] = Map::new()
+let invert_svg_bw_cache_max : Int = 512
+
+///|
+/// Invert two-tone black/white fills/strokes in an SVG for dark mode (`dark:invert` in ModelVendorIcon.tsx),
+/// swapping drawn black <-> white outside `<defs>`.
+pub fn invert_svg_bw(svg : String) -> String {
+  match invert_svg_bw_cache.get(svg) {
+    Some(hit) => return hit
+    None => ()
+  }
+  let (body, tail) = match svg.index_of("<defs") {
+    i if i >= 0 => (svg.view(0, i).to_string(), svg.view(i, svg.length()).to_string())
+    _ => (svg, "")
+  }
+  let s1 = svg_replace_all(body, "fill=\"black\"", "fill=\"__INV_WHITE__\"")
+  let s2 = svg_replace_all(s1, "fill=\"#000000\"", "fill=\"__INV_WHITE__\"")
+  let s3 = svg_replace_all(s2, "fill=\"#000\"", "fill=\"__INV_WHITE__\"")
+  let s4 = svg_replace_all(s3, "stroke=\"black\"", "stroke=\"__INV_WHITE__\"")
+  let s5 = svg_replace_all(s4, "fill=\"white\"", "fill=\"#000000\"")
+  let s6 = svg_replace_all(s5, "fill=\"#FFFFFF\"", "fill=\"#000000\"")
+  let s7 = svg_replace_all(s6, "fill=\"#ffffff\"", "fill=\"#000000\"")
+  let s8 = svg_replace_all(s7, "fill=\"#fff\"", "fill=\"#000000\"")
+  let s9 = svg_replace_all(s8, "stroke=\"white\"", "stroke=\"#000000\"")
+  let s10 = svg_replace_all(s9, "__INV_WHITE__", "#FFFFFF")
+  let res = s10 + tail
+  if invert_svg_bw_cache.length() < invert_svg_bw_cache_max {
+    invert_svg_bw_cache.set(svg, res)
+  }
+  res
+}
+
+///|
+/// Resolve dynamic placeholders (`currentColor`, `@border_primary`) inside a multi-color brand SVG
+/// for the current theme and ink.
+pub fn brand_logo_svg_resolved(svg : String, ink : Int64, border_primary : Int64) -> String {
+  let mut out = svg
+  if out.contains("currentColor") {
+    out = svg_replace_all(out, "currentColor", svg_hex_color(ink))
+  }
+  if out.contains("@border_primary") {
+    out = svg_replace_all(out, "@border_primary", svg_hex_color(border_primary))
+  }
+  out
+}
+
+///|
 /// A provider's brand logo (provider-brand-logos: comma_icons `brand_logo`, by its React export name, e.g.
-/// "TelegramProviderLogo", or a provider's name as providerBrandLogoResolver.ts resolves it) in `parent`, `side` across, in its own colours; a one-colour mark drawn in currentColor takes
-/// `ink`. None where comma_icons has no such logo. Decorative, as the React logos are (`aria-hidden`).
+/// "TelegramProviderLogo", or a provider's name as providerBrandLogoResolver.ts resolves it) in `parent`, `side` across, in its own colours;
+/// a pure one-colour mark drawn in `currentColor` takes GPU `ink` tint; a mixed colourful+`currentColor` mark (e.g. PostHog) or
+/// app-tile border mark (`@border_primary`) resolves those dynamic colours without flattening its palette.
+/// None where comma_icons has no such logo. Decorative, as the React logos are (`aria-hidden`).
 pub fn brand_logo_node(parent : view::View, name : String, side : Double, ink~ : () -> Int64 = fn() { colors().text_primary }) -> Option[view::View] {
   let found = match comma_icons::brand_logo(name) {
     Some(svg) => Some(svg)
@@ -95,8 +278,10 @@ pub fn brand_logo_node(parent : view::View, name : String, side : Double, ink~ :
   }
   match found {
     Some(svg) => {
-      let b = if svg.contains("currentColor") {
+      let b = if is_pure_current_color_svg(svg) {
         ui_svg::svg_node(parent, view::Live::Is(svg), size=side, tint=view::Live::By(ink))
+      } else if svg.contains("currentColor") || svg.contains("@border_primary") {
+        ui_svg::svg_node(parent, view::Live::By(fn() { brand_logo_svg_resolved(svg, ink(), colors().border_primary) }), size=side)
       } else {
         ui_svg::svg_node(parent, view::Live::Is(svg), size=side)
       }
@@ -104,5 +289,58 @@ pub fn brand_logo_node(parent : view::View, name : String, side : Double, ink~ :
       Some(b)
     }
     None => None
+  }
+}
+
+///|
+/// Unified model/provider vendor mark (matching Electron `ModelVendorIcon.tsx` -> `ModelIcon.tsx`),
+/// covering all 17 `model-icons/assets/*.svg` + all 23+ vendors/runtimes:
+/// - Monochrome assets (`AssetMono`): when `tint=false` (normal `ModelVendorIcon`), render pure `#000000` in light
+///   and pure `#FFFFFF` in dark (matching Electron `<img class="dark:invert">`); when `tint=true` (Settings tiles),
+///   GPU-tint with the caller's `ink`.
+/// - Two-tone B&W assets (`AssetInvertBw`, e.g. Kimi) invert black <-> white in dark mode (`dark:invert`) so the
+///   inner glyph (K) stays legible in both normal and Settings tile surfaces.
+/// - Brand icons (`BrandIcon`) and provider brand logos (`BrandLogo`) inherit `ink` (preserving multi-color palettes).
+/// - Unknown vendors render `fallback` (default `SparklesIcon`, matching `ModelIcon.tsx`).
+pub fn model_vendor_icon_node(
+  parent : view::View,
+  vendor : String,
+  side~ : Double = tw(4.0),
+  ink~ : () -> Int64 = fn() { colors().text_primary },
+  tint~ : Bool = false,
+  fallback~ : comma_icons::Icon = comma_icons::outlined_sparkles_two,
+  label~ : String = "",
+) -> view::View {
+  match comma_icons::model_vendor_mark(vendor) {
+    Some(comma_icons::ModelVendorMark::AssetMono(svg)) => {
+      let asset_ink = if tint { ink } else { fn() { if is_dark() { 0xFFFFFFFFL } else { 0x000000FFL } } }
+      let b = ui_svg::svg_node(parent, view::Live::Is(svg), size=side, tint=view::Live::By(asset_ink))
+      let _ = b.shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+      if label != "" {
+        let _ = b.says(view::Live::Is(Some(view::said(view::Role::Image, label=label))))
+      }
+      b
+    }
+    Some(comma_icons::ModelVendorMark::AssetInvertBw(svg)) => {
+      let dark_svg = invert_svg_bw(svg)
+      let b = ui_svg::svg_node(parent, view::Live::By(fn() { if is_dark() { dark_svg } else { svg } }), size=side)
+      let _ = b.shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+      if label != "" {
+        let _ = b.says(view::Live::Is(Some(view::said(view::Role::Image, label=label))))
+      }
+      b
+    }
+    Some(comma_icons::ModelVendorMark::BrandIcon(ic)) => icon_node(parent, ic, side, ink, label=label)
+    Some(comma_icons::ModelVendorMark::BrandLogo(name)) =>
+      match brand_logo_node(parent, name, side, ink=ink) {
+        Some(b) => {
+          if label != "" {
+            let _ = b.says(view::Live::Is(Some(view::said(view::Role::Image, label=label))))
+          }
+          b
+        }
+        None => icon_node(parent, fallback, side, ink, label=label)
+      }
+    None => icon_node(parent, fallback, side, ink, label=label)
   }
 }

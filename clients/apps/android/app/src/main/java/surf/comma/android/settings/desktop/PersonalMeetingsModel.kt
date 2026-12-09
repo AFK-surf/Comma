@@ -78,6 +78,7 @@ internal data class PersonalMeeting(
 
 /** The member's cloud bot settings (core `PersonalMeetingSettings`). */
 internal data class PersonalMeetingSettings(
+    val enabled: Boolean = false,
     val botName: String?,
     val effectiveBotName: String,
     val captionLanguage: String,
@@ -89,9 +90,17 @@ internal data class PersonalMeetingSettings(
 ) {
     companion object {
         fun read(json: JSONObject?): PersonalMeetingSettings? = json?.let {
-            PersonalMeetingSettings(it.string("botName"), it.string("effectiveBotName") ?: "Comma", it.string("captionLanguage") ?: "auto",
-                it.string("calendarAutojoinMode") ?: "off", it.optBoolean("preferLocalWhenDesktopActive", true),
-                it.optBoolean("retainAudio", true), it.optInt("maxActiveMeetings", 1).coerceAtLeast(1), it.optLong("revision", 0))
+            PersonalMeetingSettings(
+                enabled = it.optBoolean("enabled", false),
+                botName = it.string("botName"),
+                effectiveBotName = it.string("effectiveBotName") ?: "Comma",
+                captionLanguage = it.string("captionLanguage") ?: "auto",
+                calendarAutojoinMode = it.string("calendarAutojoinMode") ?: "off",
+                preferLocalWhenDesktopActive = it.optBoolean("preferLocalWhenDesktopActive", true),
+                retainAudio = it.optBoolean("retainAudio", true),
+                maxActiveMeetings = it.optInt("maxActiveMeetings", 1).coerceAtLeast(1),
+                revision = it.optLong("revision", 0),
+            )
         }
 
         /** The calendar auto-join modes the server knows, in the order the menu lists them. */

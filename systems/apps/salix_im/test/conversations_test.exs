@@ -4173,13 +4173,19 @@ defmodule SalixIM.ConversationsTest do
                "status" => "ready_for_review"
              })
 
-    assert {:ok, %{"status" => "completed", "run_started_at" => ^first}} =
+    assert {:ok, %{"run_ended_seq" => ended_seq}} =
+             Conversations.get_group_conversation(group_id, id)
+
+    assert is_integer(ended_seq) and ended_seq >= 1
+
+    assert {:ok,
+            %{"status" => "completed", "run_started_at" => ^first, "run_ended_seq" => ^ended_seq}} =
              ConversationServer.accept_task_review(group_id, id, review_version)
 
     # Running again does.
     SystemsClock.sleep(2)
 
-    assert {:ok, %{"run_started_at" => again}} =
+    assert {:ok, %{"run_started_at" => again, "run_ended_seq" => ^ended_seq}} =
              ConversationServer.update_group_conversation(group_id, id, %{"status" => "active"})
 
     assert again > first

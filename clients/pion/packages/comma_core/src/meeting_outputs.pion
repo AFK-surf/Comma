@@ -1,0 +1,546 @@
+// A summarized meeting's outputs (its transcript as text and JSON, and its summary) saved next to its recording on
+// this device once the Agent attached them to the meeting's Task (`clients/packages/core/src/meeting/outputs.ts`).
+// Only exact, Agent-attached expected file names are saved (`<stem>.transcript.txt`, `<stem>.transcript.json`,
+// `<stem>.summary.md`), and their bytes come from the Task's own attachment download, never from a path the model
+// wrote. The summary's heading names the Task, unless the person renamed it.
+//
+// One job: read the Task, save what is new (each save checkpointed in the journal), and wait for the Task to change
+// (one change stream the server keeps open up to 30 s) before reading it again; it ends once all three are saved,
+// fails when the Task settled without them, and gives up after 30 minutes. A read the network failed is tried again
+// 5 s later within those minutes. Two jobs run at a time; the host writes the files (`MeetingWrite`).
+
+import "comma_protocol"
+import "json"
+
+let MEETING_STREAM_WAIT_MS : Int = 30000
+let MEETING_JOB_MS : Int64 = 1800000L
+let MEETING_ATTACHMENT_MS : Int64 = 30000L
+let MEETING_OUTPUT_MAX_BYTES : Int = 10000000
+let MEETING_READ_RETRY_MS : Int64 = 5000L
+let MEETING_JOBS_AT_ONCE : Int = 2
+
+// What a meeting request's answer is for.
+enum MeetingReq {
+  // Nothing waits on it (an old Task closed, a Task named).
+  Ignore
+  // The send under way (its sequence).
+  Sync(Int)
+  // An archive job's read of its Task, and its download of one output.
+  Read(Int)
+  Attachment(Int, String)
+  // Cloud meeting assistant (`personal-meetings`) settings and active session list for `(group_id)`.
+  CloudBotSettings(String)
+  CloudBotList(String)
+}
+
+enum MeetingTimer {
+  // A failed finalize tried again (occurrence, lease generation).
+  Retry(String, Int)
+  // An archive job's next read, and its 30 minutes up.
+  ReadAgain(Int)
+  Deadline(Int)
+  // Bounded 5 s cloud meeting assistant poll (only active while a cloud bot session is active, 1 timer per core).
+  CloudBotPoll(Int, String)
+}
+
+struct MeetingJob {
+  seq : Int
+  id : String
+  account : String
+  workspace_id : String
+  group_id : String
+  task_id : String
+  // The title the Task was created with.
+  title : String
+  stem : String
+  source_path : String
+  completed : Array[String]
+  gen : Int
+  mut held_through : Option[Int64]
+  mut newest : Option[Int64]
+  mut found : Array[comma_protocol::MeetingOutputFound]
+  mut status : String
+  mut task_title : String
+  mut stream : Option[Int]
+  mut reader : comma_protocol::SseReader
+  mut deadline : Int
+  mut writing : Int
+  mut writing_ext : String
+}
+
+struct MeetingOutputs {
+  mut account : String
+  running : Array[MeetingJob]
+  waiting : Array[MeetingJob]
+  writes : Array[MeetingWrite]
+  mut seq : Int
+}
+
+fn new_meeting_outputs() -> MeetingOutputs {
+  MeetingOutputs::{ account: "", running: [], waiting: [], writes: [], seq: 0 }
+}
+
+///|
+/// The outputs the host is to write now (each once), oldest first.
+pub fn Core::meeting_take_writes(self : Core) -> Array[MeetingWrite] {
+  let out : Array[MeetingWrite] = []
+  for w in self.meeting.outputs.writes {
+    out.push(w)
+  }
+  self.meeting.outputs.writes.clear()
+  out
+}
+
+///|
+/// How many archive jobs run, and wait.
+pub fn Core::meeting_jobs(self : Core) -> (Int, Int) {
+  (self.meeting.outputs.running.length(), self.meeting.outputs.waiting.length())
+}
+
+fn Core::meeting_job_of(self : Core, seq : Int) -> Option[MeetingJob] {
+  for j in self.meeting.outputs.running {
+    if j.seq == seq {
+      return Some(j)
+    }
+  }
+  None
+}
+
+fn Core::meeting_job_held(self : Core, id : String) -> Bool {
+  for j in self.meeting.outputs.running {
+    if j.id == id {
+      return true
+    }
+  }
+  for j in self.meeting.outputs.waiting {
+    if j.id == id {
+      return true
+    }
+  }
+  false
+}
+
+// Jobs of another account stop, without writing what they read.
+fn Core::meeting_outputs_for(self : Core, account : String) -> Unit {
+  let o = self.meeting.outputs
+  if o.account == account {
+    return
+  }
+  for j in o.running {
+    self.meeting_job_quiet(j)
+  }
+  o.running.clear()
+  o.waiting.clear()
+  o.writes.clear()
+  o.account = account
+}
+
+fn Core::meeting_job_quiet(self : Core, j : MeetingJob) -> Unit {
+  self.cancel_timer(j.deadline)
+  match j.stream {
+    Some(s) => {
+      self.emit(Effect::CloseStream(s))
+      j.stream = None
+    }
+    None => ()
+  }
+}
+
+// A summarized meeting's outputs to the archive jobs (one job per meeting at a time; tasks.ts `#watchOutputs`).
+fn Core::meeting_watch_outputs(self : Core, e : comma_protocol::MeetingEntry) -> Unit {
+  let f = match e.final_ {
+    Some(f) => f
+    None => return
+  }
+  let (r, ws) = match (e.receipt, e.workspace) {
+    (Some(r), Some((ws, _))) => (r, ws)
+    _ => return
+  }
+  if !f.smart_summary || r.phase != "processing" || e.outputs.length() == 3 || e.account != self.meeting_account() {
+    return
+  }
+  self.meeting_outputs_for(e.account)
+  if self.meeting_job_held(e.occurrence_id) {
+    return
+  }
+  let o = self.meeting.outputs
+  o.seq = o.seq + 1
+  let completed : Array[String] = []
+  for x in e.outputs {
+    completed.push(x)
+  }
+  o.waiting.push(MeetingJob::{
+    seq: o.seq,
+    id: e.occurrence_id,
+    account: e.account,
+    workspace_id: ws,
+    group_id: r.group_id,
+    task_id: r.task_id,
+    title: e.name,
+    stem: comma_protocol::meeting_recording_stem(f.recording.file_name),
+    source_path: f.source_path,
+    completed,
+    gen: self.lease_gen(),
+    held_through: None,
+    newest: None,
+    found: [],
+    status: "",
+    task_title: "",
+    stream: None,
+    reader: comma_protocol::SseReader::new(),
+    deadline: -1,
+    writing: -1,
+    writing_ext: "",
+  })
+  self.meeting_start_jobs()
+}
+
+fn Core::meeting_start_jobs(self : Core) -> Unit {
+  let o = self.meeting.outputs
+  while o.running.length() < MEETING_JOBS_AT_ONCE && o.waiting.length() > 0 {
+    let j = o.waiting[0]
+    let rest : Array[MeetingJob] = []
+    for i in 1..<o.waiting.length() {
+      rest.push(o.waiting[i])
+    }
+    o.waiting.clear()
+    for x in rest {
+      o.waiting.push(x)
+    }
+    o.running.push(j)
+    j.deadline = self.set_timer(Timer::Meeting(MeetingTimer::Deadline(j.seq)), MEETING_JOB_MS)
+    self.meeting_job_read(j)
+  }
+}
+
+fn Core::meeting_drop_job(self : Core, id : String) -> Unit {
+  let o = self.meeting.outputs
+  let run : Array[MeetingJob] = []
+  for j in o.running {
+    if j.id == id {
+      self.meeting_job_quiet(j)
+    } else {
+      run.push(j)
+    }
+  }
+  o.running.clear()
+  for j in run {
+    o.running.push(j)
+  }
+  let wait : Array[MeetingJob] = []
+  for j in o.waiting {
+    if j.id != id {
+      wait.push(j)
+    }
+  }
+  o.waiting.clear()
+  for j in wait {
+    o.waiting.push(j)
+  }
+  self.meeting_start_jobs()
+}
+
+fn Core::meeting_job_read(self : Core, j : MeetingJob) -> Unit {
+  if j.gen != self.lease_gen() || j.account != self.meeting_account() {
+    return self.meeting_job_end(j, "error")
+  }
+  let path = comma_protocol::meeting_task_read_path(j.group_id, j.task_id, j.held_through)
+  match self.api_request("GET", path, None, Pending::Meeting(j.gen, MeetingReq::Read(j.seq))) {
+    Some(_) => ()
+    None => self.meeting_job_end(j, "error")
+  }
+}
+
+fn Core::on_meeting_output_http(self : Core, gen : Int, req : MeetingReq, r : HttpResult, timed_out : Bool) -> Unit {
+  match req {
+    MeetingReq::Read(seq) => {
+      let j = match self.meeting_job_of(seq) {
+        Some(j) => j
+        None => return
+      }
+      if gen != self.lease_gen() {
+        return self.meeting_job_end(j, "error")
+      }
+      self.on_product(gen, r, timed_out, fn(v : json::Json) { self.meeting_job_read_done(j, v) }, fn(e : comma_protocol::ApiError) {
+        if e.code == "network" || e.code == "timeout" {
+          let _ = self.set_timer(Timer::Meeting(MeetingTimer::ReadAgain(j.seq)), MEETING_READ_RETRY_MS)
+        } else {
+          self.meeting_job_end(j, "error")
+        }
+      })
+    }
+    MeetingReq::Attachment(seq, ext) => {
+      let j = match self.meeting_job_of(seq) {
+        Some(j) => j
+        None => return
+      }
+      if gen != self.lease_gen() {
+        return self.meeting_job_end(j, "error")
+      }
+      self.on_raw(gen, r, timed_out, fn(b : Bytes) { self.meeting_job_attachment(j, ext, b) }, fn(_e : comma_protocol::ApiError) { self.meeting_job_end(j, "error") })
+    }
+    _ => ()
+  }
+}
+
+fn Core::meeting_job_read_done(self : Core, j : MeetingJob, v : json::Json) -> Unit {
+  let (status, title, newest) = comma_protocol::meeting_task_read(v)
+  j.status = status
+  j.task_title = title
+  j.newest = newest
+  j.found = comma_protocol::meeting_outputs_found(v, j.stem, j.completed)
+  self.meeting_job_next(j)
+}
+
+// The next output found and not saved yet, else what the read said.
+fn Core::meeting_job_next(self : Core, j : MeetingJob) -> Unit {
+  if j.found.length() > 0 {
+    let f = j.found[0]
+    let rest : Array[comma_protocol::MeetingOutputFound] = []
+    for i in 1..<j.found.length() {
+      rest.push(j.found[i])
+    }
+    j.found = rest
+    if j.completed.contains(f.extension) {
+      return self.meeting_job_next(j)
+    }
+    let path = comma_protocol::meeting_attachment_path(j.group_id, j.task_id, f.message_id, f.index)
+    match self.api_request_within("GET", path, None, Pending::Meeting(j.gen, MeetingReq::Attachment(j.seq, f.extension)), MEETING_ATTACHMENT_MS) {
+      Some(_) => ()
+      None => self.meeting_job_end(j, "error")
+    }
+    return
+  }
+  // (the newest message read and saved from: the next read carries only the messages after it)
+  match j.newest {
+    Some(n) =>
+      match j.held_through {
+        Some(h) => if n > h { j.held_through = Some(n) }
+        None => j.held_through = Some(n)
+      }
+    None => ()
+  }
+  if j.completed.length() == 3 {
+    return self.meeting_job_end(j, "done")
+  }
+  if comma_protocol::meeting_task_settled(j.status) {
+    return self.meeting_job_end(j, "settled")
+  }
+  // (wait for the Task to change, or the server's wait to end: then read it again)
+  j.reader = comma_protocol::SseReader::new()
+  match self.open_stream(comma_protocol::meeting_task_events_path(j.group_id, j.task_id, MEETING_STREAM_WAIT_MS)) {
+    Some(s) => j.stream = Some(s)
+    None => self.meeting_job_end(j, "error")
+  }
+}
+
+fn Core::meeting_job_attachment(self : Core, j : MeetingJob, ext : String, body : Bytes) -> Unit {
+  if body.length() > MEETING_OUTPUT_MAX_BYTES {
+    return self.meeting_job_end(j, "error")
+  }
+  if j.account != self.meeting_account() {
+    return self.meeting_job_end(j, "error")
+  }
+  // (the summary's heading names the Task while it keeps the title it was created with and is not archived; a
+  // refused title never keeps the summary from the device)
+  if ext == "summary.md" && j.task_title == j.title && j.status != "archived" {
+    match comma_protocol::meeting_summary_title(body.to_string()) {
+      Some(t) => {
+        let _ = self.api_request("PATCH", comma_protocol::conversation_path(j.group_id, j.task_id), Some(comma_protocol::jobj([("title", comma_protocol::jstr(t))])), Pending::Meeting(j.gen, MeetingReq::Ignore))
+      }
+      None => ()
+    }
+  }
+  let o = self.meeting.outputs
+  o.seq = o.seq + 1
+  j.writing = o.seq
+  j.writing_ext = ext
+  o.writes.push(MeetingWrite::{ id: o.seq, source_path: j.source_path, extension: ext, bytes: body })
+}
+
+fn Core::meeting_output_written(self : Core, id : Int, ok : Bool) -> Unit {
+  let mut job : Option[MeetingJob] = None
+  for j in self.meeting.outputs.running {
+    if j.writing == id {
+      job = Some(j)
+    }
+  }
+  let j = match job {
+    Some(j) => j
+    None => return
+  }
+  let ext = j.writing_ext
+  j.writing = -1
+  j.writing_ext = ""
+  if !ok || j.account != self.meeting_account() {
+    return self.meeting_job_end(j, "error")
+  }
+  self.meeting_job_saved(j, ext)
+  self.meeting_job_next(j)
+}
+
+fn Core::meeting_job_saved(self : Core, j : MeetingJob, ext : String) -> Unit {
+  j.completed.push(ext)
+  // (the checkpoint: what is saved so far, in the journal)
+  match self.meeting_find(j.id) {
+    Some(e) => {
+      let xs : Array[String] = []
+      for x in j.completed {
+        xs.push(x)
+      }
+      e.outputs = xs
+      self.meeting_persist()
+    }
+    None => ()
+  }
+}
+
+fn Core::on_meeting_output_timer(self : Core, t : MeetingTimer) -> Unit {
+  match t {
+    MeetingTimer::ReadAgain(seq) =>
+      match self.meeting_job_of(seq) {
+        Some(j) => self.meeting_job_read(j)
+        None => ()
+      }
+    MeetingTimer::Deadline(seq) =>
+      match self.meeting_job_of(seq) {
+        Some(j) => {
+          j.deadline = -1
+          self.meeting_job_end(j, "pending")
+        }
+        None => ()
+      }
+    _ => ()
+  }
+}
+
+fn Core::meeting_job_by_stream(self : Core, id : Int) -> Option[MeetingJob] {
+  for j in self.meeting.outputs.running {
+    if j.stream == Some(id) {
+      return Some(j)
+    }
+  }
+  None
+}
+
+///|
+/// An archive job's change stream opened (true: it was one).
+fn Core::meeting_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> Bool {
+  let j = match self.meeting_job_by_stream(id) {
+    Some(j) => j
+    None => return false
+  }
+  if status < 200 || status >= 300 {
+    self.emit(Effect::CloseStream(id))
+    j.stream = None
+    match comma_protocol::session_refusal(status, comma_protocol::parse_body(body)) {
+      comma_protocol::SessionRefusal::Unauthorized => self.product_unauthorized()
+      comma_protocol::SessionRefusal::SessionChanged => self.product_session_changed()
+      comma_protocol::SessionRefusal::NotSession => ()
+    }
+    self.meeting_job_end(j, "error")
+  }
+  true
+}
+
+fn Core::meeting_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Bool {
+  let j = match self.meeting_job_by_stream(id) {
+    Some(j) => j
+    None => return false
+  }
+  match j.reader.feed_frames(bytes) {
+    Ok(frames) => {
+      let mut changed = false
+      for f in frames {
+        if f.data.is_some() {
+          changed = true
+        }
+      }
+      if changed {
+        // (an event came: the Task changed)
+        self.emit(Effect::CloseStream(id))
+        j.stream = None
+        self.meeting_job_read(j)
+      }
+    }
+    Err(_) => {
+      self.emit(Effect::CloseStream(id))
+      j.stream = None
+      self.meeting_job_end(j, "error")
+    }
+  }
+  true
+}
+
+fn Core::meeting_stream_ended(self : Core, id : Int, reason : Option[String]) -> Bool {
+  let j = match self.meeting_job_by_stream(id) {
+    Some(j) => j
+    None => return false
+  }
+  j.stream = None
+  match reason {
+    None => self.meeting_job_read(j)
+    Some(_) => {
+      let _ = self.set_timer(Timer::Meeting(MeetingTimer::ReadAgain(j.seq)), MEETING_READ_RETRY_MS)
+    }
+  }
+  true
+}
+
+// A job ended (`done`, `settled`, `pending`, `error`): its end reported to the lane (tasks.ts `archived`).
+fn Core::meeting_job_end(self : Core, j : MeetingJob, end : String) -> Unit {
+  let o = self.meeting.outputs
+  let mut was = false
+  let run : Array[MeetingJob] = []
+  for x in o.running {
+    if x.seq == j.seq {
+      was = true
+    } else {
+      run.push(x)
+    }
+  }
+  if !was {
+    return
+  }
+  o.running.clear()
+  for x in run {
+    o.running.push(x)
+  }
+  self.meeting_job_quiet(j)
+  self.meeting_archived(j, end)
+  self.meeting_start_jobs()
+  self.meeting_bump()
+}
+
+fn Core::meeting_archived(self : Core, j : MeetingJob, end : String) -> Unit {
+  if j.account != self.meeting_account() {
+    return
+  }
+  let e = match self.meeting_find(j.id) {
+    Some(e) => e
+    None => return
+  }
+  // (a failure shown once is tried again quietly until the outputs are saved; it stays in the pending list so
+  // Settings always offers Retry and Remove)
+  let shown = e.archive_failure_shown
+  let archive = if end == "settled" { "missing" } else { end }
+  if !shown || end == "done" {
+    self.meeting.states.set(e.key, MeetingTaskState::{ status: "synced", error: "", task: Some((j.group_id, j.task_id, j.workspace_id)), archive })
+  }
+  if end == "done" {
+    self.meeting.pending_errors.remove(j.id)
+    self.meeting.archive_failures.remove(j.id)
+    if shown {
+      e.archive_failure_shown = false
+    }
+  } else {
+    self.meeting.pending_errors.remove(j.id)
+    self.meeting.archive_failures.set(j.id, archive)
+    if !shown {
+      e.archive_failure_shown = true
+    }
+  }
+  if (if shown { end == "done" } else { end != "done" }) {
+    self.meeting_persist()
+  }
+}

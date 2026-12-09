@@ -1,0 +1,795 @@
+// OS meeting presence detection and recording start/stop policy (1:1 with Electron's
+// `modules/meeting-presence/index.ts`, `browser-sidebar/meeting-presence.ts`, and `packages/core/src/meeting/recorder.ts`):
+//
+// - Matches active OS microphone-holding processes (CoreAudio ProcessObjectList on macOS, WASAPI IAudioSessionManager2
+//   on Windows, PulseAudio/PipeWire source outputs on Linux) against the meeting app catalog (Zoom, Microsoft Teams,
+//   Slack Huddle, Discord, FaceTime, Webex, Tencent Meeting, Feishu, Lark, WeCom, and web browsers in calls) plus
+//   in-app Google Meet room URLs.
+// - Gives each detected meeting a stable lifetime key (`<app_id>:<since_ms>`) with 20 s inactive presence retention so
+//   brief mic flaps never create duplicate offers.
+// - Applies the three start modes (`auto` / `ask` (`reminder`) / `manual`):
+//   - `auto`: starts recording immediately on a new unanswered active meeting;
+//   - `ask` / `reminder`: shows a confirmation prompt once per meeting key; dismissing ("Not now") remembers that key
+//     and never re-prompts while the same meeting continues;
+//   - `manual`: never prompts and never auto-starts; manual Start Recording works anytime.
+// - Enforces a 5 s ending grace (`MEETING_ENDING_GRACE_MS = 5000L`) before auto-stopping an active detected meeting
+//   recording: if the call regains the mic within 5 s, auto-stop is cancelled; manual recordings are never auto-stopped.
+
+import "comma_app_state"
+import "comma_protocol"
+
+///|
+/// OS presence poll interval (2 s, matching Electron `DEFAULT_POLL_INTERVAL_MS`).
+pub let MEETING_PRESENCE_POLL_MS : Int64 = 2000L
+
+///|
+/// Inactive retention in presence before a meeting's key retires (20 s, matching Electron `DEFAULT_INACTIVE_GRACE_MS`).
+pub let MEETING_INACTIVE_GRACE_MS : Int64 = 20000L
+
+///|
+/// Ending grace before automatically stopping a detected meeting recording (5 s, matching Electron `ENDING_GRACE_MS`).
+pub let MEETING_ENDING_GRACE_MS : Int64 = 5000L
+
+///|
+/// How a meeting was detected.
+#derive(Eq, Debug)
+pub enum MeetingAppKind {
+  Native
+  Browser
+  Manual
+}
+
+///|
+/// Catalog entry for a recognized meeting application or web-call browser.
+#derive(Eq, Debug)
+pub struct MeetingAppDescriptor {
+  pub id : String
+  pub name : String
+  pub kind : MeetingAppKind
+  pub aliases : Array[String]
+}
+
+///|
+/// Cross-platform catalog of meeting apps and browsers (aligned 1:1 with Electron `MEETING_APPS` plus WeCom).
+pub fn meeting_apps_catalog() -> Array[MeetingAppDescriptor] {
+  [
+    MeetingAppDescriptor::{ id: "us.zoom.xos", name: "Zoom", kind: MeetingAppKind::Native, aliases: ["us.zoom.xos", "zoom.exe", "cpthost.exe", "zoom", "zoom.us"] },
+    MeetingAppDescriptor::{ id: "com.microsoft.teams2", name: "Microsoft Teams", kind: MeetingAppKind::Native, aliases: ["com.microsoft.teams2", "com.microsoft.teams", "ms-teams.exe", "teams.exe", "teams", "teams-for-linux"] },
+    MeetingAppDescriptor::{ id: "com.tinyspeck.slackmacgap", name: "Slack", kind: MeetingAppKind::Native, aliases: ["com.tinyspeck.slackmacgap", "slack.exe", "slack"] },
+    MeetingAppDescriptor::{ id: "com.hnc.Discord", name: "Discord", kind: MeetingAppKind::Native, aliases: ["com.hnc.discord", "discord.exe", "discord"] },
+    MeetingAppDescriptor::{ id: "com.apple.FaceTime", name: "FaceTime", kind: MeetingAppKind::Native, aliases: ["com.apple.facetime", "facetime"] },
+    MeetingAppDescriptor::{ id: "Cisco-Systems.Spark", name: "Webex", kind: MeetingAppKind::Native, aliases: ["cisco-systems.spark", "ciscocollabhost.exe", "webexhost.exe", "webex.exe", "webex"] },
+    MeetingAppDescriptor::{ id: "com.tencent.meeting", name: "Tencent Meeting", kind: MeetingAppKind::Native, aliases: ["com.tencent.meeting", "wemeetapp.exe", "wemeetapp", "tencent meeting"] },
+    MeetingAppDescriptor::{ id: "com.electron.lark", name: "Feishu", kind: MeetingAppKind::Native, aliases: ["com.electron.lark", "com.bytedance.macos.feishu", "feishu.exe", "feishu", "bytedance-feishu"] },
+    MeetingAppDescriptor::{ id: "com.larksuite.larkApp", name: "Lark", kind: MeetingAppKind::Native, aliases: ["com.larksuite.larkapp", "com.larksuite.macos.lark", "lark.exe", "lark"] },
+    MeetingAppDescriptor::{ id: "com.tencent.WeWorkMac", name: "WeCom", kind: MeetingAppKind::Native, aliases: ["com.tencent.weworkmac", "wxwork.exe", "wecom.exe", "wxwork", "wecom"] },
+    MeetingAppDescriptor::{ id: "com.google.Chrome", name: "Google Chrome", kind: MeetingAppKind::Browser, aliases: ["com.google.chrome", "chrome.exe", "chrome", "google-chrome", "chromium", "chromium-browser"] },
+    MeetingAppDescriptor::{ id: "com.apple.Safari", name: "Safari", kind: MeetingAppKind::Browser, aliases: ["com.apple.safari", "safari"] },
+    MeetingAppDescriptor::{ id: "company.thebrowser.Browser", name: "Arc", kind: MeetingAppKind::Browser, aliases: ["company.thebrowser.browser", "arc.exe", "arc"] },
+    MeetingAppDescriptor::{ id: "com.microsoft.edgemac", name: "Microsoft Edge", kind: MeetingAppKind::Browser, aliases: ["com.microsoft.edgemac", "msedge.exe", "microsoft-edge", "msedge"] },
+    MeetingAppDescriptor::{ id: "com.brave.Browser", name: "Brave", kind: MeetingAppKind::Browser, aliases: ["com.brave.browser", "brave.exe", "brave", "brave-browser"] },
+    MeetingAppDescriptor::{ id: "org.mozilla.firefox", name: "Firefox", kind: MeetingAppKind::Browser, aliases: ["org.mozilla.firefox", "firefox.exe", "firefox"] },
+  ]
+}
+
+fn match_alias(value : String, alias : String) -> Bool {
+  if value == "" || alias == "" {
+    return false
+  }
+  if value == alias {
+    return true
+  }
+  // Helper process matching (e.g. `us.zoom.xos.helper`, `com.larksuite.larkapp.iron`, `com.google.chrome.helper.gpu`).
+  value.starts_with(alias + ".")
+}
+
+///|
+/// Maps a process identifier (macOS bundle ID, Windows exe name, or Linux binary/app name) to its catalog entry.
+pub fn match_meeting_app(identifier : String, name~ : String = "") -> Option[MeetingAppDescriptor] {
+  let id_low = comma_protocol::ascii_lower(identifier.trim())
+  let name_low = comma_protocol::ascii_lower(name.trim())
+  if id_low == "" && name_low == "" {
+    return None
+  }
+  for app in meeting_apps_catalog() {
+    for a in app.aliases {
+      if match_alias(id_low, a) || match_alias(name_low, a) {
+        return Some(app)
+      }
+    }
+    let app_name_low = comma_protocol::ascii_lower(app.name)
+    if name_low == app_name_low || id_low == app_name_low {
+      return Some(app)
+    }
+  }
+  None
+}
+
+fn is_lower_ascii(c : Int) -> Bool {
+  c >= 0x61 && c <= 0x7A
+}
+
+///|
+/// Recognizes a Google Meet room URL (`https://meet.google.com/xxx-xxxx-xxx`), matching Electron's `googleMeetRoom`.
+pub fn google_meet_room(url : String) -> Option[String] {
+  let prefix = "https://meet.google.com/"
+  if !url.starts_with(prefix) {
+    return None
+  }
+  let rest = url.slice(prefix.length(), url.length())
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 0x3F || c == 0x23 {
+      end = i
+      break
+    }
+  }
+  let mut path = rest.slice(0, end)
+  if path.ends_with("/") {
+    path = path.slice(0, path.length() - 1)
+  }
+  // Exact 3-4-3 lowercase room code: `abc-defg-hij` (length 12).
+  if path.length() != 12 {
+    return None
+  }
+  if path.code_unit_at(3) != 0x2D || path.code_unit_at(8) != 0x2D {
+    return None
+  }
+  for i in 0..<12 {
+    if i == 3 || i == 8 {
+      continue
+    }
+    if !is_lower_ascii(path.code_unit_at(i)) {
+      return None
+    }
+  }
+  Some("/" + path)
+}
+
+///|
+/// Max in-app browser tabs inspected by `BrowserMeetingProbe` (matching Electron's 32-tab registry cap).
+pub let BROWSER_MEETING_TABS_MAX : Int = 32
+
+///|
+/// Max in-app browser tabs sampled per 2 s presence tick (matching Electron's `<= 4` page reads/tick bound).
+pub let BROWSER_MEETING_BATCH_MAX : Int = 4
+
+///|
+/// Snapshot of one open in-app Chat Sidebar browser tab for bounded Google Meet presence detection.
+/// - `id`: stable tab identifier (`"tab:<n>"`).
+/// - `joined`: trusted per-tab, per-navigation joined-call signal (`Some(true)` = confirmed joined even when muted or
+///   in a background tab, `Some(false)` = lobby / post-call / not joined, `None` = no trusted per-tab joined signal
+///   available). `auto`/`ask` NEVER upgrades machine-wide WebView mic processes to per-tab `joined` authorization.
+#derive(Eq, Debug)
+pub struct BrowserMeetingPage {
+  pub id : String
+  pub tab_id : Int
+  pub visible : Bool
+  pub url : String
+  pub title : String
+  pub loading : Bool
+  pub media_granted : Bool
+  pub joined : Option[Bool]
+}
+
+///|
+/// Bounded in-app Google Meet presence probe (1:1 with Electron `BrowserMeetingProbe`):
+/// - Reuses the 2 s presence tick with `<= 4` tab evaluations per tick (visible tab prioritized, background tabs
+///   rotate fairly via `cursor`), bounded at `<= 32` tabs total.
+/// - Caches confirmed joined meetings across background-tab rotation so background meetings stay active without a
+///   full per-tab scan, and prunes immediately when a tab closes or navigates away from its room URL.
+/// - Strictly consumes trusted per-tab `(tab, navigation, room)` `joined == Some(true)` signals ONLY; when Invar
+///   `NativeView::browser` (`kind == 5`) has no per-tab joined primitive (`joined == None`), in-app Meet safely stays
+///   on manual start rather than misattributing machine-wide WebView microphone activity to unjoined lobby tabs.
+pub struct BrowserMeetingProbe {
+  mut cursor : Int
+  observed : Map[String, (String, String)]
+}
+
+pub fn BrowserMeetingProbe::new() -> BrowserMeetingProbe {
+  BrowserMeetingProbe::{ cursor: 0, observed: Map::new() }
+}
+
+pub fn BrowserMeetingProbe::clear(self : BrowserMeetingProbe) -> Unit {
+  self.cursor = 0
+  self.observed.clear()
+}
+
+///|
+/// Evaluates open in-app browser tabs via `probe_joined`. Returns stable `(id, platform_name)` pairs
+/// (`"<page.id>:<room>"`, `"Google Meet"`) ONLY for tabs with an authoritative `Some(true)` joined signal bound to
+/// the current `(tab, navigation, room)`. Unrelated OS WebView microphone processes never authorize `auto`/`ask`.
+pub fn BrowserMeetingProbe::sample(
+  self : BrowserMeetingProbe,
+  pages : Array[BrowserMeetingPage],
+  _processes : Array[ActiveAudioProcess],
+  probe_joined~ : (BrowserMeetingPage) -> Option[Bool] = fn(p : BrowserMeetingPage) { p.joined },
+) -> Array[(String, String)] {
+  let candidates : Array[(BrowserMeetingPage, String)] = []
+  let current : Map[String, String] = Map::new()
+  for p in pages {
+    if candidates.length() >= BROWSER_MEETING_TABS_MAX {
+      break
+    }
+    match google_meet_room(p.url) {
+      Some(room) => {
+        let stable = p.id + ":" + room
+        candidates.push((p, room))
+        current.set(p.id, stable)
+      }
+      None => ()
+    }
+  }
+  // Prune any previously observed meeting whose tab closed or navigated to a different room / URL.
+  let stale : Array[String] = []
+  for pid in self.observed.keys() {
+    let expected = current.get(pid)
+    let kept_id = match self.observed.get(pid) { Some((sid, _)) => sid; None => "" }
+    if expected != Some(kept_id) {
+      stale.push(pid)
+    }
+  }
+  for pid in stale {
+    self.observed.remove(pid)
+  }
+  if candidates.length() == 0 {
+    return []
+  }
+
+  // Bounded batch: <= 4 pages/tick; visible Meet tab gets slot 0, remaining tabs rotate fairly.
+  let batch : Array[(BrowserMeetingPage, String)] = []
+  for c in candidates {
+    if c.0.visible {
+      batch.push(c)
+      break
+    }
+  }
+  let n = candidates.length()
+  let mut steps = 0
+  while steps < n && batch.length() < BROWSER_MEETING_BATCH_MAX {
+    let idx = self.cursor % n
+    self.cursor = self.cursor + 1
+    let c = candidates[idx]
+    let mut dup = false
+    for b in batch {
+      if b.0.id == c.0.id {
+        dup = true
+        break
+      }
+    }
+    if !dup {
+      batch.push(c)
+    }
+    steps = steps + 1
+  }
+
+  for item in batch {
+    let (page, room) = item
+    let stable = page.id + ":" + room
+    let is_joined = if page.loading {
+      false
+    } else {
+      match probe_joined(page) {
+        Some(true) => true
+        Some(false) | None => false
+      }
+    }
+    if is_joined {
+      self.observed.set(page.id, (stable, "Google Meet"))
+    } else {
+      self.observed.remove(page.id)
+    }
+  }
+
+  let out : Array[(String, String)] = []
+  for pid in self.observed.keys() {
+    match self.observed.get(pid) {
+      Some(pair) => out.push(pair)
+      None => ()
+    }
+  }
+  out
+}
+
+///|
+/// One OS process reported by `comma_meeting_audio_processes`.
+#derive(Eq, Debug)
+pub struct ActiveAudioProcess {
+  pub pid : Int
+  pub identifier : String
+  pub name : String
+  pub mic_active : Bool
+}
+
+///|
+/// Sentinel TSV identifier emitted by native presence probes when at least one enumerated audio session/process
+/// failed a per-item read (`GetState`, `GetProcessId`, `OpenProcess`, `QueryFullProcessImageNameW`, or macOS
+/// CoreAudio process input/PID/bundle-id lookup) while other sessions remained readable.
+pub let PROBE_INCOMPLETE_MARKER : String = "__probe_incomplete__"
+
+///|
+/// Returns `true` when `lines` from `comma_meeting_audio_processes` carries the incomplete-probe sentinel, meaning
+/// readable sessions are still valid, but absence of a tracked meeting must be treated as Unknown (never AutoStop).
+pub fn has_incomplete_probe_marker(lines : Array[String]) -> Bool {
+  for line in lines {
+    let parts : Array[String] = []
+    for p in line.split("\t") {
+      parts.push(p.to_string())
+    }
+    if parts.length() >= 2 && parts[1] == PROBE_INCOMPLETE_MARKER {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Parses TSV lines from `comma_meeting_audio_processes` (`<pid>\t<identifier>\t<name>\t<mic_active:1|0>`),
+/// ignoring incomplete-probe sentinel rows.
+pub fn parse_audio_processes(lines : Array[String]) -> Array[ActiveAudioProcess] {
+  let out : Array[ActiveAudioProcess] = []
+  for line in lines {
+    let parts : Array[String] = []
+    for p in line.split("\t") {
+      parts.push(p.to_string())
+    }
+    if parts.length() < 4 {
+      continue
+    }
+    if parts[1] == PROBE_INCOMPLETE_MARKER {
+      continue
+    }
+    let pid = parts[0].to_int().unwrap_or(0)
+    if pid <= 0 {
+      continue
+    }
+    out.push(ActiveAudioProcess::{
+      pid,
+      identifier: parts[1],
+      name: parts[2],
+      mic_active: parts[3] == "1",
+    })
+  }
+  out
+}
+
+///|
+/// One tracked meeting in OS presence (`status`: `"active"` while holding the mic, `"ending"` during inactive grace).
+#derive(Eq, Debug)
+pub struct DetectedMeeting {
+  pub key : String
+  pub app_id : String
+  pub name : String
+  pub kind : MeetingAppKind
+  pub pid : Int
+  pub since : Int64
+  pub status : String
+}
+
+struct TrackedEntry {
+  mut meeting : DetectedMeeting
+  mut last_live_at : Int64
+}
+
+///|
+/// Stateful OS meeting presence tracker (1:1 with Electron `MeetingPresenceService`).
+pub struct MeetingPresenceTracker {
+  inactive_grace_ms : Int64
+  tracked : Map[String, TrackedEntry]
+}
+
+pub fn MeetingPresenceTracker::new(inactive_grace_ms~ : Int64 = MEETING_INACTIVE_GRACE_MS) -> MeetingPresenceTracker {
+  MeetingPresenceTracker::{ inactive_grace_ms, tracked: Map::new() }
+}
+
+pub fn MeetingPresenceTracker::clear(self : MeetingPresenceTracker) -> Unit {
+  self.tracked.clear()
+}
+
+///|
+/// Updates tracked meetings from the latest OS active audio-input processes and optional in-app browser meetings
+/// `(room_id, platform_name)` (e.g. `("tab1:/abc-defg-hij", "Google Meet")`). Returns active/ending meetings sorted
+/// by `since` ascending.
+pub fn MeetingPresenceTracker::observe(
+  self : MeetingPresenceTracker,
+  now_ms : Int64,
+  processes : Array[ActiveAudioProcess],
+  browser_meetings~ : Array[(String, String)] = [],
+  partial_failure~ : Bool = false,
+) -> Array[DetectedMeeting] {
+  let live : Map[String, (String, MeetingAppKind, Int)] = Map::new()
+  for proc in processes {
+    if !proc.mic_active {
+      continue
+    }
+    match match_meeting_app(proc.identifier, name=proc.name) {
+      Some(app) =>
+        if !live.contains(app.id) {
+          live.set(app.id, (app.name, app.kind, proc.pid))
+        }
+      None => ()
+    }
+  }
+  for bm in browser_meetings {
+    let bid = "browser:" + bm.0
+    if !live.contains(bid) {
+      live.set(bid, (bm.1, MeetingAppKind::Browser, 0))
+    }
+  }
+
+  for app_id in live.keys() {
+    match live.get(app_id) {
+      Some((name, kind, pid)) =>
+        match self.tracked.get(app_id) {
+          Some(tr) => {
+            tr.last_live_at = now_ms
+            if tr.meeting.status != "active" || tr.meeting.pid != pid {
+              tr.meeting = DetectedMeeting::{ ..tr.meeting, pid, status: "active" }
+            }
+          }
+          None => {
+            let m = DetectedMeeting::{
+              key: app_id + ":" + now_ms.to_string(),
+              app_id,
+              name,
+              kind,
+              pid,
+              since: now_ms,
+              status: "active",
+            }
+            self.tracked.set(app_id, TrackedEntry::{ meeting: m, last_live_at: now_ms })
+          }
+        }
+      None => ()
+    }
+  }
+
+  let expired : Array[String] = []
+  for app_id in self.tracked.keys() {
+    if live.contains(app_id) {
+      continue
+    }
+    match self.tracked.get(app_id) {
+      Some(tr) =>
+        if app_id.starts_with("browser:") {
+          expired.push(app_id)
+        } else if partial_failure {
+          // One or more OS sessions could not be read: keep this tracked OS meeting alive with its stable key
+          // (never expire it while unreadable so recovery preserves the exact same meeting key).
+          tr.last_live_at = now_ms
+          if tr.meeting.status != "ending" {
+            tr.meeting = DetectedMeeting::{ ..tr.meeting, status: "ending" }
+          }
+        } else if now_ms - tr.last_live_at >= self.inactive_grace_ms {
+          expired.push(app_id)
+        } else if tr.meeting.status != "ending" {
+          tr.meeting = DetectedMeeting::{ ..tr.meeting, status: "ending" }
+        }
+      None => ()
+    }
+  }
+  for id in expired {
+    self.tracked.remove(id)
+  }
+
+  let out : Array[DetectedMeeting] = []
+  for app_id in self.tracked.keys() {
+    match self.tracked.get(app_id) {
+      Some(tr) => out.push(tr.meeting)
+      None => ()
+    }
+  }
+  // Insertion sort by `since` ascending so the oldest live meeting stays deterministic.
+  for i in 1..<out.length() {
+    let mut j = i
+    while j > 0 && out[j - 1].since > out[j].since {
+      let tmp = out[j - 1]
+      out[j - 1] = out[j]
+      out[j] = tmp
+      j = j - 1
+    }
+  }
+  out
+}
+
+///|
+/// Start recording preference mode (`P1-264`):
+/// - `StartAuto` (`"auto"`): start recording automatically when a meeting is detected;
+/// - `StartAsk` (`"reminder"` / `"ask"`): prompt the user to start or dismiss once per meeting;
+/// - `StartManual` (`"manual"`): never prompt or auto-start; manual recording only.
+#derive(Eq, Debug)
+pub enum MeetingStartMode {
+  StartAuto
+  StartAsk
+  StartManual
+}
+
+pub fn meeting_start_mode(pref : String) -> MeetingStartMode {
+  if pref == "auto" {
+    MeetingStartMode::StartAuto
+  } else if pref == "manual" {
+    MeetingStartMode::StartManual
+  } else {
+    MeetingStartMode::StartAsk
+  }
+}
+
+///|
+/// Policy decisions emitted by `MeetingPresencePolicy::step`.
+#derive(Eq, Debug)
+pub enum PresenceDecision {
+  // Show confirmation prompt for `(meeting_key, app_name)` (`ask` / `reminder` mode).
+  Offer(String, String)
+  // Hide any currently offered prompt (meeting ended or mode switched to `manual`).
+  ClearOffer
+  // Auto-start recording for `(meeting_key, app_name)` (`auto` mode).
+  AutoStart(String, String)
+  // Notify UI whether the 5 s ending grace countdown is active (`ui_meeting_recorder_call_ended`).
+  EndingChanged(Bool)
+  // 5 s ending grace elapsed: automatically stop the active detected meeting recording for `meeting_key`.
+  AutoStop(String)
+}
+
+///|
+/// Deterministic meeting start/dismiss/5 s-grace-auto-stop state machine (1:1 with `packages/core/src/meeting/recorder.ts`).
+pub struct MeetingPresencePolicy {
+  ending_grace_ms : Int64
+  answered : Array[String]
+  pub mut offered_key : String
+  pub mut offered_app : String
+  pub mut recording_key : String
+  pub mut recording_app : String
+  pub mut recording_manual : Bool
+  mut ending_since : Int64
+  mut ending_reported : Bool
+}
+
+pub fn MeetingPresencePolicy::new(ending_grace_ms~ : Int64 = MEETING_ENDING_GRACE_MS) -> MeetingPresencePolicy {
+  MeetingPresencePolicy::{
+    ending_grace_ms,
+    answered: [],
+    offered_key: "",
+    offered_app: "",
+    recording_key: "",
+    recording_app: "",
+    recording_manual: false,
+    ending_since: -1L,
+    ending_reported: false,
+  }
+}
+
+pub fn MeetingPresencePolicy::reset(self : MeetingPresencePolicy) -> Unit {
+  self.answered.clear()
+  self.offered_key = ""
+  self.offered_app = ""
+  self.recording_key = ""
+  self.recording_app = ""
+  self.recording_manual = false
+  self.ending_since = -1L
+  self.ending_reported = false
+}
+
+fn MeetingPresencePolicy::mark_answered(self : MeetingPresencePolicy, key : String) -> Unit {
+  if key != "" && !self.answered.contains(key) {
+    self.answered.push(key)
+  }
+}
+
+///|
+/// User clicked "Not now" on the detected meeting prompt: marks `key` answered so it is never re-offered while active.
+pub fn MeetingPresencePolicy::mark_dismissed(self : MeetingPresencePolicy, key : String) -> Unit {
+  let target = if key != "" { key } else { self.offered_key }
+  self.mark_answered(target)
+  if self.offered_key == target {
+    self.offered_key = ""
+    self.offered_app = ""
+  }
+}
+
+///|
+/// Marks a meeting recording as started (detected or manual).
+pub fn MeetingPresencePolicy::mark_recording(self : MeetingPresencePolicy, key : String, app_name : String, is_manual : Bool) -> Unit {
+  if !is_manual {
+    self.mark_answered(key)
+  }
+  self.offered_key = ""
+  self.offered_app = ""
+  self.recording_key = key
+  self.recording_app = app_name
+  self.recording_manual = is_manual
+  self.ending_since = -1L
+  self.ending_reported = false
+}
+
+///|
+/// Clears any pending Ask offer when the UI refused or cleared it (without marking it answered).
+pub fn MeetingPresencePolicy::clear_offer(self : MeetingPresencePolicy) -> Unit {
+  self.offered_key = ""
+  self.offered_app = ""
+}
+
+///|
+/// Clears active recording tracking after stop, discard, or error.
+pub fn MeetingPresencePolicy::mark_stopped(self : MeetingPresencePolicy) -> Unit {
+  self.recording_key = ""
+  self.recording_app = ""
+  self.recording_manual = false
+  self.ending_since = -1L
+  self.ending_reported = false
+}
+
+///|
+/// Evaluates the current presence snapshot against preferences, cloud bot suppression (`Unknown` / `Allowed` /
+/// `Suppressed`), probe health (`probe_healthy` + `last_sample_ms`), and recorder state, returning actions for the
+/// host. Does not optimistically mark `AutoStart` as recording: the host marks recording only after the reducer
+/// accepts the transition and capture actually starts.
+pub fn MeetingPresencePolicy::step(
+  self : MeetingPresencePolicy,
+  now_ms : Int64,
+  mode_pref : String,
+  signed_in : Bool,
+  recorder_state : comma_app_state::MeetingRecorder,
+  meetings : Array[DetectedMeeting],
+  cloud_bot_suppresses~ : Bool = false,
+  cloud_bot_unknown~ : Bool = false,
+  probe_healthy~ : Bool = true,
+  probe_partial~ : Bool = false,
+  last_sample_ms~ : Int64 = -1L,
+) -> Array[PresenceDecision] {
+  let out : Array[PresenceDecision] = []
+
+  // Prune answered keys only when presence is complete and healthy (never forget dismissed keys on probe error/partial read).
+  if probe_healthy && !probe_partial {
+    let kept : Array[String] = []
+    for k in self.answered {
+      let mut present = false
+      for m in meetings {
+        if m.key == k {
+          present = true
+          break
+        }
+      }
+      if present {
+        kept.push(k)
+      }
+    }
+    self.answered.clear()
+    for k in kept {
+      self.answered.push(k)
+    }
+  }
+
+  if !signed_in {
+    if self.offered_key != "" {
+      self.offered_key = ""
+      self.offered_app = ""
+      out.push(PresenceDecision::ClearOffer)
+    }
+    return out
+  }
+
+  match recorder_state {
+    comma_app_state::MeetingRecorder::Recording(_, _) => {
+      if self.recording_manual || self.recording_key == "" {
+        return out
+      }
+      // When the latest OS probe failed or timed out (`Unknown`), never auto-stop on stale absence.
+      if !probe_healthy {
+        self.ending_since = -1L
+        if self.ending_reported {
+          self.ending_reported = false
+          out.push(PresenceDecision::EndingChanged(false))
+        }
+        return out
+      }
+      let mut active_now = false
+      for m in meetings {
+        if m.key == self.recording_key && m.status == "active" {
+          active_now = true
+          break
+        }
+      }
+      if active_now {
+        self.ending_since = -1L
+        if self.ending_reported {
+          self.ending_reported = false
+          out.push(PresenceDecision::EndingChanged(false))
+        }
+      } else if probe_partial {
+        // At least one OS audio session/process was unreadable and could be this tracked meeting: treat absence
+        // as Unknown, clear any ending countdown, and keep recording until a complete read confirms departure.
+        self.ending_since = -1L
+        if self.ending_reported {
+          self.ending_reported = false
+          out.push(PresenceDecision::EndingChanged(false))
+        }
+      } else {
+        let sample_ts = if last_sample_ms >= 0L { last_sample_ms } else { now_ms }
+        if self.ending_since < 0L {
+          self.ending_since = sample_ts
+          if !self.ending_reported {
+            self.ending_reported = true
+            out.push(PresenceDecision::EndingChanged(true))
+          }
+        }
+        // Require a valid absence sample at >= ending_since + ending_grace_ms (never stop purely on wall-clock tick
+        // if no fresh valid absence sample has arrived since the first empty sample).
+        if sample_ts - self.ending_since >= self.ending_grace_ms {
+          let key = self.recording_key
+          if self.ending_reported {
+            self.ending_reported = false
+            out.push(PresenceDecision::EndingChanged(false))
+          }
+          self.ending_since = -1L
+          out.push(PresenceDecision::AutoStop(key))
+        }
+      }
+      return out
+    }
+    comma_app_state::MeetingRecorder::Uploading(_) | comma_app_state::MeetingRecorder::UploadFailed(_, _) => return out
+    _ => ()
+  }
+
+  // Cloud meeting assistant suppression (1:1 with Electron `recorder.ts:1120`):
+  // - `Suppressed`: suppress local auto/ask detection and withdraw any existing offer (never stops manual recording).
+  // - `Unknown`: defer local auto/ask start until initial cloud bot settings + active list resolve.
+  if cloud_bot_suppresses {
+    if self.offered_key != "" || (match recorder_state { comma_app_state::MeetingRecorder::Detected(_) => true; _ => false }) {
+      self.offered_key = ""
+      self.offered_app = ""
+      out.push(PresenceDecision::ClearOffer)
+    }
+    return out
+  }
+  if cloud_bot_unknown {
+    return out
+  }
+  if !probe_healthy {
+    return out
+  }
+
+  // Idle / Detected / Saved: evaluate start policy for the first active unanswered meeting.
+  let mut candidate : Option[DetectedMeeting] = None
+  for m in meetings {
+    if m.status == "active" && !self.answered.contains(m.key) {
+      candidate = Some(m)
+      break
+    }
+  }
+
+  match meeting_start_mode(mode_pref) {
+    MeetingStartMode::StartManual =>
+      if self.offered_key != "" || (match recorder_state { comma_app_state::MeetingRecorder::Detected(_) => true; _ => false }) {
+        self.offered_key = ""
+        self.offered_app = ""
+        out.push(PresenceDecision::ClearOffer)
+      }
+    MeetingStartMode::StartAsk =>
+      match candidate {
+        Some(m) =>
+          if self.offered_key != m.key {
+            self.offered_key = m.key
+            self.offered_app = m.name
+            out.push(PresenceDecision::Offer(m.key, m.name))
+          }
+        None =>
+          if self.offered_key != "" {
+            self.offered_key = ""
+            self.offered_app = ""
+            out.push(PresenceDecision::ClearOffer)
+          }
+      }
+    MeetingStartMode::StartAuto =>
+      match candidate {
+        Some(m) => out.push(PresenceDecision::AutoStart(m.key, m.name))
+        None =>
+          if self.offered_key != "" {
+            self.offered_key = ""
+            self.offered_app = ""
+            out.push(PresenceDecision::ClearOffer)
+          }
+      }
+  }
+  out
+}

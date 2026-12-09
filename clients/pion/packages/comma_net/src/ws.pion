@@ -1,0 +1,1068 @@
+// Single authoritative RFC 6455 WebSocket implementation for `comma_net`: URL parsing, handshake request/validation,
+// strict bidirectional frame codec & incremental parser (shared by Quick Chat live dictation and Router voice calls),
+// and synchronous `WsConn` client over `comma_tls` with end-to-end active deadline watchdogs through HTTP 101.
+
+import "base64"
+import "comma_protocol"
+import "comma_tls"
+import "crypto"
+
+///|
+/// One event received from an open WebSocket connection.
+#derive(Eq, Debug)
+pub enum WsFrame {
+  Text(String)
+  Binary(Bytes)
+  Closed(Int, String)
+}
+
+///|
+/// Parsed `ws://` or `wss://` endpoint: origin (mapped to `http`/`https` for `conn_open`) and request target.
+pub struct WsEndpoint {
+  pub origin : Origin
+  pub target : String
+}
+
+///|
+/// Parses a `ws://` or `wss://` URL into its transport `Origin` and request target (`/path?query`).
+pub fn parse_ws_url(url : String) -> Result[WsEndpoint, String] {
+  let (scheme, rest) = if url.starts_with("wss://") {
+    ("https", url.slice(6, url.length()))
+  } else if url.starts_with("ws://") {
+    ("http", url.slice(5, url.length()))
+  } else {
+    return Err("not a ws(s) URL: " + url)
+  }
+  let slash = rest.index_of("/")
+  let qmark = rest.index_of("?")
+  let cut = if slash >= 0 && qmark >= 0 {
+    if slash < qmark { slash } else { qmark }
+  } else if slash >= 0 {
+    slash
+  } else if qmark >= 0 {
+    qmark
+  } else {
+    rest.length()
+  }
+  let hostport = rest.slice(0, cut)
+  let target = if cut >= rest.length() {
+    "/"
+  } else if rest.code_unit_at(cut) == 0x2F {
+    rest.slice(cut, rest.length())
+  } else {
+    "/" + rest.slice(cut, rest.length())
+  }
+  let o = parse_origin(scheme + "://" + hostport)?
+  Ok(WsEndpoint::{ origin: o, target })
+}
+
+// --- SHA-1 & RFC 6455 handshake key helpers ------------------------------------------------------------------------
+
+let WS_GUID : String = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+///|
+/// SHA-1 digest (20 bytes), used exclusively for RFC 6455 `Sec-WebSocket-Accept`.
+pub fn ws_sha1(data : Bytes) -> Bytes {
+  crypto::sha1(data)
+}
+
+///|
+/// Computes the expected RFC 6455 `Sec-WebSocket-Accept` header value for a client key.
+pub fn ws_accept_key(client_key : String) -> String {
+  base64::encode(ws_sha1((client_key + WS_GUID).to_bytes()))
+}
+
+///|
+/// Generates a fresh 16-byte random base64 `Sec-WebSocket-Key`.
+pub fn ws_random_key() -> String {
+  base64::encode(os_random(16))
+}
+
+// --- RFC 6455 frame codec ------------------------------------------------------------------------------------------
+
+///|
+/// Encodes a single masked client-to-server WebSocket frame (`opcode`: 1 text, 2 binary, 8 close, 9 ping, 10 pong).
+pub fn ws_encode_client_frame(opcode : Int, payload : Bytes, mask : Bytes) -> Bytes {
+  let len = payload.length()
+  let hdr_len = if len < 126 { 2 } else if len < 65536 { 4 } else { 10 }
+  let out = Bytes::new(hdr_len + 4 + len)
+  out[0] = (0x80 | (opcode & 0x0F)).to_byte()
+  if len < 126 {
+    out[1] = (0x80 | len).to_byte()
+  } else if len < 65536 {
+    out[1] = (0x80 | 126).to_byte()
+    out[2] = ((len >> 8) & 0xFF).to_byte()
+    out[3] = (len & 0xFF).to_byte()
+  } else {
+    out[1] = (0x80 | 127).to_byte()
+    let l64 = len.to_int64()
+    for i in 0..<8 {
+      out[2 + i] = ((l64 >> ((7 - i) * 8)) & 0xFFL).to_int().to_byte()
+    }
+  }
+  for i in 0..<4 {
+    out[hdr_len + i] = if i < mask.length() { mask[i] } else { 0.to_byte() }
+  }
+  for i in 0..<len {
+    let m = out[hdr_len + (i % 4)].to_int()
+    out[hdr_len + 4 + i] = (payload[i].to_int() ^ m).to_byte()
+  }
+  out
+}
+
+///|
+/// Convenience helper encoding a masked client frame from a 32-bit seed (`Int64`).
+pub fn ws_encode_client_frame_seeded(opcode : Int, payload : Bytes, mask_seed : Int64) -> Bytes {
+  let mask = Bytes::new(4)
+  mask[0] = (mask_seed & 0xFFL).to_int().to_byte()
+  mask[1] = ((mask_seed >> 8) & 0xFFL).to_int().to_byte()
+  mask[2] = ((mask_seed >> 16) & 0xFFL).to_int().to_byte()
+  mask[3] = ((mask_seed >> 24) & 0xFFL).to_int().to_byte()
+  ws_encode_client_frame(opcode, payload, mask)
+}
+
+///|
+/// Encodes a Close frame payload (empty for `None` or non-wire codes such as reserved `1005`).
+pub fn ws_close_payload(code : Option[Int]) -> Bytes {
+  match code {
+    None => Bytes::new(0)
+    Some(c) =>
+      if !ws_is_valid_close_code(c) {
+        Bytes::new(0)
+      } else {
+        let b = Bytes::new(2)
+        b[0] = ((c >> 8) & 0xFF).to_byte()
+        b[1] = (c & 0xFF).to_byte()
+        b
+      }
+  }
+}
+
+///|
+/// Default maximum reassembled WebSocket message size (16 MiB).
+pub let WS_DEFAULT_MAX_MESSAGE_BYTES : Int = 16777216
+
+///|
+/// Result of one incremental step of `WsParser`.
+/// `ConsumedContinue` means a valid non-final frame was consumed from `buf` and callers MUST keep calling
+/// `step()` without blocking on a network read; `NeedMoreBytes` means `buf` lacks bytes to complete the next frame.
+#derive(Eq, Debug)
+pub enum WsParseStep {
+  NeedMoreBytes
+  ConsumedContinue
+  Frame(WsFrame)
+  Ping(Bytes)
+  Pong(Bytes)
+}
+
+///|
+/// Strict RFC 3629 UTF-8 validator for RFC 6455 Text frames and Close reasons (rejects overlong encodings,
+/// UTF-16 surrogates U+D800..U+DFFF, codepoints > U+10FFFF, stray continuations, and truncated sequences).
+pub fn ws_is_valid_utf8(data : Bytes) -> Bool {
+  let n = data.length()
+  let mut i = 0
+  while i < n {
+    let b0 = data[i].to_int()
+    if b0 <= 0x7F {
+      i = i + 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= n {
+        return false
+      }
+      let b1 = data[i + 1].to_int()
+      if b1 < 0x80 || b1 > 0xBF {
+        return false
+      }
+      i = i + 2
+    } else if b0 == 0xE0 {
+      if i + 2 >= n {
+        return false
+      }
+      let b1 = data[i + 1].to_int()
+      let b2 = data[i + 2].to_int()
+      if b1 < 0xA0 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF {
+        return false
+      }
+      i = i + 3
+    } else if (b0 >= 0xE1 && b0 <= 0xEC) || b0 == 0xEE || b0 == 0xEF {
+      if i + 2 >= n {
+        return false
+      }
+      let b1 = data[i + 1].to_int()
+      let b2 = data[i + 2].to_int()
+      if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF {
+        return false
+      }
+      i = i + 3
+    } else if b0 == 0xED {
+      if i + 2 >= n {
+        return false
+      }
+      let b1 = data[i + 1].to_int()
+      let b2 = data[i + 2].to_int()
+      if b1 < 0x80 || b1 > 0x9F || b2 < 0x80 || b2 > 0xBF {
+        return false
+      }
+      i = i + 3
+    } else if b0 == 0xF0 {
+      if i + 3 >= n {
+        return false
+      }
+      let b1 = data[i + 1].to_int()
+      let b2 = data[i + 2].to_int()
+      let b3 = data[i + 3].to_int()
+      if b1 < 0x90 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+        return false
+      }
+      i = i + 4
+    } else if b0 >= 0xF1 && b0 <= 0xF3 {
+      if i + 3 >= n {
+        return false
+      }
+      let b1 = data[i + 1].to_int()
+      let b2 = data[i + 2].to_int()
+      let b3 = data[i + 3].to_int()
+      if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+        return false
+      }
+      i = i + 4
+    } else if b0 == 0xF4 {
+      if i + 3 >= n {
+        return false
+      }
+      let b1 = data[i + 1].to_int()
+      let b2 = data[i + 2].to_int()
+      let b3 = data[i + 3].to_int()
+      if b1 < 0x80 || b1 > 0x8F || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+        return false
+      }
+      i = i + 4
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Whether `code` is a valid wire status code for an RFC 6455 Close frame (§7.4.1 + IANA 1012-1014).
+pub fn ws_is_valid_close_code(code : Int) -> Bool {
+  (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+}
+
+///|
+/// Incremental, stateful RFC 6455 frame receiver holding cross-call fragmentation buffers and enforcing strict
+/// directional masking (`expect_masked=false` for client reading server frames, `expect_masked=true` for server
+/// reading masked client frames), RSV=0, control frame <= 125 & FIN=1, minimal payload length encodings,
+/// valid continuation/interleaving state, strict UTF-8, and bounded message sizes.
+pub struct WsParser {
+  mut buf : Bytes
+  mut frag_op : Int
+  mut frag_buf : Bytes
+  pub expect_masked : Bool
+  pub max_message_bytes : Int
+  pub max_text_bytes : Int
+  pub max_binary_bytes : Int
+}
+
+pub fn WsParser::new(
+  initial~ : Bytes = Bytes::new(0),
+  max_message_bytes~ : Int = WS_DEFAULT_MAX_MESSAGE_BYTES,
+  expect_masked~ : Bool = false,
+  max_text_bytes~ : Int = 0,
+  max_binary_bytes~ : Int = 0,
+) -> WsParser {
+  let def_max = if max_message_bytes > 0 { max_message_bytes } else { WS_DEFAULT_MAX_MESSAGE_BYTES }
+  WsParser::{
+    buf: initial,
+    frag_op: 0,
+    frag_buf: Bytes::new(0),
+    expect_masked,
+    max_message_bytes: def_max,
+    max_text_bytes: if max_text_bytes > 0 { max_text_bytes } else { def_max },
+    max_binary_bytes: if max_binary_bytes > 0 { max_binary_bytes } else { def_max },
+  }
+}
+
+pub fn WsParser::has_buffered(self : WsParser) -> Bool {
+  self.buf.length() > 0
+}
+
+pub fn WsParser::feed(self : WsParser, chunk : Bytes) -> Unit {
+  if chunk.length() > 0 {
+    self.buf = if self.buf.length() == 0 { chunk } else { self.buf.concat(chunk) }
+  }
+}
+
+///|
+/// Advances through any complete non-final fragments and returns the next complete frame/control event,
+/// or `Ok(None)` when more network bytes are needed.
+pub fn WsParser::next_event(self : WsParser) -> Result[Option[WsParseStep], (Int, String)] {
+  while true {
+    match self.step()? {
+      WsParseStep::ConsumedContinue => ()
+      WsParseStep::NeedMoreBytes => return Ok(None)
+      other => return Ok(Some(other))
+    }
+  }
+  Ok(None)
+}
+
+///|
+/// Parses at most one RFC 6455 frame from buffered bytes. Returns `Err((close_code, reason))` on protocol violation.
+pub fn WsParser::step(self : WsParser) -> Result[WsParseStep, (Int, String)] {
+  if self.buf.length() < 2 {
+    return Ok(WsParseStep::NeedMoreBytes)
+  }
+  let b0 = self.buf[0].to_int()
+  let b1 = self.buf[1].to_int()
+  if (b0 & 0x70) != 0 {
+    return Err((1002, "websocket reserved RSV bits set"))
+  }
+  let fin = (b0 & 0x80) != 0
+  let opcode = b0 & 0x0F
+  let masked = (b1 & 0x80) != 0
+  if masked != self.expect_masked {
+    return Err((1002, if self.expect_masked { "websocket client frame must be masked" } else { "websocket server frame must not be masked" }))
+  }
+  let len7 = b1 & 0x7F
+  let is_control = opcode >= 8
+  if is_control {
+    if opcode != 8 && opcode != 9 && opcode != 10 {
+      return Err((1002, "websocket unknown control opcode"))
+    }
+    if !fin {
+      return Err((1002, "websocket control frame must not be fragmented"))
+    }
+    if len7 > 125 {
+      return Err((1002, "websocket control frame payload exceeds 125 bytes"))
+    }
+  } else if opcode != 0 && opcode != 1 && opcode != 2 {
+    return Err((1002, "websocket unknown data opcode"))
+  }
+
+  let limit = if is_control {
+    125
+  } else if opcode == 2 || (opcode == 0 && self.frag_op == 2) {
+    self.max_binary_bytes
+  } else {
+    self.max_text_bytes
+  }
+  let mut hdr_len = 2
+  let mut payload_len = len7
+  if len7 == 126 {
+    if self.buf.length() < 4 {
+      return Ok(WsParseStep::NeedMoreBytes)
+    }
+    payload_len = (self.buf[2].to_int() << 8) | self.buf[3].to_int()
+    if payload_len < 126 {
+      return Err((1002, "websocket non-minimal 16-bit payload length"))
+    }
+    hdr_len = 4
+  } else if len7 == 127 {
+    if self.buf.length() < 10 {
+      return Ok(WsParseStep::NeedMoreBytes)
+    }
+    if (self.buf[2].to_int() & 0x80) != 0 {
+      return Err((1002, "websocket 64-bit length MSB must be 0"))
+    }
+    let mut l64 = 0L
+    for i in 0..<8 {
+      l64 = (l64 << 8) | self.buf[2 + i].to_int().to_int64()
+    }
+    if l64 < 65536L {
+      return Err((1002, "websocket non-minimal 64-bit payload length"))
+    }
+    if l64 > limit.to_int64() {
+      return Err((1009, "websocket message exceeds maximum size"))
+    }
+    payload_len = l64.to_int()
+    hdr_len = 10
+  }
+  if payload_len > limit {
+    return Err((1009, "websocket message exceeds maximum size"))
+  }
+  if !is_control && self.frag_buf.length() + payload_len > limit {
+    return Err((1009, "websocket fragmented message exceeds maximum size"))
+  }
+  let mask_len = if masked { 4 } else { 0 }
+  let total = hdr_len + mask_len + payload_len
+  if self.buf.length() < total {
+    return Ok(WsParseStep::NeedMoreBytes)
+  }
+  let payload = if payload_len > 0 {
+    if masked {
+      let out = Bytes::new(payload_len)
+      let m0 = self.buf[hdr_len].to_int()
+      let m1 = self.buf[hdr_len + 1].to_int()
+      let m2 = self.buf[hdr_len + 2].to_int()
+      let m3 = self.buf[hdr_len + 3].to_int()
+      let ms : FixedArray[Int] = [m0, m1, m2, m3]
+      for i in 0..<payload_len {
+        out[i] = (self.buf[hdr_len + 4 + i].to_int() ^ ms[i & 3]).to_byte()
+      }
+      out
+    } else {
+      self.buf.slice(hdr_len, total)
+    }
+  } else {
+    Bytes::new(0)
+  }
+  self.buf = self.buf.slice(total, self.buf.length())
+
+  if opcode == 9 {
+    return Ok(WsParseStep::Ping(payload))
+  }
+  if opcode == 10 {
+    return Ok(WsParseStep::Pong(payload))
+  }
+  if opcode == 8 {
+    if payload.length() == 1 {
+      return Err((1002, "websocket close payload of length 1 is invalid"))
+    }
+    // RFC 6455 §7.1.5: an empty Close frame carries no status code on the wire; surface local code 1005 (No Status Rcvd).
+    let code = if payload.length() >= 2 { (payload[0].to_int() << 8) | payload[1].to_int() } else { 1005 }
+    if payload.length() >= 2 && !ws_is_valid_close_code(code) {
+      return Err((1002, "websocket invalid close status code"))
+    }
+    let reason = if payload.length() > 2 {
+      let rb = payload.slice(2, payload.length())
+      if !ws_is_valid_utf8(rb) {
+        return Err((1007, "websocket invalid UTF-8 in close reason"))
+      }
+      rb.to_string()
+    } else {
+      ""
+    }
+    return Ok(WsParseStep::Frame(WsFrame::Closed(code, reason)))
+  }
+
+  // Data frames: opcode 0 (continuation), 1 (text), 2 (binary)
+  if opcode == 0 {
+    if self.frag_op == 0 {
+      return Err((1002, "websocket unexpected continuation frame"))
+    }
+  } else {
+    if self.frag_op != 0 {
+      return Err((1002, "websocket interleaved data frame during fragmented message"))
+    }
+  }
+  let effective_op = if opcode == 0 { self.frag_op } else { opcode }
+  if !fin {
+    if opcode != 0 {
+      self.frag_op = opcode
+    }
+    self.frag_buf = if self.frag_buf.length() == 0 { payload } else { self.frag_buf.concat(payload) }
+    // A valid fragment was consumed; callers must keep parsing remaining buffered bytes before calling conn_read.
+    return Ok(WsParseStep::ConsumedContinue)
+  }
+  let whole = if self.frag_buf.length() > 0 { self.frag_buf.concat(payload) } else { payload }
+  self.frag_op = 0
+  self.frag_buf = Bytes::new(0)
+  if effective_op == 1 {
+    if !ws_is_valid_utf8(whole) {
+      return Err((1007, "websocket invalid UTF-8 in text frame"))
+    }
+    Ok(WsParseStep::Frame(WsFrame::Text(whole.to_string())))
+  } else {
+    Ok(WsParseStep::Frame(WsFrame::Binary(whole)))
+  }
+}
+
+///|
+/// Validates the HTTP/1.1 101 Switching Protocols response headers per RFC 6455 §4.1.
+/// Returns the negotiated `Sec-WebSocket-Protocol` (or `""` if none).
+pub fn ws_validate_handshake(
+  head_text : String,
+  want_accept : String,
+  subprotocols : Array[String],
+  require_subprotocol~ : Bool = false,
+) -> Result[String, String] {
+  let lines = head_text.split("\r\n")
+  if lines.length() == 0 {
+    return Err("empty websocket handshake")
+  }
+  let status_parts = lines[0].split(" ")
+  let status = if status_parts.length() >= 2 { status_parts[1].to_int().unwrap_or(0) } else { 0 }
+  if status != 101 {
+    return Err("websocket upgrade refused (" + status.to_string() + ")")
+  }
+  let mut got_accept = ""
+  let mut accept_count = 0
+  let mut has_upgrade_ws = false
+  let mut has_conn_upgrade = false
+  let mut selected_subprotocol = ""
+  let mut subprotocol_count = 0
+  let mut got_extensions = ""
+  for i in 1..<lines.length() {
+    let line = lines[i]
+    let colon = line.index_of(":")
+    if colon > 0 {
+      let name = comma_protocol::ascii_lower(line.slice(0, colon).trim())
+      let hval = line.slice(colon + 1, line.length()).trim()
+      if name == "sec-websocket-accept" {
+        accept_count = accept_count + 1
+        got_accept = hval
+      } else if name == "upgrade" {
+        for tok in hval.split(",") {
+          if comma_protocol::ascii_lower(tok.trim()) == "websocket" {
+            has_upgrade_ws = true
+          }
+        }
+      } else if name == "connection" {
+        for tok in hval.split(",") {
+          if comma_protocol::ascii_lower(tok.trim()) == "upgrade" {
+            has_conn_upgrade = true
+          }
+        }
+      } else if name == "sec-websocket-protocol" {
+        subprotocol_count = subprotocol_count + 1
+        selected_subprotocol = hval
+      } else if name == "sec-websocket-extensions" && hval != "" {
+        got_extensions = hval
+      }
+    }
+  }
+  if !has_upgrade_ws {
+    return Err("websocket handshake missing Upgrade: websocket")
+  }
+  if !has_conn_upgrade {
+    return Err("websocket handshake missing Connection: Upgrade")
+  }
+  if accept_count != 1 || got_accept != want_accept {
+    return Err("websocket accept key mismatch")
+  }
+  if got_extensions != "" {
+    return Err("websocket server negotiated unrequested extension: " + got_extensions)
+  }
+  if subprotocol_count > 1 {
+    return Err("websocket handshake returned multiple Sec-WebSocket-Protocol headers")
+  }
+  if selected_subprotocol != "" {
+    let mut allowed = false
+    for p in subprotocols {
+      if p == selected_subprotocol {
+        allowed = true
+      }
+    }
+    if !allowed {
+      return Err("websocket server selected unrequested subprotocol: " + selected_subprotocol)
+    }
+  } else if require_subprotocol {
+    return Err("websocket handshake missing required Sec-WebSocket-Protocol")
+  }
+  Ok(selected_subprotocol)
+}
+
+///|
+/// An open RFC 6455 WebSocket connection over `comma_net::Conn`.
+/// Owned and driven on a single thread (so platform TLS stacks like OpenSSL never overlap `SSL_read` and `SSL_write`);
+/// cancel any blocked read from another thread via the `comma_tls::Interrupt` passed to `ws_connect`.
+pub struct WsConn {
+  conn : Conn
+  intr : comma_tls::Interrupt
+  mut closed : Bool
+  pub selected_subprotocol : String
+  parser : WsParser
+}
+
+///|
+/// Whether the connection already has buffered bytes or the underlying socket becomes readable within `timeout_ms`.
+pub fn WsConn::poll_readable(self : WsConn, timeout_ms : Int) -> Bool {
+  if self.parser.has_buffered() {
+    return true
+  }
+  if self.closed || self.intr.fired() {
+    return false
+  }
+  match self.conn {
+    Conn::Plain(fd, _) => comma_tls::plain_readable(fd, timeout_ms)
+    Conn::Secure(c) => comma_tls::secure_readable(c, timeout_ms)
+  }
+}
+
+///|
+/// Whether this connection runs over a TLS stack that may buffer decrypted/encrypted records beyond the raw TCP fd
+/// (OpenSSL BIO, Windows Schannel `enc_buf`, or macOS Network.framework relay), meaning `poll_readable(fd)` alone
+/// must not be treated as proof that no further TLS records are already buffered.
+pub fn WsConn::uses_tls_buffering(self : WsConn) -> Bool {
+  match self.conn {
+    Conn::Plain(_, _) => false
+    Conn::Secure(_) => true
+  }
+}
+
+///|
+/// Whether this connection runs over a TLS stack with an internal loopback relay (`Network.framework` on macOS/iOS).
+pub fn WsConn::uses_relay(self : WsConn) -> Bool {
+  match self.conn {
+    Conn::Plain(_, _) => false
+    Conn::Secure(_) => comma_tls::secure_uses_relay()
+  }
+}
+
+///|
+/// Sends a binary frame (e.g. 16 kHz mono s16le PCM).
+pub fn WsConn::send_binary(self : WsConn, w : World, data : Bytes) -> Result[Unit, String] {
+  if self.closed || self.intr.fired() {
+    return Err("closed")
+  }
+  let frame = ws_encode_client_frame(2, data, os_random(4))
+  conn_write(w, self.conn, frame.to_string())
+}
+
+///|
+/// Sends a UTF-8 text frame (e.g. `{"type":"end"}`).
+pub fn WsConn::send_text(self : WsConn, w : World, text : String) -> Result[Unit, String] {
+  if self.closed || self.intr.fired() {
+    return Err("closed")
+  }
+  let frame = ws_encode_client_frame(1, text.to_bytes(), os_random(4))
+  conn_write(w, self.conn, frame.to_string())
+}
+
+///|
+/// Sends an RFC 6455 Ping control frame (opcode 0x9).
+pub fn WsConn::send_ping(self : WsConn, w : World, payload~ : Bytes = Bytes::new(0)) -> Result[Unit, String] {
+  if self.closed || self.intr.fired() {
+    return Err("closed")
+  }
+  let frame = ws_encode_client_frame(9, payload, os_random(4))
+  conn_write(w, self.conn, frame.to_string())
+}
+
+///|
+/// Sends a close frame and closes the underlying socket.
+/// Per RFC 6455 §7.4.1, reserved local-only codes such as 1005 are never placed on the wire (an empty
+/// Close payload is sent instead).
+pub fn WsConn::close(self : WsConn, w : World, code~ : Int = 1000) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  let body = if ws_is_valid_close_code(code) {
+    let b = Bytes::new(2)
+    b[0] = ((code >> 8) & 0xFF).to_byte()
+    b[1] = (code & 0xFF).to_byte()
+    b
+  } else {
+    Bytes::new(0)
+  }
+  let frame = ws_encode_client_frame(8, body, os_random(4))
+  let _ = conn_write(w, self.conn, frame.to_string())
+  conn_close(w, self.conn)
+}
+
+fn WsConn::recv_inner(self : WsConn, w : World, stop_on_pong : Bool) -> Result[Option[WsFrame], String] {
+  while !self.closed && !self.intr.fired() {
+    match self.parser.step() {
+      Ok(WsParseStep::ConsumedContinue) => ()
+      Ok(WsParseStep::NeedMoreBytes) => {
+        if self.intr.fired() || self.closed {
+          return Err("cancelled")
+        }
+        let chunk = conn_read(w, self.conn)
+        if chunk.length() == 0 {
+          return Err("eof")
+        }
+        self.parser.feed(chunk)
+      }
+      Ok(WsParseStep::Ping(payload)) => {
+        let pong = ws_encode_client_frame(10, payload, os_random(4))
+        let _ = conn_write(w, self.conn, pong.to_string())
+      }
+      Ok(WsParseStep::Pong(_)) =>
+        if stop_on_pong {
+          return Ok(None)
+        }
+      Ok(WsParseStep::Frame(f)) => {
+        match f {
+          WsFrame::Closed(code, _) => {
+            // RFC 6455 §5.5.1 + §7.1.5 + §7.4.1: echo a masked Close frame back (empty payload when peer omitted
+            // a status code, i.e., local code 1005 — never sending reserved code 1005 on the wire).
+            self.close(w, code~)
+          }
+          _ => ()
+        }
+        return Ok(Some(f))
+      }
+      Err((code, msg)) => {
+        self.close(w, code~)
+        return Err(msg)
+      }
+    }
+  }
+  Err("closed")
+}
+
+///|
+/// Reads the next complete message frame (handling fragmentation and replying to ping with pong).
+pub fn WsConn::recv(self : WsConn, w : World) -> Result[WsFrame, String] {
+  match self.recv_inner(w, false)? {
+    Some(f) => Ok(f)
+    None => Err("closed")
+  }
+}
+
+///|
+/// Reads incoming frames and passes each to `on_frame` until a Pong frame arrives, `on_frame` returns `false`,
+/// or the connection closes.
+pub fn WsConn::recv_until_pong(self : WsConn, w : World, on_frame : (WsFrame) -> Bool) -> Result[Unit, String] {
+  while !self.closed && !self.intr.fired() {
+    match self.recv_inner(w, true)? {
+      None => return Ok(())
+      Some(f) => {
+        let keep = on_frame(f)
+        if !keep || f is WsFrame::Closed(_, _) {
+          return Ok(())
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+///|
+/// Builds the RFC 6455 HTTP/1.1 Upgrade request with optional custom headers and `Sec-WebSocket-Protocol` subprotocols.
+pub fn ws_handshake_request(
+  host_header : String,
+  req_target : String,
+  key : String,
+  headers~ : Array[(String, String)] = [],
+  subprotocols~ : Array[String] = [],
+  proxy_auth~ : String = "",
+) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("GET " + req_target + " HTTP/1.1\r\n")
+  sb.write_string("host: " + host_header + "\r\n")
+  sb.write_string("upgrade: websocket\r\n")
+  sb.write_string("connection: Upgrade\r\n")
+  sb.write_string("sec-websocket-key: " + key + "\r\n")
+  sb.write_string("sec-websocket-version: 13\r\n")
+  if subprotocols.length() > 0 {
+    sb.write_string("sec-websocket-protocol: " + subprotocols.join(", ") + "\r\n")
+  }
+  for h in headers {
+    if h.0 != "" {
+      sb.write_string(h.0 + ": " + h.1 + "\r\n")
+    }
+  }
+  if proxy_auth != "" {
+    sb.write_string(proxy_auth)
+  }
+  sb.write_string("\r\n")
+  sb.to_string()
+}
+
+fn ws_remaining_ms(deadline_us : Int64) -> Int {
+  if deadline_us <= 0L {
+    return 0
+  }
+  let rem = ((deadline_us - clock_monotonic_us()) / 1000L).to_int()
+  if rem <= 0 { -1 } else { rem }
+}
+
+fn ws_set_conn_timeouts(conn : Conn, read_ms : Int, write_ms : Int) -> Unit {
+  match conn {
+    Conn::Plain(fd, _) => {
+      let _ = comma_tls::plain_set_read_timeout(fd, read_ms)
+      let _ = comma_tls::plain_set_write_timeout(fd, write_ms)
+    }
+    Conn::Secure(c) => {
+      let _ = comma_tls::secure_set_read_timeout(c, read_ms)
+      let _ = comma_tls::secure_set_write_timeout(c, write_ms)
+    }
+  }
+}
+
+fn ws_connect_tcp(w : World, host : String, port : Int, intr : comma_tls::Interrupt, deadline_us : Int64) -> Result[Int, String] {
+  if intr.fired() {
+    return Err("cancelled")
+  }
+  if deadline_us > 0L {
+    let rem = ws_remaining_ms(deadline_us)
+    if rem < 0 {
+      return Err("websocket connect timeout")
+    }
+    comma_tls::plain_connect_timeout(w, host, port, rem, intr)
+  } else {
+    comma_tls::plain_connect(w, host, port, intr)
+  }
+}
+
+fn ws_tunnel_through(
+  w : World,
+  fd : Int,
+  proxy : ProxyServer,
+  o : Origin,
+  intr : comma_tls::Interrupt,
+  deadline_us : Int64,
+) -> Result[Unit, String] {
+  if deadline_us > 0L {
+    let rem = ws_remaining_ms(deadline_us)
+    if rem < 0 {
+      return Err("websocket proxy tunnel timeout")
+    }
+    let _ = comma_tls::plain_set_read_timeout(fd, rem)
+    let _ = comma_tls::plain_set_write_timeout(fd, rem)
+  }
+  if tcp_write(w, fd, connect_request(proxy, o)) < 0 {
+    return Err("the proxy closed the connection")
+  }
+  let head = StringBuilder::new()
+  let mut seen = ""
+  while true {
+    if intr.fired() {
+      return Err("cancelled")
+    }
+    if deadline_us > 0L {
+      let rem = ws_remaining_ms(deadline_us)
+      if rem < 0 {
+        return Err("websocket proxy tunnel timeout")
+      }
+      let _ = comma_tls::plain_set_read_timeout(fd, rem)
+    }
+    let got = tcp_read(w, fd, 1)
+    if got.length() == 0 {
+      return Err(if deadline_us > 0L && ws_remaining_ms(deadline_us) < 0 {
+        "websocket proxy tunnel timeout"
+      } else {
+        "the proxy closed the connection before it answered CONNECT"
+      })
+    }
+    head.write_string(got)
+    seen = head.to_string()
+    if seen.ends_with("\r\n\r\n") {
+      break
+    }
+    if seen.length() > 16384 {
+      return Err("the proxy's answer to CONNECT is too large")
+    }
+  }
+  let line_end = seen.index_of("\r\n")
+  let parts = seen.slice(0, line_end).split(" ")
+  let status = if parts.length() >= 2 { parts[1].to_int().unwrap_or(0) } else { 0 }
+  if status >= 200 && status < 300 {
+    Ok(())
+  } else if status == 407 {
+    Err("the proxy asks for credentials (407)")
+  } else {
+    Err("the proxy refused the tunnel to " + o.host + " (" + status.to_string() + ")")
+  }
+}
+
+fn ws_fail_close(
+  w : World,
+  conn : Conn,
+  dl : comma_tls::SockDeadline,
+  intr : comma_tls::Interrupt,
+  fallback : String,
+) -> String {
+  // Always disarm strictly BEFORE closing `conn` so the watchdog can never touch a closed/reused descriptor.
+  let timed_out = dl.disarm()
+  conn_close(w, conn)
+  if intr.fired() {
+    "cancelled"
+  } else if timed_out {
+    "websocket handshake timeout"
+  } else {
+    fallback
+  }
+}
+
+fn ws_conn_open(
+  w : World,
+  o : Origin,
+  proxy : Option[ProxyServer],
+  intr : comma_tls::Interrupt,
+  deadline_us : Int64,
+  verify_cert : Bool,
+) -> Result[(Conn, Bool, comma_tls::SockDeadline), String] {
+  if o.scheme != "https" && !is_loopback_host(o.host) {
+    return Err("plain http is only for a loopback API, not " + o.host)
+  }
+  let via = match proxy {
+    Some(p) =>
+      match ws_connect_tcp(w, p.host, p.port, intr, deadline_us) {
+        Ok(fd) => Some((p, fd))
+        Err(_) =>
+          if intr.fired() {
+            return Err("cancelled")
+          } else if deadline_us > 0L && ws_remaining_ms(deadline_us) < 0 {
+            return Err("websocket connect timeout")
+          } else {
+            None
+          }
+      }
+    None => None
+  }
+  let (fd, absolute) = match via {
+    Some((p, pfd)) =>
+      if o.scheme == "https" {
+        match ws_tunnel_through(w, pfd, p, o, intr, deadline_us) {
+          Ok(_) => (pfd, false)
+          Err(e) => {
+            comma_tls::plain_close(w, pfd, intr)
+            return Err(if intr.fired() { "cancelled" } else { e })
+          }
+        }
+      } else {
+        (pfd, true)
+      }
+    None => (ws_connect_tcp(w, o.host, o.port, intr, deadline_us)?, false)
+  }
+  // Arm ONE active per-socket absolute deadline watchdog covering BOTH TLS handshake AND HTTP/1.1 101 upgrade
+  // (including macOS Network.framework relay & read) until HTTP 101 finishes or error cleanup disarms before close.
+  let dl = if deadline_us > 0L {
+    let rem = ws_remaining_ms(deadline_us)
+    if rem < 0 {
+      comma_tls::plain_close(w, fd, intr)
+      return Err("websocket handshake timeout")
+    }
+    let _ = comma_tls::plain_set_read_timeout(fd, rem)
+    let _ = comma_tls::plain_set_write_timeout(fd, rem)
+    comma_tls::SockDeadline::arm(fd, rem)
+  } else {
+    comma_tls::SockDeadline::none()
+  }
+  if o.scheme == "https" {
+    let c = comma_tls::secure_over_with_deadline(w, fd, o.host, intr, dl, verify_cert~)?
+    Ok((Conn::Secure(c), false, dl))
+  } else {
+    Ok((Conn::Plain(fd, intr), absolute, dl))
+  }
+}
+
+fn ws_connect_impl(
+  w : World,
+  url : String,
+  intr : comma_tls::Interrupt,
+  headers : Array[(String, String)],
+  subprotocols : Array[String],
+  connect_timeout_ms : Int,
+  write_timeout_ms : Int,
+  max_message_bytes : Int,
+  verify_cert : Bool,
+) -> Result[WsConn, String] {
+  let deadline_us = if connect_timeout_ms > 0 {
+    clock_monotonic_us() + connect_timeout_ms.to_int64() * 1000L
+  } else {
+    0L
+  }
+  let ep = parse_ws_url(url)?
+  if !verify_cert && !is_loopback_host(ep.origin.host) {
+    return Err("insecure test TLS is strictly limited to loopback hosts")
+  }
+  let proxy = if !verify_cert && is_loopback_host(ep.origin.host) {
+    None
+  } else {
+    current_proxy_settings(w).for_origin(ep.origin)
+  }
+  let (conn, absolute, dl) = ws_conn_open(w, ep.origin, proxy, intr, deadline_us, verify_cert)?
+  let key = ws_random_key()
+  let want_accept = ws_accept_key(key)
+  let req_target = if absolute {
+    "http://" + ep.origin.host_header() + ep.target
+  } else {
+    ep.target
+  }
+  let proxy_auth = match proxy {
+    Some(p) if absolute =>
+      match p.authorization {
+        Some(a) => "proxy-authorization: " + a + "\r\n"
+        None => ""
+      }
+    _ => ""
+  }
+  let req = ws_handshake_request(ep.origin.host_header(), req_target, key, headers~, subprotocols~, proxy_auth~)
+  if deadline_us > 0L {
+    let rem = ws_remaining_ms(deadline_us)
+    if rem < 0 {
+      return Err(ws_fail_close(w, conn, dl, intr, "websocket handshake timeout"))
+    }
+    ws_set_conn_timeouts(conn, rem, rem)
+  }
+  match conn_write(w, conn, req) {
+    Ok(_) => ()
+    Err(e) => return Err(ws_fail_close(w, conn, dl, intr, e))
+  }
+  let mut raw = Bytes::new(0)
+  let mut split = -1
+  while split < 0 {
+    if intr.fired() {
+      return Err(ws_fail_close(w, conn, dl, intr, "cancelled"))
+    }
+    if deadline_us > 0L {
+      let rem = ws_remaining_ms(deadline_us)
+      if rem < 0 {
+        return Err(ws_fail_close(w, conn, dl, intr, "websocket handshake timeout"))
+      }
+      ws_set_conn_timeouts(conn, rem, rem)
+    }
+    let chunk = conn_read(w, conn)
+    if chunk.length() == 0 {
+      let msg = if deadline_us > 0L && ws_remaining_ms(deadline_us) < 0 {
+        "websocket handshake timeout"
+      } else {
+        "websocket handshake eof"
+      }
+      return Err(ws_fail_close(w, conn, dl, intr, msg))
+    }
+    raw = raw.concat(chunk)
+    let text = raw.to_string()
+    let at = text.index_of("\r\n\r\n")
+    if at >= 0 {
+      split = at
+      break
+    }
+    if raw.length() > 16384 {
+      return Err(ws_fail_close(w, conn, dl, intr, "websocket handshake header too large"))
+    }
+  }
+  let head_text = raw.slice(0, split).to_string()
+  let leftover = raw.slice(split + 4, raw.length())
+  let selected_subprotocol = match ws_validate_handshake(head_text, want_accept, subprotocols) {
+    Ok(sp) => sp
+    Err(e) => return Err(ws_fail_close(w, conn, dl, intr, e))
+  }
+  // Disarm active deadline watchdog now that HTTP 101 validation has succeeded.
+  if dl.disarm() {
+    conn_close(w, conn)
+    return Err("websocket handshake timeout")
+  }
+  // Upgrade succeeded: restore blocking reads (cancelled via `intr`) and configure steady-state write timeout.
+  ws_set_conn_timeouts(conn, 0, if write_timeout_ms > 0 { write_timeout_ms } else { 0 })
+  Ok(WsConn::{ conn, intr, closed: false, selected_subprotocol, parser: WsParser::new(initial=leftover, max_message_bytes~) })
+}
+
+///|
+/// Opens a WebSocket connection to `url` (`wss://` or loopback `ws://`), completing the RFC 6455 HTTP/1.1 upgrade
+/// handshake under a single end-to-end `connect_timeout_ms` deadline covering DNS, address traversal, proxy CONNECT,
+/// TLS handshake, and HTTP 101 upgrade.
+pub fn ws_connect(
+  w : World,
+  url : String,
+  intr : comma_tls::Interrupt,
+  headers~ : Array[(String, String)] = [],
+  subprotocols~ : Array[String] = [],
+  connect_timeout_ms~ : Int = 8000,
+  write_timeout_ms~ : Int = 5000,
+  max_message_bytes~ : Int = WS_DEFAULT_MAX_MESSAGE_BYTES,
+) -> Result[WsConn, String] {
+  ws_connect_impl(w, url, intr, headers, subprotocols, connect_timeout_ms, write_timeout_ms, max_message_bytes, true)
+}
+
+///|
+/// Loopback-only test variant of `ws_connect` accepting self-signed localhost certificates (never used for production).
+pub fn ws_connect_insecure_for_test(
+  w : World,
+  url : String,
+  intr : comma_tls::Interrupt,
+  headers~ : Array[(String, String)] = [],
+  subprotocols~ : Array[String] = [],
+  connect_timeout_ms~ : Int = 8000,
+  write_timeout_ms~ : Int = 5000,
+  max_message_bytes~ : Int = WS_DEFAULT_MAX_MESSAGE_BYTES,
+) -> Result[WsConn, String] {
+  ws_connect_impl(w, url, intr, headers, subprotocols, connect_timeout_ms, write_timeout_ms, max_message_bytes, false)
+}

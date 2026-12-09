@@ -169,6 +169,7 @@ test "P1-229 batch: single snapshot with 2 incoming requests + 1 invite join ren
       title: "",
       content,
       status: "pending",
+      task_status: "",
       created_ms: comma_app_state::fixture_now_ms,
       decline_reason: "",
       cft: None,

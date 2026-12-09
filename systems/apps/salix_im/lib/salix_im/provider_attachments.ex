@@ -5,6 +5,8 @@ defmodule SalixIM.ProviderAttachments do
 
   alias SalixIM.Ports.AgentWorkspace
 
+  @billing_exhaustion_scopes ~w(team_member_cap team_pool_exhausted org_spend_cap_exceeded)
+
   def stage(agent_id, attachments) do
     with {:ok, prepared, prepare_failures} <- prepare(agent_id, attachments),
          {:ok, staged, publish_failures} <- publish(agent_id, prepared) do
@@ -99,7 +101,16 @@ defmodule SalixIM.ProviderAttachments do
     attachment
     |> Map.drop(["to_blob"])
     |> Map.put("stage_error", attachment_error_class(reason))
+    |> put_nonblank("stage_exhaustion_scope", attachment_exhaustion_scope(reason))
   end
+
+  defp attachment_exhaustion_scope({:billing_unavailable, decision}) when is_map(decision) do
+    scope = Map.get(decision, :exhaustion_scope) || Map.get(decision, "exhaustion_scope")
+    scope = if is_atom(scope) and not is_nil(scope), do: Atom.to_string(scope), else: scope
+    if scope in @billing_exhaustion_scopes, do: scope
+  end
+
+  defp attachment_exhaustion_scope(_reason), do: nil
 
   # `decision` is a `BillingCore.FeeControl.Decision` struct in production
   # (no Access) or a map in tests: read it with `Map.get`.

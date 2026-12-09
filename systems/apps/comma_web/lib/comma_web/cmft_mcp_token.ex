@@ -31,11 +31,12 @@ defmodule CommaWeb.CmftMcpToken do
   and act with that person's credentials and sign-ins or send Task requests
   for them. Comma's dispatch is the only authority for these ids:
   `CommaWeb.StationMcp` takes the person a tool acts for, the catalog, and
-  the source of `task_request.targets`/`task_request.send` only from the ids
+  the source of `task_request.targets`/`task_request.send`/`task_request.list`/
+  `task_request.update` only from the ids
   the token signs that the call also names (all signed ids when it names
   none). A token without the claim, a station call without a token, or no
   common id binds no input: no person, and `cmft_source_binding_required` for
-  those two tools.
+  those source-bound tools.
 
   A token minted for a Swarm Task Request's own thread also signs `srq_id`
   and `thread_key` (`cft_req:<srq_id>`). Threat: `task_request.report`

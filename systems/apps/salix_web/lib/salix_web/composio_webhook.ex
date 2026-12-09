@@ -83,6 +83,8 @@ defmodule SalixWeb.ComposioWebhook do
         "compacted" => true
       }
 
+      signaled = signal(group, metadata)
+
       # At most 100 active subscribers per Group. Each batch has 20 workers,
       # and each owner call has the existing five-second delivery deadline.
       results =
@@ -96,8 +98,6 @@ defmodule SalixWeb.ComposioWebhook do
           on_timeout: :kill_task
         )
         |> Enum.to_list()
-
-      signaled = signal(group, metadata)
 
       cond do
         Enum.any?(results, &match?({:ok, {:error, :mailbox_full}}, &1)) ->

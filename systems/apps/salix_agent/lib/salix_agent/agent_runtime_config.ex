@@ -67,7 +67,7 @@ defmodule SalixAgent.AgentRuntimeConfig do
         %{}
         |> put_prompt("system_prompt", agent["system_prompt"])
         |> put_prompt("router_system_prompt", agent["router_system_prompt"])
-        |> put_prompt("reply_style", agent["reply_style"])
+        |> put_prompt("reply_style", normalize_reply_style(agent["reply_style"]))
     }
   end
 
@@ -84,6 +84,9 @@ defmodule SalixAgent.AgentRuntimeConfig do
   end
 
   defp disabled_tools(_tools), do: []
+
+  defp normalize_reply_style("concise"), do: "chat"
+  defp normalize_reply_style(style), do: style
 
   defp put_prompt(prompts, _key, nil), do: prompts
   defp put_prompt(prompts, _key, ""), do: prompts

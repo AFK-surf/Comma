@@ -1,0 +1,465 @@
+// A desktop meeting's Task end to end through `FakeHost` (meeting_tasks.pion, meeting_outputs.pion): its entry and
+// controls, a recording longer than 30 minutes sent in parts read from its file (never held), its finalize retried
+// 5 s after a 503, its outputs archived next to it and its Task named, a restart that resumes an upload or recovers an
+// interrupted recording, a person's Retry of archiving that sends no audio again, and accounts that never see each
+// other's meetings. No network, no sleep.
+
+import "comma_protocol"
+import "json"
+
+let MT_KEY : String = "manual:1700000000000:1"
+let MT_WAV : String = "/data/recordings/recording-1700000000000-1.wav"
+let MT_NAME : String = "recording-1700000000000-1.wav"
+// (34 minutes of mono 16 kHz 16-bit PCM and its header: 65 280 044 bytes, eight 8 MiB parts)
+let MT_SIZE : Int64 = 65280044L
+let MT_MS : Int64 = 2040000L
+let MT_PART : Int64 = 8388608L
+
+fn mt_receipt(occ : String, phase : String, version : Int, status~ : String = "active") -> String {
+  "{\"group_id\":\"g_1\",\"task_id\":\"t_m\",\"status\":\"" + status + "\",\"meeting\":{\"occurrence_id\":\"" + occ +
+  "\",\"name\":\"Meeting\",\"archive_date\":\"2023-11-15\",\"started_at\":1700000000000,\"phase\":\"" + phase +
+  "\",\"version\":" + version.to_string() + "}}"
+}
+
+fn mt_count(h : FakeHost, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn mt_last_body(h : FakeHost, method : String, prefix : String) -> json::Json {
+  let mut out = json::Json::Null
+  for r in h.sent {
+    if r.req.method == method && r.req.path.starts_with(prefix) {
+      match r.req.body {
+        Some(b) =>
+          match json::parse(b) {
+            Ok(v) => out = v
+            Err(_) => ()
+          }
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+fn mt_sent(h : FakeHost) -> String {
+  let mut out = ""
+  for r in h.sent {
+    out = out + " | " + r.req.method + " " + r.req.path
+  }
+  out
+}
+
+fn mt_occ(h : FakeHost) -> String {
+  h.core.meeting_occurrence(MT_KEY)
+}
+
+fn mt_state(h : FakeHost) -> String {
+  match h.core.meeting_state(MT_KEY) {
+    Some(s) => s.status + "/" + s.archive
+    None => "none"
+  }
+}
+
+// Signs `user` in by email code on `h` (a fresh or restarted device) and answers the account's reads.
+fn mt_sign_in(h : FakeHost, user : String, workspaces~ : String = WORKSPACES) -> Unit {
+  h.cmd(CoreCmd::RequestEmailCode(user + "@example.com"))
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login asked")
+  h.cmd(CoreCmd::VerifyEmailCode("123456"))
+  let session = "{\"expires_at\":2000000000,\"session_id\":\"s_" + user + "\",\"token\":\"bearer-" + user + "\",\"user\":{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\",\"name\":\"Lin\"}}"
+  debug_assert(h.respond("POST", "/v1/comma/auth/email/verify", 200, session), "verify asked")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"" + user + "\",\"email\":\"" + user + "@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, workspaces)
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, BOOTSTRAP)
+  let _ = h.respond("GET", "/v1/comma/groups/g_1/conversations?archive=include", 200, TASKS)
+  let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, "")
+}
+
+fn mt_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.start()
+  mt_sign_in(h, "u_1")
+  h.files.set(MT_WAV, MT_SIZE)
+  h
+}
+
+// The meeting entered and recording: its Task saved, then the recording control.
+fn mt_record(h : FakeHost) -> Unit {
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Enter(MT_KEY, "", 480, false)))
+  let occ = mt_occ(h)
+  debug_assert(occ.length() >= 16, "an occurrence the server takes: " + occ)
+  let enter = mt_last_body(h, "POST", "/v1/comma/groups/g_1/meeting-tasks")
+  debug_assert(enter.get_str("occurrence_id") == Some(occ) && enter.get_str("archive_date") == Some("2023-11-15"), "the entry's body")
+  debug_assert(enter.get_str("name") == Some("Meeting · Nov 15, 6:13 AM"), "titled at its local start: " + enter.get_str("name").unwrap_or(""))
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/meeting-tasks", 200, mt_receipt(occ, "awaiting_recording", 0)), "entered")
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Change(MT_KEY, "recording", MT_WAV)))
+  let rec = mt_last_body(h, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ)
+  debug_assert(rec.get_str("action") == Some("recording") && rec.get_i64("version") == Some(1L), "the recording control")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 200, mt_receipt(occ, "recording", 1)), "recording")
+  debug_assert(mt_state(h) == "synced/", "synced: " + mt_state(h))
+}
+
+// Parts `from`..`to` answered, each checked as the slice of the file it must be.
+fn mt_parts(h : FakeHost, upload : String, from : Int, to : Int) -> Unit {
+  for part in from..=to {
+    let prefix = "/v1/comma/groups/g_1/uploads/" + upload + "/parts/" + part.to_string()
+    let r = match h.find("PUT", prefix) {
+      Some(r) => r
+      None => {
+        debug_assert(false, "part " + part.to_string() + " asked")
+        return
+      }
+    }
+    debug_assert(r.req.body.is_none(), "the core holds no audio: the host reads the part")
+    match h.slices.get(r.id) {
+      Some(s) => {
+        let offset = (part - 1).to_int64() * MT_PART
+        let len = if MT_SIZE - offset < MT_PART { MT_SIZE - offset } else { MT_PART }
+        debug_assert(s.path == MT_WAV && s.offset == offset && s.length.to_int64() == len && s.size == MT_SIZE, "part " + part.to_string() + "'s slice")
+      }
+      None => debug_assert(false, "a slice")
+    }
+    debug_assert(h.respond("PUT", prefix, 200, "{\"etag\":\"e" + part.to_string() + "\"}"), "part answered")
+  }
+}
+
+fn mt_upload_all(h : FakeHost) -> Unit {
+  debug_assert(mt_last_body(h, "POST", "/v1/comma/groups/g_1/uploads").get_i64("size") == Some(MT_SIZE), "the upload's size")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_1\",\"part_size\":8388608}"), "upload begun")
+  mt_parts(h, "up_1", 1, 8)
+  mt_complete(h)
+}
+
+fn mt_complete(h : FakeHost) -> Unit {
+  let done = mt_last_body(h, "POST", "/v1/comma/groups/g_1/uploads/up_1/complete")
+  debug_assert(done.get_str("name") == Some(MT_NAME), "completed under its name")
+  match done.get_array("etags") {
+    Some(xs) => debug_assert(xs.length() == 8 && xs[0].as_str() == Some("e1") && xs[7].as_str() == Some("e8"), "every etag in order")
+    None => debug_assert(false, "etags")
+  }
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads/up_1/complete", 201, "{\"path\":\"/uploads/AbCdEfGhIjKlMnOpQrStUv-" + MT_NAME + "\",\"name\":\"" + MT_NAME + "\",\"size\":" + MT_SIZE.to_string() + "}"), "completed")
+}
+
+fn mt_finalize(h : FakeHost, smart : Bool) -> Unit {
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Finalize(MT_KEY, MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, smart)))
+}
+
+fn mt_pending(h : FakeHost) -> String {
+  let ps = h.core.meeting_pending()
+  if ps.length() == 0 {
+    return "none"
+  }
+  let p = ps[0]
+  p.status + ":" + p.uploaded_parts.to_string() + "/" + p.total_parts.to_string() + ":" + p.archive
+}
+
+fn mt_agent_files(id : String, seq : Int, names : Array[String]) -> String {
+  let blocks : Array[String] = []
+  for n in names {
+    blocks.push("{\"type\":\"file\",\"file_name\":\"" + n + "\",\"path\":\"/artifacts/meetings/r/" + n + "\"}")
+  }
+  "{\"message_id\":\"" + id + "\",\"seq\":" + seq.to_string() + ",\"actor_type\":\"agent\",\"content\":[" + blocks.join(",") + "]}"
+}
+
+fn mt_write_all(h : FakeHost, ok : Bool) -> Array[String] {
+  let saved : Array[String] = []
+  for w in h.core.meeting_take_writes() {
+    debug_assert(w.source_path == MT_WAV, "written next to the recording")
+    saved.push(w.extension + "=" + w.bytes.to_string())
+    h.cmd(CoreCmd::Meeting(MeetingCmd::OutputWritten(w.id, ok)))
+  }
+  saved
+}
+
+test "meeting e2e: a 34-minute recording goes up in eight parts read from its file, its finalize retried 5 s after a 503, its outputs archived and its Task named" {
+  let h = mt_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  mt_finalize(h, true)
+  debug_assert(mt_count(h, "POST", "/v1/comma/groups/g_1/uploads") == 1, "one upload begun")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_1\",\"part_size\":8388608}"), "upload begun")
+  mt_parts(h, "up_1", 1, 3)
+  debug_assert(mt_pending(h) == "uploading:3/8:", "progress told as parts land: " + mt_pending(h))
+  // (each part saved in the journal as it lands)
+  match h.store.get(comma_protocol::MEETING_JOURNAL_KEY) {
+    Some(t) => debug_assert(t.contains("\"etags\":[\"e1\",\"e2\",\"e3\"]"), "the journal holds the parts so far")
+    None => debug_assert(false, "journal kept")
+  }
+  mt_parts(h, "up_1", 4, 8)
+  mt_complete(h)
+  let fin = mt_last_body(h, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ)
+  debug_assert(fin.get_str("action") == Some("finalize") && fin.get_i64("version") == Some(2L) && fin.get_bool("smart_summary") == Some(true), "the finalize")
+  match (fin.get("file"), fin.get("recording")) {
+    (Some(f), Some(r)) => {
+      debug_assert(f.get_str("uploadedPath") == Some("/uploads/AbCdEfGhIjKlMnOpQrStUv-" + MT_NAME) && f.get_str("mediaType") == Some("audio/wav") && f.get_i64("size") == Some(MT_SIZE), "its file")
+      debug_assert(r.get_i64("durationMs") == Some(MT_MS), "its length")
+      match r.get("driveFile") {
+        Some(d) => debug_assert(d.get_str("path") == Some("recording/2023-11-15/" + MT_NAME) && d.get_str("space") == Some("local:ws_1"), "its place")
+        None => debug_assert(false, "driveFile")
+      }
+    }
+    _ => debug_assert(false, "file and recording")
+  }
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 503, "{\"error\":\"unavailable\"}"), "refused once")
+  debug_assert(mt_state(h) == "error/" && mt_pending(h) == "error:0/0:", "failed, shown: " + mt_state(h) + " " + mt_pending(h))
+  h.advance(4999L)
+  debug_assert(mt_count(h, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ) == 2, "not before 5 s")
+  h.advance(1L)
+  debug_assert(mt_count(h, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ) == 3, "sent again at 5 s")
+  debug_assert(mt_count(h, "POST", "/v1/comma/groups/g_1/uploads") == 2 && mt_count(h, "PUT", "/v1/comma/groups/g_1/uploads") == 8, "the audio is not sent again (begin + complete only)")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 200, mt_receipt(occ, "processing", 2)), "accepted")
+  debug_assert(mt_state(h) == "synced/" && mt_pending(h) == "none", "synced: " + mt_state(h) + " " + mt_pending(h))
+  match h.core.meeting_state(MT_KEY) {
+    Some(s) => debug_assert(s.task == Some(("g_1", "t_m", "ws_1")), "its Task, for Check the summary")
+    None => debug_assert(false, "state")
+  }
+  // The archive job: the Task read, the Agent's exact outputs saved (a person's file and another name are not).
+  let stem = "recording-1700000000000-1"
+  let title = h.core.meeting_entries()[0].name
+  let first = "{\"status\":\"active\",\"title\":\"" + title + "\",\"messages\":[" + mt_agent_files("m_1", 5, [stem + ".transcript.txt", stem + ".transcript.json", "other.summary.md"]) + ",{\"message_id\":\"m_0\",\"seq\":4,\"actor_type\":\"user\",\"content\":[{\"type\":\"file\",\"file_name\":\"" + stem + ".summary.md\"}]}]}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_m", 200, first), "the Task read")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_m/messages/m_1/attachments/0", 200, "hello"), "the transcript read")
+  debug_assert(mt_write_all(h, true) == ["transcript.txt=hello"], "the transcript written")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_m/messages/m_1/attachments/1", 200, "{}"), "its JSON read")
+  debug_assert(mt_write_all(h, true) == ["transcript.json={}"], "its JSON written")
+  debug_assert(mt_count(h, "GET", "/v1/comma/groups/g_1/conversations/t_m/messages/m_0") == 0, "a person's file is not an output")
+  // (waits for the Task to change, then reads only what came after)
+  let events = "/v1/comma/groups/g_1/conversations/events?wait=30000&conversation_id=t_m"
+  debug_assert(h.stream_open(events), "waits for the Task")
+  debug_assert(h.stream_accept(events, 200, "") && h.stream_push(events, "data: {\"type\":\"conversation.updated\"}\n\n"), "it changed")
+  let second = "{\"status\":\"active\",\"title\":\"" + title + "\",\"messages\":[" + mt_agent_files("m_2", 6, [stem + ".summary.md"]) + "]}"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_m?after_seq=5", 200, second), "read after seq 5")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_m/messages/m_2/attachments/0", 200, "# Q3 roadmap\n\nDecisions"), "the summary read")
+  debug_assert(mt_last_body(h, "PATCH", "/v1/comma/groups/g_1/conversations/t_m").get_str("title") == Some("Q3 roadmap"), "the Task named by the summary's heading")
+  debug_assert(mt_write_all(h, true) == ["summary.md=# Q3 roadmap\n\nDecisions"], "the summary written")
+  debug_assert(mt_state(h) == "synced/done", "archived: " + mt_state(h))
+  debug_assert(h.core.meeting_entries()[0].outputs.length() == 3, "all three checkpointed")
+  debug_assert(h.core.meeting_jobs() == (0, 0), "the job ended")
+}
+
+test "meeting e2e: meetingSmartSummary off is sent as such and archives nothing" {
+  let h = mt_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  mt_finalize(h, false)
+  mt_upload_all(h)
+  debug_assert(mt_last_body(h, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ).get_bool("smart_summary") == Some(false), "smart_summary false")
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 200, mt_receipt(occ, "processing", 2)), "accepted")
+  debug_assert(h.core.meeting_jobs() == (0, 0) && mt_count(h, "GET", "/v1/comma/groups/g_1/conversations/t_m") == 0, "no archive job")
+  debug_assert(mt_state(h) == "synced/", mt_state(h))
+}
+
+test "meeting e2e: a restart mid-upload resumes after the last saved part; an upload the server forgot starts over once" {
+  let h = mt_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  mt_finalize(h, true)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_1\",\"part_size\":8388608}"), "upload begun")
+  mt_parts(h, "up_1", 1, 2)
+  // (the app quits with part 3 in flight; the device keeps its store and the recording)
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.files.set(MT_WAV, MT_SIZE)
+  h2.start()
+  mt_sign_in(h2, "u_1")
+  debug_assert(mt_pending(h2) == "pending:2/8:", "the restart shows it queued with its parts: " + mt_pending(h2))
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
+  debug_assert(mt_count(h2, "POST", "/v1/comma/groups/g_1/uploads") == 0, "no new upload: it resumes")
+  debug_assert(h2.has_request("PUT", "/v1/comma/groups/g_1/uploads/up_1/parts/3"), "part 3 next")
+  // (the server let the upload go meanwhile: it starts over, once)
+  debug_assert(h2.respond("PUT", "/v1/comma/groups/g_1/uploads/up_1/parts/3", 404, "{\"error\":\"not_found\"}"), "forgotten")
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/uploads", 201, "{\"upload_id\":\"up_1\",\"part_size\":8388608}"), "begun again")
+  mt_parts(h2, "up_1", 1, 8)
+  mt_complete(h2)
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 200, mt_receipt(occ, "processing", 2)), "accepted after the restart")
+  debug_assert(mt_pending(h2) == "none", mt_pending(h2))
+}
+
+test "meeting e2e: a recording a crash left (data_size 0, repaired at restart) is queued, uploaded and finalized" {
+  let h = mt_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  // (the app crashes while recording: no finalize; the host repairs the WAV's header at the next launch)
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.files.set(MT_WAV, MT_SIZE)
+  h2.start()
+  mt_sign_in(h2, "u_1")
+  debug_assert(h2.core.meeting_interrupted() == [(MT_KEY, MT_WAV)], "the interrupted recording found")
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true)))
+  debug_assert(h2.core.meeting_interrupted().length() == 0, "taken")
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Settle("", true, [].to_imm())))
+  mt_upload_all(h2)
+  let fin = mt_last_body(h2, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ)
+  debug_assert(fin.get_str("action") == Some("finalize") && fin.get_i64("version") == Some(2L), "finalized as the same Task, the next version")
+  debug_assert(mt_count(h2, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ) == 1 && mt_count(h2, "POST", "/v1/comma/groups/g_1/meeting-tasks") == 1, "not discarded by the settle, no new Task")
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 200, mt_receipt(occ, "processing", 2)), "accepted")
+  debug_assert(mt_state(h2) == "synced/", mt_state(h2))
+  // (one the crash left without sound is closed instead)
+  let h3 = mt_host()
+  mt_record(h3)
+  let occ3 = mt_occ(h3)
+  h3.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, 44L, 0L, 1, 16000, true)))
+  debug_assert(mt_last_body(h3, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ3).get_str("action") == Some("discard"), "an empty one is discarded")
+}
+
+test "meeting e2e: a person's Retry of archiving reads the Task again and never sends the audio again" {
+  let h = mt_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  mt_finalize(h, true)
+  mt_upload_all(h)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 200, mt_receipt(occ, "processing", 2)), "accepted")
+  // (the Task ended without its outputs)
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_m", 200, "{\"status\":\"completed\",\"title\":\"Meeting\",\"messages\":[]}"), "read")
+  debug_assert(mt_state(h) == "synced/missing" && mt_pending(h) == "error:0/0:missing", "shown once: " + mt_state(h) + " " + mt_pending(h))
+  let uploads = mt_count(h, "POST", "/v1/comma/groups/g_1/uploads")
+  let parts = mt_count(h, "PUT", "/v1/comma/groups/g_1/uploads")
+  let commands = mt_count(h, "POST", "/v1/comma/groups/g_1/meeting-tasks")
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, occ, false)))
+  debug_assert(mt_count(h, "GET", "/v1/comma/groups/g_1/conversations/t_m") == 2, "archiving tried again")
+  debug_assert(mt_count(h, "POST", "/v1/comma/groups/g_1/uploads") == uploads && mt_count(h, "PUT", "/v1/comma/groups/g_1/uploads") == parts && mt_count(h, "POST", "/v1/comma/groups/g_1/meeting-tasks") == commands, "no audio, no command sent again")
+  let stem = "recording-1700000000000-1"
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_m", 200, "{\"status\":\"active\",\"title\":\"Renamed by Lin\",\"messages\":[" + mt_agent_files("m_9", 9, [stem + ".transcript.txt", stem + ".transcript.json", stem + ".summary.md"]) + "]}"), "read again")
+  for i in 0..<3 {
+    debug_assert(h.respond("GET", "/v1/comma/groups/g_1/conversations/t_m/messages/m_9/attachments/" + i.to_string(), 200, "# Notes"), "output read")
+    let _ = mt_write_all(h, true)
+  }
+  debug_assert(mt_count(h, "PATCH", "/v1/comma/groups/g_1/conversations/t_m") == 0, "a title the person gave stays")
+  debug_assert(mt_state(h) == "synced/done" && mt_pending(h) == "none", mt_state(h) + " " + mt_pending(h))
+}
+
+test "meeting e2e: the journal keeps each account's meetings apart across sign-outs" {
+  let h = mt_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  mt_finalize(h, true)
+  debug_assert(h.respond("POST", "/v1/comma/groups/g_1/uploads", 403, "{\"error\":\"forbidden\"}"), "refused")
+  debug_assert(mt_pending(h) == "error:0/0:", mt_pending(h))
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  mt_sign_in(h, "u_2")
+  debug_assert(h.core.meeting_pending().length() == 0 && h.core.meeting_occurrence(MT_KEY) == "", "another account sees none of it")
+  let before = h.sent.length()
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, "", false)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, occ, false)))
+  h.cmd(CoreCmd::Meeting(MeetingCmd::DiscardPending(occ)))
+  debug_assert(h.sent.length() == before, "nor sends it")
+  debug_assert(h.core.meeting_entries().length() == 1, "nor removes it")
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Enter("manual:2:1", "", 0, false)))
+  let mine = h.core.meeting_entries()
+  debug_assert(mine.length() == 2 && mine[1].account.ends_with(":u_2") && mine[0].account.ends_with(":u_1"), "u_2's own entry beside u_1's")
+  h.cmd(CoreCmd::SignOut)
+  let _ = h.respond("POST", "/v1/comma/auth/logout", 200, "{\"signed_out\":true}")
+  mt_sign_in(h, "u_1")
+  debug_assert(h.core.meeting_pending().length() == 1 && h.core.meeting_pending()[0].occurrence_id == occ, "u_1's meeting back with u_1")
+  h.cmd(CoreCmd::Meeting(MeetingCmd::DiscardPending(occ)))
+  debug_assert(h.core.meeting_pending().length() == 0 && h.core.meeting_entries().length() == 1, "removed from the queue, u_2's kept")
+}
+
+test "meeting journal: a journal that cannot be read holds the lane; 32 waiting meetings refuse a 33rd" {
+  let h = FakeHost::new(test_host_info())
+  h.store.set(comma_protocol::MEETING_JOURNAL_KEY, "{not json")
+  h.start()
+  mt_sign_in(h, "u_1")
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Enter(MT_KEY, "", 0, false)))
+  debug_assert(h.core.meeting_load_error() != "" && mt_state(h) == "error/", "held: " + mt_state(h))
+  debug_assert(mt_count(h, "POST", "/v1/comma/groups/g_1/meeting-tasks") == 0, "nothing sent")
+  let h2 = mt_host()
+  for i in 0..<32 {
+    h2.cmd(CoreCmd::Meeting(MeetingCmd::Enter("manual:" + i.to_string() + ":1", "", 0, false)))
+    h2.cmd(CoreCmd::Meeting(MeetingCmd::Change("manual:" + i.to_string() + ":1", "recording", "")))
+  }
+  debug_assert(h2.core.meeting_entries().length() == 32, "32 kept")
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Enter("manual:99:1", "", 0, false)))
+  debug_assert(h2.core.meeting_entries().length() == 32 && (match h2.core.meeting_state("manual:99:1") { Some(s) => s.status == "error"; None => false }), "the 33rd refused")
+  match comma_protocol::decode_meeting_journal(h2.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")) {
+    Ok(xs) => debug_assert(xs.length() == 32, "the journal reads back")
+    Err(e) => debug_assert(false, "the journal reads back: " + e)
+  }
+}
+
+test "meeting e2e: a move to the current workspace waits while that meeting is being sent; once it is not, it moves" {
+  let h = mt_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  mt_finalize(h, true)
+  // (restarted with the meeting in a workspace that is no longer the current one)
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  match comma_protocol::decode_meeting_journal(h.store.get(comma_protocol::MEETING_JOURNAL_KEY).unwrap_or("")) {
+    Ok(xs) => {
+      for e in xs {
+        e.workspace = Some(("ws_0", "g_0"))
+      }
+      h2.store.set(comma_protocol::MEETING_JOURNAL_KEY, comma_protocol::encode_meeting_journal(xs))
+    }
+    Err(e) => debug_assert(false, "journal: " + e)
+  }
+  h2.files.set(MT_WAV, MT_SIZE)
+  h2.start()
+  mt_sign_in(h2, "u_1", workspaces="{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"},{\"group_id\":\"g_0\",\"id\":\"ws_0\",\"name\":\"Team\",\"status\":\"ready\"}]}")
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Retry(false, "", false)))
+  debug_assert(mt_count(h2, "POST", "/v1/comma/groups/g_0/uploads") == 1, "sent to its own workspace: " + mt_pending(h2) + " " + mt_state(h2) + " " + mt_sent(h2))
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, occ, true)))
+  debug_assert(h2.core.meeting_entries()[0].occurrence_id == occ && mt_count(h2, "POST", "/v1/comma/groups/g_1/uploads") == 0 && mt_count(h2, "POST", "/v1/comma/groups/g_1/meeting-tasks") == 0, "not moved while its send runs")
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_0/uploads", 403, "{\"error\":\"forbidden\"}"), "the send ends")
+  // (the Retry's own send, queued behind it, runs next and ends too)
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_0/uploads", 403, "{\"error\":\"forbidden\"}"), "the queued send ends")
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Retry(true, occ, true)))
+  let moved = h2.core.meeting_entries()[0]
+  debug_assert(moved.occurrence_id != occ && moved.workspace == Some(("ws_1", "g_1")), "moved once its send ended")
+}
+
+test "meeting e2e: a recording larger than the server takes is failed as such, never sent" {
+  let h = mt_host()
+  mt_record(h)
+  let big = comma_protocol::MEETING_UPLOAD_MAX + 1L
+  h.files.set(MT_WAV, big)
+  h.cmd(CoreCmd::Meeting(MeetingCmd::Finalize(MT_KEY, MT_WAV, MT_NAME, big, MT_MS, 1, 16000, true)))
+  debug_assert(mt_count(h, "POST", "/v1/comma/groups/g_1/uploads") == 0, "no upload begun")
+  match h.core.meeting_state(MT_KEY) {
+    Some(s) => debug_assert(s.status == "error" && s.error.contains("larger than the 512 MiB"), "said: " + s.status + " " + s.error)
+    None => debug_assert(false, "state")
+  }
+}
+
+test "meeting e2e: a transient read failure during recovery keeps the entry and capture_path so a later retry finalizes the same occurrence" {
+  let h = mt_host()
+  mt_record(h)
+  let occ = mt_occ(h)
+  let h2 = FakeHost::new(test_host_info())
+  for k in h.store.keys() {
+    h2.store.set(k, h.store.get(k).unwrap_or(""))
+  }
+  h2.files.set(MT_WAV, MT_SIZE)
+  h2.start()
+  mt_sign_in(h2, "u_1")
+  // (first recovery attempt hit ReadFailed: settle skips deferred MT_WAV without discarding or clearing capture_path)
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Settle("", true, [MT_WAV].to_imm())))
+  debug_assert(mt_count(h2, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ) == 0, "no discard sent")
+  debug_assert(h2.core.meeting_interrupted() == [(MT_KEY, MT_WAV)], "capture_path preserved for later retry")
+  // (negative size guardrail in Recover also never discards)
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, -1L, 0L, 0, 0, true)))
+  debug_assert(h2.core.meeting_interrupted() == [(MT_KEY, MT_WAV)], "still preserved")
+  // (second attempt succeeds: same occurrence finalized)
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Recover(MT_WAV, MT_NAME, MT_SIZE, MT_MS, 1, 16000, true)))
+  h2.cmd(CoreCmd::Meeting(MeetingCmd::Settle("", true, [].to_imm())))
+  mt_upload_all(h2)
+  let fin = mt_last_body(h2, "POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ)
+  debug_assert(fin.get_str("action") == Some("finalize") && fin.get_i64("version") == Some(2L), "same occurrence finalized after recovery")
+  debug_assert(h2.respond("POST", "/v1/comma/groups/g_1/meeting-tasks/" + occ, 200, mt_receipt(occ, "processing", 2)), "accepted")
+  debug_assert(mt_state(h2) == "synced/", mt_state(h2))
+}

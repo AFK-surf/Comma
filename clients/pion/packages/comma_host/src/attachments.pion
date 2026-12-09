@@ -21,17 +21,36 @@ import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_protocol"
+import "hostapi"
 import "pixels"
 import "signals"
 import "ui"
 
 ///|
-/// The most bytes one uploaded file has: 10,000,000 (decimal, the API's).
+/// The most bytes one small inline upload / fitted image target has: 10,000,000 (decimal, the API's).
 pub let ATTACH_FILE_MAX : Int = 10000000
 
 ///|
-/// The most uploads one message carries.
-pub let ATTACH_FILES_MAX : Int = 8
+/// The most bytes one chunked streaming chat attachment has on desktop: 512 MiB (`Comma.GroupFiles`).
+pub let ATTACH_STREAM_MAX : Int64 = 536870912L
+
+///|
+/// The most bytes one chat attachment may read into memory on mobile hosts (iOS / Android) or from host-held handles
+/// (`Picked.held > 0` via Invar `hold=true` + `picked_read`/`picked_release`), enforced before reading bytes.
+pub let MOBILE_ATTACH_FILE_MAX : Int64 = 16777216L
+
+fn is_mobile_host() -> Bool {
+  let p = hostapi::platform()
+  p == 1 || p == 2
+}
+
+fn byte_attach_file_max() -> Int64 {
+  if is_mobile_host() { MOBILE_ATTACH_FILE_MAX } else { ATTACH_STREAM_MAX }
+}
+
+///|
+/// The most uploads one message carries (aligned with Electron's `MAX_LOCAL_FILES`).
+pub let ATTACH_FILES_MAX : Int = 50
 
 ///|
 /// The most local files (named by their path, or kept to upload in parts) one draft carries.
@@ -52,17 +71,28 @@ pub let IMAGE_EDGE_MAX : Int = 4096
 pub let IMAGE_PIXELS_MAX : Int = 16777216
 
 ///|
+/// Pre-decode guard against decompression bombs: refuse to decode any image whose header claims more than 32,768 px on
+/// either side or more than 100,000,000 total pixels (~400 MiB RGBA).
+pub let IMAGE_DECODE_EDGE_MAX : Int = 32768
+
+pub let IMAGE_DECODE_PIXELS_MAX : Int64 = 100000000L
+
+///|
 /// Why a file was left out.
 #derive(Eq)
 pub enum Refusal {
   // (its name, its size)
-  TooLarge(String, Int)
+  TooLarge(String, Int64)
   // (its name: the message already holds `ATTACH_FILES_MAX`)
   TooMany(String)
   // (a folder's own entry: "a/")
   Folder(String)
   // (no bytes)
   Empty(String)
+  // (known non-zero size ended early / changed before EOF; user must select again)
+  Incomplete(String)
+  // (in-memory attachment budget 128 MB exceeded before/during read)
+  OverBudget(String)
 }
 
 ///|
@@ -183,6 +213,13 @@ pub fn fit_image(name : String, b : Bytes, gone~ : () -> Bool = fn() { false }) 
   if !wants_fitting(name, b) {
     return (name, b)
   }
+  match pixels::image_size(b) {
+    Some((hw, hh)) =>
+      if hw <= 0 || hh <= 0 || hw > IMAGE_DECODE_EDGE_MAX || hh > IMAGE_DECODE_EDGE_MAX || hw.to_int64() * hh.to_int64() > IMAGE_DECODE_PIXELS_MAX {
+        return (name, b)
+      }
+    None => return (name, b)
+  }
   let (sw, sh, px) = match decoded(name, b) {
     Some(d) => d
     None => return (name, b)
@@ -227,18 +264,9 @@ pub fn fit_image(name : String, b : Bytes, gone~ : () -> Bool = fn() { false }) 
   (name, b)
 }
 
-///|
-/// `files` admitted onto a message that holds `already` attachments: each picture first made to fit (`fit_image`).
-pub fn admit_files(already : Int, files : Array[(String, Bytes)]) -> Admission {
-  let fitted : Array[(String, Bytes)] = []
-  for f in files {
-    fitted.push(fit_image(f.0, f.1))
-  }
-  admit_fitted(already, fitted)
-}
-
-// As `admit_files`, the pictures made to fit already.
-fn admit_fitted(already : Int, files : Array[(String, Bytes)]) -> Admission {
+// Admit raw byte inputs against folder/empty/max-size/remaining-count limits BEFORE image fitting or worker dispatch,
+// so oversized or over-quota inputs are rejected immediately and never decoded or shrunk past the cap.
+fn admit_raw_bytes(already : Int, files : Array[(String, Bytes)], max_bytes : Int64) -> Admission {
   let taken : Array[(String, Bytes)] = []
   let refused : Array[Refusal] = []
   let mut count = if already < 0 { 0 } else { already }
@@ -252,8 +280,9 @@ fn admit_fitted(already : Int, files : Array[(String, Bytes)]) -> Admission {
       refused.push(Refusal::Empty(n))
       continue
     }
-    if bytes.length() > ATTACH_FILE_MAX {
-      refused.push(Refusal::TooLarge(n, bytes.length()))
+    let sz = bytes.length().to_int64()
+    if sz > max_bytes {
+      refused.push(Refusal::TooLarge(n, sz))
     } else if count >= ATTACH_FILES_MAX {
       refused.push(Refusal::TooMany(n))
     } else {
@@ -265,27 +294,115 @@ fn admit_fitted(already : Int, files : Array[(String, Bytes)]) -> Admission {
 }
 
 ///|
+/// `files` admitted onto a message that holds `already` attachments: raw size and count limits are enforced first,
+/// then only admitted pictures are fitted (`fit_image`).
+pub fn admit_files(already : Int, files : Array[(String, Bytes)]) -> Admission {
+  let pre = admit_raw_bytes(already, files, byte_attach_file_max())
+  let fitted : Array[(String, Bytes)] = []
+  for f in pre.taken {
+    fitted.push(fit_image(f.0, f.1))
+  }
+  Admission::{ taken: fitted, refused: pre.refused }
+}
+
+// As `admit_files`, for pictures already fitted on the background worker (re-checks current quota on arrival).
+fn admit_fitted(already : Int, files : Array[(String, Bytes)]) -> Admission {
+  admit_raw_bytes(already, files, byte_attach_file_max())
+}
+
+///|
+/// Extract the display filename from a POSIX or Windows path.
+pub fn file_basename(path : String) -> String {
+  let mut end = path.length()
+  while end > 0 && (path.code_unit_at(end - 1) == 0x2F || path.code_unit_at(end - 1) == 0x5C) {
+    end = end - 1
+  }
+  if end == 0 {
+    return path
+  }
+  let mut i = end - 1
+  while i >= 0 && path.code_unit_at(i) != 0x2F && path.code_unit_at(i) != 0x5C {
+    i = i - 1
+  }
+  path.slice(i + 1, end)
+}
+
+///|
+/// A local file selected/dropped by disk path (zero bytes loaded on the render thread).
+#derive(Eq)
+pub struct LocalDroppedFile {
+  pub name : String
+  pub path : String
+  pub size : Int64
+  pub dir : Bool
+}
+
+///|
+/// Admit local disk paths against the 512 MiB per-file ceiling and 50-file per-message cap.
+pub fn admit_local_paths(already : Int, files : Array[LocalDroppedFile]) -> (Array[LocalDroppedFile], Array[Refusal]) {
+  let taken : Array[LocalDroppedFile] = []
+  let refused : Array[Refusal] = []
+  let mut count = if already < 0 { 0 } else { already }
+  for f in files {
+    if f.dir || f.name.ends_with("/") {
+      refused.push(Refusal::Folder(f.name))
+      continue
+    }
+    if f.size <= 0L {
+      refused.push(Refusal::Empty(f.name))
+      continue
+    }
+    if f.size > ATTACH_STREAM_MAX {
+      refused.push(Refusal::TooLarge(f.name, f.size))
+    } else if count >= ATTACH_FILES_MAX {
+      refused.push(Refusal::TooMany(f.name))
+    } else {
+      taken.push(f)
+      count = count + 1
+    }
+  }
+  (taken, refused)
+}
+
+///|
 /// The words a notice says for the files left out ("" none): one line, the first reason with how many share it.
 pub fn refusal_words(refused : Array[Refusal]) -> String {
   if refused.length() == 0 {
     return ""
   }
   let mut large = 0
+  let mut large_16mb = is_mobile_host()
   let mut many = 0
+  let mut incomplete = 0
+  let mut budget = 0
   let mut other = 0
   for r in refused {
     match r {
-      Refusal::TooLarge(_, _) => large = large + 1
+      Refusal::TooLarge(_, sz) => {
+        large = large + 1
+        if sz <= ATTACH_STREAM_MAX {
+          large_16mb = true
+        }
+      }
       Refusal::TooMany(_) => many = many + 1
+      Refusal::Incomplete(_) => incomplete = incomplete + 1
+      Refusal::OverBudget(_) => budget = budget + 1
       _ => other = other + 1
     }
   }
   let parts : Array[String] = []
   if large > 0 {
-    parts.push(comma_app::en_zh(large.to_string() + " over 10 MB", large.to_string() + " 个超过 10 MB"))
+    let mb = if large_16mb { "16 MB" } else { "512 MB" }
+    parts.push(comma_app::en_zh(large.to_string() + " over " + mb, large.to_string() + " 个超过 " + mb))
   }
   if many > 0 {
-    parts.push(comma_app::en_zh(many.to_string() + " past the 8 files a message takes", many.to_string() + " 个超出每条消息 8 个文件的上限"))
+    parts.push(comma_app::en_zh(many.to_string() + " past the 50 files a message takes", many.to_string() + " 个超出每条消息 50 个文件的上限"))
+  }
+  if budget > 0 {
+    parts.push(comma_app::en_zh(budget.to_string() + " past the 128 MB in-memory attachment budget", budget.to_string() + " 个超出 128 MB 内存附件预算"))
+  }
+  if incomplete > 0 {
+    parts.push(comma_app::en_zh(incomplete.to_string() + " could not be read completely; please select again", incomplete.to_string() + " 个未能完整读取，请重新选择"))
   }
   if other > 0 {
     parts.push(comma_app::en_zh(other.to_string() + " empty or a folder", other.to_string() + " 个为空或是文件夹"))
@@ -295,24 +412,107 @@ pub fn refusal_words(refused : Array[Refusal]) -> String {
 
 // ---- files taken onto a message, the pictures made to fit off the render thread ----
 
+// Safety cap for loading a dropped local image into worker memory for resizing (100 MiB).
+// Larger images skip worker decode and stream directly from disk via `Effect::HttpFile`.
+let WORKER_IMAGE_READ_MAX : Int64 = 104857600L
+
+let HELD_CHUNK_BYTES : Int64 = 4194304L
+
 ///|
-/// What the files worker is asked: a picture made to fit (its id, name and bytes; let go of where the last is not 0), an
-/// Office file read.
+/// Reads a host-held file (`hid > 0`) bounded to `max_bytes`, ALWAYS releasing `hid` via `hostapi::picked_release`.
+/// - Known `expected_size > max_bytes` or `max_bytes <= 0`: 0 calls to `picked_read`, immediately released.
+/// - Known non-zero `expected_size`: rejects with `Refusal::Incomplete` if EOF arrives before `expected_size` bytes
+///   (or if the stream exceeds `expected_size`), never returning a truncated/partial attachment.
+/// - Unknown size (`expected_size <= 0`): reads in 4 MiB chunks up to `max_bytes + 1`, aborting & releasing on overflow.
+pub fn read_held_bounded_with(
+  hid : Int,
+  name : String,
+  expected_size : Int64,
+  max_bytes : Int64,
+  gone : () -> Bool,
+) -> Result[Bytes, Option[Refusal]] {
+  if expected_size > MOBILE_ATTACH_FILE_MAX {
+    hostapi::picked_release(hid)
+    return Err(Some(Refusal::TooLarge(name, expected_size)))
+  }
+  if max_bytes <= 0L || (expected_size > 0L && expected_size > max_bytes) {
+    hostapi::picked_release(hid)
+    return Err(Some(Refusal::OverBudget(name)))
+  }
+  let chunks : Array[Bytes] = []
+  let mut offset = 0L
+  let limit = max_bytes + 1L
+  while offset < limit {
+    if gone() {
+      hostapi::picked_release(hid)
+      return Err(None)
+    }
+    let want_end = if offset + HELD_CHUNK_BYTES > limit { limit } else { offset + HELD_CHUNK_BYTES }
+    match hostapi::picked_read(hid, offset, want_end) {
+      None => {
+        hostapi::picked_release(hid)
+        return Err(None)
+      }
+      Some(chunk) => {
+        if chunk.length() == 0 {
+          break
+        }
+        offset = offset + chunk.length().to_int64()
+        if offset > max_bytes {
+          hostapi::picked_release(hid)
+          if expected_size <= 0L && max_bytes < MOBILE_ATTACH_FILE_MAX {
+            return Err(Some(Refusal::OverBudget(name)))
+          }
+          return Err(Some(Refusal::TooLarge(name, offset)))
+        }
+        chunks.push(chunk)
+      }
+    }
+  }
+  hostapi::picked_release(hid)
+  if offset == 0L {
+    return Err(Some(Refusal::Empty(name)))
+  }
+  if expected_size > 0L && offset != expected_size {
+    return Err(Some(Refusal::Incomplete(name)))
+  }
+  if chunks.length() == 1 {
+    return Ok(chunks[0])
+  }
+  let out = Bytes::new(offset.to_int())
+  let mut pos = 0
+  for c in chunks {
+    let n = c.length()
+    for i in 0..<n {
+      out[pos + i] = c[i]
+    }
+    pos = pos + n
+  }
+  Ok(out)
+}
+
+///|
+/// What the files worker is asked: a picture made to fit (its id, name and bytes or local disk path; let go of where
+/// the last is not 0), a host-held mobile/GVFS file read & optional image fit (`ReadHeld`), or an Office file read.
 pub enum FilesCmd {
   Fit(Int, String, String, AtomicInt)
+  FitPath(Int, String, String, Int64, AtomicInt)
+  ReadHeld(Int, String, Int, Int64, Int64, AtomicInt)
   ReadOffice(Int, comma_app::OfficeAsk)
 }
 
 ///|
-/// What it says: a picture's name and bytes ("" as they were), an Office file as read.
+/// What it says: a picture's name and bytes ("" as they were / fall back to disk streaming), a host-held file's read
+/// result (`HeldRead`), or an Office file as read.
 pub enum FilesEv {
   Fitted(Int, String, String)
+  HeldRead(Int, String, Result[String, Option[Refusal]])
   OfficeRead(Int, comma_app::OfficeSaid)
 }
 
 ///|
-/// The files worker's step (its own thread): what is asked comes whole and goes back whole, nothing of the render thread's
-/// is touched.
+/// The files worker's pure step (no filesystem access): what is asked comes whole and goes back whole, nothing of the
+/// render thread's is touched.
 pub fn files_step(cmd : FilesCmd, emit : (FilesEv) -> Unit) -> Unit {
   match cmd {
     FilesCmd::Fit(id, name, data, gone) => {
@@ -324,8 +524,147 @@ pub fn files_step(cmd : FilesCmd, emit : (FilesEv) -> Unit) -> Unit {
       let (n, b) = fit_image(name, raw, gone=fn() { gone.load() != 0 })
       emit(FilesEv::Fitted(id, n, if physical_equal(b, raw) { "" } else { b.to_string() }))
     }
+    FilesCmd::FitPath(id, name, _path, _size, _gone) => emit(FilesEv::Fitted(id, name, ""))
+    FilesCmd::ReadHeld(id, name, hid, expected_size, max_bytes, gone) => {
+      if gone.load() != 0 {
+        hostapi::picked_release(hid)
+        emit(FilesEv::HeldRead(id, name, Err(None)))
+        return
+      }
+      match read_held_bounded_with(hid, name, expected_size, max_bytes, fn() { gone.load() != 0 }) {
+        Ok(raw) => {
+          if gone.load() != 0 {
+            emit(FilesEv::HeldRead(id, name, Err(None)))
+            return
+          }
+          let (n, b) = if wants_fitting(name, raw) {
+            fit_image(name, raw, gone=fn() { gone.load() != 0 })
+          } else {
+            (name, raw)
+          }
+          if gone.load() != 0 {
+            emit(FilesEv::HeldRead(id, name, Err(None)))
+          } else {
+            emit(FilesEv::HeldRead(id, n, Ok(b.to_string())))
+          }
+        }
+        Err(r) => emit(FilesEv::HeldRead(id, name, Err(r)))
+      }
+    }
     FilesCmd::ReadOffice(id, ask) => emit(FilesEv::OfficeRead(id, ask.read()))
   }
+}
+
+///|
+/// Files worker step parameterized by a bounded single-handle file reader `read_file(path, expected_size)` (used by
+/// both `files_step_io` with `fs_read_range_nofollow` and unit tests covering real image fitting & failure races).
+pub fn files_step_with(read_file : (String, Int64) -> Result[Bytes, String], cmd : FilesCmd, emit : (FilesEv) -> Unit) -> Unit {
+  match cmd {
+    FilesCmd::FitPath(id, name, path, size, gone) => {
+      if gone.load() != 0 || path == "" || size <= 0L || size > WORKER_IMAGE_READ_MAX || !is_upload_image(name) || ext_of(name) == ".gif" {
+        emit(FilesEv::Fitted(id, name, ""))
+        return
+      }
+      match read_file(path, size) {
+        Ok(raw) => {
+          if gone.load() != 0 || raw.length().to_int64() != size {
+            emit(FilesEv::Fitted(id, name, ""))
+            return
+          }
+          // Pre-decode bomb guard before invoking decoder on untrusted disk images.
+          match pixels::image_size(raw) {
+            Some((hw, hh)) =>
+              if hw <= 0 || hh <= 0 || hw > IMAGE_DECODE_EDGE_MAX || hh > IMAGE_DECODE_EDGE_MAX || hw.to_int64() * hh.to_int64() > IMAGE_DECODE_PIXELS_MAX {
+                emit(FilesEv::Fitted(id, name, ""))
+                return
+              }
+            None => {
+              emit(FilesEv::Fitted(id, name, ""))
+              return
+            }
+          }
+          let (n, b) = fit_image(name, raw, gone=fn() { gone.load() != 0 })
+          if gone.load() == 0 && b.length() <= ATTACH_FILE_MAX {
+            emit(FilesEv::Fitted(id, n, b.to_string()))
+          } else {
+            emit(FilesEv::Fitted(id, name, ""))
+          }
+        }
+        Err(_) => emit(FilesEv::Fitted(id, name, ""))
+      }
+    }
+    _ => files_step(cmd, emit)
+  }
+}
+
+///|
+/// The desktop files worker's step with `World`: reads local-path images via a single `O_NOFOLLOW`/`S_ISREG` handle
+/// (`fs_read_range_nofollow`) with exact size/bound validation, checks source pixel limits before decoding, and fits
+/// off the render thread so dropped/picked pictures never stall UI frames.
+pub fn files_step_io(w : World, cmd : FilesCmd, emit : (FilesEv) -> Unit) -> Unit {
+  files_step_with(fn(path : String, size : Int64) -> Result[Bytes, String] {
+    fs_read_range_nofollow(w, path, 0L, size.to_int(), size)
+  }, cmd, emit)
+}
+
+///|
+/// Real-disk smoke verification for `files_step_io` (`FitPath`): writes a real 4200x4 PNG to `dir`, verifies
+/// single-handle `fs_read_range_nofollow` reading and resizing to <= 4096 px, verifies TOCTOU size-change refusal
+/// and cancellation race (`gone = 1`), and cleans up the temp file.
+pub fn smoke_fit_path_io(w : World, dir : String) -> Result[Unit, String] {
+  let px = FixedArray::make(4200 * 4 * 4, 255.to_byte())
+  let raw = pixels::png(4200, 4, px)
+  let path = dir + "/smoke-fit-wide.png"
+  match fs_write_bytes(w, path, raw) {
+    Ok(_) => ()
+    Err(e) => return Err("write wide png failed: " + e)
+  }
+  let sz = raw.length().to_int64()
+  let mut got_name = ""
+  let mut got_bytes = Bytes::new(0)
+  files_step_io(w, FilesCmd::FitPath(1, "smoke-fit-wide.png", path, sz, AtomicInt::new(0)), fn(ev : FilesEv) {
+    match ev {
+      FilesEv::Fitted(1, n, data) => {
+        got_name = n
+        got_bytes = data.to_bytes()
+      }
+      _ => ()
+    }
+  })
+  let resized_ok = got_bytes.length() > 0 && got_bytes.length() <= ATTACH_FILE_MAX && (match pixels::image_size(got_bytes) {
+    Some((fw, fh)) => fw <= IMAGE_EDGE_MAX && fh <= IMAGE_EDGE_MAX && fw > 0 && fh > 0
+    None => false
+  })
+  // TOCTOU size mismatch: expecting sz + 1 must fail fs_read_range_nofollow and emit empty fallback
+  let mut toctou_empty = false
+  files_step_io(w, FilesCmd::FitPath(2, "smoke-fit-wide.png", path, sz + 1L, AtomicInt::new(0)), fn(ev : FilesEv) {
+    match ev {
+      FilesEv::Fitted(2, _, data) => toctou_empty = data == ""
+      _ => ()
+    }
+  })
+  // Cancellation race: gone = 1 before execution must emit empty immediately
+  let mut cancel_empty = false
+  files_step_io(w, FilesCmd::FitPath(3, "smoke-fit-wide.png", path, sz, AtomicInt::new(1)), fn(ev : FilesEv) {
+    match ev {
+      FilesEv::Fitted(3, _, data) => cancel_empty = data == ""
+      _ => ()
+    }
+  })
+  let removed = fs_remove(w, path) && !fs_exists(w, path)
+  if !resized_ok {
+    return Err("FitPath resize failed: name=" + got_name + " len=" + got_bytes.length().to_string())
+  }
+  if !toctou_empty {
+    return Err("FitPath TOCTOU size mismatch did not fail closed")
+  }
+  if !cancel_empty {
+    return Err("FitPath cancel race did not abort")
+  }
+  if !removed {
+    return Err("FitPath temp file handle not released")
+  }
+  Ok(())
 }
 
 // A file on its way onto a message: waiting for the worker, with it, or ready to go.
@@ -340,16 +679,105 @@ struct TakenFile {
   id : Int
   size : Int64
   mut name : String
+  path : String
   mut bytes : Bytes
+  mut held : Int
+  expected_size : Int64
+  max_bytes : Int64
+  mut reserved_bytes : Int64
+  mut held_failed : Bool
+  mut submitted : Bool
   mut phase : FilePhase
   gone : AtomicInt
 }
 
-// What was let go or pasted at once, for `thread`'s message in `workspace`: its files still to go, in their order, how
-// many went on another message than the one open and what was refused; `ended` told once none is left.
+fn new_taken_file(
+  id : Int,
+  size : Int64,
+  name : String,
+  path : String,
+  bytes : Bytes,
+  phase : FilePhase,
+  held~ : Int = 0,
+  expected_size~ : Int64 = 0L,
+  max_bytes~ : Int64 = 0L,
+  reserved_bytes~ : Int64 = 0L,
+) -> TakenFile {
+  TakenFile::{
+    id,
+    size,
+    name,
+    path,
+    bytes,
+    held,
+    expected_size,
+    max_bytes,
+    reserved_bytes,
+    held_failed: false,
+    submitted: false,
+    phase,
+    gone: AtomicInt::new(0),
+  }
+}
+
+fn release_pending_held(f : TakenFile) -> Unit {
+  if f.held > 0 && f.phase == FilePhase::FileWaits {
+    hostapi::picked_release(f.held)
+    f.held = 0
+  }
+  f.reserved_bytes = 0L
+}
+
+fn files_host_reserved_bytes() -> Int64 {
+  if files_hosts.length() == 0 {
+    return 0L
+  }
+  let mut total = 0L
+  for b in files_hosts[0].batches {
+    for f in b.files {
+      if f.reserved_bytes > 0L {
+        total = total + f.reserved_bytes
+      } else if f.bytes.length() > 0 {
+        total = total + f.bytes.length().to_int64()
+      }
+    }
+  }
+  total
+}
+
+fn files_host_pending_count(thread : String) -> Int {
+  if files_hosts.length() == 0 {
+    return 0
+  }
+  let mut n = 0
+  for b in files_hosts[0].batches {
+    match b.target {
+      BatchTarget::AttachThread(t) if t == thread => {
+        for f in b.files {
+          if !f.held_failed && !f.submitted {
+            n = n + 1
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  n
+}
+
+enum BatchTarget {
+  AttachThread(String)
+  RebindSend(String, String, String)
+}
+
+// What was let go or pasted at once, for `thread`'s message in `workspace` (or rebinding a missing attachment on a
+// failed send): its files still to go, in their order, how many went on another message than the one open and what
+// was refused; `ended` told once none is left.
 struct TakenBatch {
   thread : String
+  target : BatchTarget
   workspace : String
+  account : String
   files : Array[TakenFile]
   refused : Array[Refusal]
   mut attached : Bool
@@ -371,14 +799,30 @@ pub struct FilesHost {
 
 let files_hosts : Array[FilesHost] = []
 
+let path_serial : signals::Ref[Int] = signals::ref_new(0)
+
+fn next_path_key() -> String {
+  path_serial.v = path_serial.v + 1
+  "path-" + path_serial.v.to_string()
+}
+
+fn thread_attach_count(m : comma_app_state::AppModel, thread : String) -> Int {
+  signals::untracked(fn() { m.attachments_for(thread).length() + m.pasted_for(thread).items.length() })
+}
+
+fn wants_path_fitting(name : String, size : Int64) -> Bool {
+  size > 0L && size <= WORKER_IMAGE_READ_MAX && is_upload_image(name) && ext_of(name) != ".gif"
+}
+
 ///|
-/// The files worker `worker` (its loop `files_step`) taken for `bridge`'s app: pictures past the bounds are made to fit and
-/// Office files read on it from now on.
+/// The files worker `worker` (its loop `files_step` or `files_step_io`) taken for `bridge`'s app: pictures past the
+/// bounds are made to fit and Office files read on it from now on.
 pub fn install_files(bridge : comma_bridge::Bridge, worker : ui::Worker[FilesCmd, FilesEv]) -> FilesHost {
   let h = FilesHost::{ bridge, worker, batches: [], asks: Map::new(), next: 0, fitting: false, hook: 0 }
   worker.bind(fn(ev : FilesEv) { h.heard(ev) })
   h.hook = ui::on_before_frame(fn() { h.tick() })
   comma_app::on_preparing_let_go(fn(key : String) { h.let_go(key) })
+  comma_app::on_preparing_claimed(fn(keys : Array[String]) { h.mark_submitted(keys) })
   comma_app::set_office_reader(Some(fn(ask : comma_app::OfficeAsk, told : (comma_app::OfficeSaid) -> Unit) {
     h.next = h.next + 1
     h.asks.set(h.next, told)
@@ -398,6 +842,8 @@ pub fn FilesHost::close(self : FilesHost) -> Unit {
   for b in self.batches {
     for f in b.files {
       f.gone.store(1)
+      release_pending_held(f)
+      f.bytes = Bytes::new(0)
     }
   }
   self.batches.clear()
@@ -414,24 +860,52 @@ pub fn FilesHost::close(self : FilesHost) -> Unit {
 /// any went on it and what was refused: at once, or, where a picture is made to fit first on the files worker, once the
 /// last of them is there.
 pub fn take_files(bridge : comma_bridge::Bridge, files : Array[(String, Bytes)], ended : (Bool, Array[Refusal]) -> Unit) -> Unit {
+  take_files_for(bridge, bridge.model.thread_now(), files, ended)
+}
+
+///|
+/// `files` bound explicitly to `thread`: raw size and count admission run first so over-limit or over-quota files are
+/// rejected immediately without decoding; only admitted pictures past the bounds are fitted on the background files
+/// worker when installed, while all other admitted files attach immediately.
+pub fn take_files_for(bridge : comma_bridge::Bridge, thread : String, files : Array[(String, Bytes)], ended : (Bool, Array[Refusal]) -> Unit) -> Unit {
   let m = bridge.model
+  let pre = admit_raw_bytes(thread_attach_count(m, thread) + files_host_pending_count(thread), files, byte_attach_file_max())
+  if pre.taken.length() == 0 {
+    ended(false, pre.refused)
+    return
+  }
   let mut fits = true
-  for f in files {
+  for f in pre.taken {
     fits = fits && !wants_fitting(f.0, f.1)
   }
   if fits || files_hosts.length() == 0 {
-    let a = admit_files(signals::untracked(fn() { m.attachments_for(m.thread_now()) }).length(), files)
-    if a.taken.length() > 0 {
-      bridge.picked(comma_app_state::PickFor::PickAttach, a.taken)
+    let fitted : Array[(String, Bytes)] = []
+    for f in pre.taken {
+      fitted.push(fit_image(f.0, f.1))
     }
-    ended(a.taken.length() > 0, a.refused)
+    if fitted.length() > 0 {
+      bridge.picked_for(thread, comma_app_state::PickFor::PickAttach, fitted)
+    }
+    ended(fitted.length() > 0, pre.refused)
     return
   }
   let h = files_hosts[0]
-  let batch = TakenBatch::{ thread: m.thread_now(), workspace: h.workspace(), files: [], refused: [], attached: false, apart: 0, ended }
-  for f in files {
+  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused: pre.refused, attached: false, apart: 0, ended }
+  for f in pre.taken {
     h.next = h.next + 1
-    batch.files.push(TakenFile::{ id: h.next, size: f.1.length().to_int64(), name: f.0, bytes: f.1, phase: if wants_fitting(f.0, f.1) { FilePhase::FileWaits } else { FilePhase::FileReady }, gone: AtomicInt::new(0) })
+    let _ = h.bridge.model.note_attachment_order(preparing_key(h.next))
+    batch.files.push(new_taken_file(
+      h.next,
+      f.1.length().to_int64(),
+      f.0,
+      "",
+      f.1,
+      if wants_fitting(f.0, f.1) { FilePhase::FileWaits } else { FilePhase::FileReady },
+      reserved_bytes=f.1.length().to_int64(),
+    ))
+  }
+  if comma_app_state::quick_chat_thread_workspace(thread).is_some() {
+    bridge.model.bump_quick_chat_draft_epoch()
   }
   h.batches.push(batch)
   h.say()
@@ -439,22 +913,292 @@ pub fn take_files(bridge : comma_bridge::Bridge, files : Array[(String, Bytes)],
   ui::wake_after(1.0)
 }
 
+///|
+/// Local paths dropped onto `thread`: non-images stream directly from disk via `Effect::HttpFile` with zero core byte
+/// buffering, while images (<= 100 MiB) are decoded/resized off the render thread on the files worker when installed.
+pub fn take_dropped_paths(bridge : comma_bridge::Bridge, thread : String, paths : Array[ui::DroppedPath], ended : (Bool, Array[Refusal]) -> Unit) -> Unit {
+  let m = bridge.model
+  let locals : Array[LocalDroppedFile] = []
+  for p in paths {
+    let base = file_basename(p.path)
+    let name = if p.dir && !base.ends_with("/") { base + "/" } else { base }
+    locals.push(LocalDroppedFile::{ name, path: p.path, size: p.size.to_int64(), dir: p.dir })
+  }
+  let (admitted, refused) = admit_local_paths(thread_attach_count(m, thread) + files_host_pending_count(thread), locals)
+  if admitted.length() == 0 {
+    ended(false, refused)
+    return
+  }
+  let mut needs_worker = false
+  if files_hosts.length() > 0 {
+    for f in admitted {
+      if wants_path_fitting(f.name, f.size) {
+        needs_worker = true
+      }
+    }
+  }
+  if !needs_worker {
+    let stream_batch : Array[(String, String, String, Int64)] = []
+    for f in admitted {
+      stream_batch.push((next_path_key(), f.name, f.path, f.size))
+    }
+    bridge.attach_paths(thread, stream_batch)
+    ended(true, refused)
+    return
+  }
+  let h = files_hosts[0]
+  let batch = TakenBatch::{ thread, target: BatchTarget::AttachThread(thread), workspace: h.workspace_for(thread), account: h.account(), files: [], refused, attached: false, apart: 0, ended }
+  for f in admitted {
+    h.next = h.next + 1
+    let _ = h.bridge.model.note_attachment_order(preparing_key(h.next))
+    batch.files.push(new_taken_file(
+      h.next,
+      f.size,
+      f.name,
+      f.path,
+      Bytes::new(0),
+      if wants_path_fitting(f.name, f.size) { FilePhase::FileWaits } else { FilePhase::FileReady },
+    ))
+  }
+  if comma_app_state::quick_chat_thread_workspace(thread).is_some() {
+    bridge.model.bump_quick_chat_draft_epoch()
+  }
+  h.batches.push(batch)
+  h.say()
+  h.send_next()
+  ui::wake_after(1.0)
+}
+
+///|
+/// Re-selects replacement bytes for a missing attachment `(conv, crid, att_id)`, routing oversized images through the
+/// installed background `FilesHost` `Fit` pipeline (reusing the same worker queue and scope checks as initial pick).
+pub fn rebind_file_bytes(bridge : comma_bridge::Bridge, conv : String, crid : String, att_id : String, name : String, bytes : Bytes) -> Unit {
+  if bytes.length() == 0 {
+    return
+  }
+  if !wants_fitting(name, bytes) || files_hosts.length() == 0 {
+    let (n, b) = fit_image(name, bytes)
+    bridge.rebind_send_attachment_bytes(conv, crid, att_id, n, b)
+    return
+  }
+  let h = files_hosts[0]
+  h.next = h.next + 1
+  let batch = TakenBatch::{
+    thread: conv,
+    target: BatchTarget::RebindSend(conv, crid, att_id),
+    workspace: h.workspace(),
+    account: h.account(),
+    files: [new_taken_file(
+      h.next,
+      bytes.length().to_int64(),
+      name,
+      "",
+      bytes,
+      FilePhase::FileWaits,
+      reserved_bytes=bytes.length().to_int64(),
+    )],
+    refused: [],
+    attached: false,
+    apart: 0,
+    ended: fn(_any : Bool, _refused : Array[Refusal]) { () },
+  }
+  h.batches.push(batch)
+  h.say()
+  h.send_next()
+  ui::wake_after(1.0)
+}
+
+///|
+/// Re-selects a local disk path for a missing attachment `(conv, crid, att_id)`, routing desktop images (<= 100 MiB)
+/// through the installed background `FilesHost` `FitPath` pipeline and streaming non-images zero-copy from disk.
+pub fn rebind_file_path(bridge : comma_bridge::Bridge, conv : String, crid : String, att_id : String, name : String, path : String, size : Int64) -> Unit {
+  if path == "" || size <= 0L {
+    return
+  }
+  if !wants_path_fitting(name, size) || files_hosts.length() == 0 {
+    bridge.rebind_send_attachment_path(conv, crid, att_id, name, path, size)
+    return
+  }
+  let h = files_hosts[0]
+  h.next = h.next + 1
+  let batch = TakenBatch::{
+    thread: conv,
+    target: BatchTarget::RebindSend(conv, crid, att_id),
+    workspace: h.workspace(),
+    account: h.account(),
+    files: [new_taken_file(
+      h.next,
+      size,
+      name,
+      path,
+      Bytes::new(0),
+      FilePhase::FileWaits,
+    )],
+    refused: [],
+    attached: false,
+    apart: 0,
+    ended: fn(_any : Bool, _refused : Array[Refusal]) { () },
+  }
+  h.batches.push(batch)
+  h.say()
+  h.send_next()
+  ui::wake_after(1.0)
+}
+
+// Enqueues already-validated host-held handles (`(name, held_id, expected_size, max_bytes)`) onto the installed
+// `FilesHost` background worker so `hostapi::picked_read` never runs synchronously in the render frame callback.
+fn enqueue_held_attachments(
+  thread : String,
+  items : Array[(String, Int, Int64, Int64)],
+  pre_refused : Array[Refusal],
+  ended : (Bool, Array[Refusal]) -> Unit,
+) -> Unit {
+  if items.length() == 0 {
+    ended(false, pre_refused)
+    return
+  }
+  let h = files_hosts[0]
+  let batch = TakenBatch::{
+    thread,
+    target: BatchTarget::AttachThread(thread),
+    workspace: h.workspace_for(thread),
+    account: h.account(),
+    files: [],
+    refused: pre_refused,
+    attached: false,
+    apart: 0,
+    ended,
+  }
+  for it in items {
+    let (name, hid, expected_size, max_bytes) = it
+    h.next = h.next + 1
+    let _ = h.bridge.model.note_attachment_order(preparing_key(h.next))
+    let disp_size = if expected_size > 0L { expected_size } else { 1L }
+    batch.files.push(new_taken_file(
+      h.next,
+      disp_size,
+      name,
+      "",
+      Bytes::new(0),
+      FilePhase::FileWaits,
+      held=hid,
+      expected_size~,
+      max_bytes~,
+      reserved_bytes=if expected_size > 0L { expected_size } else { 0L },
+    ))
+  }
+  if comma_app_state::quick_chat_thread_workspace(thread).is_some() {
+    h.bridge.model.bump_quick_chat_draft_epoch()
+  }
+  h.batches.push(batch)
+  h.say()
+  h.send_next()
+  ui::wake_after(1.0)
+}
+
+// Enqueues one host-held replacement handle onto `FilesHost` for background `picked_read` + optional `fit_image`
+// before rebinding `(conv, crid, att_id)`.
+fn rebind_file_held(
+  conv : String,
+  crid : String,
+  att_id : String,
+  name : String,
+  hid : Int,
+  expected_size : Int64,
+  max_bytes : Int64,
+  ended : (Bool, Array[Refusal]) -> Unit,
+) -> Unit {
+  let h = files_hosts[0]
+  h.next = h.next + 1
+  let disp_size = if expected_size > 0L { expected_size } else { 1L }
+  let batch = TakenBatch::{
+    thread: conv,
+    target: BatchTarget::RebindSend(conv, crid, att_id),
+    workspace: h.workspace(),
+    account: h.account(),
+    files: [new_taken_file(
+      h.next,
+      disp_size,
+      name,
+      "",
+      Bytes::new(0),
+      FilePhase::FileWaits,
+      held=hid,
+      expected_size~,
+      max_bytes~,
+      reserved_bytes=if expected_size > 0L { expected_size } else { 0L },
+    )],
+    refused: [],
+    attached: false,
+    apart: 0,
+    ended,
+  }
+  h.batches.push(batch)
+  h.say()
+  h.send_next()
+  ui::wake_after(1.0)
+}
+
+fn FilesHost::in_flight_bytes_excluding(self : FilesHost, skip_id : Int) -> Int64 {
+  let mut total = 0L
+  for b in self.batches {
+    for f in b.files {
+      if f.id == skip_id {
+        continue
+      }
+      if f.bytes.length() > 0 {
+        total = total + f.bytes.length().to_int64()
+      } else if f.reserved_bytes > 0L {
+        total = total + f.reserved_bytes
+      }
+    }
+  }
+  total
+}
+
 fn FilesHost::workspace(self : FilesHost) -> String {
   signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
+}
+
+fn FilesHost::workspace_for(self : FilesHost, thread : String) -> String {
+  match comma_app_state::quick_chat_thread_workspace(thread) {
+    Some(ws) if ws != "" => ws
+    _ => self.workspace()
+  }
+}
+
+fn FilesHost::account(self : FilesHost) -> String {
+  signals::untracked(fn() { self.bridge.model.account.get().email })
 }
 
 fn preparing_key(id : Int) -> String {
   "preparing-" + id.to_string()
 }
 
-// The files on their way told to the composers.
+// Marks preparing files whose keys were claimed by a submitted message so they never revert to the live composer.
+fn FilesHost::mark_submitted(self : FilesHost, keys : Array[String]) -> Unit {
+  for b in self.batches {
+    for f in b.files {
+      if keys.contains(preparing_key(f.id)) {
+        f.submitted = true
+      }
+    }
+  }
+}
+
+// The files on their way told to the composers (only composer-attached batches; never re-select jobs for old sends).
 fn FilesHost::say(self : FilesHost) -> Unit {
   let out : Array[comma_app::PreparingFile] = []
   for b in self.batches {
-    for f in b.files {
-      if !f.name.ends_with("/") && f.size > 0L {
-        out.push(comma_app::PreparingFile::{ thread: b.thread, key: preparing_key(f.id), name: f.name, size: f.size })
+    match b.target {
+      BatchTarget::AttachThread(_) => {
+        for f in b.files {
+          if !f.name.ends_with("/") && f.size > 0L {
+            out.push(comma_app::PreparingFile::{ thread: b.thread, key: preparing_key(f.id), name: f.name, size: f.size })
+          }
+        }
       }
+      BatchTarget::RebindSend(_, _, _) => ()
     }
   }
   comma_app::set_preparing_files(out)
@@ -469,8 +1213,38 @@ fn FilesHost::send_next(self : FilesHost) -> Unit {
   for b in self.batches {
     for f in b.files {
       if f.phase == FilePhase::FileWaits {
+        if f.held > 0 {
+          let avail = comma_bridge::BYTE_BUFFER_MAX - self.bridge.more.buffered_bytes() - self.in_flight_bytes_excluding(f.id)
+          let cap = if f.max_bytes < avail { f.max_bytes } else { avail }
+          if cap <= 0L || (f.expected_size > 0L && f.expected_size > cap) {
+            hostapi::picked_release(f.held)
+            f.held = 0
+            f.held_failed = true
+            f.reserved_bytes = 0L
+            f.phase = FilePhase::FileReady
+            b.refused.push(Refusal::OverBudget(f.name))
+            ui::wake_after(1.0)
+            continue
+          }
+          f.phase = FilePhase::FileFitting
+          let cmd = FilesCmd::ReadHeld(f.id, f.name, f.held, f.expected_size, cap, f.gone)
+          self.fitting = self.worker.send(cmd)
+          if !self.fitting {
+            hostapi::picked_release(f.held)
+            f.held = 0
+            f.held_failed = true
+            f.reserved_bytes = 0L
+            f.phase = FilePhase::FileReady
+          }
+          return
+        }
         f.phase = FilePhase::FileFitting
-        self.fitting = self.worker.send(FilesCmd::Fit(f.id, f.name, f.bytes.to_string(), f.gone))
+        let cmd = if f.path != "" && f.bytes.length() == 0 {
+          FilesCmd::FitPath(f.id, f.name, f.path, f.size, f.gone)
+        } else {
+          FilesCmd::Fit(f.id, f.name, f.bytes.to_string(), f.gone)
+        }
+        self.fitting = self.worker.send(cmd)
         if !self.fitting {
           f.phase = FilePhase::FileReady
         }
@@ -498,6 +1272,39 @@ fn FilesHost::heard(self : FilesHost, ev : FilesEv) -> Unit {
             if data != "" {
               f.name = name
               f.bytes = data.to_bytes()
+              f.reserved_bytes = f.bytes.length().to_int64()
+            }
+            f.phase = FilePhase::FileReady
+          }
+        }
+      }
+      self.send_next()
+      ui::wake_after(1.0)
+    }
+    FilesEv::HeldRead(id, name, res) => {
+      self.fitting = false
+      for b in self.batches {
+        for f in b.files {
+          if f.id == id {
+            f.held = 0
+            match res {
+              Ok(data) => {
+                f.name = name
+                f.bytes = data.to_bytes()
+                f.reserved_bytes = f.bytes.length().to_int64()
+              }
+              Err(Some(refusal)) => {
+                f.held_failed = true
+                f.reserved_bytes = 0L
+                b.refused.push(refusal)
+              }
+              Err(None) => {
+                f.held_failed = true
+                f.reserved_bytes = 0L
+                if f.gone.load() == 0 {
+                  b.refused.push(Refusal::Incomplete(f.name))
+                }
+              }
             }
             f.phase = FilePhase::FileReady
           }
@@ -516,6 +1323,10 @@ fn FilesHost::let_go(self : FilesHost, key : String) -> Unit {
     for f in b.files {
       if preparing_key(f.id) == key {
         f.gone.store(1)
+        release_pending_held(f)
+        f.bytes = Bytes::new(0)
+        self.bridge.model.forget_attachment_order(key)
+        self.bridge.fail_group_upload(key, "chat_upload_failed")
       } else {
         keep.push(f)
       }
@@ -527,8 +1338,8 @@ fn FilesHost::let_go(self : FilesHost, key : String) -> Unit {
   ui::wake_after(1.0)
 }
 
-// Before each frame: what is ready goes on its message, a file a frame and in its order; what was for another account's or
-// workspace's message by now is let go of.
+// Before each frame: what is ready goes on its message, in order; what was for another account's or workspace's message
+// by now is let go of.
 fn FilesHost::tick(self : FilesHost) -> Unit {
   if self.batches.length() == 0 {
     return
@@ -539,9 +1350,17 @@ fn FilesHost::tick(self : FilesHost) -> Unit {
   let done : Array[TakenBatch] = []
   let mut moved = false
   for b in self.batches {
-    if signed_out || b.workspace != self.workspace() {
+    let ws_stale = if comma_app_state::quick_chat_thread_workspace(b.thread).is_some() {
+      false
+    } else {
+      b.workspace != self.workspace()
+    }
+    if signed_out || ws_stale || (b.account != "" && b.account != self.account()) {
       for f in b.files {
         f.gone.store(1)
+        release_pending_held(f)
+        f.bytes = Bytes::new(0)
+        self.bridge.fail_group_upload(preparing_key(f.id), "chat_upload_failed")
       }
       continue
     }
@@ -549,8 +1368,42 @@ fn FilesHost::tick(self : FilesHost) -> Unit {
       moved = true
       let rest = b.files.copy()
       b.files.clear()
-      for i, f in rest {
-        if i == 0 { self.attach(b, f) } else { b.files.push(f) }
+      let mut i = 0
+      if rest[0].held_failed {
+        self.bridge.fail_group_upload(preparing_key(rest[0].id), "chat_upload_failed")
+        i = 1
+      } else {
+        match b.target {
+          BatchTarget::RebindSend(conv, crid, att_id) => {
+            let f = rest[0]
+            if f.gone.load() == 0 {
+              if f.bytes.length() > 0 {
+                self.bridge.rebind_send_attachment_bytes(conv, crid, att_id, f.name, f.bytes)
+                b.attached = true
+              } else if f.path != "" && f.size > 0L {
+                self.bridge.rebind_send_attachment_path(conv, crid, att_id, f.name, f.path, f.size)
+                b.attached = true
+              }
+            }
+            i = 1
+          }
+          BatchTarget::AttachThread(_) =>
+            if rest[0].path != "" && rest[0].bytes.length() == 0 {
+              let ready_paths : Array[TakenFile] = []
+              while i < rest.length() && rest[i].phase == FilePhase::FileReady && !rest[i].held_failed && rest[i].path != "" && rest[i].bytes.length() == 0 {
+                ready_paths.push(rest[i])
+                i = i + 1
+              }
+              self.attach_path_files(b, ready_paths)
+            } else {
+              self.attach(b, rest[0])
+              i = 1
+            }
+        }
+      }
+      while i < rest.length() {
+        b.files.push(rest[i])
+        i = i + 1
       }
     }
     if b.files.length() == 0 { done.push(b) } else { left.push(b) }
@@ -566,20 +1419,70 @@ fn FilesHost::tick(self : FilesHost) -> Unit {
   }
 }
 
+fn FilesHost::attach_path_files(self : FilesHost, b : TakenBatch, fs : Array[TakenFile]) -> Unit {
+  let mut count = thread_attach_count(self.bridge.model, b.thread)
+  let stream_batch : Array[(String, String, String, Int64)] = []
+  for f in fs {
+    let pk = preparing_key(f.id)
+    if f.submitted || self.bridge.has_queued_upload(pk) {
+      if self.bridge.has_queued_upload(pk) {
+        b.attached = true
+        self.bridge.upload_queued_path(b.workspace, pk, f.name, f.path, f.size)
+      }
+    } else if count >= ATTACH_FILES_MAX {
+      b.refused.push(Refusal::TooMany(f.name))
+    } else {
+      stream_batch.push((pk, f.name, f.path, f.size))
+      count = count + 1
+    }
+  }
+  if stream_batch.length() > 0 {
+    b.attached = true
+    self.bridge.attach_paths(b.thread, stream_batch)
+  }
+}
+
 fn FilesHost::attach(self : FilesHost, b : TakenBatch, f : TakenFile) -> Unit {
   let m = self.bridge.model
-  let a = admit_fitted(signals::untracked(fn() { m.attachments_for(b.thread) }).length() + b.apart, [(f.name, f.bytes)])
+  if f.path != "" && f.bytes.length() == 0 {
+    self.attach_path_files(b, [f])
+    return
+  }
+  let pk = preparing_key(f.id)
+  if f.submitted || self.bridge.has_queued_upload(pk) {
+    if !self.bridge.has_queued_upload(pk) {
+      return
+    }
+    let a = admit_fitted(0, [(f.name, f.bytes)])
+    b.refused.extend(a.refused)
+    if a.taken.length() == 0 {
+      self.bridge.fail_group_upload(pk, "chat_upload_failed")
+      return
+    }
+    b.attached = true
+    self.bridge.upload_queued_bytes(b.workspace, pk, a.taken[0].0, a.taken[0].1)
+    return
+  }
+  let a = admit_fitted(thread_attach_count(m, b.thread), [(f.name, f.bytes)])
   b.refused.extend(a.refused)
   if a.taken.length() == 0 {
     return
   }
+  let before_ids : Array[Int] = []
+  for x in signals::untracked(fn() { m.attachments_for(b.thread) }) {
+    before_ids.push(x.id)
+  }
   b.attached = true
-  if m.thread_now() == b.thread {
-    self.bridge.picked(comma_app_state::PickFor::PickAttach, a.taken)
-  } else {
-    // (another page is open by now: onto the message it was for all the same)
-    b.apart = b.apart + 1
-    self.bridge.attach(b.thread, [(preparing_key(f.id), a.taken[0].0, a.taken[0].1)], false)
+  self.bridge.picked_for(b.thread, comma_app_state::PickFor::PickAttach, a.taken)
+  for x in signals::untracked(fn() { m.attachments_for(b.thread) }) {
+    if !before_ids.contains(x.id) {
+      let picked_k = comma_app_state::picked_key(x.id)
+      m.transfer_attachment_order(pk, picked_k)
+      if comma_app_state::quick_chat_thread_workspace(b.thread).is_some() {
+        self.bridge.note_quick_chat_prep_alias(pk, picked_k)
+      }
+      break
+    }
   }
 }
 

@@ -36,8 +36,9 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   def eligible?(%{} = entry) do
     entry["automatic"] == true and
       entry["account_id"] != "station_task" and
-      entry["pool"] not in ~w(code agent_code signal) and
+      entry["pool"] not in ~w(code agent_code prep signal) and
       get_in(entry, ["assessment", "code"]) != true and
+      get_in(entry, ["assessment", "prep"]) != true and
       get_in(entry, ["assessment", "signal"]) != true and
       get_in(entry, ["decision", "decision"]) == "notify" and
       entry["state"] not in ~w(handled quiet snoozed failed)
@@ -282,26 +283,26 @@ defmodule CommaWeb.ProactiveUnreadFallback do
     end
   end
 
-  defp owner_engaged?(messages) do
-    Enum.any?(messages, fn msg ->
-      cond do
-        msg["actor_type"] == "user" ->
-          true
+  defp owner_engaged?(messages), do: Enum.any?(messages, &owner_message?/1)
 
-        get_in(msg, ["platform_message", "role"]) == "user" ->
-          true
+  defp owner_message?(msg) do
+    cond do
+      msg["actor_type"] == "user" ->
+        true
 
-        is_map(msg["agent_input"]) ->
-          origin =
-            Map.get(msg["agent_input"], :trusted_origin) ||
-              Map.get(msg["agent_input"], "trusted_origin") || %{}
+      get_in(msg, ["platform_message", "role"]) == "user" ->
+        true
 
-          origin["source_actor_type"] == "provider_user"
+      is_map(msg["agent_input"]) ->
+        origin =
+          Map.get(msg["agent_input"], :trusted_origin) ||
+            Map.get(msg["agent_input"], "trusted_origin") || %{}
 
-        true ->
-          false
-      end
-    end)
+        origin["source_actor_type"] == "provider_user"
+
+      true ->
+        false
+    end
   end
 
   @doc false
@@ -314,7 +315,9 @@ defmodule CommaWeb.ProactiveUnreadFallback do
         end
 
       {all_messages, []} ->
-        find_reply_after_notify(all_messages, router_agent_id, key)
+        all_messages
+        |> slice_after_own_present(key)
+        |> find_reply_after_notify(router_agent_id, key)
     end
   end
 
@@ -323,7 +326,7 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   defp find_reply_after_notify(messages, router_agent_id, key) do
     Enum.reduce_while(messages, :not_found, fn msg, :not_found ->
       cond do
-        different_mail_present?(msg, key) ->
+        different_mail_present?(msg, key) or owner_message?(msg) ->
           {:halt, :not_found}
 
         visible_router_reply?(msg, router_agent_id) ->
@@ -339,13 +342,20 @@ defmodule CommaWeb.ProactiveUnreadFallback do
   end
 
   # Out-of-order reply before `mail.notify(key)` can only be attributed when no
-  # other matter's `mail.notify` landed between `mail.present(key)` and
-  # `mail.notify(key)`; scan backward to pick the reply closest to `notify(key)`.
+  # other matter's `mail.present`/`mail.notify` or human turn landed between
+  # `mail.present(key)` and `mail.notify(key)`; scan backward for the reply
+  # closest to `notify(key)`.
   defp find_reply_before_notify(messages, router_agent_id, key) do
-    if Enum.any?(messages, &different_mail_notify?(&1, key)) do
+    scoped = slice_after_own_present(messages, key)
+
+    if Enum.any?(
+         scoped,
+         &(different_mail_present?(&1, key) or different_mail_notify?(&1, key) or
+             owner_message?(&1))
+       ) do
       :not_found
     else
-      messages
+      scoped
       |> Enum.reverse()
       |> Enum.reduce_while(:not_found, fn msg, :not_found ->
         if visible_router_reply?(msg, router_agent_id) do
@@ -359,6 +369,26 @@ defmodule CommaWeb.ProactiveUnreadFallback do
       end)
     end
   end
+
+  defp slice_after_own_present(messages, key) do
+    messages
+    |> Enum.reverse()
+    |> Enum.take_while(&(not own_mail_present?(&1, key)))
+    |> Enum.reverse()
+  end
+
+  defp own_mail_present?(
+         %{
+           "actor_type" => "system",
+           "kind" => "app_event",
+           "metadata" => %{"event_type" => "mail.present", "mail_source" => source}
+         },
+         key
+       )
+       when is_binary(source),
+       do: source == key
+
+  defp own_mail_present?(_msg, _key), do: false
 
   defp own_mail_notify?(
          %{

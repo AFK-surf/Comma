@@ -161,12 +161,18 @@ const indexRoute = createRoute({
   ): {
     draft?: string | undefined;
     entry?: "raycast" | undefined;
+    router?: "expanded" | "open" | undefined;
     workspace?: string | undefined;
   } => ({
     // Text another page hands to Home's composer, such as "Try in Chat".
     draft: typeof search.draft === "string" ? search.draft : undefined,
     // Where that text was written when not in this app: a Raycast link (`comma://home/compose`).
     entry: search.entry === "raycast" ? "raycast" : undefined,
+    // Main passes `router=expanded` when recreating/navigating the window from a notification click.
+    router:
+      search.router === "expanded" || search.router === "open"
+        ? search.router
+        : undefined,
     workspace: typeof search.workspace === "string" ? search.workspace : undefined,
   }),
   staticData: {

@@ -645,12 +645,9 @@ defmodule SalixAgent.ExternalToolCallTest do
     assert own_work_content =~ "cnv_mixed_turn"
     assert_received {:mixed_turn_task_create, own_work_args}
     assert own_work_args["tool_context"]["person_source_superseded"] == true
-    refute triage_ref in own_work_args["tool_context"]["source_message_ids"]
-
-    refute Enum.any?(
-             own_work_args["tool_context"]["trusted_origins"],
-             &Map.has_key?(&1, "triage_delegation")
-           )
+    assert own_work_args["tool_context"]["acting"] == %{"kind" => "none"}
+    refute triage_ref in List.wrap(own_work_args["tool_context"]["source_message_ids"])
+    assert List.wrap(own_work_args["tool_context"]["trusted_origins"]) == []
 
     # Truncated source_message_ids fail closed on mixed-turn own_work.
     assert {:ok, %{error: true, error_class: "triage_delegation_ref_required"}} =

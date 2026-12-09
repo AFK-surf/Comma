@@ -36,7 +36,7 @@ fn tcm_coding(id : String, s : comma_app_state::SandboxView) -> comma_app_state:
 
 fn tcm_sandbox_run(m : comma_app_state::AppModel, id : String, state : String) -> Unit {
   let run = comma_app_state::TaskRunView::{ place: "sandbox", device_id: "", place_name: "", sandbox_state: state, repo: "acme/web", model_kind: "", model_name: "", model_provider: "", vendor: "" }
-  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{ id, status: "", labels_busy: false, labels_failed: false, run: Some(run), workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, blocked: None, activity: [], files: [], files_status: "ready" })))))
+  m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{ id, status: "", labels_busy: false, labels_failed: false, run: Some(run), workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, blocked: None, turn_failed: None, activity: [], files: [], files_status: "ready" })))))
   tcm_work(m, comma_app_state::WorkFeed::Coding([tcm_coding(id, tcm_sandbox(state))]))
 }
 

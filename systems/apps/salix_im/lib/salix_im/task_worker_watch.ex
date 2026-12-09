@@ -154,6 +154,7 @@ defmodule SalixIM.TaskWorkerWatch do
             # A Worker's child Task that reports to its parent Task
             # (`SalixIM.ChildTaskReport`): its silent Router is told nothing.
             report_to_parent?: false,
+            run_started_at: nil,
             qq_card?: false,
             # The Router session, subscribed only while `review` is pending.
             router_ref: nil,
@@ -313,6 +314,7 @@ defmodule SalixIM.TaskWorkerWatch do
             state
             | worker_agent_id: worker_agent_id,
               report_to_parent?: report_to_parent?,
+              run_started_at: conversation["run_started_at"],
               # A Collaborative Task's Router, the silent Router of a child
               # Task that reports to its parent Task, and the Router of a
               # privacy chat's Task are told nothing.
@@ -399,7 +401,7 @@ defmodule SalixIM.TaskWorkerWatch do
       _ = SessionActivity.unsubscribe(agent_id, session_id)
     end)
 
-    %{end_review(state) | workers: %{}}
+    %{end_review(state) | workers: %{}, run_started_at: nil}
   end
 
   # -- activity ----------------------------------------------------------------
@@ -483,7 +485,7 @@ defmodule SalixIM.TaskWorkerWatch do
     worker = Map.fetch!(state.workers, ref)
     cancel_worker_stop(worker)
     token = Proc.make_ref()
-    delay = remaining_grace(activity)
+    delay = remaining_grace(activity, state.run_started_at)
 
     timer =
       SystemsClock.send_after(
@@ -498,10 +500,13 @@ defmodule SalixIM.TaskWorkerWatch do
 
   # The grace runs from the stop the runtime reported, so a stop found late
   # (actor restart, recovery) does not wait a full grace again.
-  defp remaining_grace(activity) do
+  defp remaining_grace(activity, run_started_at \\ nil) do
     grace = grace_ms()
 
-    case timestamp_ms(activity["updated_at"]) do
+    case SalixIM.TaskConversationInput.clamp_wait_start(
+           timestamp_ms(activity["updated_at"]),
+           run_started_at
+         ) do
       nil -> grace
       at -> (at + grace - now()) |> max(0) |> min(grace)
     end
@@ -537,6 +542,9 @@ defmodule SalixIM.TaskWorkerWatch do
              state.conversation_id,
              tail: @messages_window
            ) do
+      messages =
+        SalixIM.TaskConversationInput.run_messages(messages, conversation["run_ended_seq"])
+
       loop_result = SalixIM.TaskLoop.get(state.group_id, state.conversation_id)
       loop_runs? = loop_running_active?(loop_result)
 
@@ -1105,6 +1113,8 @@ defmodule SalixIM.TaskWorkerWatch do
              state.conversation_id,
              tail: @messages_window
            ),
+         messages =
+           SalixIM.TaskConversationInput.run_messages(messages, conversation["run_ended_seq"]),
          ids = %{
            worker_participant_id: worker.participant_id,
            worker_agent_id: worker.agent_id,

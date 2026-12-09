@@ -97,8 +97,8 @@ test "tasks filter: a month back on the calendar (31 March to 28 February), crea
 test "task details: Done and Cancelled for a Task in progress or in review; what a switch may choose; why it was refused" {
   debug_assert(task_status_targets(TaskState::InProgress) == [(TaskState::Done, "completed"), (TaskState::Cancelled, "cancelled")], "in progress: both")
   debug_assert(task_status_targets(TaskState::Done) == [], "done: none")
-  let models = [NewTaskModel::{ id: "", name: "Comma", vendor: "comma", family: "", explicit: false, default: true }, NewTaskModel::{ id: "claude-sonnet", name: "Claude Sonnet", vendor: "anthropic", family: "", explicit: false, default: false }]
-  let devices = [NewTaskDevice::{ id: "dev_1", name: "Mac Studio", own_station: "", stations: [] }]
+  let models = [NewTaskModel::{ id: "", name: "Comma", vendor: "comma", family: "", efforts: [], explicit: false, default: true }, NewTaskModel::{ id: "claude-sonnet", name: "Claude Sonnet", vendor: "anthropic", family: "", efforts: [], explicit: false, default: false }]
+  let devices = [NewTaskDevice::{ id: "dev_1", name: "Mac Studio", own_station: "", stations: [], task_models: [] }]
   let os = task_run_options(models, devices, None)
   debug_assert(os.length() == 3 && os[0].pick.model_kind == "" && os[1].pick == TaskRunPick::{ place: "salix", device_id: "", model_kind: "catalog", model: "claude-sonnet", provider: "" } && os[2].pick.device_id == "dev_1", "the cloud's models, then each device")
   let sandbox = TaskRunView::{ place: "sandbox", device_id: "", place_name: "", sandbox_state: "running", repo: "", model_kind: "", model_name: "", model_provider: "", vendor: "" }

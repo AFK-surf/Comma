@@ -1805,6 +1805,13 @@ button.comma-chat-attachment-pill:hover {
   opacity: 0.7;
 }
 
+.comma-chat-reply-preview-author {
+  display: block;
+  margin-bottom: var(--spacing-xxs);
+  color: var(--color-text-secondary);
+  font-weight: var(--font-weight-medium);
+}
+
 .comma-chat-reply-preview-text {
   display: -webkit-box;
   -webkit-box-orient: vertical;

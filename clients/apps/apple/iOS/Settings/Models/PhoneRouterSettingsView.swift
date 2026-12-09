@@ -17,8 +17,8 @@ struct PhoneRouterSettingsView: View {
                 Picker("Reply style", selection: Binding(get: { model.style }, set: { style in
                     Task { _ = await model.scope.perform("models.setReplyStyle", ["style": style]) }
                 })) {
-                    Text("Default").tag("default")
-                    Text("Concise").tag("concise")
+                    Text("Chat").tag("chat")
+                    Text("Standard").tag("default")
                 }.labelsHidden().settingsPickerRow("Reply style").disabled(!model.loaded)
             }
             SettingsSection(Text("System prompt"), footer: Text("Custom instructions apply to this workspace’s Router. They are the same instructions shown in System Files.")) {

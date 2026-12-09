@@ -54,6 +54,11 @@ pub let chat_in_sidebar : ui::Context[Bool] = ui::Context::new(fn() { false })
 pub let chat_in_motion : ui::Context[Bool] = ui::Context::new(fn() { false })
 
 ///|
+/// Callback provided by a Task pane to open its `Run on another model` dialog from an inline
+/// `TaskTurnFailedCard` (`TaskTurnFailureContext.openSwitch`).
+pub let task_turn_switch : ui::Context[Option[() -> Unit]] = ui::Context::new(fn() { None })
+
+///|
 /// The chat's side inset where `v` is (`chat_thread_inset`; `xl` in a narrow Home chat).
 pub fn chat_inset(v : view::View) -> Double {
   if chat_narrow.get(v) { comma_tokens::space_xl } else { chat_thread_inset }
@@ -1298,6 +1303,7 @@ pub fn message_node(parent : view::View, m : comma_app_state::Message, tasks : A
                 None => ()
               }
           }
+        comma_app_state::Part::TurnFailed(_) => ()
       }
     }
     // Mac Apps item cards grouped in a single list (`MacAppItemCards.tsx`: `.comma-mac-item-list`, `gap-sm`, `mt-md`).
@@ -2640,19 +2646,8 @@ fn sender_face(a : view::View, kind : Int, vendor : String, person : String, sid
   }
   let _ = a.clips(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
   comma_ui::face(a, fn() { comma_tokens::radius_full }, fn() { comma_ui::colors().main_panel_item_bg }, edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) })
-  let mark = match vendor {
-    "anthropic" => "ClaudeAiIcon"
-    "openai" => "OpenAiIcon"
-    "google" => "GeminiBrandIcon"
-    "deepseek" => "DeepSeekBrandIcon"
-    "xai" | "grok" => "GrokBrandIcon"
-    "qwen" => "QwenBrandIcon"
-    "mistral" => "MistralBrandIcon"
-    "meta" => "MetaAiBrandIcon"
-    _ => ""
-  }
-  if kind == 2 && mark != "" {
-    let _ = comma_ui::icon_node(a, ic(mark), side * 0.85, fn() { comma_ui::colors().text_primary })
+  if kind == 2 && vendor != "" && vendor != "comma" {
+    let _ = comma_ui::model_vendor_icon_node(a, vendor, side=side * 0.85)
   } else {
     let _ = comma_ui::product_mark_node(a, side=side * 0.85, ink=fn() { if kind == 2 { comma_tokens::palette_gray_true_500 } else { comma_ui::colors().text_primary } })
   }
@@ -2998,6 +2993,15 @@ fn thread_scroller(parent : view::View, messages : () -> Array[comma_app_state::
     }
     // (one message's row: its reply preview, its menu, a failed send's Retry)
     let message_row = fn(one : view::View, key : String, m : comma_app_state::Message) {
+      // (a Task's station turn that failed: one structured notice card instead of an assistant text bubble,
+      // matching MessageRow.tsx `message.messageType === TASK_TURN_FAILED && message.turnFailed`)
+      match turn_failed_of(m) {
+        Some(tf) => {
+          task_turn_failed_card(one, m.id, tf, model, thread)
+          return
+        }
+        None => ()
+      }
       // (the message as it is now: a reply streaming in grows in its last part alone, which its blocks follow)
       let now = fn() -> comma_app_state::Message { let ix = indexed(); match ix.at.get(key) { Some(i) => ix.rows[i].1; None => m } }
       let words = if streams(m) { Some(fn() { last_words(now()) }) } else { None }
@@ -3457,48 +3461,74 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
     let s = comma_app_state::compose_with_quotes(comma_app_state::compose_with_snippets(s, snippets), quotes)
     let pasted = signals::untracked(fn() { m.pasted_for(thread) })
     let picked = signals::untracked(fn() { m.attachments_for(thread) })
-    let going : Array[(String, String)] = []
+    let going_ord : Array[(Int, String, String)] = []
     let mut waiting = false
     for d in pasted.items {
       match d.status {
-        comma_app_state::AttachmentStatus::Uploaded(path) => going.push((d.name, path))
+        comma_app_state::AttachmentStatus::Uploaded(path) => going_ord.push((m.attachment_order_of(d.key), d.name, path))
         _ => waiting = true
       }
     }
     for a in picked {
-      if a.stage == comma_app_state::AttachStage::Attaching {
-        waiting = true
+      match a.stage {
+        comma_app_state::AttachStage::Attached(path) => going_ord.push((m.attachment_order_of(comma_app_state::picked_key(a.id)), a.name, path))
+        comma_app_state::AttachStage::Attaching => waiting = true
+        comma_app_state::AttachStage::AttachRefused(_) => ()
       }
     }
-    if model.is_some() && signals::untracked(fn() { preparing_for(thread).length() > 0 }) {
-      // (a file the host still makes fit has no upload yet: it is waited for)
-      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(en_zh("Wait for the attachments to upload", "附件还在上传，请稍候"), "", comma_app_state::NoticeTone::NoticeInfo)))
-      return
-    }
-    if model.is_some() && waiting {
-      // (files still uploading go with it (conversationChannel.ts `enqueueSend`): the words leave the composer and stand
-      // as sending now; the one request goes once every file is in)
-      let files : Array[(String, String)] = []
+    let preps = if model.is_some() { signals::untracked(fn() { preparing_for(thread) }) } else { [] }
+    if model.is_some() && (waiting || preps.length() > 0) {
+      // (files still preparing or uploading go directly into Core's single durable, workspace-isolated FIFO queue at
+      // Enter time, ordered strictly by user addition sequence across pasted/picked/preparing; `send(s)` runs first so
+      // Quick Chat window close/navigation and reply_to_message_id capture run identically)
+      let ordered : Array[(Int, String, String)] = []
+      let prep_keys : Array[String] = []
       for d in pasted.items {
-        files.push((d.name, d.key))
+        ordered.push((m.attachment_order_of(d.key), d.name, d.key))
       }
       for a in picked {
-        files.push((a.name, comma_app_state::picked_key(a.id)))
+        let pk = comma_app_state::picked_key(a.id)
+        ordered.push((m.attachment_order_of(pk), a.name, pk))
       }
-      m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::QueueSend(thread, s, files)))
+      for p in preps {
+        ordered.push((m.attachment_order_of(p.key), p.name, p.key))
+        prep_keys.push(p.key)
+      }
+      let files = sort_ordered_pairs(ordered)
+      m.pending_send_files = Some((thread, s, files))
+      send(if s.trim(" \t\r\n").to_string() == "" { "." } else { s })
+      match m.pending_send_files {
+        Some((t, real_words, leftover)) if t == thread => {
+          m.pending_send_files = None
+          m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::QueueSend(thread, real_words, leftover)))
+        }
+        _ => ()
+      }
+      if prep_keys.length() > 0 {
+        claim_preparing_keys(prep_keys)
+      }
       for d in pasted.items {
+        m.forget_attachment_order(d.key)
         m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(d.key))))
       }
       for a in picked {
         m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RemoveAttachment(a.id)))
       }
+      for pk in prep_keys {
+        m.forget_attachment_order(pk)
+      }
       took()
       write("")
       return
     }
-    if model.is_some() && going.length() > 0 {
+    if model.is_some() && going_ord.length() > 0 {
+      let going = sort_ordered_pairs(going_ord)
+      for a in picked {
+        m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RemoveAttachment(a.id)))
+      }
       send(comma_app_state::compose_with_attachments(s, going))
       for d in pasted.items {
+        m.forget_attachment_order(d.key)
         m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(d.key))))
       }
       took()
@@ -3589,7 +3619,7 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
   inner.show(fn() { !voice_busy() }, fn(lead : view::View) -> Unit {
     let _ = lead.over(view::Live::Is(true), edges=(Some(0.0), None, None, Some(toolbar_inset)))
     // (`bg-quaternary hover:bg-fg-senary`, "Add files and more" with `@`)
-    let _ = round_button(lead, ic("PlusIcon"), fn() { msg("ui_ai_add_attachment") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickAttach))) }, fn() { comma_ui::colors().bg_quaternary }, fn() { comma_ui::colors().fg_senary }, fn() { comma_ui::colors().ai_input_panel_icon_primary }, layer~, tip=fn() { msg("ui_ai_add_files_and_more") }, keys=["@"])
+    let _ = round_button(lead, ic("PlusIcon"), fn() { msg("ui_ai_add_attachment") }, fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPickFor(thread, comma_app_state::PickFor::PickAttach))) }, fn() { comma_ui::colors().bg_quaternary }, fn() { comma_ui::colors().fg_senary }, fn() { comma_ui::colors().ai_input_panel_icon_primary }, layer~, tip=fn() { msg("ui_ai_add_files_and_more") }, keys=["@"])
   })
   grown.push(inner)
   let menu = ComposerMenu::new(m, thread, field, toks, put)
@@ -3643,7 +3673,14 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
         menu.typed(e.now, caret)
       }
     },
-    files=fn(fs : Array[(String, Bytes)]) { if model.is_some() { attach_files(m, fs, true, thread~) } },
+    files=fn(fs : Array[(String, Bytes)]) {
+      if model.is_some() {
+        match composer_files_drop.v {
+          Some(take) => take(thread, fs)
+          None => attach_files(m, fs, true, thread~)
+        }
+      }
+    },
     size_by=fn() { role.size },
     line=role.line,
     colors_by=fn() { let c = comma_ui::colors(); (c.ai_input_panel_text_primary, c.ai_input_panel_text_placeholder, c.fg_brand_primary) },
@@ -3658,6 +3695,24 @@ pub fn compact_composer(parent : view::View, field : ui::Field, send : (String) 
   )
   // (its editing menu: a secondary press, Shift+F10, the menu key (AiInputEditMenu.tsx))
   comma_ui::field_edit_menu_on(f, field)
+  if model.is_some() {
+    register_composer_field(f, thread, field)
+  }
+  if model.is_some() {
+    let _ = ui::paths_into(
+      shell,
+      field,
+      fn(paths : Array[ui::DroppedPath]) {
+        match composer_path_drop.v {
+          Some(take) => take(thread, paths)
+          None => ()
+        }
+      },
+      takes=fn() {
+        composer_path_drop.v is Some(_)
+      },
+    )
+  }
   // (the card of the token the pointer rests on (useTokenTooltip.ts): its label and its line, after 80 ms; one with no
   // line shows none)
   let under = fn(x : Double, y : Double) -> Int {
@@ -4136,18 +4191,22 @@ pub fn dictation_level(rms : Double) -> Unit {
 /// `above` made over the composer (the running tasks' bar).
 pub fn composer_zone(parent : view::View, send : (String) -> Unit, above~ : (view::View) -> Unit = fn(_v : view::View) { () }, model? : comma_app_state::AppModel, thread~ : String = "home", field? : ui::Field) -> view::View {
   parent.box(fn(z : view::View) -> Unit {
+    let fab_clear = fn() {
+      if chat_floating.get(z) {
+        false
+      } else {
+        match model {
+          Some(m) => m.floating_router_on() && thread != "home" && !chat_in_sidebar.get(z)
+          None => false
+        }
+      }
+    }
     let _ = z.lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::By(fn() {
       let i = chat_inset(z)
       if chat_floating.get(z) {
         (i, comma_tokens::space_md, i, comma_tokens::space_lg)
       } else {
-        let fab_clear = match model {
-          Some(m) => m.floating_router_on() && thread != "home" && !chat_in_sidebar.get(z)
-          None => false
-        }
-        // (router-floating.css: route-level composers clear the bottom-right FAB by 16 + 44 + 12 = 72px)
-        let right = if fab_clear { comma_tokens::space_xl + comma_app_state::router_fab_size + comma_tokens::space_lg } else { i }
-        (i, 0.0, right, comma_tokens::space_xl)
+        (i, 0.0, i, comma_tokens::space_xl)
       }
     })).shrink(view::Live::Is(0.0))
     let _ = z.box(fn(frame : view::View) -> Unit {
@@ -4156,7 +4215,26 @@ pub fn composer_zone(parent : view::View, send : (String) -> Unit, above~ : (vie
       .max_width(view::Live::Is(Some(chat_column_max_width)), within=true)
       .shrink(view::Live::Is(1.0))
       .min_width(view::Live::Is(Some(0.0)))
-      .padding(view::Live::By(fn() { (chat_gutter(frame), 0.0, 0.0, 0.0) }))
+      .padding(view::Live::By(fn() {
+        let end_pad = if fab_clear() {
+          // (router-floating.css: `.comma-chat-composer-frame` keeps centered alignment with `.comma-chat-column`
+          // and reserves trailing padding for the bottom-right FAB (16 + 44 + 12 = 72px) only on narrow panes)
+          let i = chat_inset(z)
+          let clearance = comma_tokens::space_xl + comma_app_state::router_fab_size + comma_tokens::space_lg
+          let extra = if clearance > i { clearance - i } else { 0.0 }
+          let z_w = match z.laid_size_told() { Some((w, _)) => w; None => z.rect().2 }
+          let zone_w = z_w - 2.0 * i
+          if zone_w <= 0.0 {
+            extra
+          } else {
+            let needed = extra + chat_column_max_width / 2.0 - zone_w / 2.0
+            if needed <= 0.0 { 0.0 } else if needed >= extra { extra } else { needed }
+          }
+        } else {
+          0.0
+        }
+        (chat_gutter(frame), 0.0, end_pad, 0.0)
+      }))
       // (what stands over the composer keeps `margin-block-end: md` under it, each its own (the running bar's
       // `.comma-chat-task-panel`, the reply bar, why a file was left out): one not shown leaves no room)
       above(frame)
@@ -4678,13 +4756,169 @@ pub struct PreparingFile {
   pub size : Int64
 }
 
+///|
+/// Terminal outcome of one preparing attachment (`prep_key`): either landed as a staged pasted/picked attachment or
+/// failed/cancelled.
+pub enum PreparingOutcome {
+  ReadyPasted(String, String)
+  ReadyPicked(Int, String)
+  Failed
+}
+
 let preparing_files : signals::Signal[Array[PreparingFile]] = signals::signal([])
 
+let claimed_preparing_keys : signals::Signal[Array[String]] = signals::signal([])
+
+let preparing_cancelled : signals::Signal[(Int, String)] = signals::signal((0, ""))
+
+let preparing_outcomes : Map[String, PreparingOutcome] = Map::new()
+
+let preparing_outcome_sink : signals::Ref[(String, PreparingOutcome) -> Unit] = signals::ref_new(fn(_key : String, _outcome : PreparingOutcome) { () })
+
+let preparing_claimed_sink : signals::Ref[(Array[String]) -> Unit] = signals::ref_new(fn(_keys : Array[String]) { () })
+
+pub fn claim_preparing_keys(keys : Array[String]) -> Unit {
+  let cur = signals::untracked(fn() { claimed_preparing_keys.get() })
+  let next = cur.copy()
+  let mut changed = false
+  for k in keys {
+    if !next.contains(k) {
+      next.push(k)
+      changed = true
+    }
+  }
+  if changed {
+    claimed_preparing_keys.set(next)
+  }
+  if keys.length() > 0 {
+    (preparing_claimed_sink.v)(keys)
+  }
+}
+
+///|
+/// Subscribes to preparing-file keys claimed by a submitted message (used by `FilesHost` so claimed files never revert
+/// to the live composer if their owning message is later discarded).
+pub fn on_preparing_claimed(f : (Array[String]) -> Unit) -> Unit {
+  preparing_claimed_sink.v = f
+}
+
+///|
+/// Cancels still-preparing host jobs for `keys` (e.g. when the user discards a failed send that owned them).
+pub fn cancel_preparing_keys(keys : Array[String]) -> Unit {
+  for k in keys {
+    (preparing_let_go.v)(k)
+  }
+}
+
+///|
+/// Unclaimed preparing-file keys whose thread starts with `prefix` (e.g. Quick Chat global Reset cleanup).
+pub fn preparing_keys_with_prefix(prefix : String) -> Array[String] {
+  let claimed = signals::untracked(fn() { claimed_preparing_keys.get() })
+  let out : Array[String] = []
+  for p in signals::untracked(fn() { preparing_files.get() }) {
+    if p.thread.starts_with(prefix) && !claimed.contains(p.key) {
+      out.push(p.key)
+    }
+  }
+  out
+}
+
+///|
+/// Unclaimed preparing-file keys belonging strictly to `thread` (e.g. single-workspace Quick Chat Close cleanup).
+pub fn preparing_keys_for(thread : String) -> Array[String] {
+  let claimed = signals::untracked(fn() { claimed_preparing_keys.get() })
+  let out : Array[String] = []
+  for p in signals::untracked(fn() { preparing_files.get() }) {
+    if p.thread == thread && !claimed.contains(p.key) {
+      out.push(p.key)
+    }
+  }
+  out
+}
+
+///|
+/// Subscribes to terminal preparing-file outcomes (used by `Bridge` to alias or fail preparing keys in `Core`).
+pub fn on_preparing_outcome(f : (String, PreparingOutcome) -> Unit) -> Unit {
+  preparing_outcome_sink.v = f
+}
+
+///|
+/// Reports the terminal outcome of preparing attachment `key` straight to `Bridge`/`Core` without retaining records.
+pub fn report_preparing_outcome(key : String, outcome : PreparingOutcome) -> Unit {
+  (preparing_outcome_sink.v)(key, outcome)
+}
+
+let composer_fields : Array[(Int, String, ui::Field)] = []
+
+let composer_field_seq : signals::Ref[Int] = signals::ref_new(0)
+
+fn register_composer_field(v : view::View, thread : String, field : ui::Field) -> Unit {
+  composer_field_seq.v = composer_field_seq.v + 1
+  let id = composer_field_seq.v
+  composer_fields.push((id, thread, field))
+  v.owns(fn() {
+    let keep : Array[(Int, String, ui::Field)] = []
+    for entry in composer_fields {
+      if entry.0 != id {
+        keep.push(entry)
+      }
+    }
+    composer_fields.clear()
+    for entry in keep {
+      composer_fields.push(entry)
+    }
+  })
+}
+
+///|
+/// The thread of whichever mounted composer `ui::Field` currently holds keyboard focus (sidebar task, New Task
+/// dialog, split inline composer, or main chat), or `None` when no composer field is focused.
+pub fn focused_composer_thread() -> Option[String] {
+  for entry in composer_fields {
+    if signals::untracked(fn() { entry.2.focused() }) {
+      return Some(entry.1)
+    }
+  }
+  None
+}
+
 let preparing_let_go : signals::Ref[(String) -> Unit] = signals::ref_new(fn(_key : String) { () })
+
+let composer_path_drop : signals::Ref[Option[(String, Array[ui::DroppedPath]) -> Unit]] = signals::ref_new(None)
+
+let composer_files_drop : signals::Ref[Option[(String, Array[(String, Bytes)]) -> Unit]] = signals::ref_new(None)
+
+///|
+/// Desktop host hook for local-path drops directly onto a composer field (zero-copy streaming upload).
+pub fn set_composer_path_drop(f : Option[(String, Array[ui::DroppedPath]) -> Unit]) -> Unit {
+  composer_path_drop.v = f
+}
+
+///|
+/// Desktop host hook for raw-byte file drops/pastes onto a composer field (worker image fitting and quota checks).
+pub fn set_composer_files_drop(f : Option[(String, Array[(String, Bytes)]) -> Unit]) -> Unit {
+  composer_files_drop.v = f
+}
 
 ///|
 /// The files the host is making fit now.
 pub fn set_preparing_files(files : Array[PreparingFile]) -> Unit {
+  let active_keys : Array[String] = []
+  for f in files {
+    active_keys.push(f.key)
+  }
+  let cur_claimed = signals::untracked(fn() { claimed_preparing_keys.get() })
+  if cur_claimed.length() > 0 {
+    let keep : Array[String] = []
+    for k in cur_claimed {
+      if active_keys.contains(k) {
+        keep.push(k)
+      }
+    }
+    if keep != cur_claimed {
+      claimed_preparing_keys.set(keep)
+    }
+  }
   if signals::untracked(fn() { preparing_files.get() }) != files {
     preparing_files.set(files)
   }
@@ -4697,17 +4931,38 @@ pub fn on_preparing_let_go(f : (String) -> Unit) -> Unit {
 }
 
 fn preparing_for(thread : String) -> Array[PreparingFile] {
+  let claimed = claimed_preparing_keys.get()
   let out : Array[PreparingFile] = []
   for p in preparing_files.get() {
-    if p.thread == thread {
+    if p.thread == thread && !claimed.contains(p.key) {
       out.push(p)
     }
   }
   out
 }
 
+fn sort_ordered_pairs(items : Array[(Int, String, String)]) -> Array[(String, String)] {
+  let arr = items.copy()
+  let mut i = 1
+  while i < arr.length() {
+    let cur = arr[i]
+    let mut j = i
+    while j > 0 && arr[j - 1].0 > cur.0 {
+      arr[j] = arr[j - 1]
+      j = j - 1
+    }
+    arr[j] = cur
+    i = i + 1
+  }
+  let out : Array[(String, String)] = []
+  for x in arr {
+    out.push((x.1, x.2))
+  }
+  out
+}
+
 // The files waiting to go with `thread`'s next message, as their tiles stand (Composer.tsx:550-557): the texts staged,
-// then the files pasted and dropped, then picked, then those still being made fit.
+// then all file attachments ordered strictly by user addition sequence across pasted, picked, and preparing sources.
 fn staged_files(m : comma_app_state::AppModel, thread : String) -> Array[StagedFile] {
   let image = fn(name : String) { comma_app_state::kind_of_name(name) == comma_app_state::FileKind::KindImage }
   let out : Array[StagedFile] = []
@@ -4717,13 +4972,14 @@ fn staged_files(m : comma_app_state::AppModel, thread : String) -> Array[StagedF
   for x in m.snippets_for(thread) {
     out.push(StagedFile::{ key: "snippet-" + x.id.to_string(), picked: -1, snippet: x.id, quote: -1, name: comma_app_state::snippet_title(x.text), size: 0L, image: false, state: StagedState::StagedReady })
   }
+  let files : Array[(Int, StagedFile)] = []
   for d in m.pasted_for(thread).items {
     let state = match d.status {
       comma_app_state::AttachmentStatus::Queued | comma_app_state::AttachmentStatus::Uploading => StagedState::StagedSending
       comma_app_state::AttachmentStatus::Uploaded(_) => StagedState::StagedReady
       comma_app_state::AttachmentStatus::AttachFailed(_) => StagedState::StagedFailed
     }
-    out.push(StagedFile::{ key: d.key, picked: -1, snippet: -1, quote: -1, name: d.name, size: d.size, image: image(d.name), state })
+    files.push((m.attachment_order_of(d.key), StagedFile::{ key: d.key, picked: -1, snippet: -1, quote: -1, name: d.name, size: d.size, image: image(d.name), state }))
   }
   for a in m.attachments_for(thread) {
     let state = match a.stage {
@@ -4731,10 +4987,25 @@ fn staged_files(m : comma_app_state::AppModel, thread : String) -> Array[StagedF
       comma_app_state::AttachStage::Attached(_) => StagedState::StagedReady
       comma_app_state::AttachStage::AttachRefused(_) => StagedState::StagedFailed
     }
-    out.push(StagedFile::{ key: comma_app_state::picked_key(a.id), picked: a.id, snippet: -1, quote: -1, name: a.name, size: a.size, image: image(a.name), state })
+    let pk = comma_app_state::picked_key(a.id)
+    files.push((m.attachment_order_of(pk), StagedFile::{ key: pk, picked: a.id, snippet: -1, quote: -1, name: a.name, size: a.size, image: image(a.name), state }))
   }
   for p in preparing_for(thread) {
-    out.push(StagedFile::{ key: p.key, picked: -1, snippet: -1, quote: -1, name: p.name, size: p.size, image: image(p.name), state: StagedState::StagedSending })
+    files.push((m.attachment_order_of(p.key), StagedFile::{ key: p.key, picked: -1, snippet: -1, quote: -1, name: p.name, size: p.size, image: image(p.name), state: StagedState::StagedSending }))
+  }
+  let mut i = 1
+  while i < files.length() {
+    let cur = files[i]
+    let mut j = i
+    while j > 0 && files[j - 1].0 > cur.0 {
+      files[j] = files[j - 1]
+      j = j - 1
+    }
+    files[j] = cur
+    i = i + 1
+  }
+  for f in files {
+    out.push(f.1)
   }
   out
 }
@@ -4811,6 +5082,35 @@ fn staged_row(shell : view::View, field : ui::Field, m : comma_app_state::AppMod
 // (a tile's height, `h-20`; a picture's is as wide, a file's `w-40`)
 let staged_tile_height : Double = 80.0
 
+fn upload_progress_ratio(sent : Int64, total : Int64) -> Double {
+  if sent <= 0L || total <= 0L {
+    0.0
+  } else if sent >= total {
+    1.0
+  } else {
+    sent.to_double() / total.to_double()
+  }
+}
+
+fn upload_progress_pct(sent : Int64, total : Int64) -> Int {
+  if sent <= 0L || total <= 0L {
+    0
+  } else {
+    let clamped = if sent > total { total } else { sent }
+    let pct = ((clamped * 100L) / total).to_int()
+    if pct > 99 && clamped < total { 99 } else { pct }
+  }
+}
+
+fn upload_progress_text(sent : Int64, total : Int64) -> String {
+  if sent <= 0L || total <= 0L {
+    msg("chat_uploading")
+  } else {
+    let clamped = if sent > total { total } else { sent }
+    upload_progress_pct(clamped, total).to_string() + "% · " + comma_app_state::size_label(clamped)
+  }
+}
+
 // (a file's tile in the row: a picture's 80 × 80 through its upload (MediaAttachmentTile), any other file's card
 // (FileAttachment), and its remove button over its corner)
 fn staged_tile(v : view::View, m : comma_app_state::AppModel, file : signals::Signal[StagedFile], preview : (String) -> Unit, expand : (Int) -> Unit) -> Unit {
@@ -4848,6 +5148,10 @@ fn staged_tile(v : view::View, m : comma_app_state::AppModel, file : signals::Si
             }
             let spin = comma_ui::icon_node(b, ic("LoadingCircleIcon"), comma_ui::tw(5.0), fn() { if here { comma_ui::colors().fg_white } else { comma_ui::colors().ai_input_header_text_secondary } })
             let _ = spin.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * spin.cycle(comma_tokens::ms_task_status_spin) } }))
+            b.show(fn() { f.size > 0L && m.attach_uploaded(f.key) > 0L }, fn(pct_box : view::View) -> Unit {
+              let _ = pct_box.padding(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+              let _ = words_node(pct_box, fn() { upload_progress_pct(m.attach_uploaded(f.key), f.size).to_string() + "%" }, comma_tokens::type_mini, fn() { if here { comma_ui::colors().fg_white } else { comma_ui::colors().ai_input_header_text_secondary } }, max_lines=1)
+            })
           }) }
         StagedState::StagedReady => {
           let look = fn(b : view::View) {
@@ -4888,19 +5192,32 @@ fn staged_tile(v : view::View, m : comma_app_state::AppModel, file : signals::Si
           let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
           let _ = foot.box(fn(g : view::View) -> Unit {
             let _ = g.width(view::Live::Is(Some(comma_ui::tw(6.0)))).height(view::Live::Is(Some(comma_ui::tw(6.0)))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_md)).ground(view::Live::By(fn() { comma_ui::colors().panel_bg_file }))
-            let _ = comma_ui::icon_node(g, ic(if failed { "ReloadIcon" } else { "FileIcon" }), comma_ui::tw(4.0), fn() { if failed { comma_ui::colors().text_error_primary } else { comma_ui::colors().ai_input_header_text_secondary } })
+            if st == StagedState::StagedSending {
+              spins(comma_ui::icon_node(g, ic("LoadingCircleIcon"), comma_ui::tw(4.0), fn() { comma_ui::colors().ai_input_header_text_secondary }))
+            } else {
+              let _ = comma_ui::icon_node(g, ic(if failed { "ReloadIcon" } else { "FileIcon" }), comma_ui::tw(4.0), fn() { if failed { comma_ui::colors().text_error_primary } else { comma_ui::colors().ai_input_header_text_secondary } })
+            }
           })
           let _ = foot.box(fn(w : view::View) -> Unit {
             let _ = w.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
             let _ = words_node(w, fn() {
               match st {
-                StagedState::StagedSending => msg("chat_uploading")
+                StagedState::StagedSending => upload_progress_text(m.attach_uploaded(f.key), f.size)
                 StagedState::StagedFailed => msg("chat_upload_failed")
                 StagedState::StagedReady => comma_app_state::size_label(f.size)
               }
             }, comma_tokens::type_mini, fn() { if failed { comma_ui::colors().text_error_primary } else { comma_ui::colors().ai_input_panel_text_attachment_secondary } }, max_lines=1)
           })
         })
+        if st == StagedState::StagedSending && f.size > 0L {
+          let bar_w = comma_ui::tw(40.0) - comma_tokens::space_md * 2.0
+          let _ = b.box(fn(track : view::View) -> Unit {
+            let _ = track.over(view::Live::Is(true), edges=(Some(comma_tokens::space_md), None, Some(comma_tokens::space_md), Some(4.0))).height(view::Live::Is(Some(2.5))).radius(view::Live::Is(1.5)).clips(view::Live::Is(true)).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().bg_quaternary }))
+            let _ = track.box(fn(fill : view::View) -> Unit {
+              let _ = fill.height(view::Live::Is(Some(2.5))).radius(view::Live::Is(1.5)).width(view::Live::By(fn() { Some(bar_w * upload_progress_ratio(m.attach_uploaded(f.key), f.size)) })).ground(view::Live::By(fn() { comma_ui::colors().fg_brand_primary }))
+            })
+          })
+        }
       }
       if failed {
         let _ = plain_button(t, fn() { msg("ui_ai_upload_retry_named", args=[("name", f.name)]) }, retry, look)
@@ -4917,6 +5234,9 @@ fn staged_tile(v : view::View, m : comma_app_state::AppModel, file : signals::Si
     let _ = plain_button(x, fn() { msg("ui_ai_remove_attachment", args=[("name", f.name)]) }, fn() {
       for p in signals::untracked(fn() { preparing_files.get() }) {
         if p.key == f.key {
+          report_preparing_outcome(f.key, PreparingOutcome::Failed)
+          let prev = signals::untracked(fn() { preparing_cancelled.get() })
+          preparing_cancelled.set((prev.0 + 1, p.thread))
           (preparing_let_go.v)(f.key)
           return
         }
@@ -6047,6 +6367,10 @@ fn slot_line(m : comma_app_state::AppModel, thread : String, messages : Array[co
     }
   }
   let has_response = last_mine >= 0 && last_mine < messages.length() - 1
+  let ended_failed = messages.length() > 0 && turn_failed_of(messages[messages.length() - 1]) is Some(_)
+  if ended_failed {
+    return SlotLine::SlotNone
+  }
   // (a send that failed waits for nothing: conversationChannel.ts clears its local wait as it fails)
   let awaiting = last_mine >= 0 && !has_response && messages[last_mine].at_ms > 0L && now - messages[last_mine].at_ms < reply_wait_ms && m.send_failed(messages[last_mine].id) is None
   let (state, loop_wake) = match ps { Some(p) => (p.state, p.loop_wake); None => ("", false) }
@@ -6207,7 +6531,11 @@ fn router_disc(parent : view::View) -> Unit {
 // rounded-md, button-secondary-bg (bg-secondary under the pointer), shadow-xs, medium button-secondary-fg; the ones
 // after the first quieter, no border or shadow)
 fn notice_action(parent : view::View, a : StopAction, quiet : Bool) -> Unit {
-  let _ = plain_button(parent, fn() { a.label }, a.run, fn(b : view::View) {
+  notice_action_by(parent, fn() { a.label }, a.run, quiet)
+}
+
+fn notice_action_by(parent : view::View, label : () -> String, run : () -> Unit, quiet : Bool) -> view::View {
+  plain_button(parent, label, run, fn(b : view::View) {
     // (its 1px border is drawn, not laid out: the CSS padding less the border, and the border's own room, `xs` and `md + xxs`)
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((comma_tokens::space_md + comma_tokens::space_xxs, comma_tokens::space_xs, comma_tokens::space_md + comma_tokens::space_xxs, comma_tokens::space_xs)))
     let lit = fn() { comma_ui::lit(b, fn() { true }) }
@@ -6216,7 +6544,147 @@ fn notice_action(parent : view::View, a : StopAction, quiet : Bool) -> Unit {
       if lit() { c.bg_secondary } else if quiet { 0L } else { c.button_secondary_bg }
     }, edge=fn() { (comma_tokens::border_width_default, if quiet { 0L } else { comma_ui::colors().button_secondary_border }) }, shadow=fn() { if quiet { [] } else { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } })
     // (`.comma-chat-notice-card-action-quiet`: text-tertiary, text-secondary under the pointer)
-    let _ = words_node(b, fn() { a.label }, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if !quiet { c.button_secondary_fg } else if lit() { c.text_secondary } else { c.text_tertiary } }, weight=comma_tokens::weight_medium)
+    let _ = words_node(b, label, comma_tokens::type_small, fn() { let c = comma_ui::colors(); if !quiet { c.button_secondary_fg } else if lit() { c.text_secondary } else { c.text_tertiary } }, weight=comma_tokens::weight_medium)
+  })
+}
+
+///|
+/// Localized title for a structured station turn failure (`TaskTurnFailedCard.tsx` `failureTitle`).
+pub fn turn_failure_title(failure : comma_app_state::TurnFailure) -> String {
+  if failure.code == "claude_code_version_too_old" {
+    return msg("task_turn_failed_claude_outdated_title")
+  }
+  match failure.reason {
+    "auth" => msg("task_turn_failed_auth_title")
+    "rate_limit" => msg("task_turn_failed_rate_limit_title")
+    "oom" => msg("task_turn_failed_oom_title")
+    "exited" => msg("task_turn_failed_exited_title")
+    "no_result" => msg("task_turn_failed_no_result_title")
+    _ => msg("task_turn_failed_title")
+  }
+}
+
+///|
+/// Localized detail text for a structured station turn failure (`TaskTurnFailedCard.tsx`).
+pub fn turn_failure_detail(failure : comma_app_state::TurnFailure) -> String {
+  if failure.error != "" {
+    failure.error
+  } else if failure.reason == "no_result" {
+    msg("task_turn_failed_no_result_detail")
+  } else {
+    ""
+  }
+}
+
+fn turn_failed_of(m : comma_app_state::Message) -> Option[comma_app_state::TurnFailure] {
+  for p in m.parts {
+    match p {
+      comma_app_state::Part::TurnFailed(tf) => return Some(tf)
+      _ => ()
+    }
+  }
+  None
+}
+
+// (TaskTurnFailedCard.tsx: `.comma-chat-notice-card.comma-task-turn-failed` with CircleXIcon,
+// localized title, unwrapped detail, and standing-only recovery actions: `Copy claude update` when
+// Claude Code is out of date and `Switch model` when switchable)
+fn task_turn_failed_card(parent : view::View, message_id : String, failure : comma_app_state::TurnFailure, model : Option[comma_app_state::AppModel], thread : String) -> Unit {
+  let claude_outdated = failure.code == "claude_code_version_too_old"
+  let switchable_reason = match failure.reason {
+    "failed" | "auth" | "rate_limit" | "other" => true
+    _ => false
+  }
+  let open_switch = task_turn_switch.get(parent)
+  let standing = fn() -> Bool {
+    match model {
+      Some(mdl) =>
+        match mdl.task_detail_of(thread) {
+          Some(d) =>
+            match d.turn_failed {
+              Some((fid, _)) => fid == message_id
+              None => false
+            }
+          None => false
+        }
+      None => false
+    }
+  }
+  let run_switchable = fn() -> Bool {
+    match model {
+      Some(mdl) =>
+        match mdl.task_detail_of(thread) {
+          Some(d) =>
+            d.workers.length() <= 1 && (match d.run {
+              Some(r) => r.place != "sandbox" || r.repo == ""
+              None => true
+            })
+          None => true
+        }
+      None => true
+    }
+  }
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let _ = c
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    .gap(view::Live::Is(comma_tokens::space_lg))
+    .min_height(view::Live::Is(Some(44.0)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+    .says(view::Live::By(fn() {
+      if standing() {
+        Some(view::said(view::Role::Alert, label=turn_failure_title(failure)))
+      } else {
+        None
+      }
+    }))
+    comma_ui::face(c, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+    let _ = comma_ui::icon_node(c, ic("CircleXIcon"), comma_tokens::space_2xl, fn() { comma_ui::colors().fg_error_primary })
+    let _ = c.box(fn(body : view::View) -> Unit {
+      let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+      let _ = words_node(body, fn() { turn_failure_title(failure) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+      body.show(fn() { turn_failure_detail(failure) != "" }, fn(ds : view::View) -> Unit {
+        let _ = words_node(ds, fn() { turn_failure_detail(failure) }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+      })
+      let can_switch = fn() -> Bool { open_switch is Some(_) && (claude_outdated || switchable_reason) && run_switchable() }
+      let has_actions = fn() { standing() && (claude_outdated || can_switch()) }
+      body.show(has_actions, fn(acts : view::View) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).margin(view::Live::Is((0.0, comma_tokens::space_xs, 0.0, 0.0)))
+        if claude_outdated {
+          let copied = signals::signal(false)
+          let copies = signals::signal(0)
+          let copy_btn = notice_action_by(acts, fn() {
+            if copied.get() { msg("chat_copied") } else { msg("task_turn_failed_copy_update") }
+          }, fn() {
+            ui::clipboard_set("claude update")
+            match model {
+              Some(mdl) => mdl.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(msg("task_turn_failed_copied_command_title"), msg("task_turn_failed_copied_command_detail"), comma_app_state::NoticeTone::NoticeDone)))
+              None => ()
+            }
+            comma_ui::cause(fn() {
+              copied.set(true)
+              copies.set(signals::untracked(fn() { copies.get() }) + 1)
+            })
+          }, false)
+          copy_btn.reacts(fn() { copies.get() }, fn(n : Int) {
+            if n > 0 {
+              let _ = copy_btn.at_moment(copy_btn.cause_at() + 800.0, fn() {
+                if signals::untracked(fn() { copies.get() }) == n {
+                  copied.set(false)
+                }
+              })
+            }
+          }, at_start=false)
+        }
+        acts.show(can_switch, fn(sw_slot : view::View) -> Unit {
+          match open_switch {
+            Some(open) => notice_action(sw_slot, StopAction::{ label: msg("task_run_switch"), run: open }, false)
+            None => ()
+          }
+        })
+      })
+    })
   })
 }
 
@@ -6396,8 +6864,9 @@ pub fn send_failure_detail(why : String) -> String {
 /// workspace) where the credits ran out, Retry (the same words sent again), and Discard (quiet, at the far end: the
 /// message leaves the thread).
 pub fn send_failed_node(parent : view::View, m : comma_app_state::AppModel, thread : String, id : String) -> Unit {
-  parent.switch_by(fn() { m.send_failed(id) }, fn(slot : view::View, failed : Option[String]) -> Unit {
-    let why = match failed { Some(w) => w; None => return }
+  parent.switch_by(fn() { (m.send_failed(id), m.send_missing_attachments(id)) }, fn(slot : view::View, st : (Option[String], Array[(String, String)])) -> Unit {
+    let why = match st.0 { Some(w) => w; None => return }
+    let missing = st.1
     let detail = send_failure_detail(why)
     let out_of_credits = why.starts_with("billing_unavailable:insufficient_credits")
     let words = if detail != "" { msg("chat_send_failed_detail", args=[("detail", detail)]) } else { msg("chat_failed") }
@@ -6419,10 +6888,18 @@ pub fn send_failed_node(parent : view::View, m : comma_app_state::AppModel, thre
           // (`.comma-chat-notice-card-actions`: what carries on leads, Discard at the far end; wrapping, never cut)
           let _ = acts.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md)).lies_along(view::Live::Is(view::Lies::Between))
           let _ = acts.box(fn(lead : view::View) -> Unit {
-            let _ = lead.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_md))
+            let _ = lead.row(view::Live::Is(true)).wraps(view::Live::Is(Some(comma_tokens::space_md))).gap(view::Live::Is(comma_tokens::space_md))
             if out_of_credits {
               let team = signals::untracked(fn() { m.settings_feed.get().team })
               notice_action(lead, StopAction::{ label: if team { msg("chat_view_usage") } else { msg("chat_add_credits") }, run: fn() { m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::UsageBilling)) } }, false)
+            }
+            for ma in missing {
+              let att_id = ma.0
+              let att_name = ma.1
+              notice_action(lead, StopAction::{
+                label: en_zh("Re-attach " + att_name, "重选 " + att_name),
+                run: fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPickFor(thread, comma_app_state::PickFor::PickRebindAttachment(thread, id, att_id)))) },
+              }, false)
             }
             notice_action(lead, StopAction::{ label: msg("common_retry"), run: fn() { m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetrySend(thread, id)))) } }, false)
           })
@@ -6545,14 +7022,14 @@ fn model_words(id : String) -> String {
   b.to_string()
 }
 
-// (a model source's vendor as the menu names it, and its mark)
-fn vendor_of(source : String) -> (String, String) {
-  match source {
-    "anthropic" => ("Anthropic", "AnthropicBrandIcon")
-    "openai" => ("OpenAI", "OpenAiIcon")
-    "google" => ("Google", "GoogleBrandIcon")
-    _ => (model_words(source), "CubeIcon")
-  }
+// (a model source's vendor display name and unified glyph for the `@` mention menu)
+fn vendor_label(source : String) -> String {
+  let named = comma_icons::model_vendor_display_name(source)
+  if named != source { named } else { model_words(source) }
+}
+
+fn vendor_glyph(source : String, ink~ : () -> Int64 = fn() { comma_ui::colors().markdown_icon_primary }) -> (view::View) -> Unit {
+  fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, source, side=comma_tokens::space_xl, ink=ink) }
 }
 
 fn glyph_of(icon : String, ink~ : () -> Int64 = fn() { comma_ui::colors().markdown_icon_primary }) -> (view::View) -> Unit {
@@ -6639,33 +7116,75 @@ fn composer_sections(m : comma_app_state::AppModel, thread : String, token : (St
     out.push((msg(if level == tasks_level { "chat_menu_tasks_group" } else { "nav_drive" }), all))
     return out
   }
-  let profiles = match m.settings_feed.get().models { Some(mv) => mv.profiles; None => [] }
+  // (useComposerMentionSources.ts:383-399 + modelMentionMenu.tsx: project served catalog models by their own `vendor`
+  // only once the catalog is loaded — never fall back to `mv.profiles` before catalog arrival or on catalog failure —
+  // and preserve `efforts` for the reasoning effort submenu)
+  let catalog_items : Array[(String, String, String, Array[String])] = []
+  match m.settings_feed.get().models {
+    Some(mv) => {
+      for pm in mv.models {
+        if pm.serving.length() > 0 {
+          let vend = if pm.vendor != "" { pm.vendor } else { comma_icons::worker_vendor("", pm.id) }
+          let label = if pm.name != "" { pm.name } else { model_words(pm.id) }
+          catalog_items.push((vend, pm.id, label, pm.efforts))
+        }
+      }
+    }
+    None => ()
+  }
+  // (modelMentionMenu.tsx:56-75: effort submenu for a model with reasoning efforts: Default + each effort)
+  if level.starts_with(effort_level) {
+    let rest = level.slice(effort_level.length(), level.length()).to_string()
+    let tab = rest.index_of("\t")
+    let model_id = if tab >= 0 { rest.slice(tab + 1, rest.length()).to_string() } else { rest }
+    let eff_rows : Array[MenuEntry] = []
+    for item in catalog_items {
+      let (vend, id, words, efforts) = item
+      if id == model_id {
+        let def_label = msg("settings_providers_picker_default_effort")
+        eff_rows.push(MenuEntry::{ id: "model:" + id, glyph: vendor_glyph(vend), label: def_label, detail: "", steps: false, press: fn() { take(words, comma_app_state::model_mention_text(words, id), "") }, bare: false })
+        for eff0 in efforts {
+          let eff = eff0
+          let full = words + " · " + eff
+          eff_rows.push(MenuEntry::{ id: "model:" + id + ":" + eff, glyph: vendor_glyph(vend), label: eff, detail: "", steps: false, press: fn() { take(full, comma_app_state::model_mention_text(full, id, effort=eff), "") }, bare: false })
+        }
+        out.push((msg("settings_providers_picker_effort"), eff_rows))
+        return out
+      }
+    }
+    out.push((msg("settings_providers_picker_effort"), eff_rows))
+    return out
+  }
   let models : Array[MenuEntry] = []
-  let sources : Array[String] = []
-  for p in profiles {
-    if !sources.contains(p.source) {
-      sources.push(p.source)
+  let vendors : Array[String] = []
+  for item in catalog_items {
+    if !vendors.contains(item.0) {
+      vendors.push(item.0)
     }
   }
   if level != "" || q != "" {
-    for p in profiles {
-      if level != "" && p.source != level {
+    for item in catalog_items {
+      let (vend, id, words, efforts) = item
+      if level != "" && vend != level {
         continue
       }
-      for id in p.models {
-        let words = model_words(id)
-        let (_, mark) = vendor_of(p.source)
-        let mid = id
-        if hits([words, id]) {
-          models.push(MenuEntry::{ id: "model:" + p.source + "/" + id, glyph: glyph_of(mark), label: words, detail: "", steps: false, press: fn() { take(words, comma_app_state::model_mention_text(words, mid), "") }, bare: false })
+      if hits([words, id]) {
+        if efforts.length() > 0 && level != "" {
+          let target_lv = effort_level + vend + "\t" + id
+          models.push(MenuEntry::{ id: "model:" + id + "/choices", glyph: vendor_glyph(vend), label: words, detail: "", steps: true, press: fn() { step(target_lv) }, bare: false })
+        } else if efforts.length() > 0 {
+          // (in flat search, Enter/click picks default effort; `→` steps into efforts via `ComposerMenu::key`)
+          models.push(MenuEntry::{ id: "model:" + id + "/search-effort", glyph: vendor_glyph(vend), label: words, detail: "", steps: true, press: fn() { take(words, comma_app_state::model_mention_text(words, id), "") }, bare: false })
+        } else {
+          models.push(MenuEntry::{ id: "model:" + vend + "/" + id, glyph: vendor_glyph(vend), label: words, detail: "", steps: false, press: fn() { take(words, comma_app_state::model_mention_text(words, id), "") }, bare: false })
         }
       }
     }
   } else {
-    for src in sources {
-      let (name, mark) = vendor_of(src)
-      let s = src
-      models.push(MenuEntry::{ id: "vendor:" + s, glyph: glyph_of(mark), label: name, detail: "", steps: true, press: fn() { step(s) }, bare: false })
+    for vend in vendors {
+      let name = vendor_label(vend)
+      let v = vend
+      models.push(MenuEntry::{ id: "vendor:" + v, glyph: vendor_glyph(v), label: name, detail: "", steps: true, press: fn() { step(v) }, bare: false })
     }
   }
   if level != "" {
@@ -6675,7 +7194,7 @@ fn composer_sections(m : comma_app_state::AppModel, thread : String, token : (St
   if q == "" {
     out.push((msg("chat_menu_add_group"), [MenuEntry::{ id: "add", glyph: glyph_of("PaperclipIcon"), label: msg("chat_menu_add_files_or_folders"), detail: "", steps: false, press: fn() {
       take("", "", "")
-      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickAttach)))
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPickFor(thread, comma_app_state::PickFor::PickAttach)))
     }, bare: false }]))
   }
   if together {
@@ -6786,6 +7305,9 @@ let drive_level : String = "@drive"
 
 // (a person's two ways, behind their row)
 let person_level : String = "@person:"
+
+// (a model's reasoning efforts, behind its row: `@effort:<vend>\t<model_id>`)
+let effort_level : String = "@effort:"
 
 // (the people the `@` menu offers: People's contacts as read (`taskRequests.people` and `targets`), never people the
 // app only knows by name)
@@ -6999,10 +7521,31 @@ fn ComposerMenu::key(self : ComposerMenu, k : view::Key) -> Bool {
     self.chosen.set(next)
     self.reveal(next)
     true
-  } else if k.code == ui::key_enter || (k.code == ui::key_code_right && all[at].steps) {
+  } else if k.code == ui::key_code_right && all[at].steps {
+    let eid = all[at].id
+    let marker = "/search-effort"
+    if eid.starts_with("model:") && eid.ends_with(marker) {
+      let mid = eid.slice(6, eid.length() - marker.length()).to_string()
+      self.go(effort_level + "\t" + mid, "")
+      true
+    } else {
+      self.take_chosen()
+    }
+  } else if k.code == ui::key_enter {
     self.take_chosen()
   } else if level != "" && (k.code == ui::key_code_left || k.code == ui::key_escape) {
-    self.go("", "vendor:" + level)
+    if level.starts_with(effort_level) {
+      let rest = level.slice(effort_level.length(), level.length()).to_string()
+      let tab = rest.index_of("\t")
+      let (vend, mid) = if tab >= 0 { (rest.slice(0, tab).to_string(), rest.slice(tab + 1, rest.length()).to_string()) } else { ("", rest) }
+      if vend != "" {
+        self.go(vend, "model:" + mid + "/choices")
+      } else {
+        self.go("", "model:" + mid + "/search-effort")
+      }
+    } else {
+      self.go("", "vendor:" + level)
+    }
     true
   } else if k.code == ui::key_escape {
     self.close()

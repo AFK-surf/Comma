@@ -86,7 +86,7 @@ defmodule CommaWeb.ProactiveNotebook do
           sources: if(profile, do: Comma.MemberSourceItems.states(profile.id), else: []),
           judged:
             if(profile, do: Comma.MemberSourceItems.judged(profile.id, @judged_limit), else: []),
-          weak_signals: ProactiveWeakSignals.detect(recent_pool, portrait, now),
+          weak_signals: ProactiveWeakSignals.detect(recent_pool, portrait, now, decide_ctx: ctx),
           briefing: briefing(workspace, owner, conversation),
           portrait: portrait,
           open_threads: if(profile, do: Comma.OpenThreads.list(profile.id), else: [])
@@ -190,7 +190,7 @@ defmodule CommaWeb.ProactiveNotebook do
   in their own messages, every open one, with the ID `proactive.thread`
   takes (`open_thread_rows/1`).
   """
-  def pool_lists(workspace, owner) do
+  def pool_lists(workspace, owner, opts \\ []) do
     # Like the notebook, private source titles only while the owner is the
     # Workspace's only member.
     {judged, threads, emerging_patterns} =
@@ -199,11 +199,12 @@ defmodule CommaWeb.ProactiveNotebook do
           recent = Comma.MemberSourceItems.current_recent(id, 120)
           portrait = CommaWeb.MemberPortrait.statements(workspace)
           now = SystemsClock.system_time(:millisecond)
+          ws_opts = Keyword.take(opts, [:decide_ctx])
 
           {
             Comma.MemberSourceItems.judged(id, @judged_limit),
             Comma.OpenThreads.list(id),
-            ProactiveWeakSignals.detect(recent, portrait, now)
+            ProactiveWeakSignals.detect(recent, portrait, now, ws_opts)
           }
 
         _ ->

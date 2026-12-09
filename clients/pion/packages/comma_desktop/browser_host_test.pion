@@ -254,7 +254,7 @@ test "browser P1-294, P1-298: what a site may use is the desk's book: read by or
   debug_assert(rig.sites.choices_for("https://meet.google.com").camera == comma_host::SiteChoice::Allow, "a choice that is none changes nothing")
   (rig.port.reset_site)("https://meet.google.com/abc")
   debug_assert((rig.port.site)("https://meet.google.com/") == Some(comma_app::SiteNow::{ origin: "https://meet.google.com", microphone: "ask", camera: "ask" }) && saved[saved.length() - 1] == "{}", "both asked again")
-  debug_assert(rig.port.site_enforced && !rig.port.imports, "the web view follows what is kept, and imports no other browser's sign-ins")
+  debug_assert(rig.port.site_enforced && rig.port.imports, "the web view follows what is kept, and supports importing browser sign-ins")
   rig.done()
 }
 

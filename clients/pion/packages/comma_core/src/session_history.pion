@@ -1,4 +1,4 @@
-// Worker Session History paging merge (O(1) Map dedup, P2-393) and live SSE stream
+// Worker Session History paging merge (an incoming page sorted alone and merged into the sorted history, P2-393) and live SSE stream
 // (`/v1/comma/groups/:g/conversations/:c/participants/:p/history/events`, P2-346).
 //
 // Bounds (matching `clients/packages/core/src/history.ts`):
@@ -22,24 +22,68 @@ fn history_is_decimal_seq(id : String) -> Bool {
   true
 }
 
-fn history_order_key(id : String) -> String {
-  if !history_is_decimal_seq(id) {
-    return id
+// (a character of an id's order key: a decimal sequence number padded to 32 digits, any other id as it is)
+fn history_key_unit(id : String, decimal : Bool, i : Int) -> Int {
+  if !decimal {
+    return id.code_unit_at(i)
   }
-  let sb = StringBuilder::new()
-  for _ in 0..<(32 - id.length()) {
-    sb.write_char('0')
+  let pad = 32 - id.length()
+  if i < pad { 48 } else { id.code_unit_at(i - pad) }
+}
+
+// (compare two 1..=20-digit decimal strings by numeric value: identical to 32-digit zero-padded comparison without
+// scanning leading zeros)
+fn compare_decimal_seqs(a : String, b : String) -> Int {
+  let la = a.length()
+  let lb = b.length()
+  let mut sa = 0
+  while sa < la && a.code_unit_at(sa) == 48 {
+    sa = sa + 1
   }
-  sb.write_string(id)
-  sb.to_string()
+  let mut sb = 0
+  while sb < lb && b.code_unit_at(sb) == 48 {
+    sb = sb + 1
+  }
+  let ra = la - sa
+  let rb = lb - sb
+  if ra != rb {
+    return if ra < rb { -1 } else { 1 }
+  }
+  for i in 0..<ra {
+    let x = a.code_unit_at(sa + i)
+    let y = b.code_unit_at(sb + i)
+    if x != y {
+      return if x < y { -1 } else { 1 }
+    }
+  }
+  0
+}
+
+fn compare_history_ids_known(a : String, da : Bool, b : String, db : Bool) -> Int {
+  if da && db {
+    return compare_decimal_seqs(a, b)
+  }
+  if !da && !db {
+    return if a < b { -1 } else if a > b { 1 } else { 0 }
+  }
+  let la = if da { 32 } else { a.length() }
+  let lb = if db { 32 } else { b.length() }
+  let n = if la < lb { la } else { lb }
+  for i in 0..<n {
+    let x = history_key_unit(a, da, i)
+    let y = history_key_unit(b, db, i)
+    if x != y {
+      return if x < y { -1 } else { 1 }
+    }
+  }
+  if la < lb { -1 } else if la > lb { 1 } else { 0 }
 }
 
 ///|
-/// Order two session history record ids (decimal sequence numbers numerically, ULIDs lexicographically).
+/// Order two session history record ids (decimal sequence numbers numerically, ULIDs lexicographically), as
+/// `history.ts` `compareIds` does on its padded keys, without making the keys.
 pub fn compare_history_ids(a : String, b : String) -> Int {
-  let ka = history_order_key(a)
-  let kb = history_order_key(b)
-  if ka < kb { -1 } else if ka > kb { 1 } else { 0 }
+  compare_history_ids_known(a, history_is_decimal_seq(a), b, history_is_decimal_seq(b))
 }
 
 fn core_mergesort[T](arr : Array[T], cmp : (T, T) -> Int) -> Array[T] {
@@ -47,52 +91,229 @@ fn core_mergesort[T](arr : Array[T], cmp : (T, T) -> Int) -> Array[T] {
   if n <= 1 {
     return arr.copy()
   }
-  let mid = n / 2
-  let left : Array[T] = []
-  let right : Array[T] = []
-  for i in 0..<mid { left.push(arr[i]) }
-  for i in mid..<n { right.push(arr[i]) }
-  let sl = core_mergesort(left, cmp)
-  let sr = core_mergesort(right, cmp)
-  let out : Array[T] = []
-  let mut i = 0
-  let mut j = 0
-  while i < sl.length() && j < sr.length() {
-    if cmp(sl[i], sr[j]) <= 0 {
-      out.push(sl[i])
-      i = i + 1
-    } else {
-      out.push(sr[j])
-      j = j + 1
+  let mut already_sorted = true
+  for i in 1..<n {
+    if cmp(arr[i - 1], arr[i]) > 0 {
+      already_sorted = false
+      break
     }
   }
-  while i < sl.length() { out.push(sl[i]); i = i + 1 }
-  while j < sr.length() { out.push(sr[j]); j = j + 1 }
-  out
+  if already_sorted {
+    return arr.copy()
+  }
+  let mut src = arr.copy()
+  // Insertion-sort small runs of 16 in place (strictly stable).
+  let run = 16
+  let mut start = 0
+  while start < n {
+    let end = if start + run < n { start + run } else { n }
+    let mut i = start + 1
+    while i < end {
+      let cur = src[i]
+      let mut j = i
+      while j > start && cmp(src[j - 1], cur) > 0 {
+        src[j] = src[j - 1]
+        j = j - 1
+      }
+      src[j] = cur
+      i = i + 1
+    }
+    start = start + run
+  }
+  if n <= run {
+    return src
+  }
+  // Single scratch buffer bottom-up stable merge sort (O(1) extra array allocations).
+  let mut dst = src.copy()
+  let mut width = run
+  while width < n {
+    let mut lo = 0
+    while lo < n {
+      let mid = if lo + width < n { lo + width } else { n }
+      let hi = if mid + width < n { mid + width } else { n }
+      if mid >= hi || cmp(src[mid - 1], src[mid]) <= 0 {
+        for k in lo..<hi {
+          dst[k] = src[k]
+        }
+      } else {
+        let mut i = lo
+        let mut j = mid
+        let mut k = lo
+        while i < mid && j < hi {
+          if cmp(src[i], src[j]) <= 0 {
+            dst[k] = src[i]
+            i = i + 1
+          } else {
+            dst[k] = src[j]
+            j = j + 1
+          }
+          k = k + 1
+        }
+        while i < mid {
+          dst[k] = src[i]
+          i = i + 1
+          k = k + 1
+        }
+        while j < hi {
+          dst[k] = src[j]
+          j = j + 1
+          k = k + 1
+        }
+      }
+      lo = hi
+    }
+    let tmp = src
+    src = dst
+    dst = tmp
+    width = width * 2
+  }
+  src
+}
+
+fn history_record_order_known(a : String, da : Bool, b : String, db : Bool) -> Int {
+  let c = compare_history_ids_known(a, da, b, db)
+  if c != 0 {
+    c
+  } else if a < b {
+    -1
+  } else if a > b {
+    1
+  } else {
+    0
+  }
+}
+
+// Strict total order on history record ids: `compare_history_ids` first, breaking equal order keys (such as a decimal
+// number and its zero-padded form) lexicographically by raw `id` so `history_sorted_unique`, `history_in_order`, and
+// `merge_history_records` share one total order (`c == 0` iff `a == b`).
+fn history_record_order(a : String, b : String) -> Int {
+  history_record_order_known(a, history_is_decimal_seq(a), b, history_is_decimal_seq(b))
+}
+
+// (the records with one of each id, the last said kept, oldest first, along with whether all ids are decimal seqs)
+fn history_sorted_unique_meta(records : Array[comma_protocol::HistoryRecord]) -> (Array[comma_protocol::HistoryRecord], Bool) {
+  let n = records.length()
+  if n == 0 {
+    return ([], true)
+  }
+  let (in_order, all_dec_fast) = history_scan_order(records)
+  if in_order {
+    return (records.copy(), all_dec_fast)
+  }
+  let idx_by_id : Map[String, Int] = Map::new()
+  let tagged : Array[(comma_protocol::HistoryRecord, Bool)] = Array::with_capacity(n)
+  let mut all_dec = true
+  for rec in records {
+    match idx_by_id.get(rec.id) {
+      Some(idx) => tagged[idx] = (rec, tagged[idx].1)
+      None => {
+        let dec = history_is_decimal_seq(rec.id)
+        if !dec {
+          all_dec = false
+        }
+        idx_by_id.set(rec.id, tagged.length())
+        tagged.push((rec, dec))
+      }
+    }
+  }
+  let sorted = if all_dec {
+    core_mergesort(tagged, fn(a, b) { history_record_order_known(a.0.id, true, b.0.id, true) })
+  } else {
+    core_mergesort(tagged, fn(a, b) { history_record_order_known(a.0.id, a.1, b.0.id, b.1) })
+  }
+  let out : Array[comma_protocol::HistoryRecord] = Array::with_capacity(sorted.length())
+  for pair in sorted {
+    out.push(pair.0)
+  }
+  (out, all_dec)
+}
+
+// (returns (in_order, all_decimal): each id once and strictly in `history_record_order`, checking `history_is_decimal_seq`
+// once per record)
+fn history_scan_order(records : Array[comma_protocol::HistoryRecord]) -> (Bool, Bool) {
+  let n = records.length()
+  if n == 0 {
+    return (true, true)
+  }
+  let mut prev_id = records[0].id
+  let mut prev_dec = history_is_decimal_seq(prev_id)
+  let mut all_dec = prev_dec
+  for i in 1..<n {
+    let cur_id = records[i].id
+    let cur_dec = history_is_decimal_seq(cur_id)
+    if !cur_dec {
+      all_dec = false
+    }
+    if history_record_order_known(prev_id, prev_dec, cur_id, cur_dec) >= 0 {
+      return (false, false)
+    }
+    prev_id = cur_id
+    prev_dec = cur_dec
+  }
+  (true, all_dec)
 }
 
 ///|
-/// Merge `incoming` into `current` with O(1) `Map` deduplication (newer `incoming` replaces matching id),
-/// returned oldest-first by `compare_history_ids`.
+/// `current` with `incoming` added or replacing records of the same id (`history.ts` `merge`), oldest first by
+/// `compare_history_ids` (breaking equal order keys by raw `id` so the order is total). `current` is a merge's result
+/// (each id once, in order): only `incoming` is sorted (with an O(1) `Map` for its own repeats, the last kept), then
+/// the two run side by side once, O(N + k log k) for a page of k. A `current` out of order is sorted whole first.
 pub fn merge_history_records(
   current : Array[comma_protocol::HistoryRecord],
   incoming : Array[comma_protocol::HistoryRecord],
 ) -> Array[comma_protocol::HistoryRecord] {
-  let by_id : Map[String, comma_protocol::HistoryRecord] = Map::new()
-  for rec in current {
-    by_id.set(rec.id, rec)
+  if current.length() == 0 {
+    let (add, _) = history_sorted_unique_meta(incoming)
+    return add
   }
-  for rec in incoming {
-    by_id.set(rec.id, rec)
+  let (in_order, scan_dec) = history_scan_order(current)
+  let (base, base_all_dec) = if in_order {
+    (current, scan_dec)
+  } else {
+    history_sorted_unique_meta(current)
   }
-  let merged : Array[comma_protocol::HistoryRecord] = []
-  for k in by_id.keys() {
-    match by_id.get(k) {
-      Some(rec) => merged.push(rec)
-      None => ()
+  if incoming.length() == 0 {
+    return base.copy()
+  }
+  let (add, add_all_dec) = history_sorted_unique_meta(incoming)
+  let all_dec = base_all_dec && add_all_dec
+  let out : Array[comma_protocol::HistoryRecord] = Array::with_capacity(base.length() + add.length())
+  let mut i = 0
+  let mut j = 0
+  if all_dec {
+    while i < base.length() && j < add.length() {
+      let c = history_record_order_known(base[i].id, true, add[j].id, true)
+      if c < 0 {
+        out.push(base[i])
+        i = i + 1
+      } else if c > 0 {
+        out.push(add[j])
+        j = j + 1
+      } else {
+        out.push(add[j])
+        i = i + 1
+        j = j + 1
+      }
+    }
+  } else {
+    while i < base.length() && j < add.length() {
+      let c = history_record_order(base[i].id, add[j].id)
+      if c < 0 {
+        out.push(base[i])
+        i = i + 1
+      } else if c > 0 {
+        out.push(add[j])
+        j = j + 1
+      } else {
+        out.push(add[j])
+        i = i + 1
+        j = j + 1
+      }
     }
   }
-  core_mergesort(merged, fn(a, b) { compare_history_ids(a.id, b.id) })
+  while i < base.length() { out.push(base[i]); i = i + 1 }
+  while j < add.length() { out.push(add[j]); j = j + 1 }
+  out
 }
 
 fn Core::close_history_stream(self : Core) -> Unit {

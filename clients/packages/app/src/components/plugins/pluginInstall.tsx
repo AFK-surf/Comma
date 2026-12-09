@@ -92,13 +92,22 @@ export function usePluginInstall() {
         workspaceId,
         connectionId,
         bindingId,
-      }: Target & { connectionId: string; bindingId?: string }) =>
+        mode,
+        accountId,
+      }: Target & {
+        connectionId: string;
+        bindingId?: string;
+        mode?: "add" | "repair";
+        accountId?: string;
+      }) =>
         run(
           { pluginId, workspaceId },
           () =>
             call("plugin.reauthorize", {
               connection: connectionId,
               ...(bindingId ? { bindingId } : {}),
+              ...(mode ? { mode } : {}),
+              ...(accountId ? { accountId } : {}),
               plugin: pluginId,
               workspace: workspaceId,
             }),
@@ -166,6 +175,7 @@ const reauthorizedConnectionNames: Readonly<Record<string, string>> = {
   "gmail-composio": "Gmail",
   "googlecalendar-composio": "Google Calendar",
   "googledrive-composio": "Google Drive",
+  "outlook-composio": "Outlook",
   "slack-composio": "Slack",
 };
 

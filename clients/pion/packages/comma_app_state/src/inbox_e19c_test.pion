@@ -41,6 +41,7 @@ test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent 
     title: "Draft memo",
     content: "  Please review the Q4 launch memo before Friday.  ",
     status: "pending",
+    task_status: "",
     created_ms: 1720000000000L,
     decline_reason: "",
     cft: None,
@@ -91,6 +92,7 @@ test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent 
     title: "Run benchmarks",
     content: "Run perf suite",
     status: "pending",
+    sender_status: "",
     task_status: "",
     reply: "",
     decline_reason: "",
@@ -104,44 +106,35 @@ test "P1-229: arrival toasts + sound diffing (first read silent, incoming, sent 
   debug_assert(d_dec.toasts[0].said == "task_requests_declined_by" && d_dec.toasts[0].said_args == [("name", "Kai")], "declined toast")
   debug_assert(d_dec.toasts[0].detail == "Not this sprint", "reply preview")
   debug_assert(d_dec.toasts[0].key == "task-request-result:sr-1", "result key")
-  let sent_done = SentRequestRow::{ ..sent_pending, id: "sr-2", status: "accepted", task_status: "done", reply: "All green", updated_ms: 1720000020000L }
+  let sent_done = SentRequestRow::{ ..sent_pending, id: "sr-2", status: "accepted", sender_status: "replied", task_status: "completed", reply: "All green", updated_ms: 1720000020000L }
   let d_done = diff_request_arrivals(s_before, SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_pending, sent_done]) }, true)
-  debug_assert(d_done.toasts.length() == 1 && d_done.toasts[0].said == "task_requests_result" && d_done.toasts[0].said_args == [("name", "Kai"), ("status", "done")], "result toast")
+  debug_assert(d_done.toasts.length() == 1 && d_done.toasts[0].said == "task_requests_result" && d_done.toasts[0].said_args == [("name", "Kai"), ("status", "msg:task_requests_status_replied")], "result toast")
 
-  // 3b) Historical sent-request backfill (P1-4): accepted:"" -> accepted:"done" with empty reply is silent;
-  // subsequent real reply arriving on the same accepted:"done" row raises the result toast.
-  let sent_acc_empty = SentRequestRow::{ ..sent_pending, id: "sr-hist", status: "accepted", task_status: "", reply: "" }
-  let sent_acc_backfill = SentRequestRow::{ ..sent_acc_empty, task_status: "done", reply: "" }
-  let sent_acc_reply = SentRequestRow::{ ..sent_acc_backfill, reply: "Finished the report" }
+  // 3b) Under sender-owned lifecycle, a status change without a reply never raises a result toast;
+  // a live reply arriving raises the result toast once, and repeating it does not double-toast.
+  let sent_acc_empty = SentRequestRow::{ ..sent_pending, id: "sr-hist", status: "accepted", sender_status: "accepted", task_status: "", reply: "" }
+  let sent_acc_completed = SentRequestRow::{ ..sent_acc_empty, sender_status: "completed", task_status: "completed", reply: "" }
+  let sent_acc_reply = SentRequestRow::{ ..sent_acc_completed, sender_status: "replied", reply: "Finished the report" }
   let d_bf = diff_request_arrivals(
     SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_empty]) },
-    SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_backfill]) },
+    SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_completed]) },
     true,
   )
-  debug_assert(d_bf.toasts.length() == 0 && d_bf.suppressed.contains("sr-hist"), "historical task_status backfill without reply is silent and tracked")
+  debug_assert(d_bf.toasts.length() == 0, "completion without reply raises no toast")
   let d_late = diff_request_arrivals(
-    SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_backfill]) },
+    SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_completed]) },
     SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_reply]) },
     true,
     suppressed=d_bf.suppressed,
   )
-  debug_assert(d_late.toasts.length() == 1 && d_late.toasts[0].said == "task_requests_result" && d_late.toasts[0].detail == "Finished the report" && !d_late.suppressed.contains("sr-hist"), "late real reply for suppressed backfill raises once and clears")
-  // Live pending -> accepted:done (empty reply) toasts immediately; a later reply on that same row must NOT double-toast.
-  let live_done_empty = SentRequestRow::{ ..sent_pending, id: "sr-live", status: "accepted", task_status: "done", reply: "" }
-  let live_done_reply = SentRequestRow::{ ..live_done_empty, reply: "Summary attached" }
-  let d_live1 = diff_request_arrivals(
-    SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([SentRequestRow::{ ..sent_pending, id: "sr-live" }]) },
-    SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([live_done_empty]) },
+  debug_assert(d_late.toasts.length() == 1 && d_late.toasts[0].said == "task_requests_result" && d_late.toasts[0].detail == "Finished the report", "reply raises once")
+  let d_dup = diff_request_arrivals(
+    SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_reply]) },
+    SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([sent_acc_reply]) },
     true,
+    suppressed=d_late.suppressed,
   )
-  debug_assert(d_live1.toasts.length() == 1 && !d_live1.suppressed.contains("sr-live"), "live transition toasts once")
-  let d_live2 = diff_request_arrivals(
-    SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([live_done_empty]) },
-    SettingsFeed::{ ..settings_feed_empty, sent_requests: Some([live_done_reply]) },
-    true,
-    suppressed=d_live1.suppressed,
-  )
-  debug_assert(d_live2.toasts.length() == 0, "subsequent reply on already-toasted live result does not double-toast")
+  debug_assert(d_dup.toasts.length() == 0, "already-toasted reply does not double-toast")
 
   // 4) New from_invite grant -> people_joined (no sound).
   let g_before = SettingsFeed::{ ..settings_feed_empty, joined_grants: Some([]) }

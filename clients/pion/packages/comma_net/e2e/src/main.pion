@@ -46,6 +46,17 @@ fn hex_of(b : Bytes) -> String {
   sb.to_string()
 }
 
+// The attachment uploaded (P1-301): 12 MiB binary `.dmg` streamed in 5 MiB chunks via `Effect::HttpFile`.
+let UPLOAD_BIG_SIZE : Int = 12582912
+
+fn upload_big_bytes() -> Bytes {
+  let b = Bytes::new(UPLOAD_BIG_SIZE)
+  for i in 0..<UPLOAD_BIG_SIZE {
+    b[i] = ((i * 53 + i / 2053 + 17) & 255).to_byte()
+  }
+  b
+}
+
 struct Server {
   fd : Int
   port : Int
@@ -55,6 +66,9 @@ struct Server {
   stop : AtomicInt
   // When the server saw the client end the held stream (ms; empty until it did).
   hang_closed : Mutex[Array[Int64]]
+  // Chunked upload parts received via `Effect::HttpFile` (part number -> raw bytes) and complete body.
+  upload_parts : Mutex[Map[Int, Bytes]]
+  upload_complete : Mutex[Array[String]]
 }
 
 fn header_of(head : String, name : String) -> String {
@@ -105,6 +119,9 @@ fn msg(id : String, seq : Int, actor : String, text : String, crid : String) -> 
 
 fn serve(w : World, srv : Server, fd : Int) -> Unit {
   let sb = StringBuilder::new()
+  let mut total_len = 0
+  let mut head_end = -1
+  let mut want = 0
   let mut head = ""
   let mut body = ""
   while true {
@@ -113,15 +130,23 @@ fn serve(w : World, srv : Server, fd : Int) -> Unit {
       break
     }
     sb.write_string(got)
-    let all = sb.to_string()
-    let end = all.index_of("\r\n\r\n")
-    if end >= 0 {
-      head = all.slice(0, end)
-      let want = header_of(head, "content-length").to_int().unwrap_or(0)
-      if all.length() - end - 4 >= want {
-        body = all.slice(end + 4, end + 4 + want)
-        break
+    total_len = total_len + got.length()
+    if head_end < 0 {
+      let all = sb.to_string()
+      let end = all.index_of("\r\n\r\n")
+      if end >= 0 {
+        head_end = end
+        head = all.slice(0, end)
+        want = header_of(head, "content-length").to_int().unwrap_or(0)
+        if total_len - head_end - 4 >= want {
+          body = all.slice(head_end + 4, head_end + 4 + want)
+          break
+        }
       }
+    } else if total_len - head_end - 4 >= want {
+      let all = sb.to_string()
+      body = all.slice(head_end + 4, head_end + 4 + want)
+      break
     }
   }
   let first = head.split("\r\n")[0]
@@ -171,6 +196,16 @@ fn serve(w : World, srv : Server, fd : Int) -> Unit {
     let crid = rest.slice(0, rest.index_of("\""))
     srv.sent.store(1)
     respond(w, fd, "200 OK", "{\"group_id\":\"g_1\",\"id\":\"cnv_1\",\"title\":\"Chat\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m2\",\"messages\":[" + msg("m2", 2, "user", "hello there", crid) + "]}")
+  } else if method == "POST" && target == "/v1/comma/groups/g_1/uploads" {
+    respond(w, fd, "201 Created", "{\"upload_id\":\"up_e2e\",\"part_size\":5242880}")
+  } else if method == "PUT" && target.starts_with("/v1/comma/groups/g_1/uploads/up_e2e/parts/") {
+    let n = target.slice(42, target.length()).to_int().unwrap_or(0)
+    let raw = body.to_bytes()
+    srv.upload_parts.with_lock(fn(m : Map[Int, Bytes]) -> Unit { m.set(n, raw) })
+    respond(w, fd, "200 OK", "{\"etag\":\"e" + n.to_string() + "\"}")
+  } else if method == "POST" && target == "/v1/comma/groups/g_1/uploads/up_e2e/complete" {
+    srv.upload_complete.with_lock(fn(xs : Array[String]) -> Unit { xs.push(body) })
+    respond(w, fd, "201 Created", "{\"path\":\"/uploads/release-e2e.dmg\",\"name\":\"release-e2e.dmg\",\"size\":" + UPLOAD_BIG_SIZE.to_string() + "}")
   } else if method == "GET" && target == BIG_PATH {
     // (sent in 1 MB pieces with its length said: the client reads it as it comes)
     let body = big_body()
@@ -257,10 +292,257 @@ fn check(world : World, ok : Bool, what : String, failures : Array[String]) -> U
   }
 }
 
+fn bytes_slice_eq(raw : Bytes, offset : Int, got : String) -> Bool {
+  let gb = got.to_bytes()
+  if gb.length() < 0 || offset + gb.length() > raw.length() {
+    return false
+  }
+  for i in 0..<gb.length() {
+    if gb[i] != raw[offset + i] {
+      return false
+    }
+  }
+  true
+}
+
+fn e2e_tmp_dir(world : World) -> String {
+  let raw = match env_get(world, "TMPDIR") {
+    Some(t) if t != "" => t
+    _ =>
+      match env_get(world, "TEMP") {
+        Some(t) if t != "" => t
+        _ =>
+          match env_get(world, "TMP") {
+            Some(t) if t != "" => t
+            _ => "/tmp"
+          }
+      }
+  }
+  let mut end = raw.length()
+  while end > 1 && (raw.code_unit_at(end - 1) == 0x2F || raw.code_unit_at(end - 1) == 0x5C) {
+    end = end - 1
+  }
+  raw.slice(0, end)
+}
+
+// Verifies `HostCall::HttpFile` against a real temporary binary file and a local loopback HTTP receiver:
+// part 1, part 2 (non-zero offset), short tail slice, file-size change failure without network send, and handle release.
+fn http_file_checks(world : World, failures : Array[String]) -> Unit {
+  io_println("http_file: real temp binary file + loopback PUT byte comparison")
+  let total = 20000
+  let raw = Bytes::new(total)
+  for i in 0..<total {
+    raw[i] = ((i * 131 + i / 17) & 255).to_byte()
+  }
+  let path = e2e_tmp_dir(world) + "/comma-http-file-" + clock_monotonic_us().to_string() + ".bin"
+  match fs_write_bytes(world, path, raw) {
+    Ok(_) => ()
+    Err(e) => {
+      check(world, false, "http_file temp write failed: " + e, failures)
+      return
+    }
+  }
+  let lfd = tcp_listen(world, "127.0.0.1", 0)
+  let port = tcp_local_port(world, lfd)
+  let stop = AtomicInt::new(0)
+  let init_reqs : Array[(String, String, String)] = []
+  let reqs : Mutex[Array[(String, String, String)]] = Mutex::new(init_reqs)
+  let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+  let answers : Channel[(Int, Int, String)] = Channel::new(0)
+  let ready : Channel[Bool] = Channel::new(1)
+  let base = "http://127.0.0.1:" + port.to_string()
+  scope(world, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while stop.load() == 0 {
+        let c = tcp_accept(world, lfd)
+        if c < 0 || stop.load() != 0 {
+          if c >= 0 {
+            tcp_close(world, c)
+          }
+          break
+        }
+        spawn(s, fn() -> Unit {
+          let sb = StringBuilder::new()
+          let mut head = ""
+          let mut body = ""
+          while true {
+            let got = tcp_read(world, c, 65536)
+            if got.length() == 0 {
+              break
+            }
+            sb.write_string(got)
+            let all = sb.to_string()
+            let end = all.index_of("\r\n\r\n")
+            if end >= 0 {
+              head = all.slice(0, end)
+              let want = header_of(head, "content-length").to_int().unwrap_or(0)
+              if all.length() - end - 4 >= want {
+                body = all.slice(end + 4, end + 4 + want)
+                break
+              }
+            }
+          }
+          let first = head.split("\r\n")[0]
+          let parts = first.split(" ")
+          if parts.length() >= 2 {
+            let m = parts[0]
+            let p = parts[1]
+            reqs.with_lock(fn(xs : Array[(String, String, String)]) -> Unit { xs.push((m, p, body)) })
+          }
+          respond(world, c, "200 OK", "{\"etag\":\"ok\"}")
+          tcp_close(world, c)
+        })
+      }
+    })
+    spawn(s, fn() -> Unit {
+      let host = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), comma_store::MemoryStore::new())
+      host.run(world, fn(ev : comma_net::NetEvent) -> Bool {
+        match ev {
+          comma_net::NetEvent::Kept(_, _, _) => {
+            ready.send(true)
+            true
+          }
+          comma_net::NetEvent::Http(id, st, _, _) => {
+            answers.send((id, st, ""))
+            true
+          }
+          comma_net::NetEvent::HttpFailed(id, why) => {
+            answers.send((id, -1, why))
+            true
+          }
+          _ => true
+        }
+      })
+    })
+    let _ = ready.recv()
+    let send_part = fn(id : Int, target : String, off : Int64, len : Int, sz : Int64) -> (Int, String) {
+      let wr = comma_net::WireRequest::{
+        base,
+        method: "PUT",
+        path: target,
+        headers: [("content-type", "application/octet-stream")].to_imm(),
+        body: None,
+        lease: None,
+        credential: None,
+      }
+      calls.send(comma_net::NetEvent::Call(comma_net::HostCall::HttpFile(id, wr, path, off, len, sz)))
+      match answers.recv() {
+        Some((_, st, why)) => (st, why)
+        None => (-2, "closed")
+      }
+    }
+    let (st1, e1) = send_part(1, "/upload/parts/1", 0L, 8192, total.to_int64())
+    let (st2, e2) = send_part(2, "/upload/parts/2", 8192L, 8192, total.to_int64())
+    let (st3, e3) = send_part(3, "/upload/parts/3", 16384L, 3616, total.to_int64())
+    check(world, st1 == 200 && st2 == 200 && st3 == 200, "HttpFile sent parts 1, 2 (non-zero offset) and 3 (short tail): " + e1 + e2 + e3, failures)
+
+    // Mutate file size on disk while expecting the original size -> must fail local_read without sending over TCP.
+    let grown = Bytes::new(total + 100)
+    for i in 0..<total {
+      grown[i] = raw[i]
+    }
+    let _ = fs_write_bytes(world, path, grown)
+    let (st4, e4) = send_part(4, "/upload/parts/4", 0L, 4096, total.to_int64())
+    check(world, st4 == -1 && e4.starts_with("local_read:"), "HttpFile rejected size change with local_read error (" + e4 + ")", failures)
+
+    // File handle must be released immediately after failure so deletion succeeds cleanly.
+    let removed = fs_remove(world, path)
+    check(world, removed && !fs_exists(world, path), "file handle released after HttpFile failure (fs_remove succeeded)", failures)
+
+    calls.send(comma_net::NetEvent::Quit)
+    stop.store(1)
+    let wake = tcp_connect(world, "127.0.0.1", port)
+    if wake >= 0 {
+      tcp_close(world, wake)
+    }
+  })
+  tcp_close(world, lfd)
+  let captured : Array[(String, String, String)] = []
+  reqs.with_lock(fn(xs : Array[(String, String, String)]) -> Unit {
+    for x in xs {
+      captured.push(x)
+    }
+  })
+  check(world, captured.length() == 3, "server received exactly 3 PUT parts and 0 for the failed size-mismatch (" + captured.length().to_string() + ")", failures)
+  if captured.length() == 3 {
+    check(world, captured[0].0 == "PUT" && captured[0].1 == "/upload/parts/1" && captured[0].2.length() == 8192 && bytes_slice_eq(raw, 0, captured[0].2), "part 1 body matches bytes [0..8192) exactly", failures)
+    check(world, captured[1].0 == "PUT" && captured[1].1 == "/upload/parts/2" && captured[1].2.length() == 8192 && bytes_slice_eq(raw, 8192, captured[1].2), "part 2 (non-zero offset) body matches bytes [8192..16384) exactly", failures)
+    check(world, captured[2].0 == "PUT" && captured[2].1 == "/upload/parts/3" && captured[2].2.length() == 3616 && bytes_slice_eq(raw, 16384, captured[2].2), "part 3 (short tail) body matches bytes [16384..20000) exactly", failures)
+  }
+}
+
+fn drive_response_limit_e2e(world : World, failures : Array[String]) -> Unit {
+  let run_case = fn(size : Int) -> (Int, Int, String) {
+    let listener = tcp_listen(world, "127.0.0.1", 0)
+    let port = tcp_local_port(world, listener)
+    let calls : Channel[comma_net::NetEvent] = Channel::new(0)
+    let ready : Channel[Bool] = Channel::new(1)
+    let answer : Channel[(Int, Int, String)] = Channel::new(1)
+    let out : Array[(Int, Int, String)] = []
+    scope(world, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let c = tcp_accept(world, listener)
+        let _ = tcp_read(world, c, 65536)
+        let _ = tcp_write(world, c, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " + size.to_string() + "\r\nConnection: close\r\n\r\n")
+        let chunk = Bytes::new(65536).to_string()
+        let full = size / 65536
+        for _ in 0..<full {
+          if tcp_write(world, c, chunk) <= 0 {
+            break
+          }
+        }
+        let rem = size - full * 65536
+        if rem > 0 {
+          let _ = tcp_write(world, c, Bytes::new(rem).to_string())
+        }
+        tcp_close(world, c)
+        tcp_close(world, listener)
+      })
+      spawn(s, fn() -> Unit {
+        let host = comma_net::NetHost::new(calls, comma_net::MemorySecretStore::new(), comma_store::MemoryStore::new())
+        host.run(world, fn(ev : comma_net::NetEvent) -> Bool {
+          match ev {
+            comma_net::NetEvent::Kept(_, _, _) => { let _ = ready.send(true) }
+            comma_net::NetEvent::Http(_, status, _, body) => { let _ = answer.send((status, body.length(), "")) }
+            comma_net::NetEvent::HttpFailed(_, why) => { let _ = answer.send((-1, 0, why)) }
+            _ => ()
+          }
+          true
+        })
+      })
+      let _ = ready.recv()
+      let req = comma_net::WireRequest::{
+        base: "http://127.0.0.1:" + port.to_string(),
+        method: "GET",
+        path: "/v1/comma/groups/g_demo/drive/file?path=audit.bin",
+        headers: [].to_imm(),
+        body: None,
+        lease: None,
+        credential: None,
+      }
+      calls.send(comma_net::NetEvent::Call(comma_net::HostCall::Http(91, req, false)))
+      match answer.recv() {
+        Some(res) => out.push(res)
+        None => out.push((-2, 0, "no_answer"))
+      }
+      calls.send(comma_net::NetEvent::Quit)
+    })
+    out[0]
+  }
+  let size_40m = 40 * 1024 * 1024
+  let (st1, len1, why1) = run_case(size_40m)
+  check(world, st1 == 200 && len1 == size_40m, "native NetHost 40 MiB response delivered losslessly (status=" + st1.to_string() + " len=" + len1.to_string() + " why=" + why1 + ")", failures)
+  let size_over = 50 * 1024 * 1024 + 65536
+  let (st2, len2, why2) = run_case(size_over)
+  check(world, st2 == -1 && why2 == "response too large", "native NetHost >50 MiB response fails cleanly instead of truncating (status=" + st2.to_string() + " len=" + len2.to_string() + " why=" + why2 + ")", failures)
+}
+
 pub fn main(world : World) -> Int {
   let lfd = tcp_listen(world, "127.0.0.1", 0)
   let empty : Array[String] = []
   let no_times : Array[Int64] = []
+  let init_parts : Map[Int, Bytes] = Map::new()
+  let init_complete : Array[String] = []
   let srv = Server::{
     fd: lfd,
     port: tcp_local_port(world, lfd),
@@ -268,6 +550,8 @@ pub fn main(world : World) -> Int {
     sent: AtomicInt::new(0),
     stop: AtomicInt::new(0),
     hang_closed: Mutex::new(no_times),
+    upload_parts: Mutex::new(init_parts),
+    upload_complete: Mutex::new(init_complete),
   }
   let api = "http://127.0.0.1:" + srv.port.to_string()
   io_println("mock Comma API on " + api)
@@ -283,10 +567,15 @@ pub fn main(world : World) -> Int {
   let _ = store.put("comma.client-settings", "{\"devApi\":\"" + api + "\"}")
   let secrets = comma_net::MemorySecretStore::new()
   let driver = comma_net::NetDriver::new(comma_core::Core::new(info), secrets, store)
-  let tmp = env_get(world, "TMPDIR").unwrap_or("/tmp")
-  let downloads = (if tmp.ends_with("/") { tmp.slice(0, tmp.length() - 1) } else { tmp }) + "/comma-e2e-downloads-" + comma_net::os_random_i64().to_string()
+  let downloads = e2e_tmp_dir(world) + "/comma-e2e-downloads-" + comma_net::os_random_i64().to_string()
   driver.set_downloads(downloads)
   let mut download : Option[comma_core::MediaDownload] = None
+  let upload_path = e2e_tmp_dir(world) + "/comma-e2e-upload-" + comma_net::os_random_i64().to_string() + ".dmg"
+  let upload_raw = upload_big_bytes()
+  let upload_want_sha = hex_of(crypto::sha256(upload_raw))
+  let _ = fs_write_bytes(world, upload_path, upload_raw)
+  let mut upload_res : Option[comma_core::GroupUpload] = None
+  let mut upload_mid_progress = 0L
   let tx = driver.sender()
   let failures : Array[String] = []
   let started = clock_now_ms(world)
@@ -436,7 +725,21 @@ pub fn main(world : World) -> Int {
           Some(comma_core::MediaDownload::Downloading) | None => ()
           Some(d) => {
             download = Some(d)
-            io_println("5c. download ended: " + said_download(Some(d)) + "; signing out")
+            io_println("5c. download ended: " + said_download(Some(d)) + "; uploading a 12 MiB .dmg via Effect::HttpFile chunks")
+            stage = 43
+            let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::UploadGroupFilePath("big-dmg", "ws_1", "release-e2e.dmg", upload_path, UPLOAD_BIG_SIZE.to_int64())))
+          }
+        }
+      } else if stage == 43 {
+        match core.group_upload_progress("big-dmg") {
+          Some(p) => if p.uploaded_bytes > upload_mid_progress { upload_mid_progress = p.uploaded_bytes }
+          None => ()
+        }
+        match core.group_upload("big-dmg") {
+          Some(comma_core::GroupUpload::Uploading) | None => ()
+          Some(u) => {
+            upload_res = Some(u)
+            io_println("5d. 12 MiB chunked upload ended; signing out")
             stage = 5
             let _ = tx.send(comma_net::NetEvent::Command(comma_core::CoreCmd::SignOut))
           }
@@ -537,7 +840,52 @@ pub fn main(world : World) -> Int {
   let leftover = fs_list_dir(world, downloads)
   check(world, leftover.length() == 0, "no part file left behind", failures)
   let _ = fs_remove(world, downloads)
+  let _ = fs_remove(world, upload_path)
+  // Verify 12 MiB .dmg chunked streaming upload over loopback byte-for-byte via SHA-256
+  check(world, upload_res == Some(comma_core::GroupUpload::Uploaded("/uploads/release-e2e.dmg")), "12 MiB .dmg chunked upload succeeded", failures)
+  let mut p1_len = 0
+  let mut p2_len = 0
+  let mut p3_len = 0
+  let mut got_sha = ""
+  srv.upload_parts.with_lock(fn(m : Map[Int, Bytes]) -> Unit {
+    match (m.get(1), m.get(2), m.get(3)) {
+      (Some(a), Some(b), Some(c)) => {
+        p1_len = a.length()
+        p2_len = b.length()
+        p3_len = c.length()
+        let combined = Bytes::new(p1_len + p2_len + p3_len)
+        for i in 0..<p1_len { combined[i] = a[i] }
+        for i in 0..<p2_len { combined[p1_len + i] = b[i] }
+        for i in 0..<p3_len { combined[p1_len + p2_len + i] = c[i] }
+        got_sha = hex_of(crypto::sha256(combined))
+      }
+      _ => ()
+    }
+  })
+  let mut complete_body = ""
+  srv.upload_complete.with_lock(fn(xs : Array[String]) -> Unit {
+    if xs.length() > 0 { complete_body = xs[0] }
+  })
+  io_println("upload: 3 parts (" + p1_len.to_string() + "/" + p2_len.to_string() + "/" + p3_len.to_string() + "), sha256 " + got_sha + " (disk " + upload_want_sha + ")")
+  check(world, p1_len == 5242880 && p2_len == 5242880 && p3_len == 2097152, "12 MiB .dmg streamed as 3 exact HttpFile chunks (5M + 5M + 2M)", failures)
+  check(world, got_sha == upload_want_sha, "reassembled 12 MiB .dmg SHA-256 matches disk file byte-for-byte", failures)
+  check(world, complete_body.contains("release-e2e.dmg") && complete_body.contains("e1") && complete_body.contains("e2") && complete_body.contains("e3"), "complete request carried filename and all 3 part etags", failures)
   proxy_checks(world, failures)
+  http_file_checks(world, failures)
+  drive_response_limit_e2e(world, failures)
+  match comma_net::run_voice_wss_tls_e2e(world) {
+    Ok(_) => check(world, true, "voice WSS TLS duplex: consecutive records + silent-peer PCM uplink + graceful session.end", failures)
+    Err(e) => check(world, false, "voice WSS TLS duplex (" + e + ")", failures)
+  }
+  match comma_net::run_ws_tls_post_handshake_101_timeout_e2e(world) {
+    Ok(_) => check(world, true, "ws TLS post-handshake silent HTTP 101 deadline timeout + clean next-connect recovery", failures)
+    Err(e) => check(world, false, "ws TLS post-handshake 101 timeout (" + e + ")", failures)
+  }
+  match comma_net::run_voice_ws_e2e_checks(world) {
+    Ok(_) => check(world, true, "voice call full Core+NetHost+playout+auto-resume+graceful-hangup loopback E2E", failures)
+    Err(e) => check(world, false, "voice call full E2E (" + e + ")", failures)
+  }
+  ws_checks(world, failures)
   io_println("tls backend: " + comma_net::tls_backend())
   if failures.length() == 0 {
     io_println("E2E PASS")
@@ -545,5 +893,248 @@ pub fn main(world : World) -> Int {
   } else {
     io_println("E2E FAIL (" + failures.length().to_string() + ")")
     1
+  }
+}
+
+fn ws_e2e_frame(fin : Bool, opcode : Int, payload : String) -> Bytes {
+  let pb = payload.to_bytes()
+  let n = pb.length()
+  let out = Bytes::new(2 + n)
+  out[0] = ((if fin { 0x80 } else { 0 }) | (opcode & 0x0F)).to_byte()
+  out[1] = n.to_byte()
+  for i in 0..<n {
+    out[2 + i] = pb[i]
+  }
+  out
+}
+
+fn ws_checks(w : World, failures : Array[String]) -> Unit {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 {
+    failures.push("ws_checks: cannot listen on loopback")
+    return
+  }
+  let port = tcp_local_port(w, lfd)
+  let server_ok = AtomicInt::new(0)
+  let got_msgs : Array[String] = []
+  let mut selected_proto = ""
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let c = tcp_accept(w, lfd)
+      if c < 0 {
+        return
+      }
+      let mut raw = ""
+      while !raw.contains("\r\n\r\n") && raw.length() < 8192 {
+        let chunk = tcp_read(w, c, 4096)
+        if chunk.length() == 0 {
+          tcp_close(w, c)
+          return
+        }
+        raw = raw + chunk
+      }
+      let key = header_of(raw, "sec-websocket-key")
+      let accept = comma_net::ws_accept_key(key)
+      let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\nSec-WebSocket-Protocol: dictation.v1\r\n\r\n"
+      let _ = tcp_write(w, c, resp)
+      // Send two back-to-back messages in one coalesced burst + a fragmented text frame interleaved with Ping + Pong!
+      let burst = ws_e2e_frame(true, 1, "msg-one")
+        .concat(ws_e2e_frame(true, 1, "msg-two"))
+        .concat(ws_e2e_frame(false, 1, "frag-"))
+        .concat(ws_e2e_frame(true, 9, "ping"))
+        .concat(ws_e2e_frame(true, 0, "done"))
+      let _ = tcp_write(w, c, burst.to_string())
+      // Read client's masked frames (text + pong + ping) and reply with Pong so client's recv_until_pong drains everything.
+      let client_bytes = tcp_read(w, c, 4096)
+      if client_bytes.length() > 0 {
+        server_ok.store(1)
+      }
+      let _ = tcp_write(w, c, ws_e2e_frame(true, 10, "").to_string())
+      let _ = tcp_read(w, c, 256)
+      tcp_close(w, c)
+    })
+    let url = "ws://127.0.0.1:" + port.to_string() + "/v1/dictation?ticket=e2e"
+    match comma_net::ws_connect(w, url, comma_tls::Interrupt::new(), headers=[("x-test", "1")], subprotocols=["dictation.v1"]) {
+      Ok(conn) => {
+        selected_proto = conn.selected_subprotocol
+        let _ = conn.send_text(w, "{\"type\":\"hello\"}")
+        let _ = conn.send_ping(w)
+        let _ = conn.recv_until_pong(w, fn(f : comma_net::WsFrame) -> Bool {
+          match f {
+            comma_net::WsFrame::Text(t) => got_msgs.push(t)
+            _ => ()
+          }
+          true
+        })
+        conn.close(w)
+      }
+      Err(e) => failures.push("ws_checks: connect failed: " + e)
+    }
+  })
+  tcp_close(w, lfd)
+  check(w, selected_proto == "dictation.v1", "ws loopback handshake negotiated subprotocol", failures)
+  check(w, got_msgs == ["msg-one", "msg-two", "frag-done"], "ws loopback drained back-to-back frames + fragmented text across interleaved Ping/Pong", failures)
+  check(w, server_ok.load() == 1, "ws loopback server received masked client frames", failures)
+
+  // P1 #5: Coalesced two-fragment text in ONE write followed by complete server silence MUST deliver via real `recv`
+  // before the peer writes anything else, and receiving peer Close MUST echo a masked Close frame back.
+  let lfd2 = tcp_listen(w, "127.0.0.1", 0)
+  if lfd2 < 0 {
+    failures.push("ws_checks: cannot listen on loopback for silent-peer fragmented recv test")
+    return
+  }
+  let port2 = tcp_local_port(w, lfd2)
+  let got_ack = AtomicInt::new(0)
+  let got_close_echo = AtomicInt::new(0)
+  let mut silent_frag_text = ""
+  let mut closed_code = 0
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let c = tcp_accept(w, lfd2)
+      if c < 0 {
+        return
+      }
+      let mut raw = ""
+      while !raw.contains("\r\n\r\n") && raw.length() < 8192 {
+        let chunk = tcp_read(w, c, 4096)
+        if chunk.length() == 0 {
+          tcp_close(w, c)
+          return
+        }
+        raw = raw + chunk
+      }
+      let key = header_of(raw, "sec-websocket-key")
+      let accept = comma_net::ws_accept_key(key)
+      let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n"
+      let _ = tcp_write(w, c, resp)
+      // Send BOTH fragments of one text message in a single write, then stay completely silent until client replies!
+      let two_frags = ws_e2e_frame(false, 1, "silent-").concat(ws_e2e_frame(true, 0, "delivered"))
+      let _ = tcp_write(w, c, two_frags.to_string())
+      let ack = tcp_read(w, c, 4096)
+      if ack.length() > 0 {
+        got_ack.store(1)
+      }
+      // Now send a Close frame (1000, "bye") and verify client echoes a masked Close frame (0x88) back.
+      let close_body = Bytes::new(5)
+      close_body[0] = 0x03.to_byte()
+      close_body[1] = 0xE8.to_byte()
+      close_body[2] = 0x62.to_byte()
+      close_body[3] = 0x79.to_byte()
+      close_body[4] = 0x65.to_byte()
+      let close_wire = Bytes::new(2 + close_body.length())
+      close_wire[0] = 0x88.to_byte()
+      close_wire[1] = close_body.length().to_byte()
+      for i in 0..<close_body.length() {
+        close_wire[2 + i] = close_body[i]
+      }
+      let _ = tcp_write(w, c, close_wire.to_string())
+      let echo = tcp_read(w, c, 256)
+      if echo.length() >= 6 && echo.to_bytes()[0].to_int() == 0x88 && (echo.to_bytes()[1].to_int() & 0x80) != 0 {
+        got_close_echo.store(1)
+      }
+      tcp_close(w, c)
+    })
+    let url2 = "ws://127.0.0.1:" + port2.to_string() + "/v1/silent-frag"
+    match comma_net::ws_connect(w, url2, comma_tls::Interrupt::new()) {
+      Ok(conn) => {
+        match conn.recv(w) {
+          Ok(comma_net::WsFrame::Text(t)) => silent_frag_text = t
+          _ => ()
+        }
+        let _ = conn.send_text(w, "ack-frags")
+        match conn.recv(w) {
+          Ok(comma_net::WsFrame::Closed(code, _)) => closed_code = code
+          _ => ()
+        }
+        conn.close(w)
+      }
+      Err(e) => failures.push("ws_checks silent-frag connect failed: " + e)
+    }
+  })
+  tcp_close(w, lfd2)
+  check(w, silent_frag_text == "silent-delivered" && got_ack.load() == 1, "ws loopback recv delivered coalesced two-fragment text while peer stayed silent", failures)
+  check(w, closed_code == 1000 && got_close_echo.load() == 1, "ws loopback echoed masked Close frame on peer Close", failures)
+
+  // P2 #2: End-to-end connect_timeout_ms bounds a silent TCP server that never answers HTTP Upgrade.
+  let lfd3 = tcp_listen(w, "127.0.0.1", 0)
+  if lfd3 >= 0 {
+    let port3 = tcp_local_port(w, lfd3)
+    let release = AtomicInt::new(0)
+    let mut timed_out_fast = false
+    let mut recovered_text = ""
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let c = tcp_accept(w, lfd3)
+        if c >= 0 {
+          while release.load() == 0 {
+            sleep_ms(w, 20)
+          }
+          tcp_close(w, c)
+        }
+        // Second connection succeeds cleanly with HTTP 101 + text frame.
+        let c2 = tcp_accept(w, lfd3)
+        if c2 >= 0 {
+          let mut raw = ""
+          while !raw.contains("\r\n\r\n") && raw.length() < 8192 {
+            let chunk = tcp_read(w, c2, 4096)
+            if chunk.length() == 0 {
+              tcp_close(w, c2)
+              return
+            }
+            raw = raw + chunk
+          }
+          let key = header_of(raw, "sec-websocket-key")
+          let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + comma_net::ws_accept_key(key) + "\r\n\r\n"
+          let _ = tcp_write(w, c2, resp)
+          let _ = tcp_write(w, c2, ws_e2e_frame(true, 1, "plain-recovered").to_string())
+          let _ = tcp_read(w, c2, 256)
+          tcp_close(w, c2)
+        }
+      })
+      let t0 = clock_now_ms(w)
+      let res = comma_net::ws_connect(w, "ws://127.0.0.1:" + port3.to_string() + "/hang", comma_tls::Interrupt::new(), connect_timeout_ms=250)
+      let dt = clock_now_ms(w) - t0
+      release.store(1)
+      timed_out_fast = res.is_err() && dt < 2500L
+      match comma_net::ws_connect(w, "ws://127.0.0.1:" + port3.to_string() + "/ok", comma_tls::Interrupt::new(), connect_timeout_ms=2000) {
+        Ok(conn) => {
+          match conn.recv(w) {
+            Ok(comma_net::WsFrame::Text(t)) => recovered_text = t
+            _ => ()
+          }
+          conn.close(w)
+        }
+        Err(_) => ()
+      }
+    })
+    tcp_close(w, lfd3)
+    check(w, timed_out_fast && recovered_text == "plain-recovered", "ws_connect deadline bounded silent HTTP upgrade and recovered cleanly on next connect", failures)
+  }
+
+  // R5 P2 #3: Unified absolute deadline bounds a TCP-connected silent TLS server (server accepts TCP, never sends ServerHello)
+  // AND the immediately following loopback WebSocket connection still succeeds cleanly!
+  let lfd4 = tcp_listen(w, "127.0.0.1", 0)
+  if lfd4 >= 0 {
+    let port4 = tcp_local_port(w, lfd4)
+    let release4 = AtomicInt::new(0)
+    let mut tls_timed_out_fast = false
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let c = tcp_accept(w, lfd4)
+        if c >= 0 {
+          while release4.load() == 0 {
+            sleep_ms(w, 20)
+          }
+          tcp_close(w, c)
+        }
+      })
+      let t0 = clock_now_ms(w)
+      let res = comma_net::ws_connect(w, "wss://127.0.0.1:" + port4.to_string() + "/tls-hang", comma_tls::Interrupt::new(), connect_timeout_ms=250)
+      let dt = clock_now_ms(w) - t0
+      release4.store(1)
+      tls_timed_out_fast = res.is_err() && dt < 2500L
+    })
+    tcp_close(w, lfd4)
+    check(w, tls_timed_out_fast, "ws_connect deadline bounded TCP-connected silent TLS handshake without hanging", failures)
   }
 }

@@ -19,6 +19,7 @@ export interface RouterChatTarget {
 }
 
 export interface RouterChatOpenOptions {
+  expanded?: boolean | undefined;
   focus?: boolean | undefined;
 }
 
@@ -268,6 +269,9 @@ export function RouterChatFloatingProvider({
     (options?: RouterChatOpenOptions) => {
       setSessionMounted(true);
       setIsOpen(true);
+      if (options?.expanded === true) {
+        setIsExpandedState(true);
+      }
       if (options?.focus !== false) {
         setFocusRequest((count) => count + 1);
       }

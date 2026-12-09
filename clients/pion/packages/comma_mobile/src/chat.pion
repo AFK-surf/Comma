@@ -168,6 +168,21 @@ pub fn agent_message(parent : view::View, msg : comma_app_state::Message, model 
         comma_app_state::Part::Quote(q) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { q }, md_role(), ink_tertiary, wrap=true) }) }
         comma_app_state::Part::AttachedText(_src, txt) => { let _ = agent_bubble(col, fn(b : view::View) { let _ = comma_app::words_node(b, fn() { txt }, md_role(), ink_primary, wrap=true) }) }
         comma_app_state::Part::Card(c) => chat_card(col, model, c)
+        comma_app_state::Part::TurnFailed(tf) => {
+          let _ = col.box(fn(c : view::View) -> Unit {
+            let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md)))
+            comma_ui::face(c, fn() { comma_tokens::radius_xl }, fn() { comma_ui::colors().bg_popup_secondary }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) })
+            let _ = comma_ui::icon_node(c, comma_icons::outlined_circle_x, comma_tokens::space_2xl, fn() { comma_ui::colors().fg_error_primary })
+            let _ = c.box(fn(body : view::View) -> Unit {
+              let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_xxs))
+              let _ = comma_app::words_node(body, fn() { comma_app::turn_failure_title(tf) }, comma_tokens::type_small, fn() { comma_ui::colors().text_primary }, weight=comma_tokens::weight_medium, wrap=true)
+              let detail = comma_app::turn_failure_detail(tf)
+              if detail != "" {
+                let _ = comma_app::words_node(body, fn() { detail }, comma_tokens::type_small, fn() { comma_ui::colors().text_secondary }, wrap=true)
+              }
+            })
+          })
+        }
       }
     }
   })
@@ -388,7 +403,7 @@ pub fn composer(parent : view::View, m : comma_app_state::AppModel, placeholder 
   let _ = col.box(fn(z : view::View) -> Unit {
     let _ = z.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_md, comma_tokens::space_lg, comma_tokens::space_md))).shrink(view::Live::Is(0.0))
     let _ = bar_button(z, comma_icons::outlined_plus_large, comma_app::msg("ui_ai_add_attachment"), fn() {
-      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickAttach)))
+      m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPickFor(signals::untracked(thread), comma_app_state::PickFor::PickAttach)))
     })
     let _ = lg::liquid_pill_group_node(z, fn(f : view::View) -> Unit {
       let _ = f

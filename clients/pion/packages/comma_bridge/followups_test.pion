@@ -54,6 +54,67 @@ test "follow-ups: a reply target goes with the next send of its thread" {
   debug_assert(r.b.model.reply_target.get() == None, "used")
 }
 
+test "follow-ups: task_turn_failed and legacy station warning notices are excluded from settled_reply and mapped to Part::TurnFailed" {
+  let raw = "{\"message_id\":\"m-fail\",\"conversation_id\":\"t-smoke\",\"seq\":9,\"actor_type\":\"agent\",\"actor_id\":\"ag-w\",\"role_label\":\"worker\",\"kind\":\"text\",\"metadata\":{\"message_type\":\"task_turn_failed\",\"task_turn_failed\":{\"reason\":\"rate_limit\",\"error\":\"429 quota exceeded\"}},\"content\":[{\"type\":\"text\",\"text\":\"⚠️ Hit a usage or rate limit: 429 quota exceeded\"}]}"
+  let msg = match json::parse(raw) {
+    Ok(v) =>
+      match comma_protocol::decode_message(v, "$") {
+        Ok(m) => m
+        Err(_) => {
+          debug_assert(false, "decode_message failed")
+          return
+        }
+      }
+    Err(_) => {
+      debug_assert(false, "json parse failed")
+      return
+    }
+  }
+  let view = comma_core::ChatView::{
+    conversation_id: "t-smoke",
+    group_id: "g_demo",
+    title: "Smoke",
+    rows: [comma_core::ChatRow::Message(msg)],
+    composer: "",
+    has_older: false,
+    loading: false,
+    loading_older: false,
+    live: true,
+    error: None,
+    history_known: true,
+    reply_to: None,
+    participant_status: None,
+    activity: None,
+  }
+  let empty_cards = comma_core::ChatCards::{
+    questions: [],
+    dynamic_uis: [],
+    requests: [],
+    requests_loading: false,
+    requests_error: false,
+    requests_live: false,
+    requests_busy: [],
+    request_error: None,
+    request_failures: [],
+  }
+  debug_assert(settled_reply(view, empty_cards) is None, "task_turn_failed must not trigger follow-up suggestions")
+  let rendered = thread_of(Some(view))
+  debug_assert(rendered.length() == 1, "one rendered message")
+  debug_assert(
+    rendered[0].parts == [comma_app_state::Part::TurnFailed(comma_app_state::TurnFailure::{ reason: "rate_limit", error: "429 quota exceeded", code: "" })],
+    "mapped to Part::TurnFailed",
+  )
+}
+
+test "follow-ups: InboxOpen route projects task_detail for the open task" {
+  let r = fu_run()
+  r.b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::InboxOpen("t-smoke")))
+  match r.b.model.more.task_detail.get() {
+    Some(d) => debug_assert(d.id == "t-smoke", "InboxOpen projects task_detail for t-smoke")
+    None => debug_assert(false, "InboxOpen must project task_detail")
+  }
+}
+
 test "follow-ups: Home's Routines read while Home shows; a handled row leaves and is marked on the server" {
   let r = fu_run()
   let m = r.b.model
@@ -266,4 +327,710 @@ test "in the window, Tab in the empty composer of a task takes its first follow-
   debug_assert(t.field_words() == "Summarize the result in three bullets", "taken in: \{t.field_words()}")
   debug_assert(m.suggestions.get().length() == 0, "the chips go")
   t.dispose()
+}
+
+fn br_rec_envelope(n : Int, generation : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"state\":\"fresh\",\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":")
+  sb.write_string(generation.to_string())
+  sb.write_string(",\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[],\"cards\":[")
+  if n > 0 {
+    sb.write_string("{\"id\":\"c1\",\"title\":\"Today\",\"template\":\"text-list@1\",\"fallbackText\":\"Today\",\"sourceIds\":[\"conn_1\"],\"items\":[")
+    for i in 0..<n {
+      if i > 0 {
+        sb.write_string(",")
+      }
+      let k = (i + 1).to_string()
+      sb.write_string("{\"id\":\"r-" + k + "\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/" + k + "\",\"label\":\"Card " + k + "\",\"sourceId\":\"slack:" + k + "\"}}]}")
+    }
+    sb.write_string("]}")
+  }
+  sb.write_string("]}}")
+  sb.to_string()
+}
+
+fn br_confetti_count(t : ui::Tester) -> Int {
+  let c = comma_ui::colors()
+  let tones = [c.utility_blue_300, c.utility_pink_300, c.utility_warning_300, c.utility_success_300, c.utility_purple_300, c.utility_orange_300]
+  let rgb : Array[Int64] = []
+  for x in tones {
+    rgb.push(x & 0xFFFFFF00L)
+  }
+  let mut n = 0
+  for d in t.drawn() {
+    if d.alpha <= 0.0 {
+      continue
+    }
+    for sh in d.shapes {
+      let ink = if (sh.fill & 0xFFL) != 0L { sh.fill } else { sh.stroke }
+      if (ink & 0xFFL) != 0L && rgb.contains(ink & 0xFFFFFF00L) {
+        n += 1
+      }
+    }
+  }
+  n
+}
+
+fn br_count_requests(host : comma_core::FakeHost, method : String, prefix : String) -> Int {
+  let mut n = 0
+  for s in host.sent {
+    if s.req.method == method && s.req.path.starts_with(prefix) {
+      n += 1
+    }
+  }
+  n
+}
+
+fn br_feed_items(m : comma_app_state::AppModel) -> Int {
+  let mut n = 0
+  for c in m.recommendations.get().cards {
+    n += c.items.length()
+  }
+  n
+}
+
+test "Home revisit e2e: Home (4 cards) -> Tasks -> Home never empties, never fires cold HTTP in 60s, never bursts confetti; WS A -> empty WS B clears with 0 confetti" {
+  ui::set_reduced_motion(Some(false))
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    for _ in 0..<8 {
+      let _ = sig.apply(host.core)
+      b.sync()
+    }
+  }
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"t-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  let m = b.model
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  // Open Home and load 4 cards.
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, br_rec_envelope(4, 1)), "ws_a 4 cards")
+  settle()
+  t.run_shown(400.0)
+  debug_assert(br_feed_items(m) == 4 && m.recommendations.get().has_snapshot, "4 cards loaded with snapshot")
+  let reqs_before = br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations")
+  // Home (4 cards) -> Tasks -> Home within 60s: 0 HTTP requests, 0 drops to 0 cards, 0 confetti.
+  host.advance(5000L)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  settle()
+  t.run_shown(200.0)
+  debug_assert(br_feed_items(m) == 4 && m.recommendations.get().has_snapshot, "leaving Home keeps model feed intact")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(br_feed_items(m) == 4 && m.recommendations.get().has_snapshot, "returning to Home never empties feed")
+  t.run_shown(300.0)
+  debug_assert(br_confetti_count(t) == 0, "0 confetti on Home revisit within 60s")
+  debug_assert(br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations") == reqs_before, "0 redundant GET within 60s")
+  // Advance > 60s -> Tasks -> Home: silent background GET runs while keeping all 4 cards and 0 confetti.
+  host.advance(60000L)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  settle()
+  t.run_shown(150.0)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations") == reqs_before + 1, "background GET after 60s")
+  debug_assert(br_feed_items(m) == 4 && m.recommendations.get().has_snapshot, "4 cards kept while background GET is in flight")
+  t.run_shown(300.0)
+  debug_assert(br_confetti_count(t) == 0, "0 confetti during background refresh")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, br_rec_envelope(4, 2)), "background reply")
+  settle()
+  t.run_shown(300.0)
+  debug_assert(br_feed_items(m) == 4 && br_confetti_count(t) == 0, "4 cards updated, 0 confetti")
+  debug_assert(r2_card_visible(t), "A card present before switching")
+  // Switch WS A (4 cards) -> empty WS B: old cards cleared immediately, 0 confetti.
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_b")))
+  settle()
+  debug_assert(br_feed_items(m) == 0 && !m.recommendations.get().has_snapshot, "WS A cards cleared immediately on switch")
+  t.run_shown(16.0)
+  debug_assert(!r2_card_visible(t), "WS A text still drawn in WS B after switch")
+  t.run_shown(284.0)
+  debug_assert(br_confetti_count(t) == 0, "0 confetti when switching from WS A to empty WS B (loading)")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_b/recommendations", 200, br_rec_envelope(0, 1)), "ws_b empty snapshot")
+  settle()
+  t.run_shown(300.0)
+  debug_assert(br_feed_items(m) == 0 && m.recommendations.get().has_snapshot && br_confetti_count(t) == 0, "0 confetti when empty WS B snapshot arrives")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "Home revisit e2e: background refresh delivering 0-card fresh snapshot in same workspace never triggers confetti; Drive and Plugins revisits keep cache" {
+  ui::set_reduced_motion(Some(false))
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    for _ in 0..<8 {
+      let _ = sig.apply(host.core)
+      b.sync()
+    }
+  }
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"t-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  let m = b.model
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, br_rec_envelope(4, 1)), "ws_a 4 cards")
+  settle()
+  t.run_shown(400.0)
+  let reqs_before = br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations")
+  // Home -> Drive -> Home and Home -> Plugins -> Home within 60s: 0 cold HTTP, 4 cards kept, 0 confetti.
+  for nav in [comma_app_state::Nav::Drive, comma_app_state::Nav::Plugins] {
+    host.advance(5000L)
+    b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(nav)))
+    settle()
+    t.run_shown(150.0)
+    b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+    settle()
+    t.run_shown(250.0)
+    debug_assert(br_feed_items(m) == 4 && m.recommendations.get().has_snapshot && br_confetti_count(t) == 0, "revisit via nav keeps 4 cards with 0 confetti")
+    debug_assert(br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations") == reqs_before, "0 cold GET within 60s")
+  }
+  // Overdue revisit (>60s) where background refresh returns a 0-card fresh snapshot in the SAME workspace: 0 confetti!
+  host.advance(60000L)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  settle()
+  t.run_shown(150.0)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(br_count_requests(host, "GET", "/v1/comma/workspaces/ws_a/recommendations") == reqs_before + 1, "overdue background GET started")
+  debug_assert(br_feed_items(m) == 4 && br_confetti_count(t) == 0, "4 cards kept during in-flight GET")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, br_rec_envelope(0, 2)), "background empty fresh snapshot")
+  settle()
+  t.run_shown(300.0)
+  debug_assert(br_feed_items(m) == 0 && m.recommendations.get().has_snapshot && br_confetti_count(t) == 0, "background 0-card fresh snapshot must not burst confetti: \{br_confetti_count(t)}")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+fn r2_card_visible(t : ui::Tester) -> Bool {
+  for d in t.drawn() {
+    if d.alpha > 0.0 && d.words == "Card 1" { return true }
+  }
+  false
+}
+
+test "R3 bridge edited card switch B item-2" {
+  ui::set_reduced_motion(Some(false))
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    for _ in 0..<8 {
+      let _ = sig.apply(host.core)
+      b.sync()
+    }
+  }
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"t-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, "{\"state\":\"fresh\",\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Etc/UTC\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[],\"cards\":[{\"id\":\"slack\",\"title\":\"Slack\",\"template\":\"text-list@1\",\"fallbackText\":\"Slack\",\"sourceIds\":[\"conn_1\"],\"items\":[{\"id\":\"item-1\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/A\",\"label\":\"Card A\",\"sourceId\":\"conn_1\",\"brief\":{\"deliveryMode\":\"send\",\"understanding\":\"Review A\",\"options\":[{\"label\":\"Reply\",\"draft\":\"Draft A\",\"effect\":\"reply\"}]}}}]}]}]}}"), "load A")
+  settle()
+  t.run_shown(400.0)
+  let label = comma_app::msg("home_review_brief_draft_label")
+  t.click(view::Role::TextField, label~)
+  t.key(ui::key_code_text_end)
+  t.type_text(" A-private.")
+  t.run_shown(200.0)
+  debug_assert(t.get(view::Role::TextField, label~).value == "Draft A A-private.", "A edited")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_b")))
+  settle()
+  t.run_shown(16.0)
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_b/recommendations", 200, "{\"state\":\"fresh\",\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Etc/UTC\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[],\"cards\":[{\"id\":\"slack\",\"title\":\"Slack\",\"template\":\"text-list@1\",\"fallbackText\":\"Slack\",\"sourceIds\":[\"conn_1\"],\"items\":[{\"id\":\"item-2\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/B\",\"label\":\"Card B\",\"sourceId\":\"conn_1\",\"brief\":{\"deliveryMode\":\"send\",\"understanding\":\"Review B\",\"options\":[{\"label\":\"Reply\",\"draft\":\"Draft B\",\"effect\":\"reply\"}]}}}]}]}]}}"), "load B")
+  settle()
+  t.run_shown(400.0)
+  let shown = t.get(view::Role::TextField, label~).value
+  debug_assert(shown == "Draft B", "B editor actually contains [" + shown + "]")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "R3 bridge edited card switch B item-1" {
+  ui::set_reduced_motion(Some(false))
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    for _ in 0..<8 {
+      let _ = sig.apply(host.core)
+      b.sync()
+    }
+  }
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"t-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, "{\"state\":\"fresh\",\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Etc/UTC\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[],\"cards\":[{\"id\":\"slack\",\"title\":\"Slack\",\"template\":\"text-list@1\",\"fallbackText\":\"Slack\",\"sourceIds\":[\"conn_1\"],\"items\":[{\"id\":\"item-1\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/A\",\"label\":\"Card A\",\"sourceId\":\"conn_1\",\"brief\":{\"deliveryMode\":\"send\",\"understanding\":\"Review A\",\"options\":[{\"label\":\"Reply\",\"draft\":\"Draft A\",\"effect\":\"reply\"}]}}}]}]}]}}"), "load A")
+  settle()
+  t.run_shown(400.0)
+  let label = comma_app::msg("home_review_brief_draft_label")
+  t.click(view::Role::TextField, label~)
+  t.key(ui::key_code_text_end)
+  t.type_text(" A-private.")
+  t.run_shown(200.0)
+  debug_assert(t.get(view::Role::TextField, label~).value == "Draft A A-private.", "A edited")
+  b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_b")))
+  settle()
+  t.run_shown(16.0)
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_b/recommendations", 200, "{\"state\":\"fresh\",\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Etc/UTC\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[],\"cards\":[{\"id\":\"slack\",\"title\":\"Slack\",\"template\":\"text-list@1\",\"fallbackText\":\"Slack\",\"sourceIds\":[\"conn_1\"],\"items\":[{\"id\":\"item-1\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/B\",\"label\":\"Card B\",\"sourceId\":\"conn_1\",\"brief\":{\"deliveryMode\":\"send\",\"understanding\":\"Review B\",\"options\":[{\"label\":\"Reply\",\"draft\":\"Draft B\",\"effect\":\"reply\"}]}}}]}]}]}}"), "load B")
+  settle()
+  t.run_shown(400.0)
+  let shown = t.get(view::Role::TextField, label~).value
+  debug_assert(shown == "Draft B", "B editor actually contains [" + shown + "]")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "R4 review: empty refresh through bridge does not replay completed animation" {
+  ui::set_reduced_motion(Some(false))
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    for _ in 0..<8 {
+      let _ = sig.apply(host.core)
+      b.sync()
+    }
+  }
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"t-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  let m = b.model
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/workspaces/ws_a/recommendations", 200, br_rec_envelope(1, 1)), "initial one card")
+  settle()
+  t.run_shown(400.0)
+  let mark = t.get(view::Role::Button, label="Mark as done").rect
+  t.tap(mark.0 + mark.2 / 2.0, mark.1 + mark.3 / 2.0)
+  settle()
+  settle()
+  t.run_shown(300.0)
+  debug_assert(br_confetti_count(t) > 0, "genuine celebration")
+  t.run_shown(3200.0)
+  debug_assert(br_confetti_count(t) == 0, "animation ended")
+  t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
+  settle()
+  t.run_shown(180.0)
+  debug_assert(m.recommendations.get().refreshing, "refreshing")
+  debug_assert(host.respond("POST", "/v1/comma/workspaces/ws_a/recommendations/refresh", 200, "{\"envelope\":" + br_rec_envelope(0, 3) + "}"), "empty refresh reply")
+  settle()
+  t.run_shown(300.0)
+  debug_assert(!m.recommendations.get().refreshing && br_feed_items(m) == 0, "empty and settled")
+  debug_assert(br_confetti_count(t) == 0, "completed celebration replayed: " + br_confetti_count(t).to_string())
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+fn r8_offhome_rows(state : String) -> (Int, Int, Bool, Bool) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    for _ in 0..<8 {
+      let _ = sig.apply(host.core)
+      b.sync()
+    }
+  }
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"t-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  let m = b.model
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  let path = "/v1/comma/workspaces/ws_a/recommendations"
+  debug_assert(host.respond("GET", path, 200, br_rec_envelope(4, 1)), "four initial rows")
+  settle()
+  t.run_shown(400.0)
+  debug_assert(br_feed_items(m) == 4, "four shown")
+  t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
+  settle()
+  debug_assert(host.has_request("POST", path + "/refresh"), "refresh dispatched by actual click")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  settle()
+  let raw = br_rec_envelope(2, 2).replace("Card 1", "Published title").replace("\"fresh\"", "\"" + state + "\"")
+  debug_assert(host.respond("POST", path + "/refresh", 200, "{\"envelope\":" + raw + "}"), "result while on Tasks")
+  settle()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  t.run_shown(250.0)
+  let core_feed = routines_feed(host.core.recommendations())
+  let core = core_feed.cards[0].items.length()
+  let rows = br_feed_items(m)
+  let reading = host.has_request("GET", path)
+  let mut published = false
+  for d in t.drawn() {
+    if d.alpha > 0.0 && d.words == "Published title" { published = true }
+  }
+  let updated = published && !r2_card_visible(t)
+  t.dispose()
+  (core, rows, reading, updated)
+}
+
+test "R8 review: returning to Home displays the acknowledged off-page snapshot before any new GET replies" {
+  ui::set_reduced_motion(Some(false))
+  let a = r8_offhome_rows("fresh")
+  let b = r8_offhome_rows("refreshing")
+  ui::set_reduced_motion(None)
+  debug_assert(a == (2, 2, false, true) && b == (2, 2, true, true), "fresh (core, shown, GET, updated title)=" + a.0.to_string() + "," + a.1.to_string() + "," + a.2.to_string() + "," + a.3.to_string() + " running=" + b.0.to_string() + "," + b.1.to_string() + "," + b.2.to_string() + "," + b.3.to_string())
+}
+
+fn r9_return_screen(refused : Bool, retry~ : Bool = false, click_before_reply~ : Bool = false, click_while_running~ : Bool = false, completion~ : String = "") -> Unit {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  let settle = fn() {
+    for _ in 0..<8 {
+      let _ = sig.apply(host.core)
+      b.sync()
+    }
+  }
+  host.start()
+  host.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}"), "login")
+  host.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"t-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_a\",\"id\":\"ws_a\",\"name\":\"WS A\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_b\",\"id\":\"ws_b\",\"name\":\"WS B\",\"kind\":\"standard\",\"status\":\"ready\"}]}"), "workspaces")
+  settle()
+  let m = b.model
+  let t = ui::Tester::tree(fn(root : view::View) { render_app(root, b) }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  let path = "/v1/comma/workspaces/ws_a/recommendations"
+  let published = "{\"state\":\"refreshing\",\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":{\"protocolVersion\":1,\"templateCatalogVersion\":1,\"generation\":1,\"generatedAt\":1700000000000,\"sourceRevision\":2,\"warnings\":[],\"summary\":[{\"kind\":\"markdown\",\"text\":\"Two wait.\"}],\"cards\":[{\"id\":\"card_1\",\"title\":\"Replies\",\"template\":\"text-list@1\",\"fallbackText\":\"Replies\",\"sourceIds\":[\"conn_1\"],\"items\":[{\"id\":\"i1\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/t/1\",\"label\":\"Launch\",\"sourceId\":\"slack:1\"}}],\"action\":{\"type\":\"send_to_comma\",\"label\":\"Reply\",\"requiresConfirmation\":true,\"prompt\":\"Answer Kai\"}},{\"id\":\"i2\",\"parts\":[{\"kind\":\"inline-link\",\"link\":{\"href\":\"https://example.com/t/2\",\"label\":\"Notes\",\"sourceId\":\"slack:2\"}}],\"action\":{\"type\":\"open_url\",\"label\":\"Open\",\"href\":\"https://example.com/t/2\",\"requiresConfirmation\":false}}]}]}}"
+  let empty = "{\"state\":\"empty\",\"settings\":{\"relevanceMode\":\"member\",\"autoEnableNewSources\":true,\"schedule\":{\"enabled\":true,\"hour\":9,\"minute\":0,\"timezone\":\"Asia/Shanghai\"},\"sourcesCheckedAt\":\"2026-12-05T01:00:00Z\",\"sourceRevision\":2,\"sources\":[{\"appId\":\"slack\",\"appName\":\"Slack\",\"connectionId\":\"conn_1\",\"enabled\":true,\"kind\":\"im_connect\",\"label\":\"Slack\"}]},\"snapshot\":null}"
+  let initial = if refused { published.replace("\"refreshing\"", "\"fresh\"") } else { empty }
+  debug_assert(host.respond("GET", path, 200, initial), "initial briefing")
+  settle()
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
+  settle()
+  debug_assert(host.has_request("POST", path + "/refresh"), "manual refresh pending")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  settle()
+  if completion == "invalid-away" {
+    debug_assert(host.respond("POST", path + "/refresh", 200, "{}"), "invalid response delivered while on Tasks")
+  }
+  if completion == "refused-away" {
+    debug_assert(host.respond("POST", path + "/refresh", 429, "{\"error\":\"rate_limited\"}"), "refusal while Tasks is shown")
+    settle()
+  }
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  settle()
+  debug_assert(host.has_request("GET", path), "Home reopened")
+  if completion == "visit-read" || completion == "refused-away" || completion == "settled-return" {
+    debug_assert(host.respond("GET", path, 200, initial), "current unchanged briefing")
+    settle()
+    if completion != "refused-away" {
+      debug_assert(host.respond("POST", path + "/refresh", 429, "{\"error\":\"rate_limited\"}"), "manual refresh refused")
+      debug_assert(host.has_request("GET", path), "refusal recovery read started")
+      if completion == "visit-read" {
+        host.cmd(comma_core::CoreCmd::VisitRecommendations)
+      }
+      while host.has_request("GET", path) {
+        debug_assert(host.respond("GET", path, 200, initial), "read done")
+      }
+      settle()
+      if completion == "settled-return" {
+        debug_assert(host.core.recommendations().failure == Some("rate_limited"), "quota feedback was delivered")
+        b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+        settle()
+        b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+        settle()
+      }
+    }
+    while host.has_request("GET", path) {
+      debug_assert(host.respond("GET", path, 200, initial), "all reads settled")
+    }
+    settle()
+    t.run_shown(300.0)
+    let mut said = false
+    for d in t.drawn() {
+      if d.alpha > 0.0 && d.words == comma_app::msg("recommendations_rate_limited") { said = true }
+    }
+    let busy = host.core.recommendations().refreshing
+    t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
+    settle()
+    let sent = host.has_request("POST", path + "/refresh")
+    t.dispose()
+    debug_assert(said && !busy && sent, completion + " banner=" + said.to_string() + " busy=" + busy.to_string() + " retry POST=" + sent.to_string())
+    return
+  }
+  if completion != "" {
+    let next = initial.replace("\"generation\":1", "\"generation\":2").replace("Launch", "Published two")
+    debug_assert(host.respond("GET", path, 200, next), "reopened Home displays complete generation two")
+    settle()
+    if completion == "older" {
+      debug_assert(host.respond("POST", path + "/refresh", 200, "{\"envelope\":" + published + ",\"run\":{\"generation\":2}}"), "delayed receipt for the now published generation")
+      host.advance(2500L)
+      if host.has_request("GET", path) { debug_assert(host.respond("GET", path, 200, next), "published generation confirmed") }
+    } else if completion == "revisit-refusal" {
+      debug_assert(host.respond("POST", path + "/refresh", 429, "{\"error\":\"rate_limited\"}"), "refused refresh")
+      settle()
+      debug_assert(host.has_request("GET", path), "refusal reread pending")
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+      settle()
+      b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+      settle()
+      while host.has_request("GET", path) {
+        debug_assert(host.respond("GET", path, 200, next), "finish outstanding reads")
+      }
+      settle()
+      t.run_shown(300.0)
+      let mut said = false
+      for d in t.drawn() {
+        if d.alpha > 0.0 && d.words == comma_app::msg("recommendations_rate_limited") { said = true }
+      }
+      t.dispose()
+      debug_assert(said, "rate limit visible on return after reread=" + said.to_string())
+      return
+    }
+    settle()
+    t.run_shown(300.0)
+    let core_busy = host.core.recommendations().refreshing
+    let model_busy = m.recommendations.get().refreshing
+    t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
+    settle()
+    let sent = host.has_request("POST", path + "/refresh")
+    t.dispose()
+    debug_assert(sent, completion + " core busy=" + core_busy.to_string() + " UI busy=" + model_busy.to_string() + " click sent POST=" + sent.to_string())
+    return
+  }
+  if refused {
+    debug_assert(host.respond("GET", path, 200, initial), "current data")
+    if click_before_reply {
+      t.run_shown(300.0)
+      t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
+      settle()
+      let mut posts = 0
+      for r in host.waiting() {
+        if r.req.method == "POST" && r.req.path == path + "/refresh" { posts = posts + 1 }
+      }
+      debug_assert(posts == 1, "pending refresh POSTs after Home return=" + posts.to_string())
+    }
+    debug_assert(host.respond("POST", path + "/refresh", 429, "{\"error\":\"rate_limited\"}"), "declined")
+    settle()
+    if retry {
+      t.run_shown(300.0)
+      t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
+      settle()
+      debug_assert(host.core.recommendations().refreshing && !host.has_request("POST", path + "/refresh"), "refresh stays disabled while 429 refusal reread is in flight")
+      if !host.has_request("POST", path + "/refresh") {
+        debug_assert(host.respond("GET", path, 200, initial), "finish the refusal before retrying")
+        settle()
+        t.run_shown(300.0)
+        t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
+        settle()
+      }
+      debug_assert(host.respond("POST", path + "/refresh", 200, "{\"envelope\":" + published + ",\"run\":{\"generation\":2}}"), "retry accepted")
+      if host.has_request("GET", path) {
+        debug_assert(host.respond("GET", path, 200, initial), "earlier refusal reread")
+      }
+      if click_while_running {
+        settle()
+        t.run_shown(300.0)
+        t.click(view::Role::Button, label=comma_app::msg("home_review_refresh_briefing"))
+        settle()
+        debug_assert(!host.has_request("POST", path + "/refresh"), "accepted generation still running; extra refresh POST was sent")
+      }
+      host.advance(2000L)
+      let second = initial.replace("\"generation\":1", "\"generation\":2").replace("Launch", "Second publication")
+      debug_assert(host.respond("GET", path, 200, second), "server published generation two")
+      settle()
+      t.run_shown(500.0)
+      let mut headline = false
+      let mut warning = false
+      for d in t.drawn() {
+        if d.alpha > 0.0 && d.words == "Second publication" { headline = true }
+        if d.alpha > 0.0 && d.words == comma_app::msg("recommendations_rate_limited") { warning = true }
+      }
+      t.dispose()
+      debug_assert(headline && !warning && host.core.recommendations().failure == None, "generation 2 visible=" + headline.to_string() + " obsolete rate limit visible=" + warning.to_string())
+      return
+    }
+    if host.has_request("GET", path) {
+      debug_assert(host.respond("GET", path, 200, initial), "confirmed data")
+    }
+  } else {
+    let raw = published
+    debug_assert(host.respond("POST", path + "/refresh", 200, "{\"envelope\":" + raw + ",\"run\":{\"generation\":2}}"), "first published cards")
+    settle()
+    debug_assert(br_feed_items(m) == 2, "cards received")
+    debug_assert(host.respond("GET", path, 200, empty), "earlier GET")
+  }
+  settle()
+  t.run_shown(500.0)
+  let rows = br_feed_items(m)
+  let mut visible = false
+  for d in t.drawn() {
+    if d.alpha > 0.0 && d.words == (if refused { comma_app::msg("recommendations_rate_limited") } else { "Launch" }) {
+      visible = true
+    }
+  }
+  t.dispose()
+  debug_assert(rows == 2 && visible, "after return rows=" + rows.to_string() + " visible=" + visible.to_string())
+}
+
+test "R9 bridge: Home retains the first published cards after an earlier GET arrives" {
+  r9_return_screen(false)
+}
+
+test "R9 bridge: Home explains a manual refresh refused after returning to the same workspace" {
+  r9_return_screen(true)
+}
+
+test "Home clears the previous refusal when a retry publishes a new generation" {
+  r9_return_screen(true, retry=true)
+}
+
+test "Home keeps the pending refresh button disabled across a quick return" {
+  r9_return_screen(true, retry=true, click_before_reply=true)
+}
+
+test "Home keeps the refresh button disabled while the accepted generation is running" {
+  r9_return_screen(true, retry=true, click_while_running=true)
+}
+
+test "published generation can be refreshed after an older receipt arrives" {
+  r9_return_screen(true, completion="older")
+}
+
+test "Home recovers after an invalid refresh response received off Home" {
+  r9_return_screen(true, completion="invalid-away")
+}
+
+test "429 feedback survives a quick return during refusal reread" {
+  r9_return_screen(true, completion="revisit-refusal")
+}
+
+test "visit while a refusal reread is in flight can still finish that manual refresh" {
+  r9_return_screen(true, completion="visit-read")
+}
+
+test "returning to the same Home after an off-page refusal explains the refusal" {
+  r9_return_screen(true, completion="refused-away")
+}
+
+test "quota feedback survives a warm Home revisit with no new briefing" {
+  r9_return_screen(true, completion="settled-return")
 }

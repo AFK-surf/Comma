@@ -92,6 +92,30 @@ export type ClaudeDriverOptions = {
 
 const interruptRequest = () => JSON.stringify({ type: "control_request", request_id: `interrupt-${uuid()}`, request: { subtype: "interrupt" } });
 
+export function formatErrorResult(text: string): string {
+  const trimmed = text.trim();
+  const jsonStart = trimmed.indexOf("{");
+  if (jsonStart >= 0) {
+    const prefix = trimmed.slice(0, jsonStart).trim();
+    if (prefix === "" || /^API Error:\s*\d{3}$/i.test(prefix)) {
+      try {
+        const parsed = JSON.parse(trimmed.slice(jsonStart)) as {
+          error?: { message?: unknown };
+          message?: unknown;
+        };
+        const msg =
+          typeof parsed?.error?.message === "string"
+            ? parsed.error.message.trim()
+            : typeof parsed?.message === "string"
+              ? parsed.message.trim()
+              : "";
+        if (msg !== "") return chars(msg, 1000);
+      } catch {}
+    }
+  }
+  return chars(text, 1000);
+}
+
 /// What a frame does to the turn (claude.rs on_frame). `interrupt` is how an auth failure stops the turn.
 export function onFrame(frame: Json, turn: Turn, emit: (event: RuntimeEvent) => void, interrupt: () => void) {
   const kind = typeof frame?.type === "string" ? frame.type : "";
@@ -113,7 +137,7 @@ export function onFrame(frame: Json, turn: Turn, emit: (event: RuntimeEvent) => 
     let outcome: TurnOutcome;
     if (turn.authFailure !== null) outcome = { kind: "failed", reason: "auth", message: turn.authFailure };
     else if (turn.aborting) outcome = { kind: "aborted" };
-    else if (frame.is_error === true) outcome = { kind: "failed", reason: classifyResult(text), message: chars(text, 1000) };
+    else if (frame.is_error === true) outcome = { kind: "failed", reason: classifyResult(text), message: formatErrorResult(text) };
     else outcome = { kind: "completed" };
     turn.busy = false;
     turn.aborting = false;

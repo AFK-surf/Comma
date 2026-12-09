@@ -166,6 +166,43 @@ describe("an agent's browser in its panel", () => {
     ]);
   });
 
+  it("goes to an address the person types while they control the tab, then names the tab's new address", async () => {
+    const t = setup();
+    let listed = tabs;
+    t.api.on("POST", path, (request) => {
+      const body = request.body as { operation: string };
+      if (body.operation === "take_control")
+        return json(200, binding("human", "2026-09-28T00:00:01Z"));
+      if (body.operation === "navigate") {
+        listed = [{ tab_id: "t1", title: "Docs", url: "https://docs.test/" }, tabs[1]!];
+        return json(200, binding("human", "2026-09-28T00:00:01Z"));
+      }
+      return json(200, { ...binding(), tabs: listed });
+    });
+    const value = t.watch(view);
+    await t.time.pass(100);
+    await t.client.call("browserView.command", { ...ref, operation: "take_control" });
+    await expect(
+      t.client.call("browserView.input", {
+        ...ref,
+        input: { type: "navigate", url: "javascript:alert(1)" },
+      })
+    ).rejects.toThrow();
+    await t.client.call("browserView.input", {
+      ...ref,
+      input: { type: "navigate", url: "https://docs.test/" },
+    });
+    await t.time.pass(100);
+    expect(t.told("navigate").map((body) => body.args)).toEqual([
+      { tab_id: "t1", url: "https://docs.test/" },
+    ]);
+    expect(value()).toMatchObject({
+      controlling: true,
+      tab: "t1",
+      tabs: [{ tab_id: "t1", url: "https://docs.test/" }, tabs[1]],
+    });
+  });
+
   it("lets go of control when input fails, and says when input piles up", async () => {
     const t = setup();
     const release = { input: () => undefined as void };

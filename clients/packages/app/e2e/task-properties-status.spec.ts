@@ -288,7 +288,7 @@ test("the Inbox row draws the same status glyph as Properties", async ({ page })
     await page.goto("/");
     // The rail's bell pins the Notifications popover; its row opens the Task's
     // own page and the pinned popover stays beside it.
-    await page.getByRole("link", { name: "Notifications" }).click();
+    await page.getByRole("link", { name: "Alerts" }).click();
     const popover = page.getByTestId("notifications-popover");
     await expect(popover).toHaveAttribute("data-mode", "pinned");
     const row = popover
@@ -512,7 +512,7 @@ test("a prepared task shows recent content immediately while the runtime detail 
     await expect(
       page
         .getByRole("complementary", { name: "App sidebar" })
-        .getByRole("link", { name: "Notifications" })
+        .getByRole("link", { name: "Alerts" })
         .locator('[data-slot="left-rail-item-badge"]')
     ).toBeVisible();
     expect(stub.taskDetailRequestCount).toBe(0);

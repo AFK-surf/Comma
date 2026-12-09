@@ -114,6 +114,89 @@ pub fn tunnel_through(w : World, fd : Int, proxy : ProxyServer, o : Origin) -> R
   }
 }
 
+// Same as `tunnel_through`, enforcing an absolute monotonic deadline (`deadline_us`) across both the CONNECT
+// write and header read so a stalled proxy can never exceed the voice handshake budget.
+pub fn tunnel_through_deadline(
+  w : World,
+  fd : Int,
+  proxy : ProxyServer,
+  o : Origin,
+  deadline_us : Int64,
+  intr : comma_tls::Interrupt,
+) -> Result[Unit, String] {
+  let rem_ms = fn() -> Int {
+    let diff = deadline_us - clock_monotonic_us()
+    if diff <= 0L {
+      0
+    } else {
+      let r = (diff + 999L) / 1000L
+      if r > 60000L { 60000 } else { r.to_int() }
+    }
+  }
+  let r0 = rem_ms()
+  if r0 <= 0 {
+    return Err("handshake_timeout")
+  }
+  // Pad SO_SNDTIMEO/SO_RCVTIMEO by 15 ms to cover coarse OS jiffy timers (e.g. Linux HZ=250 = 4 ms) so a
+  // timeout wakeup never fires slightly before `deadline_us` and gets misclassified as peer EOF.
+  comma_tls::sock_set_timeout(fd, r0 + 15)
+  if tcp_write(w, fd, connect_request(proxy, o)) < 0 {
+    comma_tls::sock_set_timeout(fd, 0)
+    if intr.fired() {
+      return Err("cancelled")
+    }
+    if clock_monotonic_us() >= deadline_us {
+      return Err("handshake_timeout")
+    }
+    return Err("the proxy closed the connection")
+  }
+  let head = StringBuilder::new()
+  let mut seen = ""
+  while true {
+    if intr.fired() {
+      comma_tls::sock_set_timeout(fd, 0)
+      return Err("cancelled")
+    }
+    let r = rem_ms()
+    if r <= 0 {
+      comma_tls::sock_set_timeout(fd, 0)
+      return Err("handshake_timeout")
+    }
+    comma_tls::sock_set_timeout(fd, r + 15)
+    let got = tcp_read(w, fd, 1)
+    if got.length() == 0 {
+      comma_tls::sock_set_timeout(fd, 0)
+      if intr.fired() {
+        return Err("cancelled")
+      }
+      if clock_monotonic_us() >= deadline_us {
+        return Err("handshake_timeout")
+      }
+      return Err("the proxy closed the connection before it answered CONNECT")
+    }
+    head.write_string(got)
+    seen = head.to_string()
+    if seen.ends_with("\r\n\r\n") {
+      break
+    }
+    if seen.length() > 16384 {
+      comma_tls::sock_set_timeout(fd, 0)
+      return Err("the proxy's answer to CONNECT is too large")
+    }
+  }
+  comma_tls::sock_set_timeout(fd, 0)
+  let line_end = seen.index_of("\r\n")
+  let parts = seen.slice(0, line_end).split(" ")
+  let status = if parts.length() >= 2 { parts[1].to_int().unwrap_or(0) } else { 0 }
+  if status >= 200 && status < 300 {
+    Ok(())
+  } else if status == 407 {
+    Err("the proxy asks for credentials (407)")
+  } else {
+    Err("the proxy refused the tunnel to " + o.host + " (" + status.to_string() + ")")
+  }
+}
+
 // `request` (origin form) as an HTTP proxy takes it: its target absolute, and `proxy-authorization` when it has one.
 pub fn absolute_request(request : String, o : Origin, proxy : ProxyServer) -> String {
   let line_end = request.index_of("\r\n")

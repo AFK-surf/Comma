@@ -147,7 +147,7 @@ defmodule CommaWeb.MemberPortrait do
              profile.workspace_id,
              :personal_recommendations
            ),
-         true <- CommaWeb.ProactiveOwner.personal_workspace_owner?(workspace, profile.user_id),
+         true <- CommaWeb.ProactiveOwner.single_owner_workspace?(workspace, profile.user_id),
          {:ok, workspace, ctx, home} <-
            HomeMail.context(user, %{}, workspace["default_group_id"]) do
       case refresh(workspace, ctx, home, profile) do

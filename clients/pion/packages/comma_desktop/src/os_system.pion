@@ -1,0 +1,263 @@
+// The app's presence in the operating system and its privacy grants, through Invar's hostapi only (the Electron app's
+// `dock-visibility.ts`, `system-permission-authorization.ts` and `components/permissions/systemPermissions.ts`):
+//
+// - The Dock's tile shown or not as Settings' Show in Dock says (`showInDock`: `hostapi::set_dock_visible`, macOS's
+//   activation policy; nothing elsewhere), set again only when it changes.
+// - The grants Comma asks for read from the system, never made up: the microphone, Accessibility and Screen
+//   Recording (`hostapi::permission_status`), notifications (`hostapi::notice_permission`). Read as the window comes up
+//   and each time Comma comes back to the front (a grant given in System Settings meanwhile: no timers, as
+//   `useSystemPermissions` reads them on focus), into the model's `host_permissions` (the onboarding's grant step) and
+//   Settings › Permissions' rows (`permission.<id>`: "true" only while the system grants it).
+// - A grant asked for (the onboarding's Allow, Settings › Permissions' Allow): the system's own prompt where it has
+//   not been asked yet (`hostapi::permission_request`, `notice_ask`), else its privacy settings pane
+//   (`permission_open_settings`, `notice_settings`); the answer is read when Comma is in front again. Computer Use is
+//   Accessibility and Screen Recording together; location has no query here, so its pane opens and its row says no
+//   grant.
+
+import "comma_app_state"
+import "comma_bridge"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// The system as the grants and the Dock reach it: Invar's hostapi (`os_ports`), or a test's own.
+pub struct OsPorts {
+  status : (hostapi::SystemPermission) -> hostapi::PermissionStatus
+  request : (hostapi::SystemPermission) -> Bool
+  open_settings : (hostapi::SystemPermission) -> Bool
+  // ("granted", "denied", "ask", "default" or "unknown": hostapi::notice_permission)
+  notices : () -> String
+  notices_ask : () -> Bool
+  notices_settings : () -> Bool
+  dock : (Bool) -> Unit
+  open_url : (String) -> Bool
+}
+
+///|
+/// The system's own, through Invar's hostapi.
+pub fn os_ports() -> OsPorts {
+  OsPorts::{
+    status: fn(k : hostapi::SystemPermission) { hostapi::permission_status(k) },
+    request: fn(k : hostapi::SystemPermission) { hostapi::permission_request(k) },
+    open_settings: fn(k : hostapi::SystemPermission) { hostapi::permission_open_settings(k) },
+    notices: fn() { hostapi::notice_permission() },
+    notices_ask: fn() { hostapi::notice_ask() },
+    notices_settings: fn() { hostapi::notice_settings() },
+    dock: fn(on : Bool) { hostapi::set_dock_visible(on) },
+    open_url: fn(u : String) { hostapi::open_url(u) },
+  }
+}
+
+///|
+/// Settings › Permissions' rows this host reads from the system, each a `permission.<id>` preference.
+pub let PERMISSION_ROWS : Array[String] = ["notifications", "microphone", "computerUse", "location"]
+
+// (the pane of macOS's Privacy & Security where location is granted: no query or prompt for it in this host)
+let location_pane : String = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices"
+
+///|
+/// A grant as the model says it: granted, refused (or held back by policy: only System Settings changes it), or
+/// neither yet (never asked, or no answer this host can read).
+pub fn perm_of(s : hostapi::PermissionStatus) -> comma_app_state::PermStatus {
+  match s {
+    hostapi::PermissionStatus::Granted => comma_app_state::PermStatus::PermGranted
+    hostapi::PermissionStatus::Denied | hostapi::PermissionStatus::Restricted => comma_app_state::PermStatus::PermDenied
+    _ => comma_app_state::PermStatus::PermUnknown
+  }
+}
+
+///|
+/// Notifications' grant from `hostapi::notice_permission`'s word.
+pub fn notice_perm_of(word : String) -> comma_app_state::PermStatus {
+  if word == "granted" || word == "authorized" {
+    comma_app_state::PermStatus::PermGranted
+  } else if word == "denied" {
+    comma_app_state::PermStatus::PermDenied
+  } else {
+    comma_app_state::PermStatus::PermUnknown
+  }
+}
+
+///|
+/// The app's OS presence and grants for the bridge's model.
+pub struct OsSystem {
+  bridge : comma_bridge::Bridge
+  ports : OsPorts
+  // (macOS: the grants are its; elsewhere Settings › Permissions offers none of them)
+  mac : Bool
+  mut dock_shown : Option[Bool]
+  mut front : Bool
+  // (the microphone's grant: Settings › Permissions' row; the onboarding asks none)
+  pub mut microphone : comma_app_state::PermStatus
+  // (how many times the system was read, how many grants asked for: what the tests read)
+  pub mut reads : Int
+  pub asked : Array[String]
+}
+
+///|
+/// The OS presence for `bridge` (`mac` where the grants are the system's to give); read once now.
+pub fn install_os_system(bridge : comma_bridge::Bridge, ports~ : OsPorts = os_ports(), mac~ : Bool = desktop_os() == DesktopOs::MacOS) -> OsSystem {
+  let o = OsSystem::{ bridge, ports, mac, dock_shown: None, front: true, microphone: comma_app_state::PermStatus::PermUnknown, reads: 0, asked: [] }
+  o.refresh()
+  o
+}
+
+///|
+/// The grants read again from the system: the model's `host_permissions` and Settings › Permissions' rows, each set only
+/// where it changed.
+pub fn OsSystem::refresh(self : OsSystem) -> Unit {
+  let m = self.bridge.model
+  self.reads = self.reads + 1
+  let now = signals::untracked(fn() { m.host_permissions.get() })
+  let next = if self.mac {
+    comma_app_state::HostPermissions::{
+      available: true,
+      accessibility: perm_of((self.ports.status)(hostapi::SystemPermission::Accessibility)),
+      screen_recording: perm_of((self.ports.status)(hostapi::SystemPermission::ScreenRecording)),
+      notifications: notice_perm_of((self.ports.notices)()),
+    }
+  } else {
+    comma_app_state::HostPermissions::{ ..now, available: false, notifications: notice_perm_of((self.ports.notices)()) }
+  }
+  if self.mac {
+    self.microphone = perm_of((self.ports.status)(hostapi::SystemPermission::Microphone))
+  }
+  if next != now {
+    let _ = m.dispatch(comma_app_state::AppAction::HostPermissionsLoaded(next))
+  }
+  if self.mac {
+    for id in PERMISSION_ROWS {
+      self.say_row(id, self.granted(next, id))
+    }
+  }
+}
+
+// (whether the system grants Settings › Permissions' row `id`)
+fn OsSystem::granted(self : OsSystem, hp : comma_app_state::HostPermissions, id : String) -> Bool {
+  let g = comma_app_state::PermStatus::PermGranted
+  match id {
+    "notifications" => hp.notifications == g
+    "microphone" => self.microphone == g
+    "computerUse" => hp.accessibility == g && hp.screen_recording == g
+    _ => false
+  }
+}
+
+// (Settings › Permissions' row `id` as the system says it: "true" granted, "" not)
+fn OsSystem::say_row(self : OsSystem, id : String, granted : Bool) -> Unit {
+  let m = self.bridge.model
+  let key = "permission." + id
+  let want = if granted { "true" } else { "" }
+  if signals::untracked(fn() { m.pref(key, "") }) != want {
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(key, want))))
+  }
+}
+
+// (one of the system's grants asked for: its prompt where it was never asked, else its settings pane)
+fn OsSystem::ask_one(self : OsSystem, kind : hostapi::SystemPermission) -> Bool {
+  match (self.ports.status)(kind) {
+    hostapi::PermissionStatus::Granted => true
+    hostapi::PermissionStatus::Denied | hostapi::PermissionStatus::Restricted => (self.ports.open_settings)(kind)
+    _ => (self.ports.request)(kind)
+  }
+}
+
+///|
+/// Grant `id` asked for (`accessibility`, `screenRecording`, `microphone`, `notifications`, `computerUse`,
+/// `location`): whether the system opened a prompt or a pane. The answer is read as Comma comes back to the front; the
+/// grants are read again now too (a prompt the system answers at once).
+pub fn OsSystem::request(self : OsSystem, id : String) -> Bool {
+  if !self.mac {
+    return false
+  }
+  self.asked.push(id)
+  let opened = match id {
+    "accessibility" => self.ask_one(hostapi::SystemPermission::Accessibility)
+    "screenRecording" => self.ask_one(hostapi::SystemPermission::ScreenRecording)
+    "microphone" => self.ask_one(hostapi::SystemPermission::Microphone)
+    "computerUse" => {
+      // (one grant flow for both, Accessibility first: the Computer Use helper's window asks them together)
+      let a = self.ask_one(hostapi::SystemPermission::Accessibility)
+      let s = self.ask_one(hostapi::SystemPermission::ScreenRecording)
+      a || s
+    }
+    "notifications" => {
+      let word = (self.ports.notices)()
+      if word == "granted" || word == "authorized" {
+        true
+      } else if word == "denied" {
+        (self.ports.notices_settings)()
+      } else {
+        (self.ports.notices_ask)() || (self.ports.notices_settings)()
+      }
+    }
+    "location" => (self.ports.open_url)(location_pane)
+    _ => false
+  }
+  self.refresh()
+  opened
+}
+
+///|
+/// A shell effect this module carries out (the onboarding's grant step asking): whether it was its.
+pub fn OsSystem::effect(self : OsSystem, e : comma_app_state::Effect) -> Bool {
+  match e {
+    comma_app_state::Effect::RequestHostPermission(id) if self.mac => {
+      let _ = self.request(id)
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// The Dock's tile as `showInDock` says, set only when it changes (Electron's `dock.show()` is not idempotent either).
+pub fn OsSystem::dock(self : OsSystem, shown : Bool) -> Unit {
+  if self.dock_shown == Some(shown) {
+    return
+  }
+  self.dock_shown = Some(shown)
+  (self.ports.dock)(shown)
+}
+
+///|
+/// What follows the model and the system on the main window's root: the Dock's tile, the grants read again as Comma
+/// comes to the front, and Settings › Permissions' Allow turned into the system's own grant flow (the row says "true"
+/// only once the system grants it).
+pub fn OsSystem::follow(self : OsSystem, root : view::View) -> Unit {
+  let m = self.bridge.model
+  root.reacts(fn() { m.pref_on("showInDock", true) }, fn(on : Bool) { self.dock(on) })
+  root.reacts(fn() { ui::app_focused() }, fn(front : Bool) {
+    if front && !self.front {
+      self.refresh()
+    }
+    self.front = front
+  }, at_start=false)
+  // (async macOS permission callbacks post `{"permission_changed":...}` without necessarily toggling app_focused)
+  root.reacts(fn() { ui::permission_revision() }, fn(_rev : Int) {
+    self.refresh()
+  }, at_start=false)
+  if !self.mac {
+    return
+  }
+  root.reacts(fn() {
+    let asked : Array[String] = []
+    for id in PERMISSION_ROWS {
+      if m.pref("permission." + id, "") == "true" {
+        asked.push(id)
+      }
+    }
+    asked
+  }, fn(asked : Array[String]) {
+    let hp = signals::untracked(fn() { m.host_permissions.get() })
+    for id in asked {
+      if !self.granted(hp, id) {
+        // (Allow pressed: the system's flow opened, and the row back to what the system says)
+        let _ = self.request(id)
+        self.say_row(id, self.granted(signals::untracked(fn() { m.host_permissions.get() }), id))
+      }
+    }
+  }, at_start=false)
+}

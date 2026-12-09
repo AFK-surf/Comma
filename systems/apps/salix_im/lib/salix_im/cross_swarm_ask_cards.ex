@@ -245,7 +245,7 @@ defmodule SalixIM.CrossSwarmAskCards do
         do: [button.(:approve, "approve", "primary_filled"), button.(:reject, "reject", "danger")],
         else: [plain_block(label(locale, :too_long)), button.(:reject, "reject", "danger")]
 
-    document(locale, summary(locale, view) ++ buttons)
+    document(locale, summary(locale, view) ++ buttons, "blue")
   end
 
   defp decided_card(locale, view) do
@@ -255,17 +255,18 @@ defmodule SalixIM.CrossSwarmAskCards do
         open_id -> "<at id=#{escape(open_id)}></at>"
       end
 
-    line =
+    {line, template} =
       case text(view["status"]) do
-        "delivered" -> label(locale, :approved, who: who)
-        "rejected" -> label(locale, :rejected, who: who)
-        _other -> label(locale, :expired)
+        "delivered" -> {label(locale, :approved, who: who), "green"}
+        "rejected" -> {label(locale, :rejected, who: who), "grey"}
+        _other -> {label(locale, :expired), "grey"}
       end
 
     document(
       locale,
       summary(locale, view) ++
-        [%{"tag" => "markdown", "content" => "<font color='grey'>#{line}</font>"}]
+        [%{"tag" => "markdown", "content" => "<font color='grey'>#{line}</font>"}],
+      template
     )
   end
 
@@ -307,11 +308,11 @@ defmodule SalixIM.CrossSwarmAskCards do
     if String.length(body) > max, do: String.slice(body, 0, max) <> "…", else: body
   end
 
-  defp document(locale, elements),
+  defp document(locale, elements, template),
     do: %{
       "schema" => "2.0",
       "config" => %{"update_multi" => true, "enable_forward" => false},
-      "header" => %{"title" => plain(label(locale, :title)), "template" => "blue"},
+      "header" => %{"title" => plain(label(locale, :title)), "template" => template},
       "body" => %{"elements" => elements}
     }
 

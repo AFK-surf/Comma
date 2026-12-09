@@ -1043,9 +1043,17 @@ pub enum MeetingRecorder {
 pub enum MeetingEvent {
   // a meeting app (its name) came up, or went
   MeetingFound(String)
+  // a detected meeting with stable `(key, app_name)` offered for ask/replace
+  MeetingOffered(String, String)
   MeetingGone
+  // the person dismissed a detected meeting prompt ("Not now"): do not re-prompt for this meeting
+  DismissDetected
+  // dismiss a specific offered meeting key (ignores stale clicks after candidate replacement)
+  DismissOffer(String)
   // start recording at (by hand, or the detected one accepted)
   Record(Int64)
+  // start recording a specific detected meeting `(at, key, app_name)` (accept offer or auto-start)
+  RecordDetected(Int64, String, String)
   // manual start recording entry (application menu / tray / settings)
   StartManual(Int64)
   MicDropped
@@ -1061,10 +1069,12 @@ pub enum MeetingEvent {
 
 pub fn meeting_step(s : MeetingRecorder, e : MeetingEvent) -> MeetingRecorder {
   match (s, e) {
-    (MeetingRecorder::NotRecording, MeetingEvent::MeetingFound(app)) => MeetingRecorder::Detected(app)
-    (MeetingRecorder::Detected(_), MeetingEvent::MeetingGone) => MeetingRecorder::NotRecording
-    (MeetingRecorder::NotRecording, MeetingEvent::Record(at)) | (MeetingRecorder::Detected(_), MeetingEvent::Record(at)) => MeetingRecorder::Recording(at, false)
-    (MeetingRecorder::NotRecording, MeetingEvent::StartManual(at)) | (MeetingRecorder::Detected(_), MeetingEvent::StartManual(at)) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::StartManual(at)) => MeetingRecorder::Recording(at, false)
+    (MeetingRecorder::NotRecording, MeetingEvent::MeetingFound(app)) | (MeetingRecorder::Saved(_), MeetingEvent::MeetingFound(app)) | (MeetingRecorder::Detected(_), MeetingEvent::MeetingFound(app)) => MeetingRecorder::Detected(app)
+    (MeetingRecorder::NotRecording, MeetingEvent::MeetingOffered(_, app)) | (MeetingRecorder::Saved(_), MeetingEvent::MeetingOffered(_, app)) | (MeetingRecorder::Detected(_), MeetingEvent::MeetingOffered(_, app)) => MeetingRecorder::Detected(app)
+    (MeetingRecorder::Detected(_), MeetingEvent::MeetingGone) | (MeetingRecorder::Detected(_), MeetingEvent::DismissDetected) | (MeetingRecorder::Detected(_), MeetingEvent::DismissOffer(_)) => MeetingRecorder::NotRecording
+    (MeetingRecorder::NotRecording, MeetingEvent::Record(at)) | (MeetingRecorder::Detected(_), MeetingEvent::Record(at)) | (MeetingRecorder::Saved(_), MeetingEvent::Record(at)) => MeetingRecorder::Recording(at, false)
+    (MeetingRecorder::NotRecording, MeetingEvent::RecordDetected(at, _, _)) | (MeetingRecorder::Detected(_), MeetingEvent::RecordDetected(at, _, _)) | (MeetingRecorder::Saved(_), MeetingEvent::RecordDetected(at, _, _)) => MeetingRecorder::Recording(at, false)
+    (MeetingRecorder::NotRecording, MeetingEvent::StartManual(at)) | (MeetingRecorder::Detected(_), MeetingEvent::StartManual(at)) | (MeetingRecorder::Saved(_), MeetingEvent::StartManual(at)) | (MeetingRecorder::UploadFailed(_, _), MeetingEvent::StartManual(at)) => MeetingRecorder::Recording(at, false)
     (MeetingRecorder::Recording(at, _), MeetingEvent::MicDropped) => MeetingRecorder::Recording(at, true)
     (MeetingRecorder::Recording(at, _), MeetingEvent::MicBack) => MeetingRecorder::Recording(at, false)
     (MeetingRecorder::Recording(at, _), MeetingEvent::StopRecording(end)) => MeetingRecorder::Uploading(if end > at { end - at } else { 0L })
@@ -1084,9 +1094,10 @@ pub fn meeting_step(s : MeetingRecorder, e : MeetingEvent) -> MeetingRecorder {
 // --- The composer's attachments from a paste or a drop -------------------------------------------------------------------------
 
 ///|
-/// At most this many attachments in a message, each at most 10 MB (`chatAttachmentUploadMaxBytes`).
-pub let ATTACHMENTS_MAX : Int = 10
-pub let ATTACHMENT_MAX_BYTES : Int64 = 10000000L
+/// At most this many attachments in one draft (matching Electron's `MAX_LOCAL_FILES = 50`), each at most 512 MiB
+/// (`Comma.GroupFiles.@max_stream_upload_bytes` / `MAX_UPLOAD_BYTES`).
+pub let ATTACHMENTS_MAX : Int = 50
+pub let ATTACHMENT_MAX_BYTES : Int64 = 536870912L
 
 #derive(Eq, Debug)
 pub enum AttachmentStatus {
@@ -1219,4 +1230,167 @@ pub fn Attachments::paths(self : Attachments) -> Array[String] {
     }
   }
   out
+}
+
+// --- Desktop voice call with the Router (`DesktopCall.tsx`, P1-285) ----------------------------------------------------
+
+///|
+/// The desktop voice call's phase (`comma_core::VoiceCallPhase`, UI-shaped).
+#derive(Eq, Debug)
+pub enum DesktopCallPhase {
+  CallIdle
+  CallCalling
+  CallConnected
+  CallReconnecting
+}
+
+///|
+/// One delegated Task created or updated during a desktop voice call (`DesktopCall.tsx` `WorkRow`).
+#derive(Eq, Debug)
+pub struct DesktopCallDelegation {
+  pub id : String
+  // "started" | "progress" | "done" | "failed"
+  pub status : String
+  pub summary : String
+  pub task_id : String
+  pub task_title : String
+}
+
+///|
+/// One live caption turn during a desktop voice call (`DesktopCall.tsx` `CaptionTurn`).
+#derive(Eq, Debug)
+pub struct DesktopCallTranscript {
+  pub id : Int
+  // "caller" | "agent"
+  pub role : String
+  pub text : String
+  pub is_final : Bool
+}
+
+///|
+/// Complete UI projection of the desktop Router voice call (zero credentials).
+#derive(Eq, Debug)
+pub struct DesktopCallState {
+  // Whether this host can place desktop Router calls (true on desktop; false on web/mobile).
+  pub available : Bool
+  // Whether the active personal workspace's voice API call readiness is ready.
+  pub call_ready : Bool
+  pub phase : DesktopCallPhase
+  pub workspace : String
+  pub session_id : String
+  pub agent_name : String
+  // "" | "listening" | "thinking" | "speaking" | "working"
+  pub call_state : String
+  pub muted : Bool
+  pub connected_at_ms : Int64
+  pub delegations : Array[DesktopCallDelegation]
+  pub transcripts : Array[DesktopCallTranscript]
+  // Local UI state for the floating card.
+  pub expanded : Bool
+  pub captions : Bool
+  pub reveal_seq : Int
+  // Live normalized audio levels in [0, 1] for ripple animation.
+  pub user_level : Double
+  pub agent_level : Double
+  // Audio device choices (empty string = system default).
+  pub mics : Array[String]
+  pub speakers : Array[String]
+  pub selected_mic : String
+  pub selected_speaker : String
+  // Optional inline media error (e.g., mic permission denied / unavailable).
+  pub media_error : String
+}
+
+pub let desktop_call_idle : DesktopCallState = DesktopCallState::{
+  available: false,
+  call_ready: false,
+  phase: DesktopCallPhase::CallIdle,
+  workspace: "",
+  session_id: "",
+  agent_name: "",
+  call_state: "",
+  muted: false,
+  connected_at_ms: 0L,
+  delegations: [],
+  transcripts: [],
+  expanded: false,
+  captions: true,
+  reveal_seq: 0,
+  user_level: 0.0,
+  agent_level: 0.0,
+  mics: [],
+  speakers: [],
+  selected_mic: "",
+  selected_speaker: "",
+  media_error: "",
+}
+
+///|
+/// Whether a desktop voice call is active (calling, connected, or reconnecting).
+pub fn DesktopCallState::active(self : DesktopCallState) -> Bool {
+  self.phase != DesktopCallPhase::CallIdle
+}
+
+///|
+/// Formats call elapsed milliseconds as `mm:ss` (under 1 hour) or `h:mm:ss` (1 hour and above),
+/// matching `DesktopCall.tsx` `formatElapsed`.
+pub fn format_call_elapsed(ms : Int64) -> String {
+  let secs = (if ms < 0L { 0L } else { ms }) / 1000L
+  let hh = secs / 3600L
+  let mm = (secs / 60L) % 60L
+  let ss = secs % 60L
+  let two = fn(n : Int64) -> String { (if n < 10L { "0" } else { "" }) + n.to_string() }
+  if hh > 0L {
+    hh.to_string() + ":" + two(mm) + ":" + two(ss)
+  } else {
+    two(mm) + ":" + two(ss)
+  }
+}
+
+///|
+/// Commands emitted from the desktop voice call UI to the bridge and desktop audio host.
+#derive(Eq, Debug)
+pub enum DesktopCallCmd {
+  StartCall(String)
+  HangUpCall
+  SetCallMuted(Bool)
+  OpenDelegationTask(String, String)
+  OpenAddCredits
+  RefreshCallDevices
+  SelectCallMic(String)
+  SelectCallSpeaker(String)
+}
+
+///|
+/// Actions updating `MoreState.desktop_call`.
+#derive(Eq, Debug)
+pub enum DesktopCallAct {
+  Start(String)
+  HangUp
+  ToggleMute
+  SetExpanded(Bool)
+  ToggleCaptions
+  RevealCard
+  OpenTask(String)
+  OpenAddCredits
+  RefreshDevices
+  SelectMic(String)
+  SelectSpeaker(String)
+  // Bridge -> model projections (UI-shaped, no protocol types).
+  FedCore(
+    Bool,
+    DesktopCallPhase,
+    String,
+    String,
+    String,
+    String,
+    Bool,
+    Int64,
+    Array[DesktopCallDelegation],
+    Array[DesktopCallTranscript],
+  )
+  FedCallReady(Bool)
+  FedLevels(Double, Double)
+  FedDevices(Array[String], Array[String], String, String)
+  FedMediaError(String)
 }

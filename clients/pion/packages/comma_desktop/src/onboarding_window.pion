@@ -1,0 +1,744 @@
+// The first-launch onboarding in a sheet of its own over the desktop (the Electron app's `onboarding-window.ts`,
+// OnboardingWindowPresenter), and its sounds (OnboardingSound.tsx) played through Invar's stream audio.
+//
+// The sheet: one borderless, transparent window over the display that holds the main window, from below the menu bar
+// down to the display's bottom edge, so it covers the Dock (`sheet_bounds`: the display's full bounds and its work
+// area, `hostapi::screen_full_bounds` / `screen_work_area`). While Comma is the active app it sits above the Dock at
+// the menu bar's level (`WindowLevel::MainMenu`, onboarding-window.ts's `main-menu`); when Comma resigns active it
+// steps down to the normal level (`stepDownOnResign`), so the browser (a plugin's authorization) and System Settings
+// (a grant) come in front of it, and back up as Comma is active again. It takes every click, clear pixels too
+// (`window_set_ignores_mouse(false)`). It follows the main window's display, and that display's menu bar and Dock as
+// they change, read again as Comma comes to the front. While it is open the main window steps aside (hidden); as the
+// onboarding exits (Start chatting, or Close) its words leave, the light lifts, the sheet closes and the main window
+// comes back with the focus. A session that leaves its account takes it down at once. macOS and Windows only
+// (`onboardingWindowFor`); elsewhere the onboarding stays over the product in the main window.
+//
+// The sound: the intro and the click (the package's `sounds/onboarding-*.wav`, 48 kHz stereo PCM16 made from the
+// Electron app's assets by package.sh) read on a worker of their own, mixed here 20 ms at a time at the person's
+// volume, faded out as the light lifts, and handed to the host's audio (`hostapi::stream_audio`, macOS's
+// AVAudioEngine, Windows' WASAPI) a little ahead of when they sound; 30% quieter over half the Mac's output volume
+// (`loudOutputGain`). Where the host has no audio out or the files are not there, the onboarding is silent.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_host"
+import "comma_tokens"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+// --- Where the sheet goes ------------------------------------------------------------------------------------------
+
+///|
+/// The part of a display the sheet covers (onboardingSheetBounds): everything below the menu bar, the Dock included
+/// wherever it sits. `full` and `work` (x, y, w, h); none where either is unknown.
+pub fn sheet_bounds(full : (Double, Double, Double, Double), work : (Double, Double, Double, Double)) -> Option[(Double, Double, Double, Double)] {
+  let (fx, fy, fw, fh) = full
+  let (_, wy, ww, wh) = work
+  if fw <= 0.0 || fh <= 0.0 || ww <= 0.0 || wh <= 0.0 {
+    return None
+  }
+  Some((fx, wy, fw, fy + fh - wy))
+}
+
+///|
+/// The window the host is asked to open for the sheet (`window_open_id`'s JSON): borderless, transparent, at the menu
+/// bar's level stepping down as Comma resigns, taking every click, where `b` says.
+pub fn sheet_spec(b : (Double, Double, Double, Double)) -> String {
+  let (x, y, w, h) = b
+  let n = fn(d : Double) { d.to_string() }
+  "{\"what\":\"" + SHEET_WHAT + "\",\"role\":\"onboarding\",\"title\":\"Comma\",\"borderless\":true,\"clear\":true,\"level\":\"main_menu\",\"stepDownOnResign\":true,\"ignoresMouseEvents\":false,\"x\":" + n(x) + ",\"y\":" + n(y) + ",\"w\":" + n(w) + ",\"h\":" + n(h) + "}"
+}
+
+///|
+/// What the sheet's window shows (comma_host's window kind `onboarding`).
+pub let SHEET_WHAT : String = "onboarding:sheet"
+
+///|
+/// How the sheet reaches the system: Invar's windows (`sheet_ports`), or a test's own.
+pub struct SheetPorts {
+  open : (String) -> Int
+  close : (Int) -> Unit
+  is_open : (Int) -> Bool
+  full : (Int) -> (Double, Double, Double, Double)
+  work : (Int) -> (Double, Double, Double, Double)
+  frame : (Int, Double, Double, Double, Double) -> Unit
+  level : (Int, hostapi::WindowLevel) -> Unit
+  ignores_mouse : (Int, Bool) -> Unit
+  front : (Int) -> Bool
+  main_shown : (Bool) -> Unit
+}
+
+///|
+/// The system's own, through Invar.
+pub fn sheet_ports() -> SheetPorts {
+  SheetPorts::{
+    open: fn(spec : String) { ui::window_open_here(spec) },
+    close: fn(wid : Int) { ui::after_frame(fn() { ui::window_close_here(wid) }) },
+    is_open: fn(wid : Int) { ui::window_shows(wid) is Some(_) },
+    full: fn(wid : Int) { ui::screen_full_bounds(wid) },
+    work: fn(wid : Int) { ui::screen_work_area(wid) },
+    frame: fn(wid : Int, x : Double, y : Double, w : Double, h : Double) { hostapi::window_set_frame(wid, x, y, w, h) },
+    level: fn(wid : Int, l : hostapi::WindowLevel) { ui::window_set_level(wid, l) },
+    ignores_mouse: fn(wid : Int, on : Bool) { ui::window_set_ignores_mouse(wid, on) },
+    front: fn(wid : Int) { hostapi::window_front_id(wid) },
+    main_shown: fn(on : Bool) {
+      hostapi::window_set_visible(0, on)
+      if on {
+        let _ = hostapi::window_front_id(0)
+      }
+    },
+  }
+}
+
+///|
+/// Whether this system shows the onboarding in a sheet of its own (onboardingWindowFor: macOS and Windows; a run whose
+/// windows are not its own falls back to the main window as the sheet fails to open).
+pub fn sheet_here(os : DesktopOs) -> Bool {
+  os == DesktopOs::MacOS || os == DesktopOs::Windows
+}
+
+// --- The sheet -----------------------------------------------------------------------------------------------------
+
+// (the active onboarding sheet window, if open: so `window_to_front` brings the sheet forward instead of unhiding
+// the main window behind it, and one static `when_window_closed` listener dispatches external close without leaking
+// closures across repeated installs)
+let active_sheet : signals::Ref[Option[OnboardingSheet]] = signals::ref_new(None)
+let sheet_close_listener_installed : signals::Ref[Bool] = signals::ref_new(false)
+
+fn install_sheet_close_listener() -> Unit {
+  if sheet_close_listener_installed.v {
+    return
+  }
+  sheet_close_listener_installed.v = true
+  ui::when_window_closed(fn(wid : Int) {
+    match active_sheet.v {
+      Some(sh) if sh.wid != 0 && wid == sh.wid => sh.handle_external_close()
+      _ => ()
+    }
+  })
+}
+
+///|
+/// If an onboarding sheet window is currently open, fit and bring it to the front instead of the hidden main window.
+/// Returns whether a live sheet window handled the activation.
+pub fn front_active_onboarding_sheet() -> Bool {
+  match active_sheet.v {
+    Some(sh) if sh.wid != 0 =>
+      if (sh.ports.is_open)(sh.wid) {
+        sh.fit()
+        (sh.ports.front)(sh.wid)
+      } else {
+        sh.handle_external_close()
+        false
+      }
+    _ => false
+  }
+}
+
+fn clear_active_sheet_wid(wid : Int) -> Unit {
+  match active_sheet.v {
+    Some(sh) if sh.wid == 0 || sh.wid == wid => active_sheet.v = None
+    _ => ()
+  }
+}
+
+///|
+/// The one onboarding sheet for the bridge's model.
+pub struct OnboardingSheet {
+  bridge : comma_bridge::Bridge
+  ports : SheetPorts
+  // (its window: 0 none)
+  pub mut wid : Int
+  mut bounds : (Double, Double, Double, Double)
+  // (the main window stepped aside for it)
+  mut held_main : Bool
+  mut was_front : Bool
+  // (the visible sheet window's root view, while mounted: hosts the exit timer since Window 0 stops pumping while hidden)
+  mut sheet_root : Option[view::View]
+  // (exit phase state: mouse pass-through applied once, timer scheduled on the visible sheet when available)
+  mut exiting : Bool
+  mut exit_scheduled : Bool
+  mut exit_on_sheet : Bool
+  mut cancel_exit : () -> Unit
+  // (each opened, closed: what the tests read)
+  pub mut opened : Int
+  pub mut closed : Int
+}
+
+///|
+/// The sheet installed (before `ui::run`): its window kind, and the main window showing no onboarding of its own.
+pub fn install_onboarding_sheet(bridge : comma_bridge::Bridge, ports~ : SheetPorts = sheet_ports()) -> OnboardingSheet {
+  let s = OnboardingSheet::{
+    bridge,
+    ports,
+    wid: 0,
+    bounds: (0.0, 0.0, 0.0, 0.0),
+    held_main: false,
+    was_front: true,
+    sheet_root: None,
+    exiting: false,
+    exit_scheduled: false,
+    exit_on_sheet: false,
+    cancel_exit: fn() { () },
+    opened: 0,
+    closed: 0,
+  }
+  comma_app::set_onboarding_windowed(true)
+  comma_host_window_kind(fn(root : view::View) { s.tree(root) })
+  install_sheet_close_listener()
+  s
+}
+
+// (the sheet's window kind, its tree made by `make`)
+fn comma_host_window_kind(make : (view::View) -> Unit) -> Unit {
+  comma_host::window_kind("onboarding", fn(root : view::View, _wid : Int, _what : String) { make(root) })
+}
+
+// (whether the onboarding runs on the desktop, its sheet wanted: anything but its exit)
+fn sheet_wanted(o : Option[comma_app_state::Onboarding]) -> Bool {
+  match o {
+    Some(x) => x.desktop && x.phase != comma_app_state::OnboardingPhase::Exit
+    None => false
+  }
+}
+
+// (enter exit: stop intercepting pointer events immediately, and schedule close_now on the visible sheet window's
+// own View timeline so hidden Window 0 stopping its frame pump can never strand the transparent overlay)
+fn OnboardingSheet::begin_exit(self : OnboardingSheet, host_root : view::View, on_sheet~ : Bool = false) -> Unit {
+  if self.wid == 0 {
+    return
+  }
+  if !self.exiting {
+    self.exiting = true
+    (self.ports.ignores_mouse)(self.wid, true)
+  }
+  if self.exit_on_sheet {
+    return
+  }
+  let (target, is_sheet) = if on_sheet {
+    (host_root, true)
+  } else {
+    match self.sheet_root {
+      Some(sr) if sr.alive() => (sr, true)
+      _ => (host_root, false)
+    }
+  }
+  if !is_sheet && self.exit_scheduled {
+    return
+  }
+  (self.cancel_exit)()
+  self.exit_scheduled = true
+  self.exit_on_sheet = is_sheet
+  let m = self.bridge.model
+  self.cancel_exit = ui::after(target, comma_tokens::ms_dialog_exit + comma_tokens::ms_onboarding_exit, fn() {
+    if !sheet_wanted(signals::untracked(fn() { m.more.onboarding.get() })) {
+      self.close_now()
+    }
+  })
+}
+
+// (the sheet was closed externally by the OS or user: converge onboarding state as a normal close and restore main
+// immediately — zero subsequent frames required)
+fn OnboardingSheet::handle_external_close(self : OnboardingSheet) -> Unit {
+  if self.wid == 0 {
+    return
+  }
+  let closed_wid = self.wid
+  (self.cancel_exit)()
+  self.cancel_exit = fn() { () }
+  self.exiting = false
+  self.exit_scheduled = false
+  self.exit_on_sheet = false
+  self.sheet_root = None
+  self.wid = 0
+  self.closed = self.closed + 1
+  clear_active_sheet_wid(closed_wid)
+  let m = self.bridge.model
+  if sheet_wanted(signals::untracked(fn() { m.more.onboarding.get() })) {
+    comma_app::record_intro_done(m)
+    self.bridge.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingClose))
+  }
+  self.release_main()
+}
+
+///|
+/// What the sheet follows on the main window's root: the onboarding opening it, its exit closing it once the light has
+/// lifted, the session leaving its account taking it down, Comma coming to the front fitting it to its display again.
+pub fn OnboardingSheet::follow(self : OnboardingSheet, root : view::View) -> Unit {
+  let m = self.bridge.model
+  root.reacts(fn() { (sheet_wanted(m.more.onboarding.get()), m.route.get() == comma_app_state::Route::Login) }, fn(now : (Bool, Bool)) {
+    let (wanted, signed_out) = now
+    if signed_out {
+      // (its user signed out: down at once, the main window back for the sign-in)
+      self.close_now()
+    } else if wanted {
+      self.present()
+    } else if self.wid != 0 {
+      // (its words leave, then the light lifts: onboardingExit after dialog-exit; anchored to sheet_root when mounted)
+      self.begin_exit(root, on_sheet=false)
+    }
+  })
+  root.reacts(fn() { ui::app_focused() }, fn(front : Bool) {
+    if front && !self.was_front && self.wid != 0 {
+      // (back from the browser or System Settings: over the main window again, fitted to its display)
+      self.fit()
+      let _ = (self.ports.front)(self.wid)
+    }
+    self.was_front = front
+  }, at_start=false)
+  let _ = ui::on_before_frame(fn() {
+    // (closed by the system, not by the onboarding: converge state and bring the main window back)
+    if self.wid != 0 && !(self.ports.is_open)(self.wid) {
+      self.handle_external_close()
+    }
+  })
+}
+
+///|
+/// The sheet opened over the main window's display, or brought to the front where it is open; the main window steps
+/// aside.
+pub fn OnboardingSheet::present(self : OnboardingSheet) -> Unit {
+  (self.cancel_exit)()
+  self.cancel_exit = fn() { () }
+  self.exiting = false
+  self.exit_scheduled = false
+  self.exit_on_sheet = false
+  if self.wid != 0 {
+    (self.ports.ignores_mouse)(self.wid, false)
+    let _ = (self.ports.front)(self.wid)
+    return
+  }
+  let b = match sheet_bounds((self.ports.full)(0), (self.ports.work)(0)) {
+    Some(b) => b
+    None => {
+      hostapi::log("onboarding: no display bounds for the sheet; it shows over the product")
+      comma_app::set_onboarding_windowed(false)
+      return
+    }
+  }
+  let wid = (self.ports.open)(sheet_spec(b))
+  if wid <= 0 {
+    hostapi::log("onboarding: the sheet's window did not open; it shows over the product")
+    comma_app::set_onboarding_windowed(false)
+    return
+  }
+  self.wid = wid
+  self.bounds = b
+  self.opened = self.opened + 1
+  active_sheet.v = Some(self)
+  // (every pixel takes its click, clear ones too: nothing passes through to the app behind)
+  (self.ports.ignores_mouse)(wid, false)
+  (self.ports.level)(wid, hostapi::WindowLevel::MainMenu)
+  if !self.held_main {
+    self.held_main = true
+    (self.ports.main_shown)(false)
+  }
+}
+
+///|
+/// The sheet fitted to the display that holds the main window (or its own), as its menu bar and Dock are now.
+pub fn OnboardingSheet::fit(self : OnboardingSheet) -> Unit {
+  if self.wid == 0 {
+    return
+  }
+  match sheet_bounds((self.ports.full)(self.wid), (self.ports.work)(self.wid)) {
+    Some(b) =>
+    if b != self.bounds {
+      self.bounds = b
+      (self.ports.frame)(self.wid, b.0, b.1, b.2, b.3)
+    }
+    None => ()
+  }
+}
+
+///|
+/// The sheet closed now, the main window back in front with the focus.
+pub fn OnboardingSheet::close_now(self : OnboardingSheet) -> Unit {
+  (self.cancel_exit)()
+  self.cancel_exit = fn() { () }
+  self.exiting = false
+  self.exit_scheduled = false
+  self.exit_on_sheet = false
+  self.sheet_root = None
+  if self.wid != 0 {
+    let wid = self.wid
+    self.wid = 0
+    self.closed = self.closed + 1
+    clear_active_sheet_wid(wid)
+    (self.ports.close)(wid)
+  } else {
+    clear_active_sheet_wid(0)
+  }
+  self.release_main()
+}
+
+fn OnboardingSheet::release_main(self : OnboardingSheet) -> Unit {
+  if self.held_main {
+    self.held_main = false
+    (self.ports.main_shown)(true)
+  }
+}
+
+// (the sheet's window: the onboarding over the desktop, the Dock's band read from its display; owns the exit close
+// timer on its own visible View timeline so it still fires after Window 0 stops pumping frames while hidden)
+fn OnboardingSheet::tree(self : OnboardingSheet, root : view::View) -> Unit {
+  let m = self.bridge.model
+  let mounted_wid = self.wid
+  self.sheet_root = Some(root)
+  let _ = root.owns(fn() {
+    if self.wid == mounted_wid {
+      self.sheet_root = None
+    }
+  })
+  let dock = signals::signal((0, 0.0))
+  let read_dock = fn() {
+    let d = comma_app::dock_band((self.ports.full)(self.wid), (self.ports.work)(self.wid))
+    if d != signals::untracked(fn() { dock.get() }) {
+      dock.set(d)
+    }
+  }
+  read_dock()
+  root.reacts(fn() { (sheet_wanted(m.more.onboarding.get()), m.route.get() == comma_app_state::Route::Login) }, fn(now : (Bool, Bool)) {
+    let (wanted, signed_out) = now
+    if signed_out {
+      self.close_now()
+    } else if !wanted && self.wid != 0 {
+      self.begin_exit(root, on_sheet=true)
+    }
+  })
+  root.reacts(fn() { ui::app_focused() }, fn(front : Bool) {
+    read_dock()
+    if front && !self.was_front && self.wid != 0 {
+      self.fit()
+      let _ = (self.ports.front)(self.wid)
+    }
+    self.was_front = front
+  }, at_start=false)
+  comma_app::onboarding_sheet_tree(root, m, dock=fn() { dock.get() })
+}
+
+// --- The sound ---------------------------------------------------------------------------------------------------
+
+///|
+/// The sound worker's asks: a sound file read (its name, its path), the output volume read.
+pub enum SoundCmd {
+  Load(String, String)
+  ReadOutput
+}
+
+///|
+/// What it read: a sound's samples (48 kHz, interleaved stereo, signed 16-bit), none, the output volume (0 to 1, -1
+/// unknown).
+pub enum SoundEv {
+  Loaded(String, ImmArray[Int])
+  Missing(String)
+  Output(Double)
+}
+
+///|
+/// A WAV file's samples where it holds 48 kHz stereo 16-bit PCM (what package.sh makes): None for anything else.
+pub fn wav_samples(b : Bytes) -> Option[Array[Int]] {
+  let u16 = fn(i : Int) { b[i].to_int() | (b[i + 1].to_int() << 8) }
+  let u32 = fn(i : Int) { u16(i) | (u16(i + 2) << 16) }
+  if b.length() < 12 || u32(0) != 0x46464952 || u32(8) != 0x45564157 {
+    return None
+  }
+  let mut at = 12
+  let mut good = false
+  while at + 8 <= b.length() {
+    let id = u32(at)
+    let size = u32(at + 4)
+    let body = at + 8
+    if id == 0x20746D66 {
+      // ("fmt ": PCM, 2 channels, 48000 Hz, 16 bits)
+      good = body + 16 <= b.length() && u16(body) == 1 && u16(body + 2) == 2 && u32(body + 4) == 48000 && u16(body + 14) == 16
+    } else if id == 0x61746164 {
+      if !good {
+        return None
+      }
+      let end = if body + size > b.length() { b.length() } else { body + size }
+      let out : Array[Int] = []
+      let mut i = body
+      while i + 1 < end {
+        let v = u16(i)
+        out.push(if v >= 32768 { v - 65536 } else { v })
+        i = i + 2
+      }
+      return Some(out)
+    }
+    at = body + size + (size % 2)
+  }
+  None
+}
+
+///|
+/// The sound worker's step (its own thread): files read, the Mac's output volume asked of the system.
+pub fn sound_step(w : World, cmd : SoundCmd, emit : (SoundEv) -> Unit) -> Unit {
+  match cmd {
+    SoundCmd::Load(name, path) =>
+    match fs_read_bytes(w, path) {
+      Ok(b) =>
+      match wav_samples(b) {
+        Some(s) => emit(SoundEv::Loaded(name, s.to_imm()))
+        None => emit(SoundEv::Missing(name))
+      }
+      Err(_) => emit(SoundEv::Missing(name))
+    }
+    SoundCmd::ReadOutput =>
+    if desktop_os() == DesktopOs::MacOS {
+      match proc_exec_capture(w, ["/usr/bin/osascript", "-e", "output volume of (get volume settings)"]) {
+        Ok(out) =>
+        match out.trim().to_int() {
+          Some(n) => emit(SoundEv::Output(n.to_double() / 100.0))
+          None => emit(SoundEv::Output(-1.0))
+        }
+        Err(_) => emit(SoundEv::Output(-1.0))
+      }
+    } else {
+      emit(SoundEv::Output(-1.0))
+    }
+  }
+}
+
+///|
+/// Over half the output volume the onboarding's sounds play 30% quieter (loudOutput, loudOutputGain); 1 where it is
+/// not known.
+pub fn output_gain(output : Double) -> Double {
+  if output > 0.5 { 0.7 } else { 1.0 }
+}
+
+///|
+/// How the mixed sound reaches the host's audio: Invar's stream audio (`audio_ports`), or a test's own.
+pub struct AudioPorts {
+  here : () -> Bool
+  open : () -> Int
+  packet : (Int, Bytes) -> Unit
+  close : (Int) -> Unit
+  now : () -> Double
+}
+
+///|
+/// The host's audio out, through Invar's stream (48 kHz stereo PCM16, 20 ms a packet).
+pub fn audio_ports() -> AudioPorts {
+  AudioPorts::{
+    here: fn() { hostapi::stream_audio_here() },
+    open: fn() { hostapi::stream_open() },
+    packet: fn(id : Int, b : Bytes) { hostapi::stream_audio(id, b) },
+    close: fn(id : Int) { hostapi::stream_close(id) },
+    now: fn() { hostapi::now() },
+  }
+}
+
+// (one sound playing: its samples, where it is, its gain; a fade from `fade_from` over `fade_ms` since `fade_at`)
+struct Voice {
+  name : String
+  samples : ImmArray[Int]
+  mut at : Int
+  mut gain : Double
+  mut fade_at : Double
+  mut fade_ms : Double
+}
+
+// (samples a packet: 20 ms of 48 kHz stereo)
+let PACKET : Int = 1920
+
+// (how far ahead of when it sounds a packet is handed over)
+let LEAD_MS : Double = 200.0
+
+///|
+/// The onboarding's sound player: the sounds read, the voices playing, mixed and handed over a little ahead.
+pub struct SoundPlayer {
+  ports : AudioPorts
+  worker : ui::Worker[SoundCmd, SoundEv]
+  sounds : Map[String, ImmArray[Int]]
+  voices : Array[Voice]
+  // (the output's gain: None till the system says it, the intro waiting for it)
+  mut gain : Option[Double]
+  mut waiting_intro : Option[Double]
+  mut stream : Int
+  mut started : Double
+  mut sent : Int
+  // (packets handed over: what the tests read)
+  pub mut packets : Int
+}
+
+///|
+/// A player whose files are in `dir` (`sounds`: "" none), read on `worker` (its loop `sound_step`).
+pub fn SoundPlayer::new(worker : ui::Worker[SoundCmd, SoundEv], dir : String, ports~ : AudioPorts = audio_ports()) -> SoundPlayer {
+  let p = SoundPlayer::{ ports, worker, sounds: Map::new(), voices: [], gain: None, waiting_intro: None, stream: 0, started: 0.0, sent: 0, packets: 0 }
+  worker.bind(fn(ev : SoundEv) { p.said(ev) })
+  if dir != "" && (ports.here)() {
+    let _ = worker.send(SoundCmd::Load("intro", dir + "/onboarding-intro.wav"))
+    let _ = worker.send(SoundCmd::Load("click", dir + "/onboarding-click.wav"))
+    let _ = worker.send(SoundCmd::ReadOutput)
+  }
+  p
+}
+
+fn SoundPlayer::said(self : SoundPlayer, ev : SoundEv) -> Unit {
+  match ev {
+    SoundEv::Loaded(name, s) => self.sounds.set(name, s)
+    SoundEv::Missing(name) => hostapi::log("onboarding: no sound " + name + " in this package; silent")
+    SoundEv::Output(v) => self.gain = Some(output_gain(v))
+  }
+  match (self.waiting_intro, self.gain) {
+    (Some(v), Some(_)) if self.sounds.contains("intro") => {
+      self.waiting_intro = None
+      self.start("intro", v)
+    }
+    _ => ()
+  }
+}
+
+///|
+/// The port comma_app's onboarding plays through.
+pub fn SoundPlayer::port(self : SoundPlayer) -> comma_app::OnboardingSoundPort {
+  comma_app::OnboardingSoundPort::new(
+    intro=fn(v : Double) {
+      if self.gain is Some(_) && self.sounds.contains("intro") {
+        self.start("intro", v)
+      } else {
+        // (it waits for the output's gain, so it never starts loud and then drops)
+        self.waiting_intro = Some(v)
+      }
+    },
+    volume=fn(v : Double) {
+      // (a volume change before the system's output volume arrives updates the pending intro's level too)
+      if self.waiting_intro is Some(_) {
+        self.waiting_intro = Some(v)
+      }
+      for x in self.voices {
+        if x.name == "intro" && x.fade_ms == 0.0 {
+          x.gain = v * self.gain.unwrap_or(1.0)
+        }
+      }
+    },
+    click=fn(v : Double) { self.start("click", v) },
+    fade=fn(ms : Double) {
+      self.waiting_intro = None
+      let now = (self.ports.now)()
+      for x in self.voices {
+        if x.name == "intro" && x.fade_ms == 0.0 {
+          x.fade_at = now
+          x.fade_ms = if ms > 0.0 { ms } else { 1.0 }
+        }
+      }
+    },
+    stop=fn() { self.stop() },
+  )
+}
+
+// (sound `name` started at volume `v`, the output's gain on it)
+fn SoundPlayer::start(self : SoundPlayer, name : String, v : Double) -> Unit {
+  match self.sounds.get(name) {
+    Some(s) => {
+      if name == "click" {
+        // (a click again: from its start, as `currentTime = 0`)
+        let keep : Array[Voice] = []
+        for x in self.voices {
+          if x.name != "click" {
+            keep.push(x)
+          }
+        }
+        self.voices.clear()
+        self.voices.extend(keep)
+      }
+      if self.stream == 0 {
+        self.stream = (self.ports.open)()
+      }
+      if self.voices.length() == 0 {
+        // (from silence: its clock starts now; the stream stays open till the onboarding goes)
+        self.started = (self.ports.now)()
+        self.sent = 0
+      }
+      self.voices.push(Voice::{ name, samples: s, at: 0, gain: v * self.gain.unwrap_or(1.0), fade_at: 0.0, fade_ms: 0.0 })
+      self.pump()
+    }
+    None => ()
+  }
+}
+
+///|
+/// Everything stopped at once (the onboarding gone), the stream let go.
+pub fn SoundPlayer::stop(self : SoundPlayer) -> Unit {
+  self.voices.clear()
+  self.waiting_intro = None
+  if self.stream != 0 {
+    (self.ports.packet)(self.stream, Bytes::new(0))
+    (self.ports.close)(self.stream)
+    self.stream = 0
+  }
+}
+
+///|
+/// Whether a sound is playing.
+pub fn SoundPlayer::playing(self : SoundPlayer) -> Bool {
+  self.voices.length() > 0
+}
+
+///|
+/// The packets due by now handed over, `LEAD_MS` ahead: each the voices mixed at their gains (a fade's falling
+/// `(1 - p)²`), clipped to 16 bits. Called each frame while one plays; the stream stays open between sounds (closed
+/// by `stop`, as the onboarding goes), so the last packets always sound out.
+pub fn SoundPlayer::pump(self : SoundPlayer) -> Unit {
+  if self.stream == 0 {
+    return
+  }
+  let now = (self.ports.now)()
+  let due = ((now - self.started + LEAD_MS) / 20.0).floor().to_int()
+  while self.sent < due && self.voices.length() > 0 {
+    let mix = FixedArray::make(PACKET, 0.0)
+    let t = self.started + self.sent.to_double() * 20.0
+    for x in self.voices {
+      let g = if x.fade_ms > 0.0 {
+        let p = (t - x.fade_at) / x.fade_ms
+        if p >= 1.0 { 0.0 } else if p <= 0.0 { x.gain } else { x.gain * (1.0 - p) * (1.0 - p) }
+      } else {
+        x.gain
+      }
+      let n = x.samples.length()
+      for i in 0..<PACKET {
+        if x.at + i < n {
+          mix[i] = mix[i] + x.samples[x.at + i].to_double() * g
+        }
+      }
+      x.at = x.at + PACKET
+    }
+    let out = Bytes::new(PACKET * 2)
+    for i in 0..<PACKET {
+      let r = mix[i].round()
+      let v = (if r > 32767.0 { 32767.0 } else if r < -32768.0 { -32768.0 } else { r }).to_int()
+      let u = if v < 0 { v + 65536 } else { v }
+      out[2 * i] = (u & 0xFF).to_byte()
+      out[2 * i + 1] = (u >> 8).to_byte()
+    }
+    (self.ports.packet)(self.stream, out)
+    self.sent = self.sent + 1
+    self.packets = self.packets + 1
+    // (a voice played out, or faded to nothing, let go)
+    let keep : Array[Voice] = []
+    for x in self.voices {
+      let faded = x.fade_ms > 0.0 && t - x.fade_at >= x.fade_ms
+      if x.at < x.samples.length() && !faded {
+        keep.push(x)
+      }
+    }
+    self.voices.clear()
+    self.voices.extend(keep)
+  }
+}
+
+///|
+/// The player kept going on the main window's root: its packets each frame while one plays, a frame asked for till
+/// it ends.
+pub fn SoundPlayer::follow(self : SoundPlayer) -> Unit {
+  let _ = ui::on_before_frame(fn() {
+    if self.voices.length() > 0 {
+      self.pump()
+      hostapi::request_frame_on()
+    }
+  })
+}

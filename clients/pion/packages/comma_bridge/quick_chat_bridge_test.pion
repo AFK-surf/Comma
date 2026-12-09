@@ -1,0 +1,750 @@
+// Quick Chat bridge round-trip tests:
+// - Live dictation ticket request -> fallback clip transcription (`recordings.transcribe`)
+// - `prepareMessage` -> `sendMessage` -> `failPreparation` with explicit workspace & `client_request_id`
+// - Send failure preserves draft text & posts failure notice
+// - Sign-out cancels pending dictation callbacks and emits `ResetSession` to shell
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_i18n"
+import "comma_protocol"
+import "json"
+import "signals"
+
+struct QcRun {
+  app : DemoApp
+  b : Bridge
+  shell_fx : Array[comma_app_state::QuickChatFx]
+}
+
+fn qc_run() -> QcRun {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let shell_fx : Array[comma_app_state::QuickChatFx] = []
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      match c {
+        comma_core::CoreCmd::QuickChatDictationTicket(_)
+        | comma_core::CoreCmd::TranscribeQuickChatClip(_, _, _)
+        | comma_core::CoreCmd::QuickChatSend(_, _, _) => {
+          app.host.cmd(c)
+          let _ = app.signals.apply(app.host.core)
+        }
+        _ => app.dispatch(c)
+      }
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  b.on_shell(fn(e : comma_app_state::Effect) {
+    match e {
+      comma_app_state::Effect::QuickChat(fx) => shell_fx.push(fx)
+      _ => ()
+    }
+  })
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  QcRun::{ app, b, shell_fx }
+}
+
+fn qc_state(r : QcRun) -> comma_app_state::QuickChatState {
+  signals::untracked(fn() { r.b.model.quick_chat.state.get() })
+}
+
+test "quick chat bridge: dictation ticket ready and fallback clip transcription round-trip" {
+  let r = qc_run()
+  let mut got_ticket : Option[comma_protocol::DictationTicket] = None
+  let mut ticket_err = ""
+  r.b.request_quick_chat_ticket("req-1", fn(t, err) {
+    got_ticket = t
+    ticket_err = err
+  })
+  debug_assert(r.app.host.respond("POST", "/v1/comma/me/dictation/tickets", 200, "{\"url\":\"wss://api.example.com/socket/dictation\",\"ticket\":\"tk-live-1\",\"expires_at\":1900000000}"), "ticket answered")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  debug_assert(ticket_err == "", "no ticket error")
+  match got_ticket {
+    Some(t) => debug_assert(t.ticket == "tk-live-1" && t.url == "wss://api.example.com/socket/dictation", "decoded live ticket")
+    None => debug_assert(false, "expected ticket")
+  }
+  // Now simulate ticket failure (503) -> fallback to clip transcription.
+  let mut fb_err = ""
+  r.b.request_quick_chat_ticket("req-2", fn(t, err) {
+    debug_assert(t is None, "failed ticket yields None")
+    fb_err = err
+  })
+  debug_assert(r.app.host.respond("POST", "/v1/comma/me/dictation/tickets", 503, "{\"error\":\"unavailable\"}"), "ticket 503")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  debug_assert(fb_err != "", "ticket failure surfaced for fallback")
+
+  let pcm = Bytes::new(800)
+  for i in 0..<800 {
+    pcm[i] = (i % 256).to_byte()
+  }
+  let m4a = match comma_protocol::m4a_of_pcm16(pcm, 16000, 1) {
+    Some(b) => b
+    None => {
+      debug_assert(false, "m4a_of_pcm16 failed")
+      Bytes::new(0)
+    }
+  }
+  let mut clip_words = ""
+  let mut clip_err = ""
+  r.b.transcribe_quick_chat_clip("qc-clip-1", m4a, true, fn(words, err) {
+    match words {
+      Some(w) => clip_words = w
+      None => clip_err = err
+    }
+  })
+  debug_assert(r.app.host.respond("POST", "/v1/comma/me/recordings/transcribe", 200, "event: transcription\ndata: {\"status\":\"ready\",\"result\":{\"transcript\":\"Fallback clip words\",\"duration_seconds\":1,\"chunks\":[]}}\n\n"), "clip answered")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  debug_assert(clip_err == "" && clip_words == "Fallback clip words", "fallback clip transcribed: '\{clip_words}' err='\{clip_err}'")
+}
+
+test "quick chat bridge: prepareMessage, sendMessage, failure retains draft, and logout resets cleanly" {
+  let r = qc_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  let ws = r.b.model.quick_chat_workspace()
+  debug_assert(ws != "", "workspace resolved")
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Check server metrics")))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::PrepareSend))
+  let crid = qc_state(r).active_request_id
+  debug_assert(crid.length() >= 16, "client_request_id generated: \{crid}")
+  // Fail preparation cleans up without HTTP send.
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FailPrepare(crid)))
+  debug_assert(qc_state(r).active_request_id == "", "preparation cleared")
+  // Now submit and fail on server (400 bad request -> no retry, retains draft + toast).
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let sent_crid = qc_state(r).active_request_id
+  debug_assert(sent_crid.length() >= 16, "submit request id")
+  // Core may ensure assistant-chat first if Home isn't cached yet.
+  match r.app.host.find("POST", "/v1/comma/groups/g_demo/assistant-chat") {
+    Some(q) => {
+      debug_assert(r.app.host.respond("POST", q.req.path, 200, "{\"id\":\"conv-home-qc\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "home ensured")
+      let _ = r.app.signals.apply(r.app.host.core)
+      r.b.sync()
+    }
+    None => ()
+  }
+  match r.app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(q) => {
+      match q.req.body {
+        Some(body) => {
+          debug_assert(body.contains("\"message_type\":\"quick_chat\""), "quick_chat message_type sent")
+          debug_assert(body.contains(sent_crid), "client_request_id carried on wire")
+        }
+        None => debug_assert(false, "expected body")
+      }
+      debug_assert(r.app.host.respond("POST", q.req.path, 400, "{\"error\":\"bad\"}"), "400 responded")
+      let _ = r.app.signals.apply(r.app.host.core)
+      r.b.sync()
+    }
+    None => debug_assert(false, "expected POST /messages")
+  }
+  let after_fail = qc_state(r)
+  debug_assert(after_fail.kept_draft == "Check server metrics", "failed send preserves text: '\{after_fail.kept_draft}'")
+  debug_assert(after_fail.error_banner != "", "error banner populated")
+  // Reopening restores the kept draft automatically.
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  debug_assert(qc_state(r).text == "Check server metrics", "reopen restores failed draft")
+
+  // Sign out cancels pending ticket callbacks and emits ResetSession to shell.
+  let mut signed_out_cb = ""
+  r.b.request_quick_chat_ticket("req-logout", fn(_t, err) { signed_out_cb = err })
+  r.b.sign_out()
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  debug_assert(signed_out_cb == "signed_out", "pending dictation callback aborted on sign-out: '\{signed_out_cb}'")
+  debug_assert(qc_state(r).phase == comma_app_state::QuickChatOverlayPhase::QcClosed && qc_state(r).kept_draft == "", "quick chat cleared on sign-out")
+  let mut saw_reset = false
+  for fx in r.shell_fx {
+    if fx == comma_app_state::QuickChatFx::ResetSession {
+      saw_reset = true
+    }
+  }
+  debug_assert(saw_reset, "shell received ResetSession on sign-out")
+}
+
+test "quick chat bridge P1-1 & P2-3: frozen workspace refuses reroute to A on removal, retry reuses exact client_request_id, and Dismiss preserves draft" {
+  let r = qc_run()
+  comma_app::set_locale(comma_i18n::Locale::En)
+  r.b.model.ui.workspaces.set([
+    comma_app_state::WorkspaceRef::{ id: "ws_demo", name: "Workspace A", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Workspace B", kind: "team", org_name: "Acme", icon_hash: "" },
+  ])
+  r.b.model.ui.workspace_id.set("ws_demo")
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Strictly for workspace B")))
+  // Refresh workspaces removing ws_b while ws_demo (A) remains active.
+  r.b.model.ui.workspaces.set([
+    comma_app_state::WorkspaceRef::{ id: "ws_demo", name: "Workspace A", kind: "standard", org_name: "", icon_hash: "" },
+  ])
+  let before_http = r.app.host.sent.length()
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  debug_assert(r.app.host.sent.length() == before_http, "zero HTTP requests sent to A when frozen target B disappeared")
+  let lost_st = qc_state(r)
+  debug_assert(lost_st.workspace_id == "ws_b" && lost_st.workspace_explicit, "frozen target B preserved")
+  debug_assert(lost_st.error_banner == "quick_chat_task_workspace_lost", "workspace lost banner shown")
+  debug_assert(lost_st.kept_draft == "Strictly for workspace B", "draft preserved on target loss")
+
+  // Explicit Close discards draft; Dismiss (cancel/blur/silence) preserves fresh draft across reopen.
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  debug_assert(qc_state(r).kept_draft == "", "Close drops draft")
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("Fresh unsent draft")))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  debug_assert(qc_state(r).text == "Fresh unsent draft", "Dismiss preserves fresh draft on reopen")
+
+  // Failed send -> manual retry after reopen reuses exact client_request_id & target workspace.
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let first_crid = qc_state(r).active_request_id
+  debug_assert(first_crid != "", "first crid assigned")
+  match r.app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(q) => {
+      debug_assert(r.app.host.respond("POST", q.req.path, 400, "{\"error\":\"bad\"}"), "fail first attempt")
+      let _ = r.app.signals.apply(r.app.host.core)
+      r.b.sync()
+    }
+    None => debug_assert(false, "expected first POST /messages")
+  }
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  debug_assert(qc_state(r).failed_request_id == first_crid && qc_state(r).failed_text == "Fresh unsent draft", "reopen restores failed client_request_id & exact failed_text")
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let retry_crid = qc_state(r).active_request_id
+  debug_assert(retry_crid == first_crid, "manual retry reuses exact same client_request_id: first='\{first_crid}' retry='\{retry_crid}'")
+  match r.app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(q) => {
+      debug_assert(q.req.body.unwrap_or("").contains(first_crid), "wire retry carries original client_request_id")
+    }
+    None => debug_assert(false, "expected retry POST /messages")
+  }
+}
+
+test "quick chat bridge R3 P1-1, P1-2, P1-3, P1-4: frozen PendingPrep, edit/external-close fail prep once, immutable per-id records (both orders + voice edit), and MicDenied in QcSending" {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=800.0, platform=comma_app_state::Platform::MacOS)
+  m.login.set(comma_app_state::LoginStage::SignedIn)
+  m.ui.workspaces.set([
+    comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Workspace A", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Workspace B", kind: "team", org_name: "Acme", icon_hash: "" },
+  ])
+  m.ui.workspace_id.set("ws_a")
+
+  // P1 #1: Prepare in B -> attempt workspace picker & switch to A -> blocked! SubmitClip strictly sends to B!
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid1 = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(sid1, "for B")))
+  let prep_fx = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let mut prep_crid = ""
+  for fx in prep_fx {
+    match fx {
+      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::PrepareMessage(ws, crid, _)) => {
+        debug_assert(ws == "ws_b", "prepared in ws_b")
+        prep_crid = crid
+      }
+      _ => ()
+    }
+  }
+  debug_assert(prep_crid != "", "PrepareMessage emitted for ws_b")
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleWorkspacePicker))
+  debug_assert(!signals::untracked(fn() { m.quick_chat.state.get().workspace_picker_open }), "picker disabled in QcSending")
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_a")))
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().workspace_id }) == "ws_b", "workspace switch blocked during QcSending")
+  let send_fx = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(sid1, "for B final")))
+  let mut sent_ws = ""
+  let mut sent_crid = ""
+  for fx in send_fx {
+    match fx {
+      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::SendMessage(ws, crid, _)) => {
+        sent_ws = ws
+        sent_crid = crid
+      }
+      _ => ()
+    }
+  }
+  debug_assert(sent_ws == "ws_b" && sent_crid == prep_crid, "SubmitClip sent strictly to frozen ws_b with exact prep_crid")
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendResult(sent_crid, true, "")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // P1 #2a: SetText during QcSending settles original preparation ONCE with FailPreparation and preserves edited draft.
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid2 = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(sid2, "draft before edit")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let crid2 = signals::untracked(fn() { m.quick_chat.state.get().active_request_id })
+  let edit_fx = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("draft edited during prep")))
+  let mut fail_count = 0
+  for fx in edit_fx {
+    match fx {
+      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::FailPreparation(ws, crid)) => {
+        debug_assert(ws == "ws_b" && crid == crid2, "FailPreparation targets exact frozen prep")
+        fail_count = fail_count + 1
+      }
+      _ => ()
+    }
+  }
+  debug_assert(fail_count == 1, "edit during QcSending emits FailPreparation exactly once")
+  let st2 = signals::untracked(fn() { m.quick_chat.state.get() })
+  debug_assert(st2.phase == comma_app_state::QuickChatOverlayPhase::QcEditing && st2.active_request_id == "" && st2.text == "draft edited during prep", "returned to QcEditing with usable draft")
+  let late_fx = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(sid2, "stale final")))
+  debug_assert(late_fx.length() == 0, "stale SubmitClip ignored after edit cancelled prep")
+
+  // P1 #2b: FinishClose directly during QcSending (external window close / disable) emits FailPreparation ONCE & preserves draft.
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let crid2b = signals::untracked(fn() { m.quick_chat.state.get().active_request_id })
+  let ext_fx = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let mut ext_fail = 0
+  for fx in ext_fx {
+    match fx {
+      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::FailPreparation(ws, crid)) => {
+        debug_assert(ws == "ws_b" && crid == crid2b, "FinishClose FailPreparation matches frozen prep")
+        ext_fail = ext_fail + 1
+      }
+      _ => ()
+    }
+  }
+  debug_assert(ext_fail == 1 && signals::untracked(fn() { m.quick_chat.state.get().kept_draft }) == "draft edited during prep", "external close failed prep once and preserved draft")
+
+  // P1 #3a: Failed send reopened -> voice modifies body -> MUST allocate a fresh client_request_id (never reuse failed id!).
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("original failed text")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let failed_id = signals::untracked(fn() { m.quick_chat.state.get().active_request_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendResult(failed_id, false, "refused")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid_v = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(sid_v, "original failed text plus new voice words")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let voice_fx = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(sid_v, "original failed text plus new voice words")))
+  let mut voice_crid = ""
+  for fx in voice_fx {
+    match fx {
+      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::SendMessage(_, crid, _)) => voice_crid = crid
+      _ => ()
+    }
+  }
+  debug_assert(voice_crid != "" && voice_crid != failed_id, "voice-modified draft allocated fresh id instead of reusing failed_id")
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendResult(voice_crid, true, "")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // P1 #3b: Two consecutive sends (1 -> ws_b "first", 2 -> ws_a "second") with BOTH callback orderings!
+  // Order 1: #2 succeeds first, then #1 fails late -> MUST restore (#1 id, ws_b, "first"), NEVER ("second", ws_a)!
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("first body")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let id_one = signals::untracked(fn() { m.quick_chat.state.get().active_request_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_a")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("second body")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let id_two = signals::untracked(fn() { m.quick_chat.state.get().active_request_id })
+  debug_assert(id_one != id_two, "consecutive sends have distinct ids")
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendResult(id_two, true, "")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendResult(id_one, false, "refused")))
+  let st_ord1 = signals::untracked(fn() { m.quick_chat.state.get() })
+  debug_assert(st_ord1.failed_request_id == id_one && st_ord1.failed_workspace_id == "ws_b" && st_ord1.kept_draft == "first body", "late failure of #1 restores exact #1 workspace & body")
+
+  // Order 2: #1 fails while #2 is still in flight, then #2 succeeds -> #1's failed draft is NOT wiped by #2's ok!
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("alpha msg")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let id_alpha = signals::untracked(fn() { m.quick_chat.state.get().active_request_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_a")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("beta msg")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let id_beta = signals::untracked(fn() { m.quick_chat.state.get().active_request_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendResult(id_alpha, false, "refused")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendResult(id_beta, true, "")))
+  let st_ord2 = signals::untracked(fn() { m.quick_chat.state.get() })
+  debug_assert(st_ord2.failed_request_id == id_alpha && st_ord2.failed_workspace_id == "ws_b" && st_ord2.kept_draft == "alpha msg", "success of #2 never wipes #1's failed draft/id")
+
+  // P1 #4: MicDenied during QcSending settles cleanly (sends existing draft, never stranded in QcSending).
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid_den = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcSending, "in QcSending")
+  let den_fx = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetMicStatus(sid_den, comma_app_state::QuickChatMicStatus::QcMicDenied)))
+  let mut sent_on_den = false
+  for fx in den_fx {
+    match fx {
+      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::SendMessage(ws, _, body)) =>
+        if ws == "ws_b" && body == "alpha msg" { sent_on_den = true }
+      _ => ()
+    }
+  }
+  debug_assert(sent_on_den && signals::untracked(fn() { m.quick_chat.state.get().phase }) == comma_app_state::QuickChatOverlayPhase::QcLeaving(true), "MicDenied during QcSending settled existing draft instead of hanging")
+}
+
+test "quick chat R4 P1-1, P1-2 & P2-5: post-prepare final rewrite allocates fresh HTTP request id, external close preserves latest edited/dictated draft, and core evicts consumed tickets/sends" {
+  // P1 #1 (Astra R3 Probe #8 — reducer + end-to-end Bridge -> Core -> HTTP wire):
+  // Failed send "old words" -> reopen -> ToggleMic -> Submit (provisionally reuses old_id) ->
+  // TranscriptUpdated("corrected final") -> SubmitClip("corrected final") -> MUST emit
+  // FailPreparation once for old_id AND send HTTP POST with fresh client_request_id != old_id!
+  let r = qc_run()
+  let ws = r.b.model.quick_chat_workspace()
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("old words")))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let old_id = qc_state(r).active_request_id
+  debug_assert(old_id != "", "first send id allocated")
+  match r.app.host.find("POST", "/v1/comma/groups/g_demo/assistant-chat") {
+    Some(q) => {
+      debug_assert(r.app.host.respond("POST", q.req.path, 200, "{\"id\":\"conv-home-r4\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}"), "home ensured")
+      let _ = r.app.signals.apply(r.app.host.core)
+      r.b.sync()
+    }
+    None => ()
+  }
+  match r.app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(q) => {
+      let body = q.req.body.unwrap_or("")
+      debug_assert(body.contains(old_id) && body.contains("old words"), "first wire request has old_id and old words")
+      debug_assert(r.app.host.respond("POST", q.req.path, 400, "{\"error\":{\"code\":\"refused\",\"message\":\"retry me\"}}"), "first send failed")
+      let _ = r.app.signals.apply(r.app.host.core)
+      r.b.sync()
+    }
+    None => debug_assert(false, "expected first POST /messages")
+  }
+  // P2 #5: Consumed terminal send status was evicted from Core immediately on bridge sync!
+  debug_assert(r.app.host.core.quick_chat_send_status(old_id) is None, "consumed failed send evicted from Core")
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // Case A: Exact unchanged retry STILL reuses `old_id` with 0 FailPreparation!
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid_same = qc_state(r).session_id
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  debug_assert(qc_state(r).active_request_id == old_id, "provisionally reused old_id on matching preview")
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(sid_same, "old words")))
+  match r.app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(q) => {
+      let body = q.req.body.unwrap_or("")
+      debug_assert(body.contains(old_id) && body.contains("old words"), "unchanged retry reused old_id on the wire")
+      debug_assert(r.app.host.respond("POST", q.req.path, 400, "{\"error\":{\"code\":\"refused\",\"message\":\"fail again\"}}"), "unchanged retry failed")
+      let _ = r.app.signals.apply(r.app.host.core)
+      r.b.sync()
+    }
+    None => debug_assert(false, "expected unchanged retry POST /messages")
+  }
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // Case B (Astra R3 Probe #8): Post-prepare `LiveFinal` rewrites text via `TranscriptUpdated` THEN `SubmitClip` ->
+  // MUST emit FailPreparation(ws, old_id) ONCE and send HTTP POST with a BRAND-NEW client_request_id != old_id!
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let sid_chg = qc_state(r).session_id
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  debug_assert(qc_state(r).active_request_id == old_id, "provisionally reused old_id before final arrived")
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(sid_chg, "corrected final")))
+  // Inspect effects directly on a mirror dispatch check AND run through real bridge -> HTTP wire!
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(sid_chg, "corrected final")))
+  let new_id = qc_state(r).active_request_id
+  debug_assert(new_id != "" && new_id != old_id, "post-prepare final rewrite allocated fresh id != old_id")
+  match r.app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(q) => {
+      let body = q.req.body.unwrap_or("")
+      debug_assert(body.contains(new_id) && !body.contains(old_id) && body.contains("corrected final"), "wire HTTP request carries fresh new_id (never old_id) with corrected final: \{body}")
+      debug_assert(r.app.host.respond("POST", q.req.path, 200, "{\"id\":\"conv-home-r4\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"accepted_message_id\":\"m_r4_ok\"}"), "fresh send accepted")
+      let _ = r.app.signals.apply(r.app.host.core)
+      r.b.sync()
+    }
+    None => debug_assert(false, "expected POST /messages with fresh id")
+  }
+  debug_assert(r.app.host.core.quick_chat_send_status(new_id) is None, "consumed accepted send evicted from Core")
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // Also assert exact FailPreparation count == 1 on the pure model for Probe #8!
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home)
+  m.login.set(comma_app_state::LoginStage::SignedIn)
+  m.ui.workspaces.set([
+    comma_app_state::WorkspaceRef::{ id: "ws_a", name: "Alpha", kind: "standard", org_name: "", icon_hash: "" },
+    comma_app_state::WorkspaceRef::{ id: "ws_b", name: "Beta", kind: "team", org_name: "Acme", icon_hash: "" },
+  ])
+  m.ui.workspace_id.set("ws_a")
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let s0 = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(s0, "for B")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(s0, "old words")))
+  let p8_old = signals::untracked(fn() { m.quick_chat.state.get().active_request_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendResult(p8_old, false, "network")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+  let s1 = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(s1, "corrected final")))
+  let p8_fx = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitClip(s1, "corrected final")))
+  let mut p8_fail = 0
+  let mut p8_sent_id = ""
+  for fx in p8_fx {
+    match fx {
+      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::FailPreparation("ws_b", rid)) if rid == p8_old => p8_fail = p8_fail + 1
+      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::SendMessage("ws_b", rid, body)) => {
+        debug_assert(body == "corrected final", "Probe #8 body matches")
+        p8_sent_id = rid
+      }
+      _ => ()
+    }
+  }
+  debug_assert(p8_fail == 1 && p8_sent_id != "" && p8_sent_id != p8_old, "Probe #8 settled stale failed prep once and sent with fresh id")
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendResult(p8_sent_id, true, "")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // P1 #2a (Astra R3 Probe #9): Reopen kept draft -> SetText("edited latest") -> external FinishClose -> Open -> "edited latest"!
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let s2 = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(s2, "for B")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Dismiss))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("edited latest")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().text }) == "edited latest", "Probe #9: external close after editing reopened draft preserves latest text")
+  // Explicit clear then external FinishClose respects clearing (never resurrects old draft).
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().text }) == "", "explicitly cleared draft stays empty after external close")
+
+  // P1 #2b (Astra R3 Probe #10): Submit (QcSending) -> TranscriptUpdated("newly recognized tail") -> FinishClose ->
+  // FailPreparation("ws_b", rid) ONCE AND Open restores "newly recognized tail"!
+  let s3 = signals::untracked(fn() { m.quick_chat.state.get().session_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace("ws_b")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(s3, "for B")))
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let p10_rid = signals::untracked(fn() { m.quick_chat.state.get().active_request_id })
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::TranscriptUpdated(s3, "newly recognized tail")))
+  let p10_fx = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+  let mut p10_fail = 0
+  for fx in p10_fx {
+    match fx {
+      comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::FailPreparation("ws_b", rid)) if rid == p10_rid => p10_fail = p10_fail + 1
+      _ => ()
+    }
+  }
+  debug_assert(p10_fail == 1, "Probe #10: external close during preparation emits FailPreparation exactly once")
+  let _ = m.dispatch(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  debug_assert(signals::untracked(fn() { m.quick_chat.state.get().text }) == "newly recognized tail", "Probe #10: reopened draft retains newly dictated tail")
+
+  // P2 #5: Consumed dictation ticket is immediately removed from Core so raw tokens are never retained in memory.
+  let mut got_tk = ""
+  r.b.request_quick_chat_ticket("req-r4-evict", fn(t, _err) {
+    match t {
+      Some(tk) => got_tk = tk.ticket
+      None => ()
+    }
+  })
+  debug_assert(r.app.host.respond("POST", "/v1/comma/me/dictation/tickets", 200, "{\"url\":\"wss://api.example.com/socket/dictation\",\"ticket\":\"tk-ephemeral\",\"expires_at\":1900000000}"), "ticket answered")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  debug_assert(got_tk == "tk-ephemeral" && ws != "", "ticket delivered to caller")
+  debug_assert(r.app.host.core.quick_chat_ticket("req-r4-evict") is None, "P2 #5: raw dictation ticket evicted from Core after consumption")
+
+  // R5 P2 #4 (Astra R4 Probe): Ticket cancelled while TicketPending -> late HTTP response MUST NOT remain orphaned in Core!
+  let mut late_called = false
+  r.b.request_quick_chat_ticket("req-r5-cancel", fn(_t, _err) {
+    late_called = true
+  })
+  debug_assert(r.app.host.core.quick_chat_ticket("req-r5-cancel") == Some(comma_core::QuickChatTicketStatus::TicketPending), "ticket pending before cancel")
+  r.b.cancel_quick_chat_dictation()
+  debug_assert(r.app.host.core.quick_chat_ticket("req-r5-cancel") is None, "cancel evicted pending ticket from Core immediately")
+  // Late HTTP 200 arrives after cancel -> Core discards it and never writes a raw token back!
+  debug_assert(r.app.host.respond("POST", "/v1/comma/me/dictation/tickets", 200, "{\"url\":\"wss://api.example.com/socket/dictation\",\"ticket\":\"tk-late-orphan\",\"expires_at\":1900000000}"), "late ticket answered")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  debug_assert(!late_called && r.app.host.core.quick_chat_ticket("req-r5-cancel") is None, "R5 P2 #4: cancelled ticket late response discarded cleanly with zero orphan in Core")
+
+  // R6 P2 #1 (Astra R5 probe5-core): 128 consecutive cancelled preparations MUST leave ZERO orphan entries in Core,
+  // while keeping Home provisional drafts marked failed (retryable) AND delivering a concurrent real send failure!
+  r.app.host.cmd(comma_core::CoreCmd::OpenHomeChat)
+  let _ = r.app.host.respond("POST", "/v1/comma/groups/g_demo/assistant-chat", 200, "{\"id\":\"conv_home\",\"group_id\":\"g_demo\",\"title\":\"Home\",\"status\":\"active\",\"kind\":\"user_chat\",\"messages\":[]}")
+  let _ = r.app.signals.apply(r.app.host.core)
+  r.b.sync()
+  // Start a concurrent real send that will fail on the wire while 128 preparations are cancelled around it.
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText("real concurrent send")))
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Submit))
+  let real_crid = match r.app.host.find("POST", "/v1/comma/groups/g_demo/conversations/") {
+    Some(req) => {
+      let body = req.req.body.unwrap_or("")
+      let at = body.index_of("\"client_request_id\":\"")
+      debug_assert(at >= 0, "expected client_request_id in real send")
+      let rest = body.slice(at + 21, body.length())
+      rest.slice(0, rest.index_of("\""))
+    }
+    None => {
+      debug_assert(false, "expected real send HTTP request")
+      ""
+    }
+  }
+  r.b.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::FinishClose))
+
+  // Cancel 128 distinct preparations through the exact Bridge effect path (`PrepareMessage` -> `FailPreparation`).
+  for i in 0..<128 {
+    let cid = "quickchat-cancel-" + i.to_string()
+    r.b.quick_chat_effect(comma_app_state::QuickChatFx::PrepareMessage(ws, cid, "cancelled draft " + i.to_string()))
+    r.b.quick_chat_effect(comma_app_state::QuickChatFx::FailPreparation(ws, cid))
+    let _ = r.app.signals.apply(r.app.host.core)
+    r.b.sync()
+    debug_assert(r.app.host.core.quick_chat_send_status(cid) is None, "cancelled prep \{cid} left zero orphan in Core")
+  }
+  // Only the 1 in-flight real send remains in Core (`quick_chat_send_count() == 1`, zero cancelled orphans!).
+  debug_assert(r.app.host.core.quick_chat_send_count() == 1, "expected only 1 active real send after 128 cancelled preps, got \{r.app.host.core.quick_chat_send_count()}")
+  // Verify Home kept failed draft row retryable for the cancelled preparations.
+  let mut saw_retryable_draft = false
+  match r.app.host.core.home_chat().chat {
+    Some(cv) => {
+      for row in cv.rows {
+        match row {
+          comma_core::ChatRow::Outgoing(p) if p.client_request_id == "quickchat-cancel-127" =>
+            match p.status {
+              comma_core::SendStatus::Failed("quick_chat_failed") => saw_retryable_draft = true
+              _ => ()
+            }
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  debug_assert(saw_retryable_draft, "cancelled preparation kept Home draft row retryable")
+  // Now fail the concurrent real send with HTTP 400 -> MUST still be delivered to Bridge and cleaned up on consumption!
+  debug_assert(r.app.host.respond("POST", "/v1/comma/groups/g_demo/conversations/", 400, "{\"error\":{\"code\":\"refused\",\"message\":\"blocked\"}}"), "real send failed 400")
+  let _ = r.app.signals.apply(r.app.host.core)
+  debug_assert(r.app.host.core.quick_chat_send_status(real_crid) is Some(comma_core::QuickChatSendStatus::QuickChatFailed(_, "refused", _)), "real send failure preserved until Bridge reads it")
+  r.b.sync()
+  debug_assert(r.app.host.core.quick_chat_send_status(real_crid) is None && r.app.host.core.quick_chat_send_count() == 0, "Bridge consumed real send failure leaving Core qc_sends completely empty")
+  let after_real_fail = qc_state(r)
+  debug_assert(after_real_fail.kept_draft == "real concurrent send" && after_real_fail.error_banner != "", "real send failure still delivered kept draft and error banner through Bridge")
+
+  // R5 P2 #5 (preserved under R6): 65+ in-flight real sends where 1 fails -> MUST NOT be evicted before Bridge reads it!
+  for i in 0..<65 {
+    let id = "quickchat-backlog-" + i.to_string()
+    r.app.host.cmd(comma_core::CoreCmd::QuickChatPrepare(ws, id, "msg " + i.to_string()))
+  }
+  r.app.host.cmd(comma_core::CoreCmd::QuickChatSend(ws, "quickchat-backlog-0", ""))
+  let _ = r.app.signals.apply(r.app.host.core)
+  match r.app.host.core.quick_chat_send_status("quickchat-backlog-0") {
+    Some(comma_core::QuickChatSendStatus::QuickChatFailed(_, _, _)) => ()
+    _ => debug_assert(false, "undelivered real terminal failure must never be evicted under 65+ backlog before observer reads it")
+  }
+}
+
+test "quick chat bridge R9/R10 P2-4 & P2-3: stored Quick Chat user message retains inline & non-inline agent_task refs with dedup, excludes user_chat & unavailable" {
+  let raw_qc = "{\"message_id\":\"m_qc_1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_1\",\"created_at\":1796799600000,\"metadata\":{\"message_type\":\"quick_chat\",\"source\":\"group_router\"},\"content\":[{\"type\":\"text\",\"text\":\"Book a table for four tonight\"},{\"type\":\"conversation_ref\",\"conversation_id\":\"cnv_deferred_task\",\"kind\":\"agent_task\"},{\"type\":\"conversation_ref\",\"conversation_id\":\"cnv_public_task_smoke\",\"kind\":\"agent_task\",\"presentation\":\"inline\"},{\"type\":\"conversation_ref\",\"conversation_id\":\"cnv_public_task_smoke\",\"kind\":\"agent_task\",\"presentation\":\"inline\"},{\"type\":\"conversation_ref\",\"conversation_id\":\"cnv_gone_task\",\"kind\":\"agent_task\",\"presentation\":\"inline\",\"unavailable\":true},{\"type\":\"conversation_ref\",\"conversation_id\":\"personal-chat\",\"kind\":\"user_chat\"},{\"type\":\"conversation_ref\",\"conversation_id\":\"cnv_public_task_smoke\",\"kind\":\"agent_task\"}]}"
+  let msg_qc = match json::parse(raw_qc) {
+    Ok(v) =>
+      match comma_protocol::decode_message(v, "msg_qc") {
+        Ok(m) => m
+        Err(e) => {
+          debug_assert(false, "decode qc message: \{e.message}")
+          abort("decode qc")
+        }
+      }
+    Err(_) => {
+      debug_assert(false, "parse qc json failed")
+      abort("parse qc")
+    }
+  }
+  let rows_qc = preview_thread_of([msg_qc])
+  debug_assert(rows_qc.length() == 1, "expected 1 Quick Chat user row, got \{rows_qc.length()}")
+  let parts_qc = rows_qc[0].parts
+  let mut saw_text = false
+  let card_ids : Array[String] = []
+  for p in parts_qc {
+    match p {
+      comma_app_state::Part::Said(t) =>
+        if t == "Book a table for four tonight" {
+          saw_text = true
+        }
+      comma_app_state::Part::TaskCard(cid) => card_ids.push(cid)
+      _ => ()
+    }
+  }
+  debug_assert(saw_text, "Quick Chat user row preserved body text")
+  debug_assert(card_ids == ["cnv_public_task_smoke", "cnv_deferred_task"], "R10 P2-3: inline agent_task first, deduped, excluding user_chat & unavailable, got " + card_ids.join(","))
+
+  // Exact Astra R9 fixture: two duplicate inline agent_task refs + one user_chat ref -> single TaskCard.
+  let raw_dup = "{\"actor_type\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Book a table for four tonight\"},{\"type\":\"conversation_ref\",\"conversation_id\":\"cnv_public_task_smoke\",\"kind\":\"agent_task\",\"presentation\":\"inline\"},{\"type\":\"conversation_ref\",\"conversation_id\":\"cnv_public_task_smoke\",\"kind\":\"agent_task\",\"presentation\":\"inline\"},{\"type\":\"conversation_ref\",\"conversation_id\":\"personal-chat\",\"kind\":\"user_chat\"}],\"created_at\":1720000001,\"kind\":\"message\",\"message_id\":\"msg-quick-chat\",\"metadata\":{\"source\":\"group_router\",\"message_type\":\"quick_chat\"}}"
+  let msg_dup = match json::parse(raw_dup) {
+    Ok(v) =>
+      match comma_protocol::decode_message(v, "msg_dup") {
+        Ok(m) => m
+        Err(e) => {
+          debug_assert(false, "decode dup message: \{e.message}")
+          abort("decode dup")
+        }
+      }
+    Err(_) => {
+      debug_assert(false, "parse dup json failed")
+      abort("parse dup")
+    }
+  }
+  let rows_dup = preview_thread_of([msg_dup])
+  let dup_ids : Array[String] = []
+  for p in rows_dup[0].parts {
+    match p {
+      comma_app_state::Part::TaskCard(cid) => dup_ids.push(cid)
+      _ => ()
+    }
+  }
+  debug_assert(dup_ids == ["cnv_public_task_smoke"], "Astra R9 exact fixture must project exactly [cnv_public_task_smoke], got " + dup_ids.join(","))
+
+  // Non-Quick-Chat normal user message keeps existing behavior (does not emit Quick Chat TaskCard).
+  let raw_plain = "{\"message_id\":\"m_plain_1\",\"kind\":\"message\",\"actor_type\":\"user\",\"user_id\":\"u_1\",\"created_at\":1796799601000,\"content\":[{\"type\":\"text\",\"text\":\"Plain user note\"},{\"type\":\"conversation_ref\",\"conversation_id\":\"cnv_plain_ref\",\"kind\":\"agent_task\",\"presentation\":\"inline\"}]}"
+  let msg_plain = match json::parse(raw_plain) {
+    Ok(v) =>
+      match comma_protocol::decode_message(v, "msg_plain") {
+        Ok(m) => m
+        Err(e) => {
+          debug_assert(false, "decode plain message: \{e.message}")
+          abort("decode plain")
+        }
+      }
+    Err(_) => {
+      debug_assert(false, "parse plain json failed")
+      abort("parse plain")
+    }
+  }
+  let rows_plain = preview_thread_of([msg_plain])
+  debug_assert(rows_plain.length() == 1 && rows_plain[0].parts.length() == 1, "plain user message unchanged")
+}

@@ -123,7 +123,9 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
 
     personal =
       ~w(personal_billing personal_llm_accounts local_computers voice personal_im
-                  public_shares external_collaboration external_task_requests personal_recommendations)a
+                  public_shares external_collaboration external_task_requests)a
+
+    shared_recommendations = [:personal_recommendations]
 
     org = ~w(org_billing org_model_policy org_task_requests team_admin)a
 
@@ -132,10 +134,10 @@ defmodule CommaWeb.TeamWorkspacesWebTest do
       from(w in Workspace, where: w.id == ^id) |> Repo.update_all(set: [status: "active"])
       team? = workspace["kind"] == "team"
 
-      for capability <- [:workspace | personal ++ org] do
+      for capability <- [:workspace | personal ++ shared_recommendations ++ org] do
         expected =
           cond do
-            capability == :workspace -> :ok
+            capability in [:workspace | shared_recommendations] -> :ok
             capability in personal and not team? -> :ok
             capability in org and team? -> :ok
             capability == :personal_billing -> {:error, :team_workspace_billing_managed_by_org}

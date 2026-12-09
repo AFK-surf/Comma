@@ -1,4 +1,4 @@
-import { useTopic } from "@comma/core-client";
+import { useCall, useTopic } from "@comma/core-client";
 import type { QuestionCardAnswer } from "../channel/ChatChannel";
 import {
   QuestionCardActionsContext,
@@ -6,6 +6,13 @@ import {
   type QuestionCardActions,
 } from "../question/QuestionCardContext";
 import { AgentBrowserPanel, AgentBrowserTrigger } from "./browser/AgentBrowserPanel";
+import {
+  agentBrowserId,
+  agentBrowserPlace,
+  setAgentBrowserPlace,
+  useAgentBrowserPlace,
+} from "./browser/agentBrowserPlace";
+import { FloatingAgentBrowser } from "./browser/FloatingAgentBrowser";
 import { useSessionBrowser } from "./browser/useSessionBrowser";
 import {
   MediaMenuContext,
@@ -19,7 +26,10 @@ import {
 } from "../dynamic-ui/DynamicUiWidget";
 import { HomeLayout } from "../../home/HomeRailFolds";
 import { ConversationParticipants } from "../session-history/SessionHistory";
-import { useOptionalChatSidebarActions } from "../../chat-sidebar/ChatSidebarContext";
+import {
+  useOptionalChatSidebarActions,
+  type ChatSidebarHost,
+} from "../../chat-sidebar/ChatSidebarContext";
 import { getNativeBridge } from "@comma/native-bridge";
 import { CodingPullRequestPrompt } from "../tasks/CodingPullRequestPrompt";
 import {
@@ -47,7 +57,6 @@ import { useTaskSummary } from "../../tasks/useTaskArchive";
 import { useTaskSequenceEntry } from "../../tasks/taskSequence";
 import { TaskShareButton } from "../../tasks/TaskShareButton";
 import { TaskMembers, useMembership, useTogetherRole } from "../../people/TaskMembers";
-import { CommaAuthContext } from "../../auth-context";
 import { taskLoopStanding, taskLoopStop } from "../../tasks/taskLoopLabels";
 import { taskStatusLabel as taskStatusLabelOf } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
@@ -81,7 +90,6 @@ import { copyWithFeedback, toast } from "@comma/ui/components/toast";
 import {
   memo,
   useCallback,
-  useContext,
   useEffect,
   useId,
   useMemo,
@@ -103,7 +111,7 @@ import { useCodingScreenLive } from "../tasks/useCodingScreenLive";
 import { ParticipantStatusSlot } from "../thread/activity/ActivityLine";
 import { ShellIconButton } from "../../ShellIconButton";
 import { TaskRunDialog } from "../tasks/TaskRunDialog";
-import { TaskRunSwitchContext } from "../tasks/taskRunSwitch";
+import { TaskRunSwitchContext, TaskTurnFailureContext } from "../tasks/taskRunSwitch";
 import type { ActivityFocusTask } from "../thread/activity/activityFocus";
 import { useActivityFocus } from "../thread/activity/useActivityFocus";
 import {
@@ -302,10 +310,6 @@ export type ConversationComposerPresentation = {
 /** Delay before showing the centered loading mark so fast local IPC transitions do not flash a spinner. */
 const LOADING_SPINNER_DELAY_MS = 150;
 
-/** A line that names a Task together's Worker, which wakes it immediately: `@Comma` (or `@Worker`). */
-const NAMES_WORKER =
-  /(?:^|[\s\p{P}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])@(?:comma|worker)(?![A-Za-z0-9_])/iu;
-
 export const ConversationView = memo(function ConversationView({
   actions,
   composerPresentation,
@@ -387,6 +391,7 @@ export const ConversationView = memo(function ConversationView({
   const [chatPane, setChatPane] = useState<HTMLDivElement | null>(null);
   const messages = useCommaMessages();
   const locale = useCommaLocale();
+  const callCore = useCall();
   const workspacesValue = useWorkspaces(surfaceActive);
   const conversationWorkspace = useMemo(
     () =>
@@ -525,7 +530,6 @@ export const ConversationView = memo(function ConversationView({
     state.participantStatuses,
     surfaceActive,
   ]);
-  const [browserOpen, setBrowserOpen] = useState(false);
   const browserPanelId = useId();
   const syncWarningToastId = `chat-sync-warning-${useId()}`;
   const heicToastId = `chat-heic-unsupported-${useId()}`;
@@ -2195,6 +2199,49 @@ export const ConversationView = memo(function ConversationView({
       threadWorkspaceId,
     ]
   );
+  const stationUpdateDeviceId =
+    isTask && state.taskRun?.place.kind === "station" && threadWorkspaceId
+      ? state.taskRun.place.deviceId
+      : undefined;
+  const taskTurnFailure = useMemo(
+    () =>
+      isTask && (state.taskTurnFailed?.messageId || openRunSwitch)
+        ? {
+            failedMessageId: state.taskTurnFailed?.messageId,
+            openSwitch: openRunSwitch,
+            ...(stationUpdateDeviceId
+              ? {
+                  updateRuntime: (runtime: "claude" | "codex" | "cursor" | "copilot") =>
+                    callCore("stations.updateRuntime", {
+                      workspace: threadWorkspaceId,
+                      device: stationUpdateDeviceId,
+                      runtime,
+                      lang: locale,
+                    }),
+                  readRuntimeUpdate: (
+                    station: string,
+                    runtime: "claude" | "codex" | "cursor" | "copilot"
+                  ) =>
+                    callCore("stations.runtimeUpdateStatus", {
+                      workspace: threadWorkspaceId,
+                      station,
+                      runtime,
+                      lang: locale,
+                    }),
+                }
+              : {}),
+          }
+        : undefined,
+    [
+      callCore,
+      isTask,
+      locale,
+      openRunSwitch,
+      state.taskTurnFailed?.messageId,
+      stationUpdateDeviceId,
+      threadWorkspaceId,
+    ]
+  );
   // A Loop Task stays in progress between runs; its Activity reads as working only while an Agent is.
   const taskAgentWorking = (
     state.participantStatuses ??
@@ -2676,37 +2723,10 @@ export const ConversationView = memo(function ConversationView({
         : [...(labelProposalsTails ?? []), ...requestTails],
     [labelProposalsTails, requestTails]
   );
-  // In a Task together an unmentioned line is evaluated asynchronously by the pre-wake gate. Keep the chip on the
-  // account's own newest unmentioned line as an immediate fallback so anyone can wake Comma explicitly right away.
-  const auth = useContext(CommaAuthContext);
-  const lastMessage = state.messages.at(-1);
-  const askCommaShown =
-    togetherRole !== undefined &&
-    !togetherDone &&
-    !taskAgentWorking &&
-    !isArchived &&
-    lastMessage?.role === "user" &&
-    lastMessage.delivery === "sent" &&
-    (lastMessage.createdBy === "current" || lastMessage.createdBy === auth?.userId) &&
-    !NAMES_WORKER.test(JSON.stringify(lastMessage.parts));
-  const askComma = useMemo<ChatSuggestion | undefined>(
-    () =>
-      askCommaShown
-        ? { id: "ask-comma", label: messages.people_ask_comma(), prompt: "@Comma" }
-        : undefined,
-    [askCommaShown, messages]
-  );
   const transcriptTail = useMemo(
     () => (
       <>
         {showTaskPanel ? null : taskReviewAction}
-        {askComma ? (
-          <ChatSuggestionChips
-            align="end"
-            items={[askComma]}
-            onSelect={handleSelectSuggestion}
-          />
-        ) : null}
         {!isArchived && suggestionItems.length > 0 ? (
           <ChatSuggestionChips
             items={suggestionItems}
@@ -2717,7 +2737,6 @@ export const ConversationView = memo(function ConversationView({
       </>
     ),
     [
-      askComma,
       isTask,
       responseFeedback,
       showTaskPanel,
@@ -2893,65 +2912,73 @@ export const ConversationView = memo(function ConversationView({
                                   }
                                 >
                                   <TaskRunSwitchContext.Provider value={taskRunSwitch}>
-                                    <AgentRequestCardsContext.Provider
-                                      value={requestCards}
+                                    <TaskTurnFailureContext.Provider
+                                      value={taskTurnFailure}
                                     >
-                                      <MiniAppTaskContext.Provider value={miniAppTask}>
-                                        <MiniAppDraftContext.Provider
-                                          value={draftFromMiniApp}
+                                      <AgentRequestCardsContext.Provider
+                                        value={requestCards}
+                                      >
+                                        <MiniAppTaskContext.Provider
+                                          value={miniAppTask}
                                         >
-                                          <ConversationThread
-                                            live={live}
-                                            assistantDraft={state.assistantDraft}
-                                            assistantResponseSlotId={
-                                              state.conversation?.id ?? "conversation"
-                                            }
-                                            conversationId={state.conversation?.id}
-                                            conversationKind={
-                                              isTask ? "agent_task" : "user_chat"
-                                            }
-                                            defaultAssistantActorRole={
-                                              isTask ? undefined : "router"
-                                            }
-                                            groupId={threadGroupId}
-                                            afterMessages={transcriptTail}
-                                            anchoredTails={anchoredTails}
-                                            responseFeedback={
-                                              isTask ? undefined : responseFeedback
-                                            }
-                                            messages={state.messages}
-                                            originConversationId={
-                                              state.originConversationId
-                                            }
-                                            originMessages={state.originMessages}
-                                            hasEarlier={
-                                              state.history?.hasOlder === true
-                                            }
-                                            loadingEarlier={
-                                              state.history?.loadingOlder === true
-                                            }
-                                            onLoadEarlier={actions.older}
-                                            onOpenConversationRef={
-                                              onOpenConversationRef
-                                            }
-                                            onOutgoingAnimationComplete={
-                                              finishOutgoingLaunch
-                                            }
-                                            onPreviewLocalFile={
-                                              actions.previewLocalFile
-                                            }
-                                            onDiscard={actionsMemo.discard}
-                                            onExitReplyThread={closeReplyThread}
-                                            onRetry={actionsMemo.retry}
-                                            outgoingLaunches={outgoingLaunches}
-                                            replyThread={replyThread}
-                                            revealMessageHandle={revealMessageHandleRef}
-                                            revealTurnHandle={revealTurnHandleRef}
-                                            workspaceId={threadWorkspaceId}
-                                          />
-                                        </MiniAppDraftContext.Provider>
-                                      </MiniAppTaskContext.Provider>
-                                    </AgentRequestCardsContext.Provider>
+                                          <MiniAppDraftContext.Provider
+                                            value={draftFromMiniApp}
+                                          >
+                                            <ConversationThread
+                                              live={live}
+                                              assistantDraft={state.assistantDraft}
+                                              assistantResponseSlotId={
+                                                state.conversation?.id ?? "conversation"
+                                              }
+                                              conversationId={state.conversation?.id}
+                                              conversationKind={
+                                                isTask ? "agent_task" : "user_chat"
+                                              }
+                                              defaultAssistantActorRole={
+                                                isTask ? undefined : "router"
+                                              }
+                                              groupId={threadGroupId}
+                                              afterMessages={transcriptTail}
+                                              anchoredTails={anchoredTails}
+                                              responseFeedback={
+                                                isTask ? undefined : responseFeedback
+                                              }
+                                              messages={state.messages}
+                                              originConversationId={
+                                                state.originConversationId
+                                              }
+                                              originMessages={state.originMessages}
+                                              hasEarlier={
+                                                state.history?.hasOlder === true
+                                              }
+                                              loadingEarlier={
+                                                state.history?.loadingOlder === true
+                                              }
+                                              onLoadEarlier={actions.older}
+                                              onOpenConversationRef={
+                                                onOpenConversationRef
+                                              }
+                                              onOutgoingAnimationComplete={
+                                                finishOutgoingLaunch
+                                              }
+                                              onPreviewLocalFile={
+                                                actions.previewLocalFile
+                                              }
+                                              onDiscard={actionsMemo.discard}
+                                              onExitReplyThread={closeReplyThread}
+                                              onRetry={actionsMemo.retry}
+                                              outgoingLaunches={outgoingLaunches}
+                                              replyThread={replyThread}
+                                              revealMessageHandle={
+                                                revealMessageHandleRef
+                                              }
+                                              revealTurnHandle={revealTurnHandleRef}
+                                              workspaceId={threadWorkspaceId}
+                                            />
+                                          </MiniAppDraftContext.Provider>
+                                        </MiniAppTaskContext.Provider>
+                                      </AgentRequestCardsContext.Provider>
+                                    </TaskTurnFailureContext.Provider>
                                   </TaskRunSwitchContext.Provider>
                                 </ThreadWorkerNameContext.Provider>
                               </ThreadWorkerSessionsContext.Provider>
@@ -3109,33 +3136,111 @@ export const ConversationView = memo(function ConversationView({
     conversationId,
     browserParticipantId
   );
+  // The browser floats over the chat or is docked as a Chat Sidebar tab; the place is the browser's, so the trigger,
+  // the floating panel and the tab follow one another.
+  const browserKey =
+    browser && workspaceId ? agentBrowserId(workspaceId, browser) : undefined;
+  const browserPlace = useAgentBrowserPlace(browserKey);
+  // A browser that closed, or another one in its place, starts hidden the next time; leaving the chat hides a
+  // floating one, while a docked tab stays in the sidebar.
+  const shownBrowserKey = useRef<string | undefined>(undefined);
   useEffect(() => {
-    setBrowserOpen(false);
-  }, [workspaceId, conversationId, browserParticipantId, browser?.session_id]);
+    const previous = shownBrowserKey.current;
+    shownBrowserKey.current = browserKey;
+    if (previous && previous !== browserKey) setAgentBrowserPlace(previous, "closed");
+  }, [browserKey]);
+  useEffect(
+    () => () => {
+      const key = shownBrowserKey.current;
+      if (key && agentBrowserPlace(key) === "floating")
+        setAgentBrowserPlace(key, "closed");
+    },
+    []
+  );
+  const dockedBrowser = useRef<{ host: ChatSidebarHost; id: string } | undefined>(
+    undefined
+  );
+  useEffect(() => {
+    const docked = dockedBrowser.current;
+    const host =
+      sidebar && workspaceId && taskConversationId
+        ? (sidebar.getActiveHost() ?? {
+            workspaceId,
+            groupId: threadGroupId,
+            conversationId: taskConversationId,
+          })
+        : undefined;
+    if (
+      browserPlace === "docked" &&
+      browser &&
+      browserKey &&
+      workspaceId &&
+      conversationId &&
+      host
+    ) {
+      // Docked once: a later read of the same browser leaves the tab, and the tab the reader shows, as they are.
+      if (docked?.id === browserKey) return;
+      if (docked) sidebar?.closeAgentBrowser(docked.host, docked.id);
+      dockedBrowser.current = { host, id: browserKey };
+      sidebar?.openAgentBrowser(host, {
+        id: browserKey,
+        workspaceId,
+        binding: browser,
+        conversationId,
+        participantId: browserParticipantId,
+      });
+      return;
+    }
+    if (docked) {
+      dockedBrowser.current = undefined;
+      sidebar?.closeAgentBrowser(docked.host, docked.id);
+    }
+  }, [
+    browser,
+    browserKey,
+    browserParticipantId,
+    browserPlace,
+    conversationId,
+    sidebar,
+    taskConversationId,
+    threadGroupId,
+    workspaceId,
+  ]);
 
-  const browserTrigger = browser ? (
-    <AgentBrowserTrigger
-      open={browserOpen}
-      panelId={browserPanelId}
-      onToggle={() => setBrowserOpen((open) => !open)}
-    />
-  ) : null;
-  const browserPanel =
-    browserOpen && browser && live && workspaceId ? (
-      <AgentBrowserPanel
-        key={JSON.stringify([workspaceId, browser.agent_id, browser.session_id])}
-        binding={browser}
-        onRefresh={refreshBrowser}
-        id={browserPanelId}
-        workspaceId={workspaceId}
+  const browserTrigger =
+    browser && browserKey ? (
+      <AgentBrowserTrigger
+        open={browserPlace !== "closed"}
+        panelId={browserPanelId}
+        onToggle={() =>
+          setAgentBrowserPlace(
+            browserKey,
+            browserPlace === "closed" ? "floating" : "closed"
+          )
+        }
       />
+    ) : null;
+  const browserPanel =
+    browserPlace === "floating" && browser && browserKey && live && workspaceId ? (
+      <FloatingAgentBrowser area={routeRef}>
+        <AgentBrowserPanel
+          key={browserKey}
+          binding={browser}
+          onRefresh={refreshBrowser}
+          id={browserPanelId}
+          workspaceId={workspaceId}
+          place="floating"
+          canDock={Boolean(sidebar && taskConversationId)}
+          onPlace={(place) => setAgentBrowserPlace(browserKey, place)}
+        />
+      </FloatingAgentBrowser>
     ) : null;
 
   return (
     <MediaMenuContext.Provider value={openImageMenu}>
       <section
         aria-label={homeSurfaceLabel ?? messages.chat_region()}
-        className="comma-chat-route flex min-h-0 w-full min-w-0 flex-1 flex-col bg-main-panel-bg"
+        className="comma-chat-route relative flex min-h-0 w-full min-w-0 flex-1 flex-col bg-main-panel-bg"
         data-variant={variant}
         onClickCapture={handleClickCapture}
         onContextMenuCapture={handleContextMenuCapture}
@@ -3224,18 +3329,20 @@ export const ConversationView = memo(function ConversationView({
             </ContentHeader>
           )}
 
-          {variant !== "home" ? browserPanel : null}
+          {browserPanel}
 
           {variant === "home" ? (
             <HomeLayout>
               {leadingPanel}
               <div className="comma-home-chat">
                 {browserTrigger ? (
-                  <div className="flex h-11 shrink-0 items-center justify-end gap-sm px-xl">
+                  <div
+                    data-agent-browser-header=""
+                    className="flex h-11 shrink-0 items-center justify-end gap-sm px-xl"
+                  >
                     {browserTrigger}
                   </div>
                 ) : null}
-                {browserPanel}
                 {conversationContent}
               </div>
               {trailingPanel}

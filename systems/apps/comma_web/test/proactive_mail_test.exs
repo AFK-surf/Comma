@@ -4438,7 +4438,12 @@ defmodule CommaWeb.ProactiveMailTest do
                  "source_url" => "https://github.com/AFK-surf/Cue/pull/5590",
                  "text" => "PR #5590 needs allowlist update.",
                  "research" => research,
-                 "execution" => execution
+                 "execution" => execution,
+                 "delivery" => %{
+                   "app_active" => true,
+                   "personal_targets" => [],
+                   "notebook" => "/Comma/Notebook.md"
+                 }
                }
              )
 
@@ -4446,6 +4451,8 @@ defmodule CommaWeb.ProactiveMailTest do
              List.last(router_inputs(f))
 
     assert origin["proactive_handoff"] == true
+    assert origin["proactive_handoff_key"] == key
+    assert origin["proactive_handoff_generation"] == 1
     assert content =~ "high-value non-obligation insight (`signal`)"
     refute content =~ "A background reminder needs your decision."
 
@@ -4455,6 +4462,12 @@ defmodule CommaWeb.ProactiveMailTest do
     assert payload["decision"] == "signal"
     assert payload["research"] == research
     assert payload["execution"] == execution
+
+    assert payload["delivery"] == %{
+             "app_active" => true,
+             "personal_targets" => [],
+             "notebook" => "/Comma/Notebook.md"
+           }
   end
 
   test "still.fail options stop with task_read_file: 1 stages image attachments into Router blobs and renders them in Home",
@@ -4819,6 +4832,353 @@ defmodule CommaWeb.ProactiveMailTest do
     refute text =~ "slow-1.png"
     refute text =~ "slow-2.png"
     assert text =~ "[Image: slow-3.png]"
+  end
+
+  defmodule SingleRoundRouterLLM do
+    @moduledoc false
+    @behaviour SalixAgent.LLM
+    @owner_key {__MODULE__, :owner}
+
+    def set_owner(owner), do: SystemsRuntime.PersistentTerm.put(@owner_key, owner)
+    def clear_owner, do: SystemsRuntime.PersistentTerm.erase(@owner_key)
+
+    @impl true
+    def complete(messages, tools) do
+      SystemsRuntime.Proc.send(
+        SystemsRuntime.PersistentTerm.get(@owner_key),
+        {:single_round_llm_request, SystemsRuntime.Proc.self(), messages, tools}
+      )
+
+      SystemsRuntime.Proc.receive do
+        {:single_round_llm_response, response} -> response
+      end
+    end
+  end
+
+  test "single-handoff automatic alert finishes in one Router round via end_turn reply and cancels send when notification pool closes",
+       f do
+    SystemsClock.manual()
+    prev_llm = SystemsRuntime.get_env(:salix_agent, :llm)
+    prev_idle = SystemsRuntime.get_env(:salix_agent, :session_actor_idle_ms)
+    SingleRoundRouterLLM.set_owner(SystemsRuntime.Proc.self())
+    SystemsRuntime.put_env(:salix_agent, :llm, SingleRoundRouterLLM)
+    SystemsRuntime.put_env(:salix_agent, :session_actor_idle_ms, 5_000)
+
+    on_exit(fn ->
+      SystemsClock.reset()
+      SingleRoundRouterLLM.clear_owner()
+
+      if is_nil(prev_llm),
+        do: SystemsRuntime.delete_env(:salix_agent, :llm),
+        else: SystemsRuntime.put_env(:salix_agent, :llm, prev_llm)
+
+      if is_nil(prev_idle),
+        do: SystemsRuntime.delete_env(:salix_agent, :session_actor_idle_ms),
+        else: SystemsRuntime.put_env(:salix_agent, :session_actor_idle_ms, prev_idle)
+    end)
+
+    {:ok, _ws, _ctx, home} = CommaWeb.HomeMail.context(f.user, %{}, f.ctx.group_id)
+    {:ok, agent} = SalixAgent.Control.get(f.ctx.agent_id)
+    {:ok, router_session_id} = SalixStore.RuntimeIds.persisted_router_session_id(agent)
+    key = SalixIM.MailInteraction.key("ca_owner", "single-round-ok")
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.mail_interaction(
+               f.ctx.group_id,
+               home,
+               f.user["id"],
+               f.ctx.agent_id,
+               %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "urgency" => "high",
+                 "decision" => "interrupt",
+                 "pool" => "ordinary",
+                 "reason" => "Contract needs sign-off today.",
+                 "assessment" => %{"role" => "act", "code" => false},
+                 "key" => key,
+                 "request_id" => "check:single-round-ok",
+                 "account_id" => "ca_owner",
+                 "thread_id" => "single-round-ok",
+                 "message_id" => "obs-single-round-ok",
+                 "subject" => "Contract sign-off",
+                 "source_url" => "https://mail.google.com/mail/u/0/#inbox/single-round-ok",
+                 "text" => "Please sign the contract today.",
+                 "delivery" => %{
+                   "app_active" => true,
+                   "personal_targets" => [],
+                   "notebook" => "/Comma/Notebook.md"
+                 }
+               }
+             )
+
+    # Round 1: Router immediately finishes in ONE LLM turn using end_turn(reply: im_api.internal.send_message).
+    {llm_pid, _messages, _tools} = await_single_round_llm!()
+
+    SystemsRuntime.Proc.send(
+      llm_pid,
+      {:single_round_llm_response,
+       {:assistant, "",
+        [
+          %{
+            id: "single-round-end-1",
+            name: "end_turn",
+            args: %{
+              "outcome" => "done",
+              "reply" => %{
+                "tool" => "im_api.internal.send_message",
+                "params" => %{
+                  "connect_id" => "internal",
+                  "conversation_id" => home,
+                  "content" => [
+                    %{"type" => "text", "text" => "Contract needs your sign-off today."}
+                  ]
+                }
+              }
+            }
+          }
+        ]}}
+    )
+
+    wait_until!(fn ->
+      :ok = SalixAgent.TestSupport.join_session_owner(f.ctx.agent_id, router_session_id)
+
+      case SalixAgent.InternalSessionStore.read(f.ctx.agent_id, router_session_id) do
+        {:ok, session} ->
+          last = List.last(SalixAgent.InternalSession.get(session, :messages) || [])
+          is_map(last) and SalixAgent.InternalSession.last_ack_message_id(session) == last.id
+
+        _ ->
+          false
+      end
+    end)
+
+    # Exactly 1 LLM round: no second model request arrived.
+    :ok = SalixAgent.TestSupport.join_session_owner(f.ctx.agent_id, router_session_id)
+    refute_received {:single_round_llm_request, _, _, _}
+
+    # Visible Home reply posted and MailInteraction atomically committed notify + spent 1 notification.
+    {:ok, home_msgs} =
+      SalixIM.Conversations.list_group_conversation_messages(f.ctx.group_id, home)
+
+    assert Enum.any?(home_msgs, fn m ->
+             m["actor_type"] == "agent" and
+               Enum.any?(
+                 m["content"] || [],
+                 &(&1["text"] == "Contract needs your sign-off today.")
+               )
+           end)
+
+    {:ok, conv} = SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
+    entry = SalixIM.MailInteraction.entries(conv)[key]
+    assert get_in(entry, ["decision", "decision"]) == "notify"
+    now = SystemsClock.system_time(:millisecond)
+
+    assert {:closed, _next_at} =
+             SalixIM.MailInteraction.notification_budget(conv, f.user["id"], now)
+
+    # Case 2: Notification pool closes after handoff -> single-round end_turn cancels Home send and wakes Router.
+    # Present a signal handoff while signal pool is open, then close the signal notification pool via another matter
+    # before responding to the Router's Round 1 request.
+    sig_key = SalixIM.MailInteraction.key("slack", "single-round-closed")
+    other_sig = SalixIM.MailInteraction.key("slack", "single-round-blocker")
+
+    assert {:ok, _} =
+             SalixIM.ConversationServer.mail_interaction(
+               f.ctx.group_id,
+               home,
+               f.user["id"],
+               f.ctx.agent_id,
+               %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "urgency" => "high",
+                 "decision" => "signal",
+                 "pool" => "signal",
+                 "reason" => "Interesting product signal.",
+                 "assessment" => %{"role" => "act", "signal" => true, "code" => false},
+                 "key" => sig_key,
+                 "request_id" => "check:single-round-closed",
+                 "account_id" => "slack",
+                 "thread_id" => "single-round-closed",
+                 "message_id" => "obs-sig-1",
+                 "subject" => "Signal A",
+                 "source_url" => "https://example.test/sig-a",
+                 "text" => "Signal A summary."
+               }
+             )
+
+    {llm_pid_2, _messages, _tools} = await_single_round_llm!()
+
+    # Advance past the 90s inflight TTL so another signal can notify and close the 2h signal spacing window.
+    SystemsClock.advance(95_000)
+
+    # Simulate the signal notification pool closing concurrently (e.g. another signal notified).
+    assert {:ok, _} =
+             SalixIM.ConversationServer.mail_interaction(
+               f.ctx.group_id,
+               home,
+               f.user["id"],
+               f.ctx.agent_id,
+               %{
+                 "action" => "track",
+                 "key" => other_sig,
+                 "request_id" => "track:blocker",
+                 "account_id" => "slack",
+                 "thread_id" => "single-round-blocker",
+                 "message_id" => "obs-blocker",
+                 "subject" => "Blocker",
+                 "source_url" => "https://example.test/blocker",
+                 "read" => %{
+                   "tool" => "recommendation.read",
+                   "arguments" => %{"source_id" => "slack"}
+                 }
+               }
+             )
+
+    # Force-record a signal notification spend on conv so signal pool spacing (2h) is closed.
+    {:ok, _} =
+      SalixIM.ConversationServer.mail_interaction(
+        f.ctx.group_id,
+        home,
+        f.user["id"],
+        f.ctx.agent_id,
+        %{
+          "action" => "present",
+          "automatic" => true,
+          "urgency" => "high",
+          "decision" => "signal",
+          "pool" => "signal",
+          "reason" => "Blocker signal.",
+          "assessment" => %{"role" => "act", "signal" => true, "code" => false},
+          "key" => other_sig,
+          "generation" => 1,
+          "request_id" => "check:blocker-direct",
+          "account_id" => "slack",
+          "thread_id" => "single-round-blocker",
+          "message_id" => "obs-blocker-2",
+          "subject" => "Blocker",
+          "source_url" => "https://example.test/blocker",
+          "text" => "Blocker",
+          "direct_home" => %{
+            "content" => [%{"type" => "text", "text" => "Blocker"}],
+            "reason" => "test_close_signal"
+          }
+        }
+      )
+
+    # Now Router attempts single-round end_turn reply for Signal A while signal notification pool is closed.
+    SystemsRuntime.Proc.send(
+      llm_pid_2,
+      {:single_round_llm_response,
+       {:assistant, "",
+        [
+          %{
+            id: "single-round-closed-end",
+            name: "end_turn",
+            args: %{
+              "outcome" => "done",
+              "reply" => %{
+                "tool" => "im_api.internal.send_message",
+                "params" => %{
+                  "connect_id" => "internal",
+                  "conversation_id" => home,
+                  "content" => [%{"type" => "text", "text" => "SHOULD NEVER BE SENT"}]
+                }
+              }
+            }
+          }
+        ]}}
+    )
+
+    # Router wakes for Round 2 with the exact budget-closed error and ZERO Home message sent for Signal A.
+    {llm_pid_3, retry_messages, _tools} = await_single_round_llm!()
+
+    assert Enum.any?(retry_messages, fn m ->
+             content = to_string(m[:content] || m["content"] || "")
+
+             content =~ "proactive_notification_budget_exhausted" and
+               content =~ "nothing was sent"
+           end)
+
+    {:ok, home_msgs_after} =
+      SalixIM.Conversations.list_group_conversation_messages(f.ctx.group_id, home)
+
+    refute Enum.any?(home_msgs_after, fn m ->
+             Enum.any?(m["content"] || [], &(&1["text"] == "SHOULD NEVER BE SENT"))
+           end)
+
+    # Round 2 snoozes cleanly, then Round 3 settles with no_reply.
+    future_ms = SystemsClock.system_time(:millisecond) + 3 * 60 * 60 * 1_000
+
+    SystemsRuntime.Proc.send(
+      llm_pid_3,
+      {:single_round_llm_response,
+       {:assistant, "",
+        [
+          %{
+            id: "snooze-sig-a",
+            name: "call",
+            args: %{
+              "tool" => "proactive.act",
+              "params" => %{
+                "action" => "snooze",
+                "key" => sig_key,
+                "generation" => 1,
+                "run_at" => future_ms,
+                "reason" => "signal pool closed"
+              }
+            }
+          }
+        ]}}
+    )
+
+    {llm_pid_4, _messages, _tools} = await_single_round_llm!()
+
+    SystemsRuntime.Proc.send(
+      llm_pid_4,
+      {:single_round_llm_response,
+       {:assistant, "",
+        [
+          %{
+            id: "end-after-snooze",
+            name: "end_turn",
+            args: %{"outcome" => "done", "no_reply" => true}
+          }
+        ]}}
+    )
+
+    wait_until!(fn ->
+      {:ok, conv_final} =
+        SalixIM.Conversations.get_group_conversation_record(f.ctx.group_id, home)
+
+      get_in(SalixIM.MailInteraction.entries(conv_final), [sig_key, "state"]) == "snoozed"
+    end)
+
+    {:ok, home_msgs_final} =
+      SalixIM.Conversations.list_group_conversation_messages(f.ctx.group_id, home)
+
+    refute Enum.any?(home_msgs_final, fn m ->
+             Enum.any?(m["content"] || [], &(&1["text"] == "SHOULD NEVER BE SENT"))
+           end)
+  end
+
+  defp await_single_round_llm! do
+    SystemsRuntime.Proc.receive do
+      {:single_round_llm_request, pid, messages, tools} -> {pid, messages, tools}
+    end
+  end
+
+  defp wait_until!(fun, attempts \\ 400)
+  defp wait_until!(_fun, 0), do: flunk("timed out waiting for condition")
+
+  defp wait_until!(fun, attempts) do
+    if fun.() do
+      :ok
+    else
+      SystemsClock.advance(5)
+      wait_until!(fun, attempts - 1)
+    end
   end
 
   # The toolkit's one consent receipt, or nil.

@@ -263,7 +263,7 @@ test "P1-216 P2-313 Drive: while the listing is read it says so, never an empty 
   debug_assert(shows(t, "one.txt") && !shows(t, drive_truncated_words()), "listed whole: no note")
   m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: false, error: "", truncated: true })))
   t.run_shown(300.0)
-  debug_assert(shows(t, drive_truncated_words()) && dg_y(t, drive_truncated_words()) > dg_y(t, "one.txt"), "cut short: the note after the rows")
+  debug_assert(shows(t, drive_truncated_words()) && dg_y(t, drive_truncated_words()) < dg_y(t, "one.txt"), "cut short: the status banner sits above the rows")
   t.dispose()
 }
 
@@ -285,7 +285,7 @@ test "P2-110 Drive rail: dragged 100 wider it is 420, kept as Drive opens again;
   // more than the pane leaves beside the rail (DriveRoute.tsx `bar.offsetWidth > route.clientWidth - spaceRailWidth`))
   let deleted : Array[String] = []
   let made : Array[String] = []
-  set_drive_writer(Some(DriveWriter::{ delete: fn(ids : Array[String]) { for i in ids { deleted.push(i) } }, new_folder: fn(_s : String, _p : Array[String], n : String) { made.push(n) } }))
+  set_drive_writer(Some(DriveWriter::{ delete: fn(ids : Array[String]) { for i in ids { deleted.push(i) } }, new_folder: fn(_s : String, _p : Array[String], n : String) { made.push(n) }, delete_with_etag: None, can_new_folder: true }))
   let m3 = comma_app_state::AppModel::new(route=comma_app_state::Route::Place(comma_app_state::Nav::Drive))
   m3.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(drive_rail_pref, "480"))))
   let (_m3, _fx3, t3) = dg_drive([dg_file("f-1", "one.txt")], w=960.0, h=800.0, m=m3)

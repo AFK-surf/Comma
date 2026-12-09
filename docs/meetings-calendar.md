@@ -178,6 +178,7 @@ A person can ask the Router (`meeting.join`) to join a Google Meet from a Comma 
 - Router `meeting.join` reads the current or recent (<15m) human message; `meeting.leave` works from `user_chat` and Meeting Tasks. Telegram/Signal mirror status/notes (plain text on Signal; <=4,000-char idempotent chunks on Telegram).
 - Personal bot joins (guest mode) run directly on `native_runtime` with configured `bot_name`, `caption_language`, active-call concurrency cap (`429`, excluding `processing`), and `max_duration_seconds`.
 - Opted-in joins sync `Comma.LiveStatuses`, track `metadata.cloud_meeting.phase` (closing the Task on terminal phase), post with empty `delivery_filter` (never waking Worker), and publish `summary.md`, `transcript.txt`, `transcript.json`, and optional `audio.ogg`.
+- `GET .../upcoming-meetings` projects next-24h meetings (<=20) from collected Google/Outlook `MemberSourceItems` (no provider calls) for client reminders, join links, and bot status.
 
 Keep online replay and provider checks off real meetings without owner approval.
 A replay fixture proves no provider permission or deployed network access.

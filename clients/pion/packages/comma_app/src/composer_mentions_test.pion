@@ -11,7 +11,7 @@ fn mention_home() -> comma_app_state::AppModel {
   let m = comma_app_state::AppModel::new(chat=[said_msg("m1", "hello")])
   m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
     ..comma_app_state::settings_feed_empty,
-    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4"] }] }),
+    models: Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, place: "", reply_style: "", listed: true, profiles: [comma_app_state::ProfileRow::{ ..comma_app_state::profile_row_empty, id: "p1", name: "Work", source: "anthropic", models: ["claude-opus-4"] }], models: [comma_app_state::PickModel::{ id: "claude-opus-4", name: "Claude Opus 4", family: "Claude", vendor: "anthropic", efforts: [], serving: ["p1"] }] }),
     people: Some([comma_app_state::PersonRow::{ id: "u-mia", name: "Mia Chen", email: "mia@example.com", sends: None, receives: "", blocked: false }]),
   })))
   let rows : Array[comma_app_state::MentionRow] = []
@@ -23,6 +23,7 @@ fn mention_home() -> comma_app_state::AppModel {
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
     ..comma_app_state::routines_none,
     state: "fresh",
+    has_snapshot: true,
     cards: [comma_app_state::RoutineCard::{ id: "c-1", title: "Linear", template: "text-list@1", fallback_text: "", items: [
       comma_app_state::RoutineItem::{ id: "r1", title: "Review the spec", text: "", action: None, source_id: "", source_url: "", image_url: "", detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, link_href: "https://x.io/a(b)", link_label: "Spec" } },
     ] }],
@@ -166,6 +167,7 @@ test "Edit in chat: the card's text staged as a tile, the words kept; × takes i
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
     ..comma_app_state::routines_none,
     state: "fresh",
+    has_snapshot: true,
     cards: [comma_app_state::RoutineCard::{ id: "c-lin", title: "Linear", template: "text-list@1", fallback_text: "", items: [
       comma_app_state::RoutineItem::{ id: "r1", title: "Review the next mock issue", text: "Review COMMA-NEXT", action: Some(comma_app_state::RoutineAction::{ kind: "send_to_comma", label: "", prompt: "Look into it", href: "" }), source_id: "s-r1", source_url: "https://linear.app/acme/issue/COMMA-2", image_url: "", detail: comma_app_state::RoutineDetail::{ ..comma_app_state::routine_detail_none, quote: "Review COMMA-NEXT", link_href: "https://linear.app/acme/issue/COMMA-2", source_name: "Linear", app_id: "linear" } },
     ] }],

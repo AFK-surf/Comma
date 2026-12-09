@@ -1,0 +1,716 @@
+// Remote Agent Browser state, placement geometry, and address validation in `comma_app_state`, 1:1 with
+// `clients/packages/app/src/components/chat/conversation/browser/agentBrowserPlace.ts`,
+// `FloatingAgentBrowser.tsx`, `DockedAgentBrowser.tsx`, `browserInput.ts`, and `AgentBrowserPanel.tsx` (#6949, #6944).
+
+import "signals"
+
+pub let agent_browser_edge : Double = 16.0
+pub let agent_browser_min_width : Double = 360.0
+pub let agent_browser_default_width : Double = 720.0
+
+#derive(Eq, Debug)
+pub enum AgentBrowserPlace {
+  Closed
+  Floating
+  Docked
+}
+
+#derive(Eq, Debug)
+pub enum AgentBrowserStatus {
+  Loading
+  Connecting
+  Agent
+  Waiting
+  Human
+  Disconnected
+}
+
+#derive(Eq, Debug)
+pub enum AgentBrowserError {
+  Tabs
+  Stream
+  Control
+  Busy
+  QueueFull
+  Input
+}
+
+#derive(Eq, Debug)
+pub struct FloatingSpot {
+  pub x : Double
+  pub y : Double
+  pub width : Double
+}
+
+#derive(Eq, Debug)
+pub struct FloatingArea {
+  pub width : Double
+  pub height : Double
+  pub top : Double
+}
+
+#derive(Eq, Debug)
+pub struct FloatingShape {
+  pub chrome : Double
+  pub ratio : Double
+}
+
+#derive(Eq, Debug)
+pub struct PlacedWindow {
+  pub x : Double
+  pub y : Double
+  pub width : Double
+  pub height : Double
+}
+
+fn ab_max(a : Double, b : Double) -> Double {
+  if a > b { a } else { b }
+}
+
+fn ab_min(a : Double, b : Double) -> Double {
+  if a < b { a } else { b }
+}
+
+fn ab_min3(a : Double, b : Double, c : Double) -> Double {
+  ab_min(a, ab_min(b, c))
+}
+
+///|
+/// Where the floating Agent Browser sits and how large (`FloatingAgentBrowser.tsx` `placeWindow`):
+/// as wide as the reader made it, its height following its content (`chrome + width / ratio`), inside the chat
+/// below its header. A window too tall for the chat gets narrower so its whole screen still shows.
+pub fn place_agent_browser_window(spot : FloatingSpot, area : FloatingArea, shape : FloatingShape) -> PlacedWindow {
+  let edge = agent_browser_edge
+  let ratio = if shape.ratio > 0.05 { shape.ratio } else { 16.0 / 9.0 }
+  let top = area.top + edge
+  let tallest = ab_max(0.0, area.height - top - edge)
+  let fitting = ab_max(0.0, (tallest - shape.chrome) * ratio)
+  let widest = ab_max(0.0, area.width - 2.0 * edge)
+  let width = ab_max(
+    ab_min3(agent_browser_min_width, widest, fitting),
+    ab_min3(spot.width, widest, fitting),
+  )
+  let height = shape.chrome + width / ratio
+  PlacedWindow::{
+    width,
+    height,
+    x: ab_max(edge, ab_min(spot.x, area.width - width - edge)),
+    y: ab_max(top, ab_min(spot.y, area.height - height - edge)),
+  }
+}
+
+///|
+/// Where the floating Agent Browser first opens (`FloatingAgentBrowser.tsx` `defaultSpot`):
+/// at the top right under the chat's header, as wide as fits.
+pub fn default_agent_browser_spot(area : FloatingArea) -> FloatingSpot {
+  let edge = agent_browser_edge
+  let width = ab_min(agent_browser_default_width, ab_max(0.0, area.width - 2.0 * edge))
+  FloatingSpot::{ x: area.width - width - edge, y: area.top + edge, width }
+}
+
+///|
+/// A docked Agent Browser tab in the Chat Sidebar (`ChatSidebarAgentBrowserPage`).
+#derive(Eq, Debug)
+pub struct AgentBrowserSideTab {
+  pub id : String
+  pub workspace_id : String
+  pub agent_id : String
+  pub session_id : String
+  pub conversation_id : String
+  pub participant_id : String
+}
+
+#derive(Eq, Debug)
+pub struct AgentBrowserBinding {
+  pub workspace_id : String
+  pub agent_id : String
+  pub session_id : String
+  pub conversation_id : String
+  pub participant_id : String
+  pub shared_storage : Bool
+}
+
+pub fn AgentBrowserBinding::key(self : AgentBrowserBinding) -> String {
+  self.workspace_id + ":" + self.agent_id + ":" + self.session_id
+}
+
+#derive(Eq, Debug)
+pub struct AgentBrowserTab {
+  pub tab_id : String
+  pub title : String
+  pub url : String
+}
+
+#derive(Eq, Debug)
+pub struct AgentBrowserState {
+  // Current conversation's own discovered ready browser (drives the task header trigger only).
+  pub header_binding : Option[AgentBrowserBinding]
+  // Active/docked browser panel's binding (owns the open Floating/Docked view independently of navigation).
+  pub binding : Option[AgentBrowserBinding]
+  // Independent docked browser memory keyed by `AgentBrowserBinding::key()` (`agentBrowserPlace.ts`).
+  pub docked_bindings : Array[AgentBrowserBinding]
+  pub place : AgentBrowserPlace
+  pub spot : Option[FloatingSpot]
+  pub tabs : Array[AgentBrowserTab]
+  pub tab : String
+  pub status : AgentBrowserStatus
+  pub controlling : Bool
+  pub error : Option[AgentBrowserError]
+  pub storage_error : Option[String]
+  pub pending : Bool
+  pub has_frame : Bool
+  pub frame_width : Double
+  pub frame_height : Double
+  pub frame_seq : Int
+  pub frame_data : String
+}
+
+pub fn agent_browser_empty() -> AgentBrowserState {
+  AgentBrowserState::{
+    header_binding: None,
+    binding: None,
+    docked_bindings: [],
+    place: AgentBrowserPlace::Closed,
+    spot: None,
+    tabs: [],
+    tab: "",
+    status: AgentBrowserStatus::Loading,
+    controlling: false,
+    error: None,
+    storage_error: None,
+    pending: false,
+    has_frame: false,
+    frame_width: 1280.0,
+    frame_height: 720.0,
+    frame_seq: 0,
+    frame_data: "",
+  }
+}
+
+#derive(Eq, Debug)
+pub enum AgentBrowserAct {
+  SetBinding(Option[AgentBrowserBinding])
+  SetHeaderBinding(Option[AgentBrowserBinding])
+  CloseOwnedBrowser(String, String)
+  OpenFromHeader
+  LeaveConversation
+  SetPlace(AgentBrowserPlace)
+  SetSpot(FloatingSpot)
+  ViewUpdated(AgentBrowserState)
+  SelectTab(String)
+  Reconnect
+  ToggleControl
+  Navigate(String)
+  SendText(String)
+  Mouse(String, Double, Double, String)
+  Wheel(Double, Double, Double, Double)
+  Key(String, String, Int)
+  CloseBrowser
+  ClearStorage
+  Refresh
+}
+
+#derive(Eq, Debug)
+pub enum AgentBrowserFx {
+  OpenView(String, String, String)
+  CloseView
+  SelectTab(String)
+  Reconnect
+  Command(String)
+  Navigate(String)
+  SendText(String)
+  Mouse(String, Double, Double, String)
+  Wheel(Double, Double, Double, Double)
+  Key(String, String, Int)
+  Refresh
+}
+
+fn ab_is_ws(c : Int) -> Bool {
+  c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0x0C || c == 0x0B
+}
+
+fn ab_is_scheme_lead(c : Int) -> Bool {
+  (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+}
+
+fn ab_is_scheme_char(c : Int) -> Bool {
+  ab_is_scheme_lead(c) || (c >= 0x30 && c <= 0x39) || c == 0x2B || c == 0x2D || c == 0x2E
+}
+
+fn ab_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let out = if c >= 0x41 && c <= 0x5A { c + 32 } else { c }
+    sb.write_byte(out.to_byte())
+  }
+  sb.to_string()
+}
+
+///|
+/// 1:1 port of `browserInput.ts` `addressInput`: returns normalized `http://` or `https://` URL or None.
+pub fn agent_browser_address_url(text : String) -> Option[String] {
+  let typed = text.trim()
+  if typed.length() == 0 || typed.length() > 4096 {
+    return None
+  }
+  for i in 0..<typed.length() {
+    if ab_is_ws(typed.code_unit_at(i)) {
+      return None
+    }
+  }
+  let mut has_scheme = false
+  if ab_is_scheme_lead(typed.code_unit_at(0)) {
+    let mut i = 1
+    while i < typed.length() && ab_is_scheme_char(typed.code_unit_at(i)) {
+      i += 1
+    }
+    if i < typed.length() && typed.code_unit_at(i) == 0x3A {
+      let after = i + 1
+      if after + 1 < typed.length() && typed.code_unit_at(after) == 0x2F && typed.code_unit_at(after + 1) == 0x2F {
+        has_scheme = true
+      } else if after < typed.length() {
+        let next = typed.code_unit_at(after)
+        if !(next >= 0x30 && next <= 0x39) {
+          has_scheme = true
+        }
+      } else {
+        has_scheme = true
+      }
+    }
+  }
+  let candidate = if has_scheme { typed } else { "https://" + typed }
+  let lower = ab_lower(candidate)
+  let (scheme, rest) = if lower.starts_with("https://") {
+    ("https://", candidate.slice(8, candidate.length()))
+  } else if lower.starts_with("http://") {
+    ("http://", candidate.slice(7, candidate.length()))
+  } else {
+    return None
+  }
+  if rest.length() == 0 {
+    return None
+  }
+  let first = rest.code_unit_at(0)
+  if first == 0x2F || first == 0x3F || first == 0x23 || ab_is_ws(first) {
+    return None
+  }
+  Some(scheme + rest)
+}
+
+///|
+/// Shown address in the address bar (`AgentBrowserPanel.tsx` `shownAddress`): blank tab (`""` or `"about:blank"`) shows none.
+pub fn agent_browser_shown_address(url : String) -> String {
+  if url == "" || url == "about:blank" { "" } else { url }
+}
+
+///|
+/// Strips `http://` or `https://` for read-only display (`AgentBrowserPanel.tsx:254`).
+pub fn agent_browser_display_address(url : String, controlling : Bool) -> String {
+  let shown = agent_browser_shown_address(url)
+  if controlling || shown == "" {
+    return shown
+  }
+  let lower = ab_lower(shown)
+  if lower.starts_with("https://") {
+    shown.slice(8, shown.length())
+  } else if lower.starts_with("http://") {
+    shown.slice(7, shown.length())
+  } else {
+    shown
+  }
+}
+
+fn ab_docked_without(list : Array[AgentBrowserBinding], key : String) -> Array[AgentBrowserBinding] {
+  let out : Array[AgentBrowserBinding] = []
+  for item in list {
+    if item.key() != key {
+      out.push(item)
+    }
+  }
+  out
+}
+
+fn ab_docked_put(list : Array[AgentBrowserBinding], b : AgentBrowserBinding) -> Array[AgentBrowserBinding] {
+  let out = ab_docked_without(list, b.key())
+  out.push(b)
+  out
+}
+
+fn ab_same_owner(a : AgentBrowserBinding, conv : String, part : String) -> Bool {
+  a.conversation_id == conv && (part == "" || a.participant_id == "" || a.participant_id == part)
+}
+
+fn AppModel::close_docked_agent_browser_tab(self : AppModel, key : String) -> Unit {
+  if key == "" {
+    return
+  }
+  let _ = self.sidebar_close(["agent-browser:" + key])
+}
+
+fn AppModel::agent_browser_acted(self : AppModel, a : AgentBrowserAct) -> Array[Effect] {
+  let cur = signals::untracked(fn() { self.agent_browser.get() })
+  match a {
+    AgentBrowserAct::SetBinding(binding) => {
+      let prev_key = match cur.binding { Some(b) => b.key(); None => "" }
+      let next_key = match binding { Some(b) => b.key(); None => "" }
+      if prev_key == next_key {
+        let docked = match binding {
+          Some(b) if cur.place == AgentBrowserPlace::Docked => ab_docked_put(cur.docked_bindings, b)
+          _ => cur.docked_bindings
+        }
+        self.agent_browser.set(AgentBrowserState::{ ..cur, header_binding: binding, binding, docked_bindings: docked })
+        return []
+      }
+      if prev_key != "" {
+        self.close_docked_agent_browser_tab(prev_key)
+      }
+      let docked = if prev_key != "" { ab_docked_without(cur.docked_bindings, prev_key) } else { cur.docked_bindings }
+      self.agent_browser.set(AgentBrowserState::{
+        ..agent_browser_empty(),
+        header_binding: binding,
+        binding,
+        docked_bindings: docked,
+        spot: cur.spot,
+      })
+      if cur.place != AgentBrowserPlace::Closed {
+        [Effect::AgentBrowser(AgentBrowserFx::CloseView)]
+      } else {
+        []
+      }
+    }
+    AgentBrowserAct::SetHeaderBinding(hb) => {
+      // Updates the current conversation's header slot; if the same (conversation, participant) swapped to a new
+      // session, close the superseded docked/active view immediately; never disturb another task's docked view.
+      let cur_key = match cur.binding { Some(b) => b.key(); None => "" }
+      let hb_key = match hb { Some(b) => b.key(); None => "" }
+      let mut docked = cur.docked_bindings
+      let mut swapped_active = false
+      match hb {
+        Some(new_b) => {
+          let next_docked : Array[AgentBrowserBinding] = []
+          for d in docked {
+            if ab_same_owner(d, new_b.conversation_id, new_b.participant_id) && d.key() != new_b.key() {
+              self.close_docked_agent_browser_tab(d.key())
+              if cur_key == d.key() {
+                swapped_active = true
+              }
+            } else if d.key() == new_b.key() {
+              next_docked.push(new_b)
+            } else {
+              next_docked.push(d)
+            }
+          }
+          docked = next_docked
+          match cur.binding {
+            Some(cb) if ab_same_owner(cb, new_b.conversation_id, new_b.participant_id) && cb.key() != new_b.key() =>
+              swapped_active = true
+            _ => ()
+          }
+        }
+        None => ()
+      }
+      if swapped_active {
+        let was_open = cur.place != AgentBrowserPlace::Closed
+        if docked.length() > 0 {
+          let keep = docked[docked.length() - 1]
+          self.agent_browser.set(AgentBrowserState::{
+            ..agent_browser_empty(),
+            header_binding: hb,
+            binding: Some(keep),
+            docked_bindings: docked,
+            place: AgentBrowserPlace::Docked,
+            spot: cur.spot,
+          })
+          return if was_open {
+            [Effect::AgentBrowser(AgentBrowserFx::CloseView), Effect::AgentBrowser(AgentBrowserFx::OpenView(keep.workspace_id, keep.agent_id, keep.session_id))]
+          } else {
+            [Effect::AgentBrowser(AgentBrowserFx::OpenView(keep.workspace_id, keep.agent_id, keep.session_id))]
+          }
+        }
+        self.agent_browser.set(AgentBrowserState::{
+          ..agent_browser_empty(),
+          header_binding: hb,
+          binding: hb,
+          docked_bindings: docked,
+          spot: cur.spot,
+        })
+        return if was_open { [Effect::AgentBrowser(AgentBrowserFx::CloseView)] } else { [] }
+      }
+      if cur.place == AgentBrowserPlace::Docked {
+        let next_binding = if cur_key != "" && cur_key == hb_key { hb } else { cur.binding }
+        self.agent_browser.set(AgentBrowserState::{ ..cur, header_binding: hb, binding: next_binding, docked_bindings: docked })
+        return []
+      }
+      if cur.place == AgentBrowserPlace::Floating && cur_key != hb_key {
+        if docked.length() > 0 {
+          let keep = docked[docked.length() - 1]
+          self.agent_browser.set(AgentBrowserState::{
+            ..agent_browser_empty(),
+            header_binding: hb,
+            binding: Some(keep),
+            docked_bindings: docked,
+            place: AgentBrowserPlace::Docked,
+            spot: cur.spot,
+          })
+          return [Effect::AgentBrowser(AgentBrowserFx::CloseView), Effect::AgentBrowser(AgentBrowserFx::OpenView(keep.workspace_id, keep.agent_id, keep.session_id))]
+        }
+        self.agent_browser.set(AgentBrowserState::{ ..agent_browser_empty(), header_binding: hb, binding: hb, docked_bindings: docked, spot: cur.spot })
+        return [Effect::AgentBrowser(AgentBrowserFx::CloseView)]
+      }
+      self.agent_browser.set(AgentBrowserState::{ ..cur, header_binding: hb, binding: hb, docked_bindings: docked })
+      []
+    }
+    AgentBrowserAct::CloseOwnedBrowser(conv, part) => {
+      let next_docked : Array[AgentBrowserBinding] = []
+      for d in cur.docked_bindings {
+        if ab_same_owner(d, conv, part) {
+          self.close_docked_agent_browser_tab(d.key())
+        } else {
+          next_docked.push(d)
+        }
+      }
+      let owned = match cur.binding {
+        Some(bind) => ab_same_owner(bind, conv, part)
+        None => false
+      }
+      if owned {
+        let prev_key = match cur.binding { Some(b) => b.key(); None => "" }
+        if cur.place == AgentBrowserPlace::Docked && prev_key != "" {
+          self.close_docked_agent_browser_tab(prev_key)
+        }
+        if next_docked.length() > 0 {
+          let keep = next_docked[next_docked.length() - 1]
+          self.agent_browser.set(AgentBrowserState::{
+            ..agent_browser_empty(),
+            binding: Some(keep),
+            docked_bindings: next_docked,
+            place: AgentBrowserPlace::Docked,
+            spot: cur.spot,
+          })
+          return [Effect::AgentBrowser(AgentBrowserFx::CloseView), Effect::AgentBrowser(AgentBrowserFx::OpenView(keep.workspace_id, keep.agent_id, keep.session_id))]
+        }
+        self.agent_browser.set(AgentBrowserState::{ ..agent_browser_empty(), docked_bindings: next_docked, spot: cur.spot })
+        if cur.place != AgentBrowserPlace::Closed {
+          return [Effect::AgentBrowser(AgentBrowserFx::CloseView)]
+        }
+        return []
+      }
+      if cur.place == AgentBrowserPlace::Floating {
+        if next_docked.length() > 0 {
+          let keep = next_docked[next_docked.length() - 1]
+          self.agent_browser.set(AgentBrowserState::{
+            ..agent_browser_empty(),
+            binding: Some(keep),
+            docked_bindings: next_docked,
+            place: AgentBrowserPlace::Docked,
+            spot: cur.spot,
+          })
+          return [Effect::AgentBrowser(AgentBrowserFx::CloseView), Effect::AgentBrowser(AgentBrowserFx::OpenView(keep.workspace_id, keep.agent_id, keep.session_id))]
+        }
+        self.agent_browser.set(AgentBrowserState::{ ..agent_browser_empty(), docked_bindings: next_docked, spot: cur.spot })
+        return [Effect::AgentBrowser(AgentBrowserFx::CloseView)]
+      }
+      if cur.place == AgentBrowserPlace::Docked {
+        self.agent_browser.set(AgentBrowserState::{ ..cur, header_binding: None, docked_bindings: next_docked })
+        return []
+      }
+      self.agent_browser.set(AgentBrowserState::{ ..cur, header_binding: None, binding: None, docked_bindings: next_docked })
+      []
+    }
+    AgentBrowserAct::OpenFromHeader => {
+      let hb = match cur.header_binding {
+        Some(b) => b
+        None => return []
+      }
+      let cur_key = match cur.binding { Some(b) => b.key(); None => "" }
+      if cur.place != AgentBrowserPlace::Closed && cur_key == hb.key() {
+        let docked = ab_docked_without(cur.docked_bindings, cur_key)
+        if cur.place == AgentBrowserPlace::Docked {
+          self.close_docked_agent_browser_tab(cur_key)
+        }
+        if docked.length() > 0 {
+          let keep = docked[docked.length() - 1]
+          self.agent_browser.set(AgentBrowserState::{
+            ..agent_browser_empty(),
+            header_binding: Some(hb),
+            binding: Some(keep),
+            docked_bindings: docked,
+            place: AgentBrowserPlace::Docked,
+            spot: cur.spot,
+          })
+          return [Effect::AgentBrowser(AgentBrowserFx::CloseView), Effect::AgentBrowser(AgentBrowserFx::OpenView(keep.workspace_id, keep.agent_id, keep.session_id))]
+        }
+        self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: docked, place: AgentBrowserPlace::Closed })
+        return [Effect::AgentBrowser(AgentBrowserFx::CloseView)]
+      }
+      // Opening B's floating browser while A is docked preserves A in `docked_bindings` and keeps A's sidebar tab.
+      let fx : Array[Effect] = []
+      if cur.place == AgentBrowserPlace::Floating {
+        fx.push(Effect::AgentBrowser(AgentBrowserFx::CloseView))
+      }
+      self.agent_browser.set(AgentBrowserState::{
+        ..agent_browser_empty(),
+        header_binding: Some(hb),
+        binding: Some(hb),
+        docked_bindings: cur.docked_bindings,
+        place: AgentBrowserPlace::Floating,
+        spot: cur.spot,
+      })
+      fx.push(Effect::AgentBrowser(AgentBrowserFx::OpenView(hb.workspace_id, hb.agent_id, hb.session_id)))
+      fx
+    }
+    AgentBrowserAct::LeaveConversation => {
+      // Leaving a conversation clears the header slot and closes Floating; any Docked browser is preserved/restored.
+      if cur.place == AgentBrowserPlace::Docked {
+        if cur.header_binding is Some(_) {
+          self.agent_browser.set(AgentBrowserState::{ ..cur, header_binding: None })
+        }
+        return []
+      }
+      if cur.place == AgentBrowserPlace::Floating {
+        if cur.docked_bindings.length() > 0 {
+          let keep = cur.docked_bindings[cur.docked_bindings.length() - 1]
+          self.agent_browser.set(AgentBrowserState::{
+            ..agent_browser_empty(),
+            binding: Some(keep),
+            docked_bindings: cur.docked_bindings,
+            place: AgentBrowserPlace::Docked,
+            spot: cur.spot,
+          })
+          return [Effect::AgentBrowser(AgentBrowserFx::CloseView), Effect::AgentBrowser(AgentBrowserFx::OpenView(keep.workspace_id, keep.agent_id, keep.session_id))]
+        }
+        self.agent_browser.set(AgentBrowserState::{ ..agent_browser_empty(), spot: cur.spot })
+        return [Effect::AgentBrowser(AgentBrowserFx::CloseView)]
+      }
+      if cur.header_binding is Some(_) || cur.binding is Some(_) {
+        self.agent_browser.set(AgentBrowserState::{ ..cur, header_binding: None, binding: None })
+      }
+      []
+    }
+    AgentBrowserAct::SetPlace(place) => {
+      let b = match cur.binding {
+        Some(b) => b
+        None => {
+          self.agent_browser.set(AgentBrowserState::{ ..cur, place: AgentBrowserPlace::Closed })
+          return []
+        }
+      }
+      if cur.place == place {
+        return []
+      }
+      let was_closed = cur.place == AgentBrowserPlace::Closed
+      let was_docked = cur.place == AgentBrowserPlace::Docked
+      let next_docked = if place == AgentBrowserPlace::Docked {
+        ab_docked_put(cur.docked_bindings, b)
+      } else {
+        ab_docked_without(cur.docked_bindings, b.key())
+      }
+      if place == AgentBrowserPlace::Closed && !was_docked && next_docked.length() > 0 {
+        let keep = next_docked[next_docked.length() - 1]
+        self.agent_browser.set(AgentBrowserState::{
+          ..agent_browser_empty(),
+          header_binding: cur.header_binding,
+          binding: Some(keep),
+          docked_bindings: next_docked,
+          place: AgentBrowserPlace::Docked,
+          spot: cur.spot,
+        })
+        return [Effect::AgentBrowser(AgentBrowserFx::CloseView), Effect::AgentBrowser(AgentBrowserFx::OpenView(keep.workspace_id, keep.agent_id, keep.session_id))]
+      }
+      self.agent_browser.set(AgentBrowserState::{ ..cur, docked_bindings: next_docked, place })
+      let fx : Array[Effect] = []
+      if place == AgentBrowserPlace::Docked {
+        let side = SideTab::AgentBrowser(AgentBrowserSideTab::{
+          id: b.key(),
+          workspace_id: b.workspace_id,
+          agent_id: b.agent_id,
+          session_id: b.session_id,
+          conversation_id: b.conversation_id,
+          participant_id: b.participant_id,
+        })
+        for e in self.sidebar_open_tab(side) {
+          fx.push(e)
+        }
+      } else if was_docked {
+        self.close_docked_agent_browser_tab(b.key())
+      }
+      if place == AgentBrowserPlace::Closed {
+        fx.push(Effect::AgentBrowser(AgentBrowserFx::CloseView))
+      } else if was_closed {
+        fx.push(Effect::AgentBrowser(AgentBrowserFx::OpenView(b.workspace_id, b.agent_id, b.session_id)))
+      }
+      fx
+    }
+    AgentBrowserAct::SetSpot(spot) => {
+      self.agent_browser.set(AgentBrowserState::{ ..cur, spot: Some(spot) })
+      []
+    }
+    AgentBrowserAct::ViewUpdated(next) => {
+      self.agent_browser.set(AgentBrowserState::{
+        ..next,
+        header_binding: cur.header_binding,
+        binding: cur.binding,
+        docked_bindings: cur.docked_bindings,
+        place: cur.place,
+        spot: cur.spot,
+      })
+      []
+    }
+    AgentBrowserAct::SelectTab(tab) => [Effect::AgentBrowser(AgentBrowserFx::SelectTab(tab))]
+    AgentBrowserAct::Reconnect => [Effect::AgentBrowser(AgentBrowserFx::Reconnect)]
+    AgentBrowserAct::ToggleControl => {
+      if cur.tab == "" || cur.pending {
+        return []
+      }
+      let op = if cur.controlling { "return_control" } else { "take_control" }
+      [Effect::AgentBrowser(AgentBrowserFx::Command(op))]
+    }
+    AgentBrowserAct::Navigate(url) => {
+      if !cur.controlling {
+        return []
+      }
+      match agent_browser_address_url(url) {
+        Some(norm) => [Effect::AgentBrowser(AgentBrowserFx::Navigate(norm))]
+        None => []
+      }
+    }
+    AgentBrowserAct::SendText(text) => {
+      if !cur.controlling || text == "" {
+        return []
+      }
+      [Effect::AgentBrowser(AgentBrowserFx::SendText(text))]
+    }
+    AgentBrowserAct::Mouse(kind, x, y, button) => {
+      if !cur.controlling {
+        return []
+      }
+      [Effect::AgentBrowser(AgentBrowserFx::Mouse(kind, x, y, button))]
+    }
+    AgentBrowserAct::Wheel(x, y, dx, dy) => {
+      if !cur.controlling {
+        return []
+      }
+      [Effect::AgentBrowser(AgentBrowserFx::Wheel(x, y, dx, dy))]
+    }
+    AgentBrowserAct::Key(kind, key, mods) => {
+      if !cur.controlling || key == "" {
+        return []
+      }
+      [Effect::AgentBrowser(AgentBrowserFx::Key(kind, key, mods))]
+    }
+    AgentBrowserAct::CloseBrowser => {
+      if cur.binding is None || cur.pending {
+        return []
+      }
+      [Effect::AgentBrowser(AgentBrowserFx::Command("close"))]
+    }
+    AgentBrowserAct::ClearStorage => {
+      if cur.binding is None || cur.pending {
+        return []
+      }
+      [Effect::AgentBrowser(AgentBrowserFx::Command("clear_storage"))]
+    }
+    AgentBrowserAct::Refresh => [Effect::AgentBrowser(AgentBrowserFx::Refresh)]
+  }
+}

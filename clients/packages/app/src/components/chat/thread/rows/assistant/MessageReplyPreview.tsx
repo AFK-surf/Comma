@@ -3,10 +3,13 @@ import { toast } from "@comma/ui/components/toast";
 import { memo, useContext, useState } from "react";
 import type { ChatReplyPreview } from "@comma/chat-contract";
 import type { ChatMessage } from "@comma/core/chat";
+import { CommaAuthContext } from "../../../../auth-context";
+import { usePersonName } from "../../../../people/usePersonName";
 import { replyExcerpt } from "../../replies/replyExcerpt";
 import {
   ThreadDefaultActorRoleContext,
   ThreadReplyActionsContext,
+  ThreadWorkerNameContext,
 } from "../../threadContexts";
 import { MessageAvatar } from "../MessageAvatar";
 
@@ -32,10 +35,31 @@ export const MessageReplyPreview = memo(function MessageReplyPreview({
 }) {
   const context = useContext(ThreadReplyActionsContext);
   const defaultRole = useContext(ThreadDefaultActorRoleContext);
+  const collaborative = Boolean(useContext(ThreadWorkerNameContext));
+  const auth = useContext(CommaAuthContext);
   const messagesApi = useCommaMessages();
   const [loading, setLoading] = useState(false);
   const avatarSource = target ?? preview;
   const showAvatar = variant !== "user" && defaultRole !== "router";
+  const otherWriter =
+    avatarSource?.role === "user" &&
+    avatarSource.createdBy &&
+    avatarSource.createdBy !== "current" &&
+    avatarSource.createdBy !== auth?.userId
+      ? avatarSource.createdBy
+      : undefined;
+  const guestWriter = otherWriter?.startsWith("guest:") ?? false;
+  const namedWriter = guestWriter || Boolean(avatarSource?.authorName);
+  const resolvedOtherName =
+    usePersonName(namedWriter ? undefined : otherWriter) ?? avatarSource?.authorName;
+  const authorLabel =
+    avatarSource?.role === "user"
+      ? otherWriter
+        ? (resolvedOtherName ?? messagesApi.people_member_unnamed())
+        : collaborative
+          ? messagesApi.people_member_you_tag()
+          : undefined
+      : undefined;
   const text = target
     ? replyExcerpt(target, messagesApi, { preferQuestion })
     : preview
@@ -52,7 +76,9 @@ export const MessageReplyPreview = memo(function MessageReplyPreview({
       data-reply-preview-target={targetId}
       data-reply-preview-variant={variant === "user" ? "user" : undefined}
       data-preview-avatar-hidden={!showAvatar || undefined}
-      aria-label={messagesApi.chat_reply_view({ message: text })}
+      aria-label={messagesApi.chat_reply_view({
+        message: authorLabel ? `${authorLabel}: ${text}` : text,
+      })}
       disabled={loading || (!target && !context?.canLoad)}
       aria-busy={loading || undefined}
       onPointerEnter={(event) => {
@@ -83,6 +109,7 @@ export const MessageReplyPreview = memo(function MessageReplyPreview({
       {showAvatar ? (
         <MessageAvatar
           createdBy={avatarSource?.createdBy}
+          displayName={authorLabel}
           actorRole={
             avatarSource && avatarSource.role !== "user"
               ? (avatarSource.actorRole ?? defaultRole)
@@ -95,6 +122,9 @@ export const MessageReplyPreview = memo(function MessageReplyPreview({
         />
       ) : null}
       <span className="comma-chat-reply-preview-bubble">
+        {authorLabel ? (
+          <span className="comma-chat-reply-preview-author">{authorLabel}</span>
+        ) : null}
         <span className="comma-chat-reply-preview-text">{text}</span>
       </span>
     </button>

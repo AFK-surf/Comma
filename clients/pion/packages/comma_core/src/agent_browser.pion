@@ -1,0 +1,640 @@
+// Remote Agent Browser state machine in `comma_core`, 1:1 with `clients/packages/core/src/session-browsers.ts`
+// and `clients/packages/core/src/browser-views.ts` (including #6949 navigate + tabs re-read and #6944 busy error).
+//
+// Bounds: one active session-browser poll (every 10s, 10s timeout) and one active browser-view (one tabs read,
+// one SSE stream with 250ms clean-end reconnect, one control command in flight, one input command in flight,
+// at most 32 queued inputs; only the newest frame is kept).
+
+import "comma_protocol"
+import "json"
+
+#derive(Eq, Debug)
+pub struct AgentBrowserFrame {
+  pub seq : Int
+  pub data : String
+  pub width : Double
+  pub height : Double
+}
+
+#derive(Eq, Debug)
+pub struct AgentBrowserView {
+  pub workspace : String
+  pub agent : String
+  pub session : String
+  pub viewer : String
+  pub tabs : Array[comma_protocol::BrowserViewTab]
+  pub tab : String
+  // loading | connecting | agent | waiting | human | disconnected
+  pub status : String
+  pub controlling : Bool
+  pub storage_error : Option[String]
+  // tabs | stream | control | busy | queueFull | input
+  pub error : Option[String]
+  pub pending : Bool
+  pub frame : Option[AgentBrowserFrame]
+}
+
+struct AgentBrowserState {
+  // Watched conversation for session browser discovery.
+  mut watch_ws : String
+  mut watch_conv : String
+  mut watch_part : String
+  mut watch_epoch : Int
+  mut binding : Option[comma_protocol::SessionBrowserBinding]
+  // True only when the server authoritatively answered with no ready browser (e.g. HTTP 200 {"browsers":[]}).
+  mut server_empty : Bool
+  // Active browser view session (None when panel is closed), owned by `view_conv`/`view_part`.
+  mut view_open : Bool
+  mut view_conv : String
+  mut view_part : String
+  mut workspace : String
+  mut agent : String
+  mut session : String
+  mut viewer : String
+  mut tabs : Array[comma_protocol::BrowserViewTab]
+  mut tab : String
+  mut status : String
+  mut controlling : Bool
+  mut storage_error : Option[String]
+  mut error : Option[String]
+  mut pending : Bool
+  mut frame : Option[AgentBrowserFrame]
+  mut control_version : String
+  mut target : Int
+  mut stream_id : Option[Int]
+  mut stream_reader : comma_protocol::SseReader
+  mut queue : Array[comma_protocol::BrowserViewInput]
+  mut draining : Bool
+}
+
+fn new_agent_browser() -> AgentBrowserState {
+  AgentBrowserState::{
+    watch_ws: "",
+    watch_conv: "",
+    watch_part: "",
+    watch_epoch: 0,
+    binding: None,
+    server_empty: false,
+    view_open: false,
+    view_conv: "",
+    view_part: "",
+    workspace: "",
+    agent: "",
+    session: "",
+    viewer: "",
+    tabs: [],
+    tab: "",
+    status: "loading",
+    controlling: false,
+    storage_error: None,
+    error: None,
+    pending: false,
+    frame: None,
+    control_version: "",
+    target: 0,
+    stream_id: None,
+    stream_reader: comma_protocol::SseReader::new(),
+    queue: [],
+    draining: false,
+  }
+}
+
+pub fn Core::session_browser(self : Core) -> Option[comma_protocol::SessionBrowserBinding] {
+  self.live.agent_browser.binding
+}
+
+pub fn Core::session_browser_server_empty(self : Core) -> Bool {
+  self.live.agent_browser.server_empty
+}
+
+pub fn Core::browser_view(self : Core) -> Option[AgentBrowserView] {
+  let b = self.live.agent_browser
+  if !b.view_open {
+    return None
+  }
+  Some(AgentBrowserView::{
+    workspace: b.workspace,
+    agent: b.agent,
+    session: b.session,
+    viewer: b.viewer,
+    tabs: b.tabs,
+    tab: b.tab,
+    status: b.status,
+    controlling: b.controlling,
+    storage_error: b.storage_error,
+    error: b.error,
+    pending: b.pending,
+    frame: b.frame,
+  })
+}
+
+pub fn Core::version_agent_browser(self : Core) -> Int {
+  self.live.ver_agent_browser
+}
+
+fn Core::bump_agent_browser(self : Core) -> Unit {
+  self.live.ver_agent_browser = self.live.ver_agent_browser + 1
+}
+
+fn is_browser_busy_code(code : String) -> Bool {
+  code == "browser_outcome_pending" || code == "browser_driver_busy"
+}
+
+fn Core::close_agent_browser_stream(self : Core) -> Unit {
+  let b = self.live.agent_browser
+  match b.stream_id {
+    Some(id) => {
+      self.emit(Effect::CloseStream(id))
+      b.stream_id = None
+      b.stream_reader.finish()
+    }
+    None => ()
+  }
+}
+
+fn Core::forget_agent_browser(self : Core) -> Unit {
+  self.close_agent_browser_stream()
+  self.live.agent_browser = new_agent_browser()
+  self.bump_agent_browser()
+}
+
+// --- Session browser discovery (`session-browsers.ts`) ---
+
+fn Core::watch_session_browser(self : Core, workspace : String, conversation : String, participant : String) -> Unit {
+  let b = self.live.agent_browser
+  if b.watch_ws == workspace && b.watch_conv == conversation && b.watch_part == participant {
+    return
+  }
+  b.watch_ws = workspace
+  b.watch_conv = conversation
+  b.watch_part = participant
+  b.watch_epoch = b.watch_epoch + 1
+  b.binding = None
+  b.server_empty = false
+  self.bump_agent_browser()
+  if workspace != "" && conversation != "" && participant != "" {
+    self.read_session_browser(b.watch_epoch)
+  }
+}
+
+fn Core::unwatch_session_browser(self : Core) -> Unit {
+  let b = self.live.agent_browser
+  b.watch_ws = ""
+  b.watch_conv = ""
+  b.watch_part = ""
+  b.watch_epoch = b.watch_epoch + 1
+  b.binding = None
+  b.server_empty = false
+  self.bump_agent_browser()
+}
+
+fn Core::refresh_session_browser(self : Core) -> Unit {
+  let b = self.live.agent_browser
+  if b.watch_ws != "" && b.watch_conv != "" && b.watch_part != "" {
+    b.watch_epoch = b.watch_epoch + 1
+    self.read_session_browser(b.watch_epoch)
+  }
+}
+
+fn Core::read_session_browser(self : Core, epoch : Int) -> Unit {
+  let b = self.live.agent_browser
+  if epoch != b.watch_epoch || b.watch_ws == "" || b.watch_conv == "" || b.watch_part == "" {
+    return
+  }
+  let path = comma_protocol::session_browsers_path(b.watch_ws, b.watch_conv, b.watch_part)
+  let _ = self.live_request_within("GET", path, None, LiveReq::SessionBrowsers(epoch), comma_protocol::SESSION_BROWSER_TIMEOUT_MS)
+}
+
+fn Core::on_session_browsers(self : Core, epoch : Int, r : Result[json::Json, String]) -> Unit {
+  let b = self.live.agent_browser
+  if epoch != b.watch_epoch {
+    return
+  }
+  let (found, empty_ok) = match r {
+    Ok(v) =>
+      match comma_protocol::decode_session_browsers(v, "$") {
+        Ok(list) => {
+          let mut ready : Option[comma_protocol::SessionBrowserBinding] = None
+          for item in list {
+            if item.status == "ready" {
+              ready = Some(item)
+              break
+            }
+          }
+          (ready, ready is None)
+        }
+        Err(_) => (None, false)
+      }
+    Err(_) => (None, false)
+  }
+  b.binding = found
+  b.server_empty = empty_ok
+  let owned = b.view_open &&
+    b.view_conv != "" &&
+    b.view_conv == b.watch_conv &&
+    (b.view_part == "" || b.view_part == b.watch_part)
+  match found {
+    Some(item) => {
+      if b.view_open && b.agent == item.agent_id && b.session == item.session_id {
+        b.view_conv = b.watch_conv
+        b.view_part = b.watch_part
+        self.bump_agent_browser()
+      } else if owned && (b.agent != item.agent_id || b.session != item.session_id) {
+        // Same conversation/worker switched to a new browser session: close the obsolete view immediately.
+        self.close_browser_view()
+      } else {
+        self.bump_agent_browser()
+      }
+    }
+    None =>
+      if empty_ok && owned {
+        self.close_browser_view()
+      } else {
+        self.bump_agent_browser()
+      }
+  }
+  self.set_live_timer(LiveTimer::SessionBrowserPoll(epoch), comma_protocol::SESSION_BROWSER_POLL_MS)
+}
+
+fn Core::on_session_browser_poll(self : Core, epoch : Int) -> Unit {
+  let b = self.live.agent_browser
+  if epoch == b.watch_epoch && b.watch_ws != "" {
+    self.read_session_browser(epoch)
+  }
+}
+
+// --- Browser view session (`browser-views.ts`) ---
+
+fn Core::open_browser_view(self : Core, workspace : String, agent : String, session : String, viewer : String) -> Unit {
+  self.close_agent_browser_stream()
+  let b = self.live.agent_browser
+  let vid = if viewer != "" { viewer } else { self.uuid_v4() }
+  b.view_open = true
+  b.view_conv = if b.watch_ws == workspace && b.watch_conv != "" { b.watch_conv } else { "" }
+  b.view_part = if b.watch_ws == workspace && b.watch_conv != "" { b.watch_part } else { "" }
+  b.workspace = workspace
+  b.agent = agent
+  b.session = session
+  b.viewer = vid
+  b.tabs = []
+  b.tab = ""
+  b.status = "loading"
+  b.controlling = false
+  b.storage_error = None
+  b.error = None
+  b.pending = false
+  b.frame = None
+  b.control_version = ""
+  b.target = b.target + 1
+  b.queue = []
+  b.draining = false
+  self.bump_agent_browser()
+  self.browser_view_read_tabs(b.target)
+}
+
+fn Core::close_browser_view(self : Core) -> Unit {
+  self.close_agent_browser_stream()
+  let b = self.live.agent_browser
+  b.view_open = false
+  b.view_conv = ""
+  b.view_part = ""
+  b.target = b.target + 1
+  b.queue = []
+  b.draining = false
+  b.controlling = false
+  b.pending = false
+  self.bump_agent_browser()
+}
+
+fn Core::browser_view_select_tab(self : Core, tab : String) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open || tab == "" {
+    return
+  }
+  self.close_agent_browser_stream()
+  b.controlling = false
+  b.tab = tab
+  b.target = b.target + 1
+  b.queue = []
+  b.draining = false
+  self.bump_agent_browser()
+  self.browser_view_open_stream(b.target)
+}
+
+fn Core::browser_view_reconnect(self : Core) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open {
+    return
+  }
+  self.close_agent_browser_stream()
+  b.controlling = false
+  b.target = b.target + 1
+  b.queue = []
+  b.draining = false
+  self.browser_view_read_tabs(b.target)
+}
+
+fn Core::browser_view_read_tabs(self : Core, target : Int) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open || target != b.target {
+    return
+  }
+  b.control_version = ""
+  b.queue = []
+  b.tab = ""
+  b.tabs = []
+  b.controlling = false
+  b.status = "loading"
+  b.error = None
+  self.bump_agent_browser()
+  let path = comma_protocol::browser_view_path(b.workspace, b.agent, b.session)
+  let body = comma_protocol::encode_browser_command(b.viewer, "tabs", comma_protocol::jobj([]))
+  let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserTabs(target, false))
+}
+
+fn Core::on_browser_tabs(self : Core, target : Int, after_navigate : Bool, r : Result[json::Json, String]) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open || target != b.target {
+    return
+  }
+  if after_navigate {
+    // After a navigate, a failed read keeps the tabs it had (`browser-views.ts:431`).
+    match r {
+      Ok(v) =>
+        match comma_protocol::decode_browser_command_result(v, "$") {
+          Ok(res) =>
+            match res.tabs {
+              Some(tabs) => {
+                b.tabs = tabs
+                self.bump_agent_browser()
+              }
+              None => ()
+            }
+          Err(_) => ()
+        }
+      Err(_) => ()
+    }
+    self.browser_view_drain_next(target)
+    return
+  }
+  match r {
+    Ok(v) =>
+      match comma_protocol::decode_browser_command_result(v, "$") {
+        Ok(res) => {
+          let tabs = res.tabs.unwrap_or([])
+          b.tabs = tabs
+          b.tab = if tabs.length() > 0 { tabs[0].tab_id } else { "" }
+          self.bump_agent_browser()
+          self.browser_view_open_stream(target)
+        }
+        Err(_) => {
+          b.status = "disconnected"
+          b.error = Some("tabs")
+          self.bump_agent_browser()
+        }
+      }
+    Err(code) => {
+      b.status = "disconnected"
+      b.error = Some(if is_browser_busy_code(code) { "busy" } else { "tabs" })
+      self.bump_agent_browser()
+    }
+  }
+}
+
+fn Core::browser_view_open_stream(self : Core, target : Int) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open || target != b.target || b.tab == "" {
+    return
+  }
+  self.close_agent_browser_stream()
+  b.error = None
+  b.status = "connecting"
+  self.bump_agent_browser()
+  let path = comma_protocol::browser_view_events_path(b.workspace, b.agent, b.session, b.tab, b.viewer)
+  match self.open_stream(path) {
+    Some(id) => {
+      b.stream_id = Some(id)
+      b.stream_reader = comma_protocol::SseReader::new()
+    }
+    None => {
+      b.status = "disconnected"
+      b.controlling = false
+      b.error = Some("stream")
+      self.bump_agent_browser()
+    }
+  }
+}
+
+fn Core::agent_browser_stream_opened(self : Core, id : Int, status : Int, _body : Bytes) -> Bool {
+  let b = self.live.agent_browser
+  if b.stream_id != Some(id) {
+    return false
+  }
+  if status < 200 || status >= 300 {
+    self.close_agent_browser_stream()
+    b.status = "disconnected"
+    b.controlling = false
+    b.error = Some("stream")
+    self.bump_agent_browser()
+  }
+  true
+}
+
+fn Core::agent_browser_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Bool {
+  let b = self.live.agent_browser
+  if b.stream_id != Some(id) {
+    return false
+  }
+  let events : Array[comma_protocol::SseEvent] = []
+  let _ = b.stream_reader.feed(bytes, fn(e : comma_protocol::SseEvent) { events.push(e) }, fn(_i : String) { () })
+  for ev in events {
+    match comma_protocol::decode_browser_event(ev.value, "$") {
+      Ok(parsed) => {
+        b.status = if parsed.browser.control == "human" {
+          "human"
+        } else if parsed.browser.control == "handoff_pending" {
+          "waiting"
+        } else {
+          "agent"
+        }
+        if parsed.browser.updated_at >= b.control_version {
+          b.control_version = parsed.browser.updated_at
+          b.storage_error = parsed.browser.storage_error
+          b.controlling = parsed.can_control
+        }
+        match parsed.frame {
+          Some(f) => {
+            let next_seq = match b.frame {
+              Some(prev) => prev.seq + 1
+              None => 1
+            }
+            b.frame = Some(AgentBrowserFrame::{ seq: next_seq, data: f.data, width: f.width, height: f.height })
+          }
+          None => ()
+        }
+        self.bump_agent_browser()
+      }
+      Err(_) => ()
+    }
+  }
+  true
+}
+
+fn Core::agent_browser_stream_ended(self : Core, id : Int, reason : Option[String]) -> Bool {
+  let b = self.live.agent_browser
+  if b.stream_id != Some(id) {
+    return false
+  }
+  b.stream_id = None
+  b.stream_reader.finish()
+  match reason {
+    Some(_) => {
+      b.status = "disconnected"
+      b.controlling = false
+      b.error = Some("stream")
+      self.bump_agent_browser()
+    }
+    None => self.set_live_timer(LiveTimer::BrowserViewReconnect(b.target), comma_protocol::BROWSER_VIEW_RECONNECT_MS)
+  }
+  true
+}
+
+fn Core::on_browser_view_reconnect_timer(self : Core, target : Int) -> Unit {
+  let b = self.live.agent_browser
+  if b.view_open && target == b.target {
+    self.browser_view_open_stream(target)
+  }
+}
+
+fn Core::browser_view_command(self : Core, operation : String) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open || b.pending {
+    return
+  }
+  if operation != "take_control" && operation != "return_control" && operation != "close" && operation != "clear_storage" {
+    return
+  }
+  let target = b.target
+  b.pending = true
+  b.error = None
+  self.bump_agent_browser()
+  let path = comma_protocol::browser_view_path(b.workspace, b.agent, b.session)
+  let args = comma_protocol::jobj([("tab_id", comma_protocol::jstr(b.tab))])
+  let body = comma_protocol::encode_browser_command(b.viewer, operation, args)
+  let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserCommand(target, operation))
+}
+
+fn Core::on_browser_command(self : Core, target : Int, operation : String, r : Result[json::Json, String]) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open {
+    return
+  }
+  match r {
+    Err(code) => {
+      b.pending = false
+      b.error = Some(if is_browser_busy_code(code) { "busy" } else { "control" })
+      self.bump_agent_browser()
+    }
+    Ok(v) => {
+      if target != b.target {
+        b.pending = false
+        self.bump_agent_browser()
+        return
+      }
+      match comma_protocol::decode_browser_command_result(v, "$") {
+        Ok(res) => {
+          b.control_version = res.browser.updated_at
+          b.pending = false
+          b.controlling = operation == "take_control"
+          b.storage_error = res.browser.storage_error
+          self.bump_agent_browser()
+          if res.browser.status == "closed" {
+            self.refresh_session_browser()
+          }
+        }
+        Err(_) => {
+          b.pending = false
+          b.error = Some("control")
+          self.bump_agent_browser()
+        }
+      }
+    }
+  }
+}
+
+fn Core::browser_view_input(self : Core, input : comma_protocol::BrowserViewInput) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open || !b.controlling {
+    return
+  }
+  match input {
+    comma_protocol::BrowserViewInput::Navigate(url) =>
+      if !comma_protocol::is_http_url(url) {
+        return
+      }
+    _ => ()
+  }
+  if b.queue.length() >= comma_protocol::BROWSER_VIEW_MAX_QUEUED {
+    b.error = Some("queueFull")
+    self.bump_agent_browser()
+    return
+  }
+  b.queue.push(input)
+  if !b.draining {
+    b.draining = true
+    self.browser_view_drain_next(b.target)
+  }
+}
+
+fn Core::browser_view_drain_next(self : Core, target : Int) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open || !b.controlling || target != b.target || b.queue.length() == 0 {
+    b.queue = []
+    b.draining = false
+    return
+  }
+  let next = b.queue[0]
+  let rest : Array[comma_protocol::BrowserViewInput] = []
+  for i in 1..<b.queue.length() {
+    rest.push(b.queue[i])
+  }
+  b.queue = rest
+  let path = comma_protocol::browser_view_path(b.workspace, b.agent, b.session)
+  match next {
+    comma_protocol::BrowserViewInput::Navigate(url) => {
+      let args = comma_protocol::jobj([("tab_id", comma_protocol::jstr(b.tab)), ("url", comma_protocol::jstr(url))])
+      let body = comma_protocol::encode_browser_command(b.viewer, "navigate", args)
+      let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserInput(target, true))
+    }
+    _ => {
+      let args = comma_protocol::jobj([("tab_id", comma_protocol::jstr(b.tab)), ("input", comma_protocol::encode_browser_input(next))])
+      let body = comma_protocol::encode_browser_command(b.viewer, "input", args)
+      let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserInput(target, false))
+    }
+  }
+}
+
+fn Core::on_browser_input(self : Core, target : Int, is_navigate : Bool, r : Result[json::Json, String]) -> Unit {
+  let b = self.live.agent_browser
+  if !b.view_open || target != b.target {
+    return
+  }
+  match r {
+    Err(_) => {
+      b.controlling = false
+      b.error = Some("input")
+      b.queue = []
+      b.draining = false
+      self.bump_agent_browser()
+    }
+    Ok(_) =>
+      if is_navigate {
+        // Re-read tabs after navigate so the view names the new address (`browser-views.ts:430`).
+        let path = comma_protocol::browser_view_path(b.workspace, b.agent, b.session)
+        let body = comma_protocol::encode_browser_command(b.viewer, "tabs", comma_protocol::jobj([]))
+        let _ = self.live_request("POST", path, Some(body), LiveReq::BrowserTabs(target, true))
+      } else {
+        self.browser_view_drain_next(target)
+      }
+  }
+}

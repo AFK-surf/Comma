@@ -49,7 +49,8 @@ defmodule CommaWeb.StationMcp do
       rather than created for the signed input alone;
     * the catalog every discovery method and execution share (Task-delegated
       grants, Triage disclosure);
-    * `policy/2`: `task_request.targets` and `task_request.send` run with the
+    * `policy/2`: `task_request.targets`, `task_request.send`,
+      `task_request.list` and `task_request.update` run with the
       bound ids only, and are refused with `cmft_source_binding_required` when
       none is bound (a station call without a token, a token without signed
       ids, or no common id), however they are reached.
@@ -129,7 +130,12 @@ defmodule CommaWeb.StationMcp do
 
   # Tools that act for the sender of the message a turn answers: they run only
   # for a source id the call's session token signs (`policy/2`).
-  @source_bound_tools MapSet.new(["task_request.targets", "task_request.send"])
+  @source_bound_tools MapSet.new([
+                        "task_request.targets",
+                        "task_request.send",
+                        "task_request.list",
+                        "task_request.update"
+                      ])
 
   @doc """
   Reads the request body (at most 12 MiB) ahead of
@@ -1078,7 +1084,8 @@ defmodule CommaWeb.StationMcp do
   token signs (`bound_source_ids/2`): `:ok`, or
   `{:error, :cmft_source_binding_required}` for a tool that acts for the
   sender of the message a turn answers (`task_request.targets`,
-  `task_request.send`) when no id is bound.
+  `task_request.send`, `task_request.list`, `task_request.update`) when no id
+  is bound.
   """
   @spec policy(term(), [String.t()]) :: :ok | {:error, :cmft_source_binding_required}
   def policy(name, bound_source_ids) when is_binary(name) do

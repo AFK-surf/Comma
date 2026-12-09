@@ -453,6 +453,7 @@ defmodule CommaWeb.ProactiveTriggersTest do
 
       assert item["assessment"]["code"] == false
       assert item["assessment"]["signal"] == true
+      assert item["assessment"]["prep"] == true
     end
   end
 

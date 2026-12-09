@@ -25,6 +25,7 @@ defmodule SalixIM.ReplyPreview do
                                  "task_worker_stopped",
                                  "task_cancelled",
                                  "task_manual_status",
+                                 "child_task_report",
                                  "station_task_watch",
                                  "task_worker_watch"
                                ])
@@ -111,12 +112,18 @@ defmodule SalixIM.ReplyPreview do
         }
         |> put_optional("actor_role", actor_role)
         |> put_optional("user_id", non_empty(target["user_id"]))
+        |> put_optional("author_name", preview_author_name(target))
         |> put_optional(
           "attachment_name",
           if(text == "", do: truncate(attachment_name, @max_attachment_name_graphemes))
         )
       end
     end
+  end
+
+  defp preview_author_name(%{} = target) do
+    non_empty(get_in(target, ["metadata", "author_name"])) ||
+      non_empty(target["user_name"])
   end
 
   defp do_attach(messages, conversation) do

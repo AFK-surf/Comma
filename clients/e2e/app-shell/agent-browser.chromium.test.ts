@@ -21,6 +21,7 @@ const nextRead = { frames: 1250 };
 type BrowserState = {
   scopedReads: number;
   inputs: Record<string, unknown>[];
+  navigations: string[];
   streams: number;
   cleared: boolean;
 };
@@ -69,9 +70,7 @@ test("remote browser paints frames and admits mouse and keyboard only after take
   expect((await state()).inputs).toHaveLength(0);
   await panel.getByRole("button", { name: "Take control", exact: true }).click();
   await expect(panel.getByRole("button", { name: "Return to agent" })).toBeVisible();
-  await expect(
-    panel.getByText("Logins and website storage are shared", { exact: false })
-  ).toBeVisible();
+  await expect(panel.getByRole("button", { name: "About sign-ins" })).toBeVisible();
   await canvas.click({ position: { x: 30, y: 20 } });
   await canvas.press("Tab");
   await panel
@@ -87,11 +86,32 @@ test("remote browser paints frames and admits mouse and keyboard only after take
   await eventually(({ inputs }) =>
     inputs.some((input) => input.type === "text" && input.text === "中文輸入")
   );
+  // The address bar goes where the reader says while they control the tab.
+  const address = panel.getByRole("textbox", { name: "Address" });
+  await expect(address).toHaveValue("https://example.com");
+  await address.fill("docs.example.com/start");
+  await address.press("Enter");
+  await eventually(({ navigations }) =>
+    navigations.includes("https://docs.example.com/start")
+  );
+  await expect(address).toHaveValue("https://docs.example.com/start");
   await panel.getByRole("button", { name: "Return to agent" }).click();
-  await expect(panel.getByRole("textbox")).toHaveCount(0);
+  await expect(
+    panel.getByRole("textbox", { name: "Text to type in the browser" })
+  ).toHaveCount(0);
+  await expect(address).toHaveAttribute("readonly");
   await expect(panel.getByRole("alert")).toHaveText(
     "Some browser changes were saved. Recent changes on other sites may be missing after recovery."
   );
+  // It floats over the chat; docked, it is a Chat Sidebar tab, and pops out again.
+  await panel.getByRole("button", { name: "Dock to sidebar" }).click();
+  const tab = page.getByRole("tab", { name: "Agent browser" });
+  await expect(tab).toBeVisible();
+  await expect(panel.getByRole("button", { name: "Pop out" })).toBeVisible();
+  await expect(browserButton).toHaveAttribute("aria-expanded", "true");
+  await panel.getByRole("button", { name: "Pop out" }).click();
+  await expect(tab).toHaveCount(0);
+  await expect(panel.getByRole("button", { name: "Dock to sidebar" })).toBeVisible();
   await browserButton.click();
   await expect(browserButton).toHaveAttribute("aria-expanded", "false");
   await expect(panel).not.toBeVisible();

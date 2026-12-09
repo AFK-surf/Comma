@@ -348,6 +348,46 @@ defmodule CommaWeb.MeetingTaskUploadTest do
     assert receipt["status"] == "completed"
   end
 
+  test "a WAV recording (the Pion desktop app's) finalizes like an M4A one; another media type is refused",
+       c do
+    group_id = c.workspace["default_group_id"]
+    bytes = :binary.copy(<<0>>, 2048)
+    uploaded = multipart_upload!(c.token, group_id, "recording-1.wav", bytes)
+
+    occ = "occurrence-wav000001"
+    enter_meeting!(c.token, group_id, occ)
+
+    file = %{
+      "uploadedPath" => uploaded["path"],
+      "name" => "recording-1.wav",
+      "mediaType" => "audio/ogg",
+      "size" => byte_size(bytes)
+    }
+
+    assert {400, _} =
+             api_call(
+               c.token,
+               :post,
+               "/v1/comma/groups/#{group_id}/meeting-tasks/#{occ}",
+               finalize_payload(1, "recording-wav000001", file, false)
+             )
+
+    assert {200, receipt} =
+             api_call(
+               c.token,
+               :post,
+               "/v1/comma/groups/#{group_id}/meeting-tasks/#{occ}",
+               finalize_payload(
+                 1,
+                 "recording-wav000001",
+                 %{file | "mediaType" => "audio/wav"},
+                 false
+               )
+             )
+
+    assert receipt["meeting"]["phase"] == "saved"
+  end
+
   test "missing upload returns 404 task_upload_unavailable without wedging Task in saving", c do
     group_id = c.workspace["default_group_id"]
     occ = "occurrence-miss00001"

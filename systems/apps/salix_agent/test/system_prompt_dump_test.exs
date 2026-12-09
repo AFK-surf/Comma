@@ -33,7 +33,7 @@ defmodule SalixAgent.SystemPromptDumpTest do
     assert names == [
              "router_sandbox",
              "router_cloud_vm",
-             "router_sandbox_concise",
+             "router_sandbox_standard",
              "router_guest",
              "worker_sandbox",
              "worker_cloud_vm",
@@ -48,7 +48,9 @@ defmodule SalixAgent.SystemPromptDumpTest do
     end
 
     by_name = Map.new(variants, &{&1["name"], &1})
-    assert by_name["router_sandbox_concise"]["chars"] > by_name["router_sandbox"]["chars"]
+    assert by_name["router_sandbox_standard"]["sha256"] != by_name["router_sandbox"]["sha256"]
+    assert by_name["router_sandbox"]["prompt"] =~ "## Reply style: chat"
+    assert by_name["router_sandbox_standard"]["prompt"] =~ "## Reply style: default"
     assert by_name["worker_triage"]["chars"] < by_name["worker_sandbox"]["chars"]
 
     assert by_name["router_guest"]["sections"]["listed_tools"] <

@@ -35,24 +35,48 @@ test "person tasks: Tasks together they share, Tasks together others host, reque
   let now = fixture_now_ms
   let tasks = [
     TaskItem::{ id: "t1", title: "Together", state: TaskState::InProgress, assignee: "", priority: 0, updated_ms: now - 1000L, report: "" },
+    TaskItem::{ id: "t1_done", title: "Together done", state: TaskState::Done, assignee: "", priority: 0, updated_ms: now - 1500L, report: "" },
     TaskItem::{ id: "t2", title: "From their request", state: TaskState::Done, assignee: "", priority: 0, updated_ms: now - 2000L, report: "" },
+    TaskItem::{ id: "t3", title: "Running request", state: TaskState::InProgress, assignee: "", priority: 0, updated_ms: now - 2500L, report: "" },
   ]
-  let metas = [TaskMeta::{ id: "t1", activity: "", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" }]
+  let metas = [
+    TaskMeta::{ id: "t1", activity: "", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
+    TaskMeta::{ id: "t1_done", activity: "", labels: [], origin: "", pull: None, repeats: None, together: ["p1"], together_count: 1, runs_on: None, requested_by: "", requested_by_id: "", created_ms: 0L, client_platform: "" },
+  ]
   let collabs = [CollabRow::{ id: "c1", invited: true, title: "Hosted by them", task: "t9", group: "g", workspace: "w", host: "p1", host_name: "Host", host_avatar: "", members: [], member_people: [], at_ms: now - 500L }]
   let incoming = [
-    IncomingRequestRow::{ id: "r1", sender_id: "p1", task: "t2", sender: "P", email: "", title: "From their request", content: "", status: "accepted", created_ms: now - 9000L, decline_reason: "", cft: None },
-    IncomingRequestRow::{ id: "r2", sender_id: "p2", task: "", sender: "Q", email: "", title: "Someone else", content: "", status: "pending", created_ms: now, decline_reason: "", cft: None },
+    IncomingRequestRow::{ id: "r1", sender_id: "p1", task: "t2", sender: "P", email: "", title: "From their request", content: "", status: "accepted", task_status: "completed", created_ms: now - 9000L, decline_reason: "", cft: None },
+    IncomingRequestRow::{ id: "r_run", sender_id: "p1", task: "t3", sender: "P", email: "", title: "Running request", content: "", status: "accepted", task_status: "running", created_ms: now - 8500L, decline_reason: "", cft: None },
+    IncomingRequestRow::{ id: "r_unloaded", sender_id: "p1", task: "t_missing", sender: "P", email: "", title: "Unloaded task request", content: "", status: "accepted", task_status: "completed", created_ms: now - 8400L, decline_reason: "", cft: None },
+    IncomingRequestRow::{ id: "r_router", sender_id: "p1", task: "", sender: "P", email: "", title: "Router accepted request", content: "", status: "accepted", task_status: "", created_ms: now - 8300L, decline_reason: "", cft: None },
+    IncomingRequestRow::{ id: "r_exp", sender_id: "p1", task: "", sender: "P", email: "", title: "Expired request", content: "", status: "expired", task_status: "", created_ms: now - 8200L, decline_reason: "", cft: None },
+    IncomingRequestRow::{ id: "r_arch", sender_id: "p1", task: "t_arch", sender: "P", email: "", title: "Archived from request", content: "", status: "accepted", task_status: "archived", created_ms: now - 8000L, decline_reason: "", cft: None },
+    IncomingRequestRow::{ id: "r2", sender_id: "p2", task: "", sender: "Q", email: "", title: "Someone else", content: "", status: "pending", task_status: "", created_ms: now, decline_reason: "", cft: None },
   ]
   let sent = [
-    SentRequestRow::{ id: "s1", to_id: "p1", to: "P", email: "", title: "Asked of them", content: "", status: "declined", decline_reason: "", task_status: "", reply: "", updated_ms: now - 3000L },
-    SentRequestRow::{ id: "s2", to_id: "p1", to: "P", email: "", title: "Withdrawn", content: "", status: "withdrawn", decline_reason: "", task_status: "", reply: "", updated_ms: now },
+    SentRequestRow::{ id: "s1", to_id: "p1", to: "P", email: "", title: "Asked of them", content: "", status: "declined", sender_status: "declined", decline_reason: "", task_status: "", reply: "", updated_ms: now - 3000L },
+    SentRequestRow::{ id: "s_replied", to_id: "p1", to: "P", email: "", title: "Replied ask", content: "", status: "accepted", sender_status: "replied", decline_reason: "", task_status: "completed", reply: "Done", updated_ms: now - 2800L },
+    SentRequestRow::{ id: "s2", to_id: "p1", to: "P", email: "", title: "Withdrawn", content: "", status: "withdrawn", sender_status: "cancelled", decline_reason: "", task_status: "", reply: "", updated_ms: now },
+    SentRequestRow::{ id: "s_arch", to_id: "p1", to: "P", email: "", title: "Archived sent", content: "", status: "accepted", sender_status: "archived", decline_reason: "", task_status: "archived", reply: "", updated_ms: now - 4000L },
   ]
   let rows = person_task_rows("p1", tasks, metas, collabs, incoming, sent)
-  debug_assert(rows.length() == 4, "four rows: \{rows.length()}")
+  debug_assert(rows.length() == 10, "ten rows (archived filtered): \{rows.length()}")
+  let by_key = fn(k : String) -> PersonTaskRow {
+    for r in rows {
+      if r.key == k { return r }
+    }
+    abort("missing row " + k)
+  }
+  debug_assert(by_key("host:t1").actions == [], "in-progress hosted task offers no archive action")
+  debug_assert(by_key("host:t1_done").actions == ["archive_task"], "finished hosted task offers archive_task")
+  debug_assert(by_key("from:r1").actions == ["archive_task"] && by_key("from:r1").open == PersonOpen::PersonTask("t2"), "finished incoming task offers archive_task")
+  debug_assert(by_key("from:r_run").actions == [], "in-progress incoming task offers no archive action")
+  debug_assert(by_key("from:r_unloaded").actions == [], "unloaded incoming task offers no archive action")
+  debug_assert(by_key("from:r_router").actions == [], "router-accepted incoming request without task offers no archive_incoming")
+  debug_assert(by_key("from:r_exp").actions == ["archive_incoming"], "expired incoming request offers archive_incoming")
+  debug_assert(by_key("to:s1").word == "declined" && by_key("to:s1").actions == ["archive_sent", "delete"], "declined sent request shows word and archive + delete")
+  debug_assert(by_key("to:s_replied").word == "", "replied sent request shows relative time rather than word pill (Web parity)")
   let groups = person_task_groups(rows)
   debug_assert(groups.length() == 4, "waiting, in progress, done, cancelled: \{groups.length()}")
   debug_assert(groups[0].0 is None && groups[0].1[0].key == "member:c1" && groups[0].1[0].open == PersonOpen::PersonInbox, "an invite waits, opens the Inbox")
-  debug_assert(groups[1].0 == Some(TaskState::InProgress) && groups[1].1[0].key == "host:t1", "the Task together in progress")
-  debug_assert(groups[2].0 == Some(TaskState::Done) && groups[2].1[0].key == "from:r1" && groups[2].1[0].open == PersonOpen::PersonTask("t2"), "their request's Task, done")
-  debug_assert(groups[3].0 == Some(TaskState::Cancelled) && groups[3].1[0].word == "declined" && groups[3].1[0].action == "delete", "the declined one: its word, delete")
 }

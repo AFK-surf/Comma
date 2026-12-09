@@ -111,6 +111,19 @@ const cftSourceSchema = lazySchema(() =>
   })
 );
 
+const senderStatusSchema = lazySchema(() =>
+  z.enum([
+    "pending",
+    "accepted",
+    "replied",
+    "completed",
+    "cancelled",
+    "declined",
+    "expired",
+    "archived",
+  ])
+);
+
 const incomingSchema = lazySchema(() =>
   z
     .object({
@@ -124,6 +137,9 @@ const incomingSchema = lazySchema(() =>
         .object({ group_id: z.string().nullable(), id: z.string() })
         .strip()
         .nullable(),
+      task_status: z.string().nullable().optional(),
+      sender_cancelled: z.boolean().optional(),
+      recipient_archived_at: z.number().nullable().optional(),
       created_at: z.number().nullable(),
       expires_at: z.number().nullable(),
       cft: cftSourceSchema.optional(),
@@ -160,6 +176,8 @@ const sentSchema = lazySchema(() =>
       title: z.string(),
       content: z.string(),
       status: statusSchema,
+      sender_status: senderStatusSchema.optional(),
+      sender_archived_at: z.number().nullable().optional(),
       decline_reason: z.string().nullable(),
       task_status: z.string().nullable(),
       reply: z.string().nullable(),
@@ -282,10 +300,11 @@ const params = {
 };
 
 /** A model of a runtime (Codex or Claude Code) for its default, or one it names. */
-const runtime = (provider: string, model?: string) => ({
+const runtime = (provider: string, model?: string, effort?: string) => ({
   kind: "runtime",
   provider,
   ...(model ? { model } : {}),
+  ...(effort ? { reasoning_effort: effort } : {}),
 });
 
 /** The server's place and model for a chosen run, as a Task create takes them (`SalixIM.TaskPlacement`). */
@@ -301,6 +320,7 @@ function placement(
             model: {
               kind: "catalog",
               model: run.model,
+              ...(run.effort ? { reasoning_effort: run.effort } : {}),
               ...(personalBilling ? { allow_paid: true } : {}),
             },
           }
@@ -313,13 +333,13 @@ function placement(
           name: run.repo.name,
           ...(run.repo.baseRef ? { base_ref: run.repo.baseRef } : {}),
         },
-        model: runtime(run.provider, run.model),
+        model: runtime(run.provider, run.model, run.effort),
         ...(run.accountId ? { account_id: run.accountId } : {}),
       };
     case "station":
       return {
         runs_on: { kind: "station", device_id: run.station },
-        model: runtime(run.provider, run.model),
+        model: runtime(run.provider, run.model, run.effort),
       };
   }
 }
@@ -1034,6 +1054,56 @@ export class TaskRequests {
             this.#workspaces.resolve("").workspace?.id;
           const path = `${route`/v1/comma/sent-task-requests/${request}/withdraw`}${workspace ? `?workspace_id=${encodeURIComponent(workspace)}` : ""}`;
           return change("POST", path, sentSchema).pipe(Effect.as(null));
+        },
+      },
+      "taskRequests.updateSent": {
+        doing: true,
+        run: (p) => {
+          const request = params.string(p, "request");
+          const action = (p as { action?: unknown } | null)?.action;
+          if (
+            action !== "complete" &&
+            action !== "cancel" &&
+            action !== "archive" &&
+            action !== "unarchive"
+          ) {
+            throw CoreError.invalid(
+              "action must be complete, cancel, archive, or unarchive"
+            );
+          }
+          const workspace =
+            params.optional(p, "workspace", 256) ??
+            this.#workspaces.resolve("").workspace?.id;
+          const path = `${route`/v1/comma/sent-task-requests/${request}`}${workspace ? `?workspace_id=${encodeURIComponent(workspace)}` : ""}`;
+          return change("PATCH", path, sentSchema, { action }).pipe(
+            Effect.map((updated) => updated as TaskRequestSent)
+          );
+        },
+      },
+      "taskRequests.archiveIncoming": {
+        doing: true,
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const request = params.string(p, "request");
+          return ctx.session.account().pipe(
+            Effect.flatMap((account) =>
+              ctx.api.request(
+                account,
+                "POST",
+                ownerPath(workspace, route`/task-requests/${request}/archive`),
+                incomingSchema
+              )
+            ),
+            Effect.tap((row) =>
+              Effect.sync(() => {
+                const extras = this.#incomingExtras.get(workspace);
+                extras?.delete(row.id);
+                extras?.delete(request);
+              })
+            ),
+            Effect.tap(() => this.#reread()),
+            Effect.as(null)
+          );
         },
       },
       "taskRequests.hide": {

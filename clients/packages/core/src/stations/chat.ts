@@ -1051,10 +1051,13 @@ export function attachmentsOf(raw: unknown): StationAttachment[] {
  */
 function runWorking(open: Open, station: string): boolean {
   const said = messagesOf(open.entries.values()).filter(
-    (e) => e.kind === "message" && e.authorKind !== "ember"
+    (e) =>
+      e.kind === "message" &&
+      (e.authorKind !== "ember" || (e.text ?? "").trimStart().startsWith("⚠️"))
   );
   const last = said.at(-1);
   if (!last) return false;
+  if (last.authorKind === "ember") return false;
   if (last.authorKind !== "agent") return true;
   if (!last.author.startsWith(`${station}/`)) return last.request === true;
   return last.ending !== "all_done" && last.ending !== "need_help";

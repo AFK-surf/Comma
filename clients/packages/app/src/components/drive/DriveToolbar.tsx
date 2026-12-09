@@ -304,10 +304,7 @@ export function DriveToolbar({
             <span className="px-xxs whitespace-nowrap">
               {messages.drive_toolbar_add_files()}
             </span>
-            <ChevronDownSmallIcon
-              aria-hidden
-              className="size-4 text-button-primary-fg"
-            />
+            <ChevronDownSmallIcon aria-hidden className="size-4 text-current" />
           </AriaButton>
           <MenuPopover
             className="min-w-52 motion-reduce:animate-none"

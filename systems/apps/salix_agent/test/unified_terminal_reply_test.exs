@@ -578,4 +578,61 @@ defmodule SalixAgent.UnifiedTerminalReplyTest do
     assert {:ok, prepared} = TerminalReply.authorize(task_reply(), plain)
     refute Map.has_key?(prepared, :terminal_reply)
   end
+
+  test "a Router's end_turn reply to Home on an internal system wakeup settles the turn" do
+    system_home_origin = %{
+      "provider" => "internal",
+      "conversation_id" => "home",
+      "source_actor_type" => "system",
+      "proactive_handoff" => true,
+      "proactive_handoff_kind" => "close_advice",
+      "source_message_id" => "mail:close-1"
+    }
+
+    state = task_state([system_home_origin])
+
+    scope =
+      query(state, :terminal_reply_context, %{
+        "role" => "router",
+        "router_authority" => true,
+        "agent_id" => "agent",
+        "trusted_origin" => system_home_origin,
+        "source_message_ids" => ["mail:close-1"],
+        "assistant_id" => state.next_message_id - 1,
+        "call_count" => 1
+      })
+
+    ctx = %{
+      llm_tool_envelope: true,
+      terminal_decision_outcome: "done",
+      terminal_reply_context: scope
+    }
+
+    home_reply = task_reply("home")
+    assert {:ok, prepared} = TerminalReply.authorize(home_reply, ctx)
+    assert prepared.terminal_reply["kind"] == "internal_system"
+    assert prepared.terminal_reply["outcome"] == "done"
+
+    # A failed send leaves the turn open.
+    [failed] = TerminalReply.stamp_results([%{id: "reply", status: "failed"}], [prepared])
+    assert query(state, :terminal_settlement, {prepared, failed, []}) == nil
+
+    # A completed send settles the turn cleanly.
+    [sent] = TerminalReply.stamp_results([%{id: "reply", status: "completed"}], [prepared])
+    events = query(state, :terminal_settlement, {prepared, sent, []})
+
+    assert %{"event" => %{"outcome" => "done"}} =
+             Enum.find(events, &(&1["kind"] == "terminal_reply_delivered"))
+
+    assert %{"last_ack_message_id" => 3} = Enum.find(events, &(&1["type"] == "ack"))
+
+    # A reply targeting a different conversation or adding delivery_filter is refused.
+    for bad_reply <- [
+          task_reply("other-home"),
+          put_in(home_reply, [:args, "delivery_filter"], %{"x" => 1})
+        ] do
+      assert {:error, reason} = TerminalReply.authorize(bad_reply, ctx)
+      assert reason =~ "a person waiting in this activation"
+    end
+  end
 end

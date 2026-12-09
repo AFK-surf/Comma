@@ -178,6 +178,9 @@ fn main() -> Int {
     // the colour its name takes, a guest's; the floating Router chat over an open Task, its reply lines from a card)
     ("37-workspace-menu-faces", 1440.0, 900.0, 170),
     ("37-router-reply-lines", 1440.0, 900.0, 171),
+    // (the Tasks board's running cards, each saying its Worker's latest step, shimmering: a command the Worker
+    // described, a file it read)
+    ("38-tasks-board-worker-steps", 1440.0, 900.0, 187),
     // (Settings › Channels: every state there is, every channel connected, the codes a phone takes, each scrolled down
     // in its second and third picture; and Linear's Manage menu)
     ("23-channels-states-1", 1440.0, 900.0, 41),
@@ -295,8 +298,8 @@ fn main() -> Int {
     ("36-primitives-toast", 1080.0, 680.0, 162),
     ("36-primitives-plain-button", 1080.0, 680.0, 163),
     // Settings Models secret key mask, Voice delete confirmation, Team SSO, About auto-update, Plugins account labels
-    ("36-settings-models-secret-key", 1440.0, 900.0, 170),
-    ("36-settings-voice-delete-confirm", 1440.0, 900.0, 171),
+    ("36-settings-models-secret-key", 1440.0, 900.0, 190),
+    ("36-settings-voice-delete-confirm", 1440.0, 900.0, 191),
     ("36-settings-team-sso", 1440.0, 900.0, 172),
     ("36-settings-about-update-ready", 1440.0, 900.0, 173),
     ("36-plugins-account-labels", 1440.0, 900.0, 174),
@@ -305,7 +308,39 @@ fn main() -> Int {
     ("38-chat-publish-app-dialog", 1440.0, 900.0, 166),
     ("38-chat-mac-app-cards", 1440.0, 900.0, 167),
     ("38-chat-quota-reminder", 1440.0, 900.0, 168),
+    // Structured station turn failure cards in a Task conversation (standing + historical)
+    ("39-task-turn-failed", 1440.0, 900.0, 210),
     ("38-chat-selection-quote", 1440.0, 900.0, 169),
+    // The Mac apps plugin on a Mac (MacApps.tsx): its page installed (switches, what keeps an app from working, recent
+    // calls), and the catalog's Mac category before it is installed
+    ("37-plugins-mac-apps-detail", 1440.0, 1100.0, 185),
+    ("37-plugins-mac-apps-catalog", 1440.0, 900.0, 186),
+    // (the desktop onboarding's sheet over the desktop, its light field drawn by the GPU: the intro, the thread a step
+    // deeper, the shortcut's finale over a Dock on the left, the welcome page; and over the product)
+    ("37-onboarding-sheet-intro", 1512.0, 949.0, 180),
+    ("37-onboarding-sheet-thread", 1512.0, 949.0, 181),
+    ("37-onboarding-sheet-shortcut-dock-left", 1512.0, 949.0, 182),
+    ("37-onboarding-sheet-welcome", 1512.0, 949.0, 183),
+    ("37-onboarding-overlay-thread", 1440.0, 900.0, 184),
+    // Settings › Devices: the list (this computer, two others, the Cloud VM) and a computer's page (188-189)
+    ("39-settings-devices", 1440.0, 900.0, 188),
+    ("39-settings-device-detail", 1440.0, 900.0, 189),
+    // Wave E-25C: frameless desktop onboarding directly on the full-screen light field (195-201)
+    ("40-onboarding-frameless-intro", 1440.0, 900.0, 195),
+    ("40-onboarding-frameless-conversation", 1440.0, 900.0, 196),
+    ("40-onboarding-frameless-shortcut", 1440.0, 900.0, 197),
+    ("40-onboarding-frameless-welcome", 1440.0, 900.0, 198),
+    ("40-onboarding-feishu-setup", 1512.0, 949.0, 199),
+    ("40-onboarding-feishu-member", 1512.0, 949.0, 200),
+    ("40-onboarding-sweep-500ms", 1512.0, 949.0, 201),
+    // Custom-drawn pure Invar system tray menu (Wave E-25D, 1:1 StatusMenuController; 202-203)
+    ("40-tray-menu", 320.0, 900.0, 202),
+    ("40-tray-menu-recording", 320.0, 580.0, 203),
+    // Home daily loops, floating/docked/busy agent browser, and Team Workspace Organization Drive (204-207)
+    ("41-home-daily-loops", 1440.0, 900.0, 204),
+    ("42-agent-browser-floating", 1440.0, 900.0, 205),
+    ("43-agent-browser-busy-docked", 1440.0, 900.0, 206),
+    ("44-drive-org-space", 1440.0, 900.0, 207),
   ]
   for dark in [false, true] {
     let mode = if dark { "dark" } else { "light" }
@@ -357,8 +392,10 @@ fn main() -> Int {
         "38-meeting-recording-menus" => "move 1310 808\nwait 400\ntap " + comma_app::msg("ui_meeting_recorder_choose_microphone") + "\nwait 500"
         _ => ""
       }
-      let script = if composer_script != "" { composer_script } else if work_script != "" { work_script } else if drive_script != "" { drive_script } else if skills_script != "" { skills_script } else if people_script != "" { people_script } else if name == "30-chat-core-task-hover" { "move 560 560\nwait 400" } else if tasks_script != "" { tasks_script } else if name == "14-account-menu" { "tap Smoke Workspace\nwait 600" } else if name == "37-workspace-menu-faces" { "tap Default workspace\nwait 600" } else if name == "23-channels-manage" { "tap " + comma_app::msg("settings_telegram_manage") + "\nwait 600" } else if name.starts_with("23-channels-") && name.ends_with("-2") { "wheel 560\nwait 600" } else if name.ends_with("codes-3") { "wheel 1500\nwait 600" } else if name == "24-plugins-mcp-add-error" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600\ntap " + comma_app::msg("plugins_mcp_url") + "\npaste https://mcp.example.com/broken\nwait 200\ntap " + comma_app::msg("plugins_mcp_connect") + "\nwait 600" } else if name == "29-settings-usage-2" { "wheel 900\nwait 600" } else { "" }
-      let ok = film::picture(fn(root : view::View) { app_page(root, which, w, h) }, path=path, w=w, h=h, scale=2.0, dark=dark, script=script, at=1500.0, theme=comma_ui::ui_theme)
+      let script = if composer_script != "" { composer_script } else if work_script != "" { work_script } else if drive_script != "" { drive_script } else if skills_script != "" { skills_script } else if people_script != "" { people_script } else if name == "40-onboarding-sweep-500ms" { "wait 400\ntap " + comma_app::msg("onboarding_shortcut_skip") + "\nwait 500" } else if name == "30-chat-core-task-hover" { "move 560 560\nwait 400" } else if tasks_script != "" { tasks_script } else if name == "14-account-menu" { "tap Smoke Workspace\nwait 600" } else if name == "37-workspace-menu-faces" { "tap Default workspace\nwait 600" } else if name == "23-channels-manage" { "tap " + comma_app::msg("settings_telegram_manage") + "\nwait 600" } else if name.starts_with("23-channels-") && name.ends_with("-2") { "wheel 560\nwait 600" } else if name.ends_with("codes-3") { "wheel 1500\nwait 600" } else if name == "24-plugins-mcp-add-error" { "tap " + comma_app::msg("plugins_mcps") + "\nwait 400\ntap " + comma_app::msg("plugins_mcp_add") + "\nwait 600\ntap " + comma_app::msg("plugins_mcp_url") + "\npaste https://mcp.example.com/broken\nwait 200\ntap " + comma_app::msg("plugins_mcp_connect") + "\nwait 600" } else if name == "29-settings-usage-2" { "wheel 900\nwait 600" } else if name == "39-settings-device-detail" { "tap " + comma_app::msg("settings_devices_open", args=[("name", "Lin MacBook Pro")]) + "\nwait 600" } else { "" }
+      // (the onboarding's light dims in over onboarding-dim and its intro parts settle after 880+700 ms: taken once settled)
+      let at = if which == 201 { 0.0 } else if which == 143 || (which >= 180 && which <= 184) || (which >= 195 && which <= 200) { comma_tokens::ms_onboarding_dim + 2000.0 } else { 1500.0 }
+      let ok = film::picture(fn(root : view::View) { app_page(root, which, w, h) }, path=path, w=w, h=h, scale=2.0, dark=dark, script=script, at~, theme=comma_ui::ui_theme)
       film::say("shots: \{path} \{if ok { "ok" } else { "failed" }}")
       if !ok {
         failed += 1
@@ -370,6 +407,24 @@ fn main() -> Int {
 
 // (page `which` of the list above in `root`, a window `w` × `h`)
 fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  // (only the sheet's pictures have the host's sheet; every other page shows the onboarding over the product)
+  comma_app::set_onboarding_windowed((which >= 180 && which <= 183) || (which >= 199 && which <= 201))
+  if which == 202 || which == 203 {
+    tray_menu_shot_page(root, which, w, h)
+    return
+  }
+  if which >= 180 && which <= 184 {
+    onboarding_sheet_shot(root, which, w, h)
+    return
+  }
+  if which >= 195 && which <= 201 {
+    onboarding_frameless_shot(root, which, w, h)
+    return
+  }
+  if which >= 204 && which <= 207 {
+    agent_browser_drive_home_shot(root, which, w, h)
+    return
+  }
   if which >= 175 && which <= 178 {
     meeting_recorder_shot_page(root, which, w, h)
     return
@@ -392,9 +447,9 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
   }
   let route = match which {
     0 => comma_app_state::Route::Login
-    3 | 38 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)
+    3 | 38 | 187 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)
     155 | 156 | 157 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Inbox, None, None)
-    174 => comma_app_state::Route::Place(comma_app_state::Nav::Plugins)
+    174 | 185 | 186 => comma_app_state::Route::Place(comma_app_state::Nav::Plugins)
     60 | 63 => comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, None)
     61 | 62 | 120 | 121 | 122 | 123 | 124 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4"))
     4 => comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-smoke"))
@@ -745,7 +800,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
         tool_groups_error: "",
         tool_groups_busy: false,
         sources: [
-          comma_app_state::PluginSourceRow::{ connection_id: "conn-1", binding_id: "bind-1", toolkit: "monoid", kind: "managed_oauth", state: "needs_reauthorization", selected_account_id: "", account_labels: [], candidates: [], mcp_ids: [], missing_scopes: [] },
+          comma_app_state::PluginSourceRow::{ connection_id: "conn-1", binding_id: "bind-1", toolkit: "monoid", kind: "managed_oauth", state: "needs_reauthorization", selected_account_id: "", account_labels: [], accounts: [], candidates: [], mcp_ids: [], missing_scopes: [] },
         ],
         sources_error: "",
         sources_busy: "",
@@ -755,6 +810,12 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
     }
     60 | 61 | 62 | 63 => shot_task_details(m, which)
     120 | 121 | 122 | 123 | 124 | 125 | 126 | 127 => shot_task_work(m, which)
+    187 => {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskSteps([
+        ("t-q4", "Run the quarterly report checks"),
+        ("t-trip", comma_app::msg("chat_activity_step_read", args=[("file", "itinerary.md")])),
+      ]))))
+    }
     70 => {
       let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::ChatFiles([
         comma_app_state::ChatFile::{ message: "cu-files", index: 0, name: "conversion.png", mime: "image/png", kind: "image", path: "", size: 48213L, local: false },
@@ -877,10 +938,10 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       let sf = comma_app_state::SettingsFeed::{
         ..comma_app_state::settings_feed_empty,
         incoming_requests: Some([
-          comma_app_state::IncomingRequestRow::{ id: "req-in-1", sender_id: "u-alex", sender: "Alex Chen", email: "alex@example.com", title: "Review release checklist", content: "Please check before staging.", status: "pending", created_ms: comma_app_state::fixture_now_ms - 60000L, task: "", decline_reason: "", cft: None },
+          comma_app_state::IncomingRequestRow::{ id: "req-in-1", sender_id: "u-alex", sender: "Alex Chen", email: "alex@example.com", title: "Review release checklist", content: "Please check before staging.", status: "pending", task_status: "", created_ms: comma_app_state::fixture_now_ms - 60000L, task: "", decline_reason: "", cft: None },
         ]),
         sent_requests: Some([
-          comma_app_state::SentRequestRow::{ id: "req-sent-p", to_id: "u-kai", to: "Kai Wu", email: "kai@example.com", title: "Confirm API schema", content: "", status: "pending", task_status: "", reply: "", decline_reason: "", updated_ms: comma_app_state::fixture_now_ms - 300000L },
+          comma_app_state::SentRequestRow::{ id: "req-sent-p", to_id: "u-kai", to: "Kai Wu", email: "kai@example.com", title: "Confirm API schema", content: "", status: "pending", sender_status: "", task_status: "", reply: "", decline_reason: "", updated_ms: comma_app_state::fixture_now_ms - 300000L },
         ]),
         collabs: Some([
           comma_app_state::CollabRow::{ id: "col-1", invited: true, title: "Shared Launch Checklist", task: "t-col-1", group: "g-col-1", workspace: "ws-1", host: "u-host", host_name: "Maya Lin", host_avatar: "", members: ["u-peer"], member_people: [("u-peer", "Bo", "")], at_ms: comma_app_state::fixture_now_ms - 120000L },
@@ -892,7 +953,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       }
       let _ = m.dispatch(comma_app_state::AppAction::NotificationsPopover(comma_app_state::NotificationsPopoverAct::TogglePinned))
     }
-    170 => {
+    190 => {
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::AddProvider)))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
@@ -902,7 +963,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
           task: ("", "", "", false),
           place: "salix",
           sandboxes: false,
-          reply_style: "default",
+          reply_style: "chat",
           listed: true,
           profiles: [],
           models: [],
@@ -910,7 +971,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
         failed: Some(("model:profile", "key_rejected")),
       })))
     }
-    171 => {
+    191 => {
       let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Voice))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
         ..comma_app_state::settings_feed_empty,
@@ -924,6 +985,44 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
         }),
       })))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::VoiceDeleteKey("vk-1", "Office Voice CLI"))))
+    }
+    210 => {
+      let run = comma_app_state::TaskRunView::{ place: "station", device_id: "dev-1", place_name: "Studio Mac", sandbox_state: "", repo: "", model_kind: "runtime", model_name: "Claude Opus", model_provider: "claude", vendor: "anthropic" }
+      let outdated = comma_app_state::TurnFailure::{
+        reason: "failed",
+        error: "Your version of Claude Code does not support this model. Please run claude update.",
+        code: "claude_code_version_too_old",
+      }
+      let prior_oom = comma_app_state::TurnFailure::{
+        reason: "oom",
+        error: "Process terminated with SIGKILL (exit 137).",
+        code: "",
+      }
+      let msgs : Array[comma_app_state::Message] = [
+        comma_app_state::Message::{ id: "m-u1", from: "", at_ms: comma_app_state::fixture_now_ms - 180000L, parts: [comma_app_state::Part::Said("Run the release verification suite on Studio Mac.")] },
+        comma_app_state::Message::{ id: "m-oom", from: "Worker", at_ms: comma_app_state::fixture_now_ms - 120000L, parts: [comma_app_state::Part::TurnFailed(prior_oom)] },
+        comma_app_state::Message::{ id: "m-u2", from: "", at_ms: comma_app_state::fixture_now_ms - 60000L, parts: [comma_app_state::Part::Said("Try again with lower concurrency.")] },
+        comma_app_state::Message::{ id: "m-fail", from: "Worker", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::TurnFailed(outdated)] },
+      ]
+      let _ = m.dispatch(comma_app_state::AppAction::ChatLoaded("t-q4", msgs))
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{
+        id: "t-q4",
+        status: "",
+        labels_busy: false,
+        labels_failed: false,
+        run: Some(run),
+        workers: [],
+        switching: false,
+        refusal: "",
+        refusal_words: "",
+        switched: 0,
+        blocked: None,
+        turn_failed: Some(("m-fail", outdated)),
+        activity: [],
+        files: [],
+        files_status: "ready",
+      })))))
+      let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, Some("t-q4"))))
     }
     172 => {
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
@@ -987,6 +1086,7 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
             state: "ready",
             selected_account_id: "acc-1",
             account_labels: ["lin@example.com"],
+            accounts: [],
             candidates: ["acc-1"],
             mcp_ids: [],
             missing_scopes: [],
@@ -997,6 +1097,32 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
         confirmation: None,
         sources_pending: None,
       }))))
+    }
+    185 | 186 => {
+      let mac = comma_app_state::Plugin::{ ..comma_app_state::fixture_plugins()[0], id: "mac-apps", name: "mac-apps", status: if which == 185 { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::Available } }
+      let _ = m.dispatch(comma_app_state::AppAction::PluginsFed(comma_app_state::fixture_plugins(), comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting: [] }))
+      let mac_do = fn(a : comma_app_state::MacAppsAct) { let _ = m.dispatch(comma_app_state::AppAction::MacApps(a)) }
+      mac_do(comma_app_state::MacAppsAct::MacRow(Some((mac, "idle"))))
+      // (a shot has no Mac to draw the apps' icons: the design system's stand for them, as on a Mac that drew none)
+      mac_do(comma_app_state::MacAppsAct::MacIcons([]))
+      let apps : Array[comma_app_state::MacAppState] = []
+      for id in comma_app_state::mac_app_ids {
+        let reqs : Array[comma_app_state::MacAppRequirement] = match id {
+          "contacts" => [comma_app_state::MacAppRequirement::{ requirement: "contacts", state: "denied", on_enable: true, tools: [] }]
+          "system" => [comma_app_state::MacAppRequirement::{ requirement: "screen_recording", state: "not_granted", on_enable: false, tools: ["system_screenshot"] }]
+          _ => []
+        }
+        apps.push(comma_app_state::MacAppState::{ id, enabled: id == "calendar" || id == "notes" || id == "system", tools: [comma_app_state::MacAppTool::{ name: id + "_list", title: if id == "calendar" { "List events" } else { "Search notes" }, read_only: true, destructive: false }], requirements: reqs })
+      }
+      let at = comma_app_state::fixture_now_ms
+      let activity = [
+        comma_app_state::MacAppActivity::{ at: "", at_ms: at - 120000L, app: "calendar", tool: "calendar_list", outcome: "ok" },
+        comma_app_state::MacAppActivity::{ at: "", at_ms: at - 600000L, app: "notes", tool: "notes_list", outcome: "permission_required" },
+      ]
+      mac_do(comma_app_state::MacAppsAct::MacSnapshot(comma_app_state::MacAppsSnapshot::{ revision: 1, status: "ready", message: "", apps, activity }))
+      if which == 185 {
+        let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some("mac-apps")))
+      }
     }
     92 => {
       let rows : Array[comma_app_state::SystemFileRow] = []
@@ -1024,8 +1150,12 @@ fn app_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
       }
     }
     94 => {
-      comma_app::set_drive_writer(Some(comma_app::DriveWriter::{ delete: fn(_ids : Array[String]) { () }, new_folder: fn(_s : String, _p : Array[String], _n : String) { () } }))
+      comma_app::set_drive_writer(Some(comma_app::DriveWriter::{ delete: fn(_ids : Array[String]) { () }, new_folder: fn(_s : String, _p : Array[String], _n : String) { () }, delete_with_etag: None, can_new_folder: false }))
       let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetPref(comma_app::drive_rail_pref, "480"))))
+    }
+    188 | 189 => {
+      let _ = m.dispatch(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+      let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(shot_devices())))
     }
     _ => ()
   }
@@ -1081,6 +1211,7 @@ fn shot_task_details(m : comma_app_state::AppModel, which : Int) -> Unit {
       refusal_words: "",
       switched: 0,
       blocked: if which == 62 { Some(("m-blocked", "Claude is not signed in on this computer. Sign in, or run the Task on another model.")) } else { None },
+      turn_failed: None,
       activity: [comma_app_state::TaskActivityRow::{ request: "brief", text: "", at_ms: comma_app_state::fixture_now_ms, entries: [("Read last quarter's numbers", 0L), ("Drafted the summary", 0L)] }],
       files: [
         comma_app_state::TaskFileRow::{ key: "att:m-q4:0", message: "m-q4", index: 0, name: "q4-report.docx", mime: "", image: false, size: 48200L, at_ms: comma_app_state::fixture_now_ms },
@@ -1089,8 +1220,8 @@ fn shot_task_details(m : comma_app_state::AppModel, which : Int) -> Unit {
       files_status: "ready",
     })))))
     let _ = m.dispatch(comma_app_state::AppAction::NewTaskModelsLoaded([
-      comma_app_state::NewTaskModel::{ id: "", name: "Comma", vendor: "comma", family: "", explicit: false, default: true },
-      comma_app_state::NewTaskModel::{ id: "claude-opus", name: "Claude Opus", vendor: "anthropic", family: "", explicit: false, default: false },
+      comma_app_state::NewTaskModel::{ id: "", name: "Comma", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+      comma_app_state::NewTaskModel::{ id: "claude-opus", name: "Claude Opus", vendor: "anthropic", family: "", efforts: [], explicit: false, default: false },
     ]))
   }
 }
@@ -1204,11 +1335,11 @@ fn shot_people(m : comma_app_state::AppModel, which : Int) -> Unit {
       comma_app_state::TargetRow::{ grant: "g_open", owner_id: "u_ann", owner: "Ann Lee", workspace: "Ann Lab", sent_today: 3, daily_limit: 20, full: false },
     ],
     incoming_requests: Some([
-      comma_app_state::IncomingRequestRow::{ id: "rq1", sender_id: "u_ann", task: "", sender: "Ann Lee", email: "u_ann@example.com", title: "Review the launch checklist", content: "Please", status: "pending", created_ms: now - 600000L, decline_reason: "", cft: None },
-      comma_app_state::IncomingRequestRow::{ id: "rq2", sender_id: "u_ann", task: "", sender: "Ann Lee", email: "u_ann@example.com", title: "Old copy edits", content: "Please", status: "declined", created_ms: now - 90000000L, decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{ id: "rq1", sender_id: "u_ann", task: "", sender: "Ann Lee", email: "u_ann@example.com", title: "Review the launch checklist", content: "Please", status: "pending", task_status: "", created_ms: now - 600000L, decline_reason: "", cft: None },
+      comma_app_state::IncomingRequestRow::{ id: "rq2", sender_id: "u_ann", task: "", sender: "Ann Lee", email: "u_ann@example.com", title: "Old copy edits", content: "Please", status: "declined", task_status: "", created_ms: now - 90000000L, decline_reason: "", cft: None },
     ]),
     sent_requests: Some([
-      comma_app_state::SentRequestRow::{ id: "s1", to_id: "u_ann", to: "Ann Lee", email: "u_ann@example.com", title: "Book the offsite venue", content: "", status: "pending", decline_reason: "", task_status: "", reply: "", updated_ms: now - 7200000L },
+      comma_app_state::SentRequestRow::{ id: "s1", to_id: "u_ann", to: "Ann Lee", email: "u_ann@example.com", title: "Book the offsite venue", content: "", status: "pending", sender_status: "", decline_reason: "", task_status: "", reply: "", updated_ms: now - 7200000L },
     ]),
     entered: if which == 81 { Some(comma_app_state::EnteredLink::{ kind: "invite", ready: true, accepted: false, inviter: "Ray Ortiz", workspace: "Ray's workspace", own: false, provider: "", account: "" }) } else { None },
   }
@@ -1266,7 +1397,7 @@ fn shot_task_work(m : comma_app_state::AppModel, which : Int) -> Unit {
   let state = if which == 121 { "stopped" } else { "ready" }
   let run = comma_app_state::TaskRunView::{ place: "sandbox", device_id: "", place_name: "", sandbox_state: state, repo: "acme/web", model_kind: "catalog", model_name: "Claude Sonnet", model_provider: "", vendor: "anthropic" }
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::TaskDetail(Some(comma_app_state::TaskDetail::{
-    id: "t-q4", status: "", labels_busy: false, labels_failed: false, run: Some(run), workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, blocked: None, activity: [], files: [], files_status: "ready",
+    id: "t-q4", status: "", labels_busy: false, labels_failed: false, run: Some(run), workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, blocked: None, turn_failed: None, activity: [], files: [], files_status: "ready",
   })))))
   let checks = comma_app_state::PullChecks::{ passed: 6, failed: 0, skipped: 1, total: 8 }
   let pull = comma_app_state::PullView::{ url: "https://github.com/acme/web/pull/42", number: 42L, title: "Fix the login redirect", body: "", head: "abc1234", state: "draft", mergeable: "mergeable", checks: Some(checks), new_commits: false }
@@ -1379,6 +1510,7 @@ fn shot_home_desk(m : comma_app_state::AppModel, which : Int) -> Unit {
     ..comma_app_state::routines_none,
     workspace: "w",
     state: "fresh",
+    has_snapshot: true,
     cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items }],
   }))
   let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
@@ -1487,7 +1619,7 @@ fn primitives_shot_page(root : view::View, which : Int, w : Double, h : Double) 
       let _ = comma_ui::text_node(canvas, fn() { "HoverCard — Rich Preview" }, role=comma_tokens::type_large, weight=comma_tokens::weight_semibold)
       let _ = canvas.box(fn(row : view::View) -> Unit {
         let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xl)).lines_up(view::Live::Is(Some(view::Along::Middle)))
-        let anchor = comma_ui::button_node(row, fn() { "PR #6877 · 4/4 checks" }, fn() { () }, hierarchy=comma_ui::Hierarchy::SecondaryGray, leading=comma_app::ic("GitBranchIcon"))
+        let anchor = comma_ui::button_node(row, fn() { "PR #6877 · 4/4 checks" }, fn() { () }, hierarchy=comma_ui::Hierarchy::SecondaryGray, leading=comma_app::ic("BranchIcon"))
         comma_ui::hover_card_node(layer, anchor, fn(c : view::View) -> Unit {
           let _ = c.gap(view::Live::Is(comma_tokens::space_md)).padding(view::Live::Is((comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm, comma_tokens::space_sm)))
           let _ = c.box(fn(hd : view::View) -> Unit {
@@ -1520,12 +1652,12 @@ fn primitives_shot_page(root : view::View, which : Int, w : Double, h : Double) 
       let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xl)).lines_up(view::Live::Is(Some(view::Along::Middle)))
       let _ = comma_ui::plain_button_node(row, fn() { "Rest button" }, fn() { () }, fn(b : view::View) -> Unit {
         let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
-        let _ = comma_ui::icon_node(b, comma_app::ic("SparklesSoftIcon"), 16.0, fn() { comma_ui::colors().text_secondary })
+        let _ = comma_ui::icon_node(b, comma_app::ic("SparklesIcon"), 16.0, fn() { comma_ui::colors().text_secondary })
         let _ = comma_ui::text_node(b, fn() { "Rest plain_button" }, role=comma_tokens::type_small, weight=comma_tokens::weight_medium)
       })
       let _ = comma_ui::plain_button_node(row, fn() { "Hovered button" }, fn() { () }, fn(b : view::View) -> Unit {
         let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm)).padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
-        let _ = comma_ui::icon_node(b, comma_app::ic("SparklesSoftIcon"), 16.0, fn() { comma_ui::colors().text_primary })
+        let _ = comma_ui::icon_node(b, comma_app::ic("SparklesIcon"), 16.0, fn() { comma_ui::colors().text_primary })
         let _ = comma_ui::text_node(b, fn() { "Hovered plain_button" }, role=comma_tokens::type_small, weight=comma_tokens::weight_medium)
       })
     })
@@ -1734,5 +1866,348 @@ fn chat_rich_cards_shot_page(root : view::View, which : Int, w : Double, h : Dou
   } else if which == 169 {
     let _ = m.dispatch(comma_app_state::AppAction::Rich(comma_app_state::RichCardAct::AddQuote("t-smoke", "Staging promotion is queued. Select any line here and press ⌘L to quote it into your reply.")))
   }
+  comma_app::app_root(root, m)
+}
+
+// 37-onboarding-*: the desktop onboarding (OnboardingWindowApp.tsx in its sheet over the desktop, OnboardingOverlay over
+// the product) at its intro, a step into the thread, the shortcut and the welcome page. The sheet's desktop is a warm
+// wallpaper's colour, so the picture shows how much of the desktop the clear sheet's veil lets through.
+fn onboarding_sheet_shot(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  if which == 181 || which == 182 || which == 183 || which == 184 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps(["google", "github"], true))))
+  }
+  if which == 182 || which == 183 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingSetAssistantName("Nova")))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Named("Nova", true))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(2, 3, true, ["notifications"]))))
+  }
+  if which == 183 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingShortcut))
+  }
+  if which == 184 {
+    comma_app::app_root(root, m)
+    return
+  }
+  let _ = root.fill()
+  // (the desktop under the clear sheet)
+  let _ = root.box(fn(desk : view::View) -> Unit {
+    let _ = desk.over(view::Live::Is(true)).ground(view::Live::Is(comma_tokens::palette_orange_400))
+  })
+  let _ = root.box(fn(sheet : view::View) -> Unit {
+    let _ = sheet.over(view::Live::Is(true))
+    let dock = if which == 182 { (2, 80.0) } else { (1, 74.0) }
+    comma_app::onboarding_sheet_tree(sheet, m, dock=fn() { dock })
+  })
+}
+
+// Wave E-25C (195-201): frameless full-screen light-field onboarding across Intro, multi-turn Conversation,
+// physical 3D keycap Shortcut, Welcome finale, plus independent-window Feishu QR scan (199-200) and 500ms sweep (201).
+fn onboarding_frameless_shot(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS)
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingBeginDesktop(true, true)))
+  if which == 199 || which == 200 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+    let feishu = comma_app_state::Plugin::{
+      id: "feishu",
+      name: "Feishu",
+      summary: "Messages, docs and meetings",
+      description: "",
+      icon: "feishu",
+      kind: comma_app_state::PluginKind::Mcp,
+      category: "Integrations",
+      status: if which == 200 { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::Available },
+      tools: [],
+      mcp_ids: [],
+      skills: [],
+      stations: false,
+      tool_groups: false,
+      locked: false,
+      credential: "",
+    }
+    let acting = if which == 199 { [("feishu", comma_app_state::PluginActivity::PluginAuthorizing)] } else { [] }
+    let _ = m.dispatch(comma_app_state::AppAction::PluginsFed([feishu], comma_app_state::PluginsFeed::{ load: comma_app_state::PluginsLoad::PluginsReady, acting }))
+    let feed = comma_app_state::PluginInstallFeed::{
+      plugin_id: "feishu",
+      name: "Feishu",
+      installed: which == 200,
+      kind: "scan",
+      label: "",
+      help_url: "",
+      value: "",
+      attempt: "a1",
+      pending: false,
+      refused: "",
+      said: "",
+      url: if which == 200 { "https://open.feishu.cn/example/member" } else { "https://open.feishu.cn/example/setup" },
+      step: if which == 200 { "member" } else { "" },
+    }
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::PluginInstall(Some(feed)))))
+    let _ = root.fill()
+    let _ = root.box(fn(desk : view::View) -> Unit {
+      let _ = desk.over(view::Live::Is(true)).ground(view::Live::Is(comma_tokens::palette_orange_400))
+    })
+    let _ = root.box(fn(sheet : view::View) -> Unit {
+      let _ = sheet.over(view::Live::Is(true))
+      comma_app::onboarding_sheet_tree(sheet, m, dock=fn() { (1, 74.0) })
+    })
+    return
+  }
+  if which == 201 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps(["google", "github"], true))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Named("Nova", true))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(2, 3, true, ["notifications"]))))
+    let _ = root.fill()
+    let _ = root.box(fn(desk : view::View) -> Unit {
+      let _ = desk.over(view::Live::Is(true)).ground(view::Live::Is(comma_tokens::palette_orange_400))
+    })
+    let _ = root.box(fn(sheet : view::View) -> Unit {
+      let _ = sheet.over(view::Live::Is(true))
+      comma_app::onboarding_sheet_tree(sheet, m, dock=fn() { (1, 74.0) })
+    })
+    return
+  }
+  if which >= 196 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingStart))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Apps(["google", "github"], true))))
+  }
+  if which >= 197 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Named("Nova", true))))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingAnswer(comma_app_state::OnboardingResult::Permissions(2, 3, true, ["notifications"]))))
+  }
+  if which == 198 {
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::OnboardingShortcut))
+  }
+  comma_app::app_root(root, m)
+}
+
+// (Settings › Devices' stand-in: this computer, a build server, an offline mini, the Cloud VM)
+fn shot_devices() -> comma_app_state::DevicesFeed {
+  let rt = fn(id : String, provider : String, status : String, version : String) -> comma_app_state::DeviceRuntimeRow {
+    comma_app_state::DeviceRuntimeRow::{ id, provider, status, issue: "", message: "", version, fresh: true }
+  }
+  let row = fn(id : String, name : String, connected : Bool, access : String, os : String, host : String, runtimes : Array[comma_app_state::DeviceRuntimeRow]) -> comma_app_state::DeviceRow {
+    let mac = os == "darwin"
+    comma_app_state::DeviceRow::{
+      id,
+      name,
+      kind: "computer",
+      connected,
+      access,
+      station_id: "",
+      screen_view: false,
+      tasks_readiness: if !connected { "offline" } else if access == "full" { "ready" } else { "device_needs_station" },
+      task_models: [],
+      os,
+      source: "connector",
+      hostname: host,
+      cpu_model: if mac { "Apple M3 Pro" } else { "AMD EPYC 9354" },
+      memory_gb: if mac { 36 } else { 128 },
+      os_version: if mac { "15.2" } else { "Ubuntu 24.04" },
+      disconnected_at: if connected { 0L } else { comma_app_state::fixture_now_ms - 7200000L },
+      runtimes,
+    }
+  }
+  comma_app_state::DevicesFeed::{
+    ..comma_app_state::devices_feed_empty,
+    workspace: "ws_own",
+    local: "dev_7f3a91c2",
+    rows: [
+      row("dev_7f3a91c2", "Lin MacBook Pro", true, "full", "darwin", "lin-mbp.local", [rt("rt-1", "claude", "ready", "2.1.4"), rt("rt-2", "codex", "ready", "0.64.0")]),
+      row("dev_b81c04de", "Build server", true, "read", "linux", "build-01", [rt("rt-3", "codex", "ready", "0.64.0")]),
+      row("dev_c2e95a17", "Office mini", false, "off", "darwin", "office-mini.local", []),
+    ],
+    cloud: Some(comma_app_state::DeviceRow::{ ..row("cvm_5d20e8b4", "Cloud VM", true, "full", "linux", "cvm-5d20", [rt("rt-4", "claude", "ready", "2.1.4")]), source: "cloud_vm" }),
+    loaded: true,
+    loading: false,
+  }
+}
+
+// 40-tray-menu*: custom-drawn 260pt system tray popover (light & dark 2x verification) over a clean desktop backdrop.
+fn tray_menu_shot_page(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  let now = comma_app_state::fixture_now_ms
+  let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w~, h~, platform=comma_app_state::Platform::MacOS, version="0.1.116")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Abilities(["reset", "meeting"]))))
+  let _ = m.dispatch(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ name: "Lin", email: "lin@example.com", workspace: "Lin's Workspace" }))
+  let _ = m.dispatch(comma_app_state::AppAction::Clock(now))
+  if which == 202 {
+    let _ = m.dispatch(comma_app_state::AppAction::TasksLoaded([
+      comma_app_state::TaskItem::{ id: "t-1", title: "Ship desktop tray popover parity", state: comma_app_state::TaskState::InProgress, assignee: "p-lin", priority: 3, updated_ms: now - 60_000L, report: "" },
+      comma_app_state::TaskItem::{ id: "t-2", title: "Prepare Q4 staging release notes", state: comma_app_state::TaskState::InProgress, assignee: "p-kai", priority: 2, updated_ms: now - 180_000L, report: "" },
+    ]))
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+      ..comma_app_state::settings_feed_empty,
+      billing: Some(comma_app_state::BillingView::{
+        ..comma_app_state::billing_view_none,
+        plan: "Comma Pro",
+        status: "active",
+        subscribed: true,
+        credits: 7000L,
+        plan_usage_used_percent: 42,
+        plan_usage_other_credits: 1200L,
+        plan_usage_ends_ms: now + 4L * 86_400_000L,
+        plan_usage_ends_kind: "resets",
+        read_ms: now - 8L * 60_000L,
+        org: "Lin's Workspace",
+      }),
+      models: Some(comma_app_state::ModelsView::{
+        ..comma_app_state::models_view_empty,
+        listed: true,
+        profiles: [
+          comma_app_state::ProfileRow::{
+            ..comma_app_state::profile_row_empty,
+            id: "p-claude",
+            name: "Personal",
+            source: "claude",
+            provider: "Claude",
+            subscription: true,
+            plan: "max",
+            observed_at: "2024-07-03T09:38:00Z",
+            windows: [
+              comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 65, reset_at: "2024-07-03T12:01:00Z" },
+              comma_app_state::QuotaRow::{ period: "week", model: "", percent: 6, reset_at: "2024-07-07T09:46:00Z" },
+            ],
+          },
+          comma_app_state::ProfileRow::{
+            ..comma_app_state::profile_row_empty,
+            id: "p-codex",
+            name: "Work",
+            source: "codex",
+            provider: "Codex",
+            subscription: true,
+            plan: "plus",
+            observed_at: "2024-07-03T09:40:00Z",
+            windows: [
+              comma_app_state::QuotaRow::{ period: "5h", model: "", percent: 82, reset_at: "2024-07-03T13:16:00Z" },
+            ],
+          },
+        ],
+      }),
+    })))
+  } else {
+    let _ = m.dispatch(comma_app_state::AppAction::TasksLoaded([]))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::StartManual(now - 90_000L))))
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+      ..comma_app_state::settings_feed_empty,
+      billing: Some(comma_app_state::BillingView::{
+        ..comma_app_state::billing_view_none,
+        plan: "Comma Pro",
+        status: "active",
+        subscribed: true,
+        credits: 4800L,
+        plan_usage_used_percent: 76,
+        plan_usage_ends_ms: now + 2L * 86_400_000L,
+        plan_usage_ends_kind: "resets",
+        read_ms: now - 30_000L,
+        org: "Lin's Workspace",
+      }),
+    })))
+  }
+  let extras = comma_app::TrayMenuExtras::{
+    open_keys: "Alt+,",
+    quick_chat_enabled: true,
+    quick_chat_hint: comma_app::tray_shortcut_display("tap:meta", comma_app_state::Platform::MacOS),
+    can_meeting: true,
+    usage_refreshing: which == 203,
+    usage_refresh_failed: false,
+    awake_while_working: true,
+    has_last_download: which == 203,
+    has_desk: true,
+    now_ms: now,
+  }
+  let _ = root
+  .fill()
+  .ground(view::Live::By(fn() { comma_ui::colors().bg_window }))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .padding(view::Live::Is((0.0, comma_tokens::space_2xl, 0.0, comma_tokens::space_2xl)))
+  comma_app::tray_menu_tree(root, m, fn() { extras }, fn(_a : comma_app::TrayMenuAction) { () })
+}
+
+fn agent_browser_drive_home_shot(root : view::View, which : Int, w : Double, h : Double) -> Unit {
+  if which == 204 {
+    let tasks = [
+      comma_app_state::TaskItem::{ id: "t-run", title: "Ship release notes", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Drafting summary" },
+      comma_app_state::TaskItem::{ id: "t-loop-cron", title: "Morning PR triage digest", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 1000L, report: "" },
+      comma_app_state::TaskItem::{ id: "t-loop-watch", title: "Watch crash alerts", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "" },
+      comma_app_state::TaskItem::{ id: "t-loop-paused", title: "Weekly billing check", state: comma_app_state::TaskState::Loops, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms - 500L, report: "" },
+    ]
+    let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms, w~, h~)
+    let _ = m.dispatch(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Loaded(comma_app_state::SettingsFeed::{
+      ..m.settings_feed.get(),
+      briefing: Some(comma_app_state::BriefingView::{
+        member: true,
+        auto_sources: true,
+        schedule_on: true,
+        hour: 8,
+        minute: 0,
+        timezone: "UTC",
+        sources: [("c-gh", "GitHub", true), ("c-gmail", "Gmail", true), ("c-cal", "Google Calendar", true)],
+      }),
+    })))
+    comma_app::app_root(root, m)
+    return
+  }
+  if which == 205 || which == 206 {
+    let tasks = [
+      comma_app_state::TaskItem::{ id: "t-1", title: "Verify deployment dashboard", state: comma_app_state::TaskState::InProgress, assignee: "Lin", priority: 1, updated_ms: comma_app_state::fixture_now_ms, report: "Checking staging metrics" },
+    ]
+    let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms, w~, h~)
+    let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("t-1"))))
+    let b = comma_app_state::AgentBrowserBinding::{
+      workspace_id: "w_1",
+      agent_id: "ag_1",
+      session_id: "s_1",
+      conversation_id: "t-1",
+      participant_id: "p_1",
+      shared_storage: true,
+    }
+    let _ = m.dispatch(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetBinding(Some(b))))
+    if which == 205 {
+      let _ = m.dispatch(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+      let _ = m.dispatch(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+        ..m.agent_browser.get(),
+        tabs: [
+          comma_app_state::AgentBrowserTab::{ tab_id: "tab-1", title: "Staging Metrics", url: "https://status.example.com/overview" },
+          comma_app_state::AgentBrowserTab::{ tab_id: "tab-2", title: "Release Notes", url: "https://docs.example.com/releases" },
+        ],
+        tab: "tab-1",
+        status: comma_app_state::AgentBrowserStatus::Human,
+        controlling: true,
+        error: None,
+        has_frame: true,
+      })))
+    } else {
+      let _ = m.dispatch(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Docked)))
+      let _ = m.dispatch(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+        ..m.agent_browser.get(),
+        status: comma_app_state::AgentBrowserStatus::Disconnected,
+        error: Some(comma_app_state::AgentBrowserError::Busy),
+        has_frame: false,
+      })))
+    }
+    comma_app::app_root(root, m)
+    return
+  }
+  // 205: Team Workspace Organization Drive with truncated banner
+  let m = comma_app_state::AppModel::new(clock=comma_app_state::fixture_now_ms, w~, h~)
+  let _ = m.dispatch(comma_app_state::AppAction::WorkspaceKind(true))
+  let _ = m.dispatch(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let _ = m.dispatch(comma_app_state::AppAction::DriveLoaded(
+    [
+      comma_app_state::DriveSpace::{ id: "comma-drive", name: "Acme Engineering", remote: true, synced: true, writable: true },
+      comma_app_state::DriveSpace::{ id: "comma-task-files", name: "Task Files", remote: true, synced: true, writable: false },
+    ],
+    [
+      comma_app_state::DriveFile::{ id: "dir:comma-drive:runbooks", space: "comma-drive", path: [], name: "runbooks", folder: true, size: 0L, modified_ms: comma_app_state::fixture_now_ms - 3600000L, versions: 1, kind: comma_app_state::FileKind::KindOther, body: "" },
+      comma_app_state::DriveFile::{ id: "synch:comma-drive:Q4-architecture.md", space: "comma-drive", path: [], name: "Q4-architecture.md", folder: false, size: 18420L, modified_ms: comma_app_state::fixture_now_ms - 1800000L, versions: 1, kind: comma_app_state::FileKind::KindMarkdown, body: "" },
+      comma_app_state::DriveFile::{ id: "synch:comma-drive:release-checklist.pdf", space: "comma-drive", path: [], name: "release-checklist.pdf", folder: false, size: 412000L, modified_ms: comma_app_state::fixture_now_ms - 600000L, versions: 1, kind: comma_app_state::FileKind::KindPdf, body: "" },
+    ],
+  ))
+  let _ = m.dispatch(comma_app_state::AppAction::OpenDriveSpace("comma-drive"))
+  let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::DriveStatus(comma_app_state::DriveLoad::{ loading: false, error: "", truncated: true })))
+  comma_app::set_drive_writer(Some(comma_app::DriveWriter::{ delete: fn(_ids : Array[String]) { () }, new_folder: fn(_s : String, _p : Array[String], _n : String) { () }, delete_with_etag: None, can_new_folder: false }))
   comma_app::app_root(root, m)
 }

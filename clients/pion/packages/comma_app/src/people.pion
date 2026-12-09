@@ -475,9 +475,38 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
   let filter : signals::Signal[Int] = signals::signal(person_filter_all)
   let deleting : signals::Signal[Bool] = signals::signal(false)
   let delete_of : signals::Ref[String] = signals::ref_new("")
+  let archived_tasks : signals::Signal[Array[String]] = signals::signal([])
+  parent.reacts(fn() { m.settings_feed.get().failed }, fn(failed : Option[(String, String)]) {
+    match failed {
+      Some((key, _)) =>
+        if key.starts_with("archive:") {
+          let failed_tid = key.slice(8, key.length()).to_string()
+          let cur = signals::untracked(fn() { archived_tasks.get() })
+          if cur.contains(failed_tid) {
+            let kept : Array[String] = []
+            for x in cur {
+              if x != failed_tid { kept.push(x) }
+            }
+            comma_ui::cause(fn() { archived_tasks.set(kept) })
+          }
+        }
+      None => ()
+    }
+  })
   let rows_now = fn() {
     let sf = m.settings_feed.get()
-    comma_app_state::person_task_rows(id, m.tasks.get(), m.more.task_meta.get(), sf.collabs.unwrap_or([]), sf.incoming_requests.unwrap_or([]), sf.sent_requests.unwrap_or([]))
+    let hidden = archived_tasks.get()
+    let all = comma_app_state::person_task_rows(id, m.tasks.get(), m.more.task_meta.get(), sf.collabs.unwrap_or([]), sf.incoming_requests.unwrap_or([]), sf.sent_requests.unwrap_or([]))
+    if hidden.length() == 0 {
+      return all
+    }
+    let keep : Array[comma_app_state::PersonTaskRow] = []
+    for r in all {
+      if r.task_id == "" || !hidden.contains(r.task_id) {
+        keep.push(r)
+      }
+    }
+    keep
   }
   parent.switch_by(fn() { (rows_now(), filter.get(), folds.get()) }, fn(sec : view::View, k : (Array[comma_app_state::PersonTaskRow], Int, Array[(String, Bool)])) -> Unit {
     let (rows, chosen, folded) = k
@@ -591,23 +620,57 @@ fn person_tasks(parent : view::View, f : Frame, p : comma_app_state::PersonRow) 
                   }
                 })
               }, fn() { open_person_row(m, row.open) })
-              let _ = tl
-              if row.action != "" {
+              let rid = row.request
+              let tid = row.task_id
+              let acts = row.actions
+              let build_items = fn() -> Array[comma_ui::MenuRow] {
+                let items : Array[comma_ui::MenuRow] = []
+                for action in acts {
+                  if action == "archive_task" {
+                    items.push(comma_ui::menu_item(msg("tasks_archive"), fn() {
+                      if tid != "" {
+                        let next : Array[String] = []
+                        for x in signals::untracked(fn() { archived_tasks.get() }) { next.push(x) }
+                        if !next.contains(tid) { next.push(tid) }
+                        comma_ui::cause(fn() { archived_tasks.set(next) })
+                        act_do(m, comma_app_state::SettingsCmd::ArchiveTask(tid))
+                      }
+                    }, icon=ic("ArchiveIcon")))
+                  } else if action == "archive_incoming" {
+                    items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { act_do(m, comma_app_state::SettingsCmd::ArchiveIncomingRequest(rid)) }, icon=ic("ArchiveIcon")))
+                  } else if action == "decline" {
+                    items.push(comma_ui::menu_item(msg("task_requests_decline"), fn() { act_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(rid, "")) }, icon=ic("CircleXIcon")))
+                  } else if action == "withdraw" {
+                    items.push(comma_ui::menu_item(msg("task_requests_withdraw"), fn() { act_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(rid)) }, icon=ic("ResetIcon")))
+                  } else if action == "complete" {
+                    items.push(comma_ui::menu_item(msg("task_requests_mark_done"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "complete")) }, icon=ic("CircleCheckIcon")))
+                  } else if action == "cancel" {
+                    items.push(comma_ui::menu_item(msg("task_requests_cancel"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "cancel")) }, icon=ic("CircleXIcon")))
+                  } else if action == "archive_sent" {
+                    items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "archive")) }, icon=ic("ArchiveIcon")))
+                  } else if action == "delete" {
+                    items.push(comma_ui::menu_item(msg("task_requests_delete"), fn() { delete_of.v = rid; comma_ui::cause(fn() { deleting.set(true) }) }, icon=ic("TrashCanIcon"), danger=true))
+                  }
+                }
+                items
+              }
+              if acts.length() > 0 {
+                let cm = comma_ui::ContextMenu::new()
+                let _ = comma_ui::context_menu_on(tl, cm)
+                comma_ui::context_menu_node(f.layer, tl, cm, fn() {
+                  let out : Array[comma_ui::ContextEntry] = []
+                  for item in build_items() {
+                    out.push(comma_ui::context_row(item))
+                  }
+                  out
+                }, label=msg("inbox_item_actions"), ground_first=true)
                 // (its menu: a quiet `⋯` (tertiary-gray xs) at its end)
                 let mopen = signals::signal(false)
                 let more = comma_ui::icon_button_node(line, ic("MoreHorizontalIcon"), fn() { msg("inbox_item_actions") }, fn() { comma_ui::cause(fn() { mopen.set(!signals::untracked(fn() { mopen.get() })) }) }, size=comma_ui::Size::Xs)
                 let _ = more.shrink(view::Live::Is(0.0))
-                let rid = row.request
-                let action = row.action
-                comma_ui::menu_node(f.layer, more, mopen, fn() {
-                  if action == "decline" {
-                    [comma_ui::menu_item(msg("task_requests_decline"), fn() { act_do(m, comma_app_state::SettingsCmd::DeclineTaskRequest(rid, "")) }, icon=ic("CircleXIcon"))]
-                  } else if action == "withdraw" {
-                    [comma_ui::menu_item(msg("task_requests_withdraw"), fn() { act_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(rid)) }, icon=ic("ResetIcon"))]
-                  } else {
-                    [comma_ui::menu_item(msg("task_requests_delete"), fn() { delete_of.v = rid; comma_ui::cause(fn() { deleting.set(true) }) }, icon=ic("TrashCanIcon"), danger=true)]
-                  }
-                }, label=msg("inbox_item_actions"), width=comma_ui::tw(44.0), along=view::Along::End, ground_first=true)
+                comma_ui::menu_node(f.layer, more, mopen, build_items, label=msg("inbox_item_actions"), width=comma_ui::tw(44.0), along=view::Along::End, ground_first=true)
+              } else {
+                let _ = tl
               }
             })
           }

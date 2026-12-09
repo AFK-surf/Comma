@@ -320,3 +320,194 @@ test "wire: an oversized unfinished response head is rejected" {
   let result = reader.feed(header_value.to_string().to_bytes())
   debug_assert(result is Err("response head too large"), "the response head limit rejects otherwise valid header bytes")
 }
+
+struct FailingDestKv {
+  data : Map[String, String]
+  fail_key : String
+}
+
+impl comma_store::KvStore for FailingDestKv {
+  fn get(self : FailingDestKv, key : String) -> Option[String] {
+    self.data.get(key)
+  }
+
+  fn put(self : FailingDestKv, key : String, value : String) -> Result[Unit, String] {
+    if self.fail_key != "" && key == self.fail_key {
+      return Err("simulated write failure")
+    }
+    self.data.set(key, value)
+    Ok(())
+  }
+
+  fn delete(self : FailingDestKv, key : String) -> Result[Unit, String] {
+    self.data.remove(key)
+    Ok(())
+  }
+
+  fn delete_prefix(self : FailingDestKv, prefix : String) -> Result[Unit, String] {
+    let ks = self.data.keys()
+    for k in ks {
+      if k.starts_with(prefix) {
+        self.data.remove(k)
+      }
+    }
+    Ok(())
+  }
+
+  fn batch(self : FailingDestKv, writes : Array[comma_store::StoreWrite]) -> Result[Unit, String] {
+    // Snapshot and restore on any failure to mirror SQLite BEGIN IMMEDIATE / ROLLBACK semantics.
+    let snap : Array[(String, String)] = self.entries()
+    for w in writes {
+      let r = match w {
+        comma_store::StoreWrite::Put(k, v) => self.put(k, v)
+        comma_store::StoreWrite::PutIfExists(k, v) =>
+          if self.data.get(k).is_some() { self.put(k, v) } else { Ok(()) }
+        comma_store::StoreWrite::Delete(k) => self.delete(k)
+        comma_store::StoreWrite::DeletePrefix(p) => self.delete_prefix(p)
+      }
+      if r.is_err() {
+        self.data.clear()
+        for e in snap {
+          self.data.set(e.0, e.1)
+        }
+        return r
+      }
+    }
+    Ok(())
+  }
+
+  fn entries(self : FailingDestKv) -> Array[(String, String)] {
+    let out : Array[(String, String)] = []
+    for k in self.data.keys() {
+      match self.data.get(k) {
+        Some(v) => out.push((k, v))
+        None => ()
+      }
+    }
+    out
+  }
+}
+
+fn r8_signed_core(saved : Array[(String, String)]) -> comma_core::FakeHost {
+  let h = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 7L,
+    google: true,
+    timezone: None,
+  })
+  for e in saved {
+    h.store.set(e.0, e.1)
+  }
+  h.start()
+  h.cmd(comma_core::CoreCmd::RequestEmailCode("lin@example.com"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\"}")
+  h.cmd(comma_core::CoreCmd::VerifyEmailCode("123456"))
+  let _ = h.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"bearer-1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}")
+  let _ = h.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"locale\":\"en\"}")
+  let _ = h.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\",\"status\":\"ready\"}]}")
+  let _ = h.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Lin's workspace\"}}")
+  h
+}
+
+test "P1-301 R8: mixed Home migration runs in one atomic StoreBatch (rollback on either sends or draft failure) and DiscardSend clears retained source" {
+  let old = "acct:u_1:home_sends:ws_1"
+  let dest = "acct:u_1:sends:r_1"
+  let draft_k = "acct:u_1:draft:home:ws_1"
+  let answer = "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"
+
+  let run_mixed = fn(fail_key : String) -> FailingDestKv {
+    let h = r8_signed_core([])
+    h.cmd(comma_core::CoreCmd::OpenHomeChat)
+    h.cmd(comma_core::CoreCmd::UploadGroupFile("new", "report.txt", [b'x'].to_imm()))
+    h.cmd(comma_core::CoreCmd::SendAfterUploads("home", "original draft", [("report.txt", "new")].to_imm()))
+    h.cmd(comma_core::CoreCmd::SendHomeMessage("unposted returned words"))
+    debug_assert(h.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 500, "{}"), "return to edit")
+    h.cmd(comma_core::CoreCmd::OpenHomeChat)
+    let row = h.store.get(old).unwrap_or("")
+    debug_assert(row.contains("original draft") && row.contains("unposted returned words"), "seed has both")
+    let kv = FailingDestKv::{ data: Map::new(), fail_key }
+    kv.data.set(old, row)
+    let req = match h.find("POST", "/v1/comma/groups/g_1/assistant-chat") { Some(r) => r; None => panic("missing request") }
+    let fx = h.core.step(1720000000000L, comma_core::Input::HttpDone(req.id, comma_core::HttpResult::Answered(200, [], answer.to_bytes())))
+    let host = NetHost::new(Channel::new(1), MemorySecretStore::new(), kv)
+    for e in fx {
+      match e {
+        comma_core::Effect::StorePut(_, _) | comma_core::Effect::StoreDelete(_) | comma_core::Effect::StoreBatch(_) =>
+          host.apply_store_call(host_call("", e))
+        _ => ()
+      }
+    }
+    kv
+  }
+
+  // 1. Failing draft:home:ws_1 rolls back entire transaction: BOTH original draft and returned words remain in home_sends
+  let kv_fail_draft = run_mixed(draft_k)
+  debug_assert(kv_fail_draft.data.get(old).unwrap_or("").contains("original draft"), "attachment preserved in source on draft failure")
+  debug_assert(kv_fail_draft.data.get(old).unwrap_or("").contains("unposted returned words"), "returned text preserved in source on draft failure")
+  debug_assert(kv_fail_draft.data.get(dest) is None && kv_fail_draft.data.get(draft_k) is None, "rolled back both destinations")
+
+  // 2. Failing sends:r_1 rolls back entire transaction: BOTH remain in home_sends
+  let kv_fail_sends = run_mixed(dest)
+  debug_assert(kv_fail_sends.data.get(old).unwrap_or("").contains("original draft"), "attachment preserved in source on sends failure")
+  debug_assert(kv_fail_sends.data.get(old).unwrap_or("").contains("unposted returned words"), "returned text preserved in source on sends failure")
+  debug_assert(kv_fail_sends.data.get(dest) is None && kv_fail_sends.data.get(draft_k) is None, "rolled back both destinations")
+
+  // 3. Normal write commits atomically: source deleted, both destinations written
+  let kv_ok = run_mixed("")
+  debug_assert(kv_ok.data.get(old) is None, "source deleted on commit")
+  debug_assert(kv_ok.data.get(dest).unwrap_or("").contains("original draft"), "attachment migrated to sends:r_1")
+  debug_assert(kv_ok.data.get(draft_k) == Some("unposted returned words"), "returned text migrated to draft:home:ws_1")
+
+  // 4. DiscardSend after rolled-back migration removes retained home_sends so discarded attachment never resurrects on cold restart
+  let h_d = r8_signed_core([])
+  h_d.cmd(comma_core::CoreCmd::OpenHomeChat)
+  h_d.cmd(comma_core::CoreCmd::UploadGroupFile("new", "report.txt", [b'x'].to_imm()))
+  h_d.cmd(comma_core::CoreCmd::SendAfterUploads("home", "original draft", [("report.txt", "new")].to_imm()))
+  debug_assert(h_d.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 500, "{}"), "paused")
+  h_d.cmd(comma_core::CoreCmd::OpenHomeChat)
+  let kv_d = FailingDestKv::{ data: Map::new(), fail_key: dest }
+  kv_d.data.set(old, h_d.store.get(old).unwrap_or(""))
+  let req_d = match h_d.find("POST", "/v1/comma/groups/g_1/assistant-chat") { Some(r) => r; None => panic("missing request") }
+  let fx_d = h_d.core.step(1720000000000L, comma_core::Input::HttpDone(req_d.id, comma_core::HttpResult::Answered(200, [], answer.to_bytes())))
+  let host_d = NetHost::new(Channel::new(1), MemorySecretStore::new(), kv_d)
+  for e in fx_d {
+    match e {
+      comma_core::Effect::StorePut(_, _) | comma_core::Effect::StoreDelete(_) | comma_core::Effect::StoreBatch(_) =>
+        host_d.apply_store_call(host_call("", e))
+      _ => ()
+    }
+  }
+  debug_assert(kv_d.data.get(old).unwrap_or("").contains("original draft") && kv_d.data.get(dest) is None, "rolled back migration kept source")
+  let v = match h_d.core.chat_view("r_1") { Some(v) => v; None => panic("no resolved Home") }
+  let mut id = ""
+  for r in v.rows {
+    match r {
+      comma_core::ChatRow::Outgoing(s) if s.text == "original draft" => id = s.client_request_id
+      _ => ()
+    }
+  }
+  debug_assert(id != "", "found failed outgoing id")
+  let ops = h_d.core.step(1720000000001L, comma_core::Input::Cmd(comma_core::CoreCmd::DiscardSend("r_1", id)))
+  for e in ops {
+    match e {
+      comma_core::Effect::StorePut(_, _) | comma_core::Effect::StoreDelete(_) | comma_core::Effect::StoreBatch(_) =>
+        host_d.apply_store_call(host_call("", e))
+      _ => ()
+    }
+  }
+  debug_assert(kv_d.data.get(old) is None && kv_d.data.get(dest) is None, "discard removed retained source and dest")
+  let cold = r8_signed_core(kv_d.entries())
+  cold.cmd(comma_core::CoreCmd::OpenHomeChat)
+  let _ = cold.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, answer)
+  let cold_v = match cold.core.chat_view("r_1") { Some(v) => v; None => panic("no cold Home") }
+  let mut reappeared = false
+  for r in cold_v.rows {
+    match r {
+      comma_core::ChatRow::Outgoing(s) if s.text == "original draft" => reappeared = true
+      _ => ()
+    }
+  }
+  debug_assert(!reappeared, "discarded message must never reappear on cold Home")
+}

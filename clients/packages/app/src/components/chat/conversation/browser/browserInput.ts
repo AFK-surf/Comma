@@ -110,3 +110,24 @@ export function modifierReleases(): BrowserInput[] {
     (key): BrowserInput => ({ type: "keyUp", key, code: key, keyCode: 0, modifiers: 0 })
   );
 }
+
+/**
+ * What the address bar's text goes to: an http(s) address as typed, `https://` before a bare host; nothing for
+ * another scheme or text that is no address.
+ */
+export function addressInput(text: string): BrowserInput | undefined {
+  const typed = text.trim();
+  if (!typed || /\s/.test(typed)) return undefined;
+  // `host:port` is a bare host, not a scheme.
+  const withScheme = /^[a-z][a-z0-9+.-]*:(\/\/|(?!\d))/i.test(typed)
+    ? typed
+    : `https://${typed}`;
+  try {
+    const url = new URL(withScheme);
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.host)
+      return undefined;
+    return { type: "navigate", url: url.href };
+  } catch {
+    return undefined;
+  }
+}

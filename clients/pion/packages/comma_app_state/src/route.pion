@@ -172,14 +172,14 @@ pub enum SettingsTab {
 pub fn settings_groups(team~ : Bool = false, platform~ : Platform = Platform::MacOS, web~ : Bool = false, condensed~ : Bool = false) -> Array[(String, Array[SettingsTab])] {
   if team {
     // Matches React workspace-capabilities.ts + useTeamWorkspaceSettings.tsx + AppSettingsRoute.tsx: Team Workspaces
-    // lack `localComputers`, `personalLlmAccounts`, `personalBilling`, `voice`, `personalRecommendations`, `publicShares`.
+    // lack `localComputers`, `personalLlmAccounts`, `personalBilling`, `voice`, `publicShares`.
     // About is desktop-only in Account & General; Condensed Workspace is workspace-scoped when its debug switch is on.
     let acct : Array[SettingsTab] = [SettingsTab::General, SettingsTab::Privacy, SettingsTab::Profile, SettingsTab::Appearance, SettingsTab::Notifications, SettingsTab::KeyboardShortcuts]
     if !web {
       acct.push(SettingsTab::About)
     }
     acct.push(SettingsTab::Debug)
-    let ws_tabs : Array[SettingsTab] = [SettingsTab::Meeting, SettingsTab::Channels, SettingsTab::Browser, SettingsTab::Labels]
+    let ws_tabs : Array[SettingsTab] = [SettingsTab::Meeting, SettingsTab::Briefing, SettingsTab::Channels, SettingsTab::Browser, SettingsTab::Labels]
     if condensed {
       ws_tabs.push(SettingsTab::CondensedWorkspace)
     }
@@ -226,7 +226,7 @@ pub fn team_unavailable_redirect(t : SettingsTab) -> Option[SettingsTab] {
     SettingsTab::Models => Some(SettingsTab::TeamPermissions)
     SettingsTab::UsageBilling => Some(SettingsTab::TeamUsage)
     SettingsTab::Voice => Some(SettingsTab::TeamGeneral)
-    SettingsTab::Briefing | SettingsTab::SharedTasks => Some(SettingsTab::General)
+    SettingsTab::SharedTasks => Some(SettingsTab::General)
     _ => None
   }
 }

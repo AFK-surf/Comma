@@ -59,10 +59,10 @@ test "bridge settings: Privacy, Usage & billing, Briefing, Voice and Model & API
   settle_do(r, comma_app_state::SettingsCmd::DeleteVoiceKey("vk_demo"))
   debug_assert(m.settings_feed.get().voice.unwrap_or(comma_app_state::VoiceView::{ ..comma_app_state::voice_view_empty, keys: [("?", "?", "?", false)] }).keys.length() == 0, "key deleted")
   r.b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
-  debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, reply_style: "?" }).reply_style == "default" && m.settings_feed.get().instructions == Some(""), "Router's style and instructions")
-  settle_do(r, comma_app_state::SettingsCmd::SetReplyStyle("concise"))
+  debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, reply_style: "?" }).reply_style == "chat" && m.settings_feed.get().instructions == Some(""), "Router's style and instructions")
+  settle_do(r, comma_app_state::SettingsCmd::SetReplyStyle("default"))
   settle_do(r, comma_app_state::SettingsCmd::SaveInstructions("Answer briefly."))
-  debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, reply_style: "?" }).reply_style == "concise" && m.settings_feed.get().instructions == Some("Answer briefly."), "saved")
+  debug_assert(m.settings_feed.get().models.unwrap_or(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, reply_style: "?" }).reply_style == "default" && m.settings_feed.get().instructions == Some("Answer briefly."), "saved")
 }
 
 test "bridge settings: the language is the core's and the profile's; a preference is kept by the core" {

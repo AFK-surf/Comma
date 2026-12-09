@@ -84,17 +84,28 @@ defmodule Comma.PluginInstallAttempts do
   # A confirmation reserves its generation before the provider identity read.
   # Network I/O then runs outside the row lock and finalization compares this
   # generation again before exposing the candidate to the client.
-  def reserve_confirmation_locked(attempt, user_id, toolkit, connection_id, prior_revision) do
+  def reserve_confirmation_locked(
+        attempt,
+        user_id,
+        toolkit,
+        connection_id,
+        prior_revision,
+        mode \\ nil
+      ) do
     with {:ok, reserved} <- reserve_locked(attempt) do
+      data =
+        %{
+          "toolkit" => toolkit,
+          "connection_id" => connection_id,
+          "prior_revision" => prior_revision
+        }
+        |> maybe_put_data("mode", mode)
+
       reserved
       |> Ecto.Changeset.change(%{
         operation_kind: "confirm_existing",
         initiator_user_id: user_id,
-        operation_data: %{
-          "toolkit" => toolkit,
-          "connection_id" => connection_id,
-          "prior_revision" => prior_revision
-        },
+        operation_data: data,
         expires_at: DateTime.add(SystemsClock.utc_now(), 120, :second)
       })
       |> Repo.update()
@@ -116,28 +127,37 @@ defmodule Comma.PluginInstallAttempts do
     end
   end
 
-  def reserve_reauthorization_locked(attempt, user_id, connection_id) do
+  def reserve_reauthorization_locked(attempt, user_id, connection_id, extra \\ %{}) do
     if attempt.operation_kind == "reauthorize" and
          get_in(attempt.operation_data || %{}, ["callback_phase"]) == "committing" and
          not expired?(attempt) do
       {:error, :authorization_callback_in_progress}
     else
-      do_reserve_reauthorization_locked(attempt, user_id, connection_id)
+      do_reserve_reauthorization_locked(attempt, user_id, connection_id, extra)
     end
   end
 
-  defp do_reserve_reauthorization_locked(attempt, user_id, connection_id) do
+  defp do_reserve_reauthorization_locked(attempt, user_id, connection_id, extra) do
     with {:ok, reserved} <- reserve_locked(attempt) do
+      data =
+        %{"connection_id" => connection_id}
+        |> maybe_put_data("mode", is_map(extra) && extra["mode"])
+        |> maybe_put_data("target_account_id", is_map(extra) && extra["target_account_id"])
+
       reserved
       |> Ecto.Changeset.change(%{
         operation_kind: "reauthorize",
         initiator_user_id: user_id,
-        operation_data: %{"connection_id" => connection_id},
+        operation_data: data,
         expires_at: DateTime.add(SystemsClock.utc_now(), 120, :second)
       })
       |> Repo.update()
     end
   end
+
+  defp maybe_put_data(map, _key, nil), do: map
+  defp maybe_put_data(map, _key, ""), do: map
+  defp maybe_put_data(map, key, value), do: Map.put(map, key, value)
 
   # The callback claims the generation after token exchange and before any
   # credential or binding write. Cancellation and another authorization cannot

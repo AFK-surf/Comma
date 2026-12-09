@@ -166,6 +166,10 @@ export type TaskWorkspaceProps = {
     | undefined;
   /** Renders the right pane of the Tasks `inbox` view when empty or no Task is selected (e.g. inline New Task composer). */
   renderInboxEmpty?: (() => ReactNode) | undefined;
+  /** Increment to focus the inline New Task prompt in the split `inbox` view (e.g. from the `⌘N` shortcut). */
+  inboxNewTaskFocusRequest?: number | undefined;
+  /** Called when the split `inbox` toolbar reveals the inline New Task panel. */
+  onShowInlineNewTask?: (() => void) | undefined;
   /** One line shown under the toolbar, above the Tasks (the sandbox keepalive), or nothing. */
   notice?: ReactNode;
 };
@@ -371,6 +375,7 @@ export function TaskWorkspace({
   renderTaskBadges,
   hasMore = false,
   inboxDetailOverride,
+  inboxNewTaskFocusRequest,
   inboxSelectedTaskId,
   initialTaskId,
   initialView = "inbox",
@@ -386,6 +391,7 @@ export function TaskWorkspace({
   onCreateTask,
   onExpand,
   onInboxSelectTask,
+  onShowInlineNewTask,
   onLoadMore,
   onAskComma,
   onOpenTask,
@@ -479,6 +485,18 @@ export function TaskWorkspace({
       setSelectedTaskId(undefined);
     }
   }, [selectedTaskId, tasks]);
+
+  useEffect(() => {
+    if (
+      internalInboxTaskId &&
+      !tasks.some(
+        (task) =>
+          task.id === internalInboxTaskId || task.conversationId === internalInboxTaskId
+      )
+    ) {
+      setInternalInboxTaskId(undefined);
+    }
+  }, [internalInboxTaskId, tasks]);
 
   const isStatusFiltered = selectedStatuses.size < TASK_STATUS_COLUMNS.length;
   const isWorkerFiltered =
@@ -721,18 +739,28 @@ export function TaskWorkspace({
   // instead of a dialog: it lets go of the selected Task (or the one just
   // created) and puts the cursor in the panel's prompt.
   const [inlineNewTaskFocus, setInlineNewTaskFocus] = useState(0);
+  const lastExternalInlineFocusRef = useRef(inboxNewTaskFocusRequest ?? 0);
   const showInlineNewTask = useCallback(() => {
     if (activeInboxTaskKey !== undefined || inboxDetailOverride) {
       selectInboxTask(undefined);
     }
+    onShowInlineNewTask?.();
     setInlineNewTaskFocus((count) => count + 1);
-  }, [activeInboxTaskKey, inboxDetailOverride, selectInboxTask]);
+  }, [activeInboxTaskKey, inboxDetailOverride, onShowInlineNewTask, selectInboxTask]);
   useEffect(() => {
     if (inlineNewTaskFocus === 0) return;
     rootRef.current
       ?.querySelector<HTMLElement>('[data-testid="tasks-inbox-empty-detail"] textarea')
       ?.focus();
   }, [inlineNewTaskFocus]);
+  useEffect(() => {
+    const next = inboxNewTaskFocusRequest ?? 0;
+    if (next === lastExternalInlineFocusRef.current) return;
+    lastExternalInlineFocusRef.current = next;
+    rootRef.current
+      ?.querySelector<HTMLElement>('[data-testid="tasks-inbox-empty-detail"] textarea')
+      ?.focus();
+  }, [inboxNewTaskFocusRequest]);
 
   const toolbarActions = (
     <>
@@ -1090,7 +1118,7 @@ export function TaskWorkspace({
                     inboxDetailOverride
                   ) : renderInboxEmpty ? (
                     <div
-                      className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-2xl"
+                      className="flex min-h-0 flex-1 items-center-safe justify-center overflow-y-auto p-2xl"
                       data-testid="tasks-inbox-empty-detail"
                     >
                       {renderInboxEmpty()}

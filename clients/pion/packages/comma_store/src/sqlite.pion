@@ -5,6 +5,7 @@ extern "C" fn comma_kv_close(h : Int64) -> Int
 extern "C" fn comma_kv_put(h : Int64, k : Ptr, v : Ptr) -> Int
 extern "C" fn comma_kv_delete(h : Int64, k : Ptr) -> Int
 extern "C" fn comma_kv_delete_prefix(h : Int64, p : Ptr) -> Int
+extern "C" fn comma_kv_batch(h : Int64, buf : Ptr, len : Int64) -> Int
 extern "C" fn comma_kv_get(h : Int64, k : Ptr, out_len : Ptr) -> Ptr
 extern "C" fn comma_kv_dump(h : Int64, out_len : Ptr) -> Ptr
 extern "C" fn comma_kv_free(p : Ptr) -> Unit
@@ -76,6 +77,39 @@ fn decode_dump_entries(b : Bytes) -> Array[(String, String)] {
   out
 }
 
+fn push_u32(out : Array[Int], n : Int) -> Unit {
+  out.push(n & 0xff)
+  out.push((n >> 8) & 0xff)
+  out.push((n >> 16) & 0xff)
+  out.push((n >> 24) & 0xff)
+}
+
+fn push_bytes(out : Array[Int], b : Bytes) -> Unit {
+  for i in 0..<b.length() {
+    out.push(b[i].to_int())
+  }
+}
+
+fn encode_batch_bytes(writes : Array[StoreWrite]) -> Array[Int] {
+  let out : Array[Int] = []
+  for w in writes {
+    let (op, k, v) = match w {
+      StoreWrite::Put(k, v) => (1, k, v)
+      StoreWrite::Delete(k) => (2, k, "")
+      StoreWrite::DeletePrefix(p) => (3, p, "")
+      StoreWrite::PutIfExists(k, v) => (4, k, v)
+    }
+    let kb = k.to_bytes()
+    let vb = v.to_bytes()
+    out.push(op)
+    push_u32(out, kb.length())
+    push_u32(out, vb.length())
+    push_bytes(out, kb)
+    push_bytes(out, vb)
+  }
+  out
+}
+
 impl KvStore for SqliteStore {
   fn get(self : SqliteStore, key : String) -> Option[String] {
     let lb = len_buf()
@@ -103,6 +137,21 @@ impl KvStore for SqliteStore {
     let rc = comma_kv_delete_prefix(self.handle, prefix.as_cstr())
     let _ = prefix.length()
     rc_result(rc, "delete_prefix")
+  }
+
+  fn batch(self : SqliteStore, writes : Array[StoreWrite]) -> Result[Unit, String] {
+    if writes.length() == 0 {
+      return Ok(())
+    }
+    let raw = encode_batch_bytes(writes)
+    let n = raw.length()
+    let buf = ptr_alloc(n.to_int64())
+    for i in 0..<n {
+      ptr_write_u8(buf, i.to_int64(), raw[i])
+    }
+    let rc = comma_kv_batch(self.handle, buf, n.to_int64())
+    ptr_free(buf)
+    rc_result(rc, "batch")
   }
 
   fn entries(self : SqliteStore) -> Array[(String, String)] {

@@ -81,9 +81,9 @@ pub fn chat_suggestions_path(
 }
 
 // The runtime's notes for a Task's Router or Worker (watch nudges and alerts, manual status changes, cancellation
-// notices): kept in the history, never shown to a person (`HIDDEN_TASK_WATCH_TYPES`; `task_manual_status`: #6515).
+// notices, child Task reports): kept in the history, never shown to a person (`HIDDEN_TASK_WATCH_TYPES`; `task_manual_status`: #6515).
 pub let HIDDEN_RUNTIME_MESSAGE_TYPES : Array[String] = [
-  "task_status_pending", "task_worker_nudge", "task_worker_stopped", "task_cancelled", "task_manual_status",
+  "task_status_pending", "task_worker_nudge", "task_worker_stopped", "task_cancelled", "task_manual_status", "child_task_report",
 ]
 
 // The message's `metadata.message_type`, if it has one.

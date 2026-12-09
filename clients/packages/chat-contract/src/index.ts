@@ -641,11 +641,31 @@ export const chatReplyPreviewSchema = lazySchema(() =>
       actorType: z.string().min(1),
       actorRole: z.enum(["router", "worker"]).optional(),
       createdBy: z.string().min(1).optional(),
+      authorName: z.string().min(1).optional(),
       text: z.string(),
       attachmentName: z.string().min(1).optional(),
     })
     .meta({ id: "CommaChatReplyPreview" })
 );
+
+/** Why a station Task's turn ended without a result (`SalixWeb.StationTasks`). */
+export const chatTurnFailureReasonSchema = z.enum([
+  "failed",
+  "exited",
+  "oom",
+  "auth",
+  "rate_limit",
+  "no_result",
+  "other",
+]);
+
+export const chatTurnFailureSchema = z.object({
+  reason: chatTurnFailureReasonSchema,
+  /** Human-readable error detail extracted from the station/provider message. */
+  error: z.string(),
+  /** Structured provider/runtime error code when known (e.g. `claude_code_version_too_old`). */
+  code: z.string().optional(),
+});
 
 export const chatMessageSchema = lazySchema(() =>
   z
@@ -712,6 +732,10 @@ export const chatMessageSchema = lazySchema(() =>
       messageType: z.string().optional(),
       /** A `task_run_blocked` message: why the Task's model could not start, as its station said. */
       runBlockedError: z.string().optional(),
+      /** A `task_turn_failed` message: why the Task's station turn ended without a result. */
+      turnFailed: chatTurnFailureSchema
+        .optional()
+        .meta({ "x-comma-native-omit": true }),
       /** In a Task together, a line for its people: this member joined, left it or was taken out. No Agent reads it. */
       memberChange: z
         .object({ status: z.enum(["joined", "left", "removed"]), userId: z.string() })
@@ -903,6 +927,14 @@ export const conversationProjectionSchema = lazySchema(() =>
     taskRunBlocked: z
       .object({ messageId: z.string().min(1), error: z.string().optional() })
       .optional(),
+    /**
+     * A Task whose latest station turn failed: the Worker's last word is its station saying so (`task_turn_failed`),
+     * with no switch or newer Worker reply since. Clients offer recovery actions on that card.
+     */
+    taskTurnFailed: chatTurnFailureSchema
+      .extend({ messageId: z.string().min(1) })
+      .optional()
+      .meta({ "x-comma-native-omit": true }),
     reply: chatReplyStateSchema.optional(),
     serverMessages: z.array(chatMessageSchema),
     status: z.enum(["idle", "loading", "ready", "error"]),
@@ -1546,6 +1578,8 @@ export type ChatQuestionAnswerPart = Extract<
 export type ChatQuestionChoice = z.infer<typeof chatQuestionChoiceSchema>;
 export type ChatQuestionState = z.infer<typeof chatQuestionStateSchema>;
 export type ChatReplyPreview = z.infer<typeof chatReplyPreviewSchema>;
+export type ChatTurnFailureReason = z.infer<typeof chatTurnFailureReasonSchema>;
+export type ChatTurnFailure = z.infer<typeof chatTurnFailureSchema>;
 export type ChatMessage = z.infer<typeof chatMessageSchema>;
 export type ChatPendingSend = z.infer<typeof chatPendingSendSchema>;
 export type ChatReplyState = z.infer<typeof chatReplyStateSchema>;

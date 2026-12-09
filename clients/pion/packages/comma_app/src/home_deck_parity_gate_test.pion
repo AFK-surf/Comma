@@ -136,7 +136,7 @@ fn hd_row(id : String, title : String, url : String) -> comma_app_state::Routine
 }
 
 fn hd_feed(cards : Array[comma_app_state::RoutineCard]) -> comma_app_state::RoutinesFeed {
-  comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "fresh", cards }
+  comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "fresh", has_snapshot: true, cards }
 }
 
 fn hd_card(id : String, template : String, items : Array[comma_app_state::RoutineItem], fallback~ : String = "") -> comma_app_state::RoutineCard {
@@ -536,4 +536,157 @@ test "to decide: the burst's throw is the same every time (mulberry32 seeded wit
   debug_assert(x0 == 0.0 && y0 == 300.0 && o0 == 1.0, "at its popper")
   debug_assert(x1 > 0.0 && y1 < 300.0 && o1 == 1.0, "thrown up and across")
   debug_assert(o2 > 0.0 && o2 < 0.3, "fading near its end: \{o2}")
+}
+
+test "to decide: revisiting Home, switching to an empty workspace, or losing a snapshot never triggers All caught up confetti; clearing the last card still celebrates once" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  let four = hd_feed([hd_card("c1", "text-list@1", [
+    hd_row("r-1", "Card one", "https://mail.google.com/mail/u/0/#inbox/1"),
+    hd_row("r-2", "Card two", "https://mail.google.com/mail/u/0/#inbox/2"),
+    hd_row("r-3", "Card three", "https://mail.google.com/mail/u/0/#inbox/3"),
+    hd_row("r-4", "Card four", "https://mail.google.com/mail/u/0/#inbox/4"),
+  ])])
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(four))
+  t.run_shown(400.0)
+  debug_assert(deck_count(m) == 4 && hd_confetti(t) == 0, "4 cards shown, no confetti")
+  // 1) Home (4 cards) -> Tasks -> Home: 0 drops to 0, 0 confetti.
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_shown(200.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_shown(300.0)
+  debug_assert(deck_count(m) == 4 && hd_shows(t, "Card one") && hd_confetti(t) == 0, "revisit Home keeps 4 cards with 0 confetti")
+  // 2) Same workspace revoked to no snapshot (state: "" or state: "empty" with has_snapshot: false): 0 confetti, never forced to All caught up.
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "" }))
+  t.run_shown(300.0)
+  debug_assert(hd_confetti(t) == 0 && !hd_shows(t, msg("home_deck_cleared_title")), "no envelope never forces All caught up or confetti")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(four))
+  t.run_shown(300.0)
+  // 2b) Same workspace background refresh returning 0-card fresh snapshot (no explicit user action): calm cleared, 0 confetti.
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "fresh", has_snapshot: true, cards: [] }))
+  t.run_shown(350.0)
+  debug_assert(deck_count(m) == 0 && hd_shows(t, msg("home_deck_cleared_title")) && hd_confetti(t) == 0, "background 0-card fresh snapshot shows cleared calmly with 0 confetti")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(four))
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w", state: "empty", has_snapshot: false }))
+  t.run_shown(350.0)
+  debug_assert(hd_confetti(t) == 0 && !hd_shows(t, msg("home_deck_cleared_title")) && hd_shows(t, msg("recommendations_empty")), "revokedToNoBriefing blocks confetti and shows empty state")
+  // 3) Workspace switch: WS A (4 cards) -> empty WS B: old cards cleared immediately, 0 confetti.
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(four))
+  t.run_shown(300.0)
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  t.run_shown(300.0)
+  debug_assert(deck_count(m) == 0 && hd_confetti(t) == 0 && !hd_shows(t, msg("home_deck_cleared_title")), "workspace switch clears cards with 0 confetti")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w2", state: "fresh", has_snapshot: true, cards: [] }))
+  t.run_shown(300.0)
+  debug_assert(deck_count(m) == 0 && hd_confetti(t) == 0 && hd_shows(t, msg("home_deck_cleared_title")), "empty WS B shows All caught up calmly with 0 confetti")
+  // 4) Home (1 card) -> Mark as done: triggers 1 confetti burst; leaving and returning does NOT replay confetti.
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
+    ..comma_app_state::routines_none,
+    workspace: "w2",
+    state: "fresh",
+    has_snapshot: true,
+    cards: [hd_card("c1", "text-list@1", [hd_row("r-only", "Last card", "https://mail.google.com/mail/u/0/#inbox/last")])],
+  }))
+  t.run_shown(400.0)
+  let marks = t.all(view::Role::Button, label="Mark as done")
+  let (mx, my, mw, mh) = marks[0].rect
+  t.tap(mx + mw / 2.0, my + mh / 2.0)
+  t.run_shown(300.0)
+  debug_assert(hd_shows(t, msg("home_deck_cleared_title")) && hd_confetti(t) > 10, "user clearing last card celebrates once")
+  t.run_shown(3200.0)
+  debug_assert(hd_confetti(t) == 0, "confetti settles")
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::Board, None, None)))
+  t.run_shown(200.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Home))
+  t.run_shown(300.0)
+  debug_assert(hd_shows(t, msg("home_deck_cleared_title")) && hd_confetti(t) == 0, "returning to cleared Home does not replay confetti")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "R2 review: explicit Open URL on the final visible recommendation celebrates" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  let url = "https://example.com/meeting/last"
+  let base = hd_row("last-link", "Last link card", url)
+  let row = comma_app_state::RoutineItem::{ ..base, action: Some(comma_app_state::RoutineAction::{ kind: "open_url", href: url, label: "Read agenda", prompt: "" }) }
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [row])])))
+  t.run_shown(400.0)
+  debug_assert(deck_count(m) == 1, "last card present")
+  let buttons = t.all(view::Role::Button, label="Read agenda")
+  debug_assert(buttons.length() > 0, "explicit link action available")
+  let (x, y, w, h) = buttons[0].rect
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_shown(300.0)
+  debug_assert(deck_count(m) == 0 && hd_shows(t, msg("home_deck_cleared_title")), "link action clears the last card")
+  debug_assert(hd_confetti(t) > 0, "link action cleared last card but did not celebrate")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "R2 review: workspace boundary removes old titles on the first visible frame" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  let row = hd_row("r1", "Private agenda in workspace A", "https://example.com/agenda")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [row])])))
+  t.run_shown(400.0)
+  debug_assert(hd_shows(t, "Private agenda in workspace A"), "A label initially visible")
+  m.act(comma_app_state::AppAction::WorkspaceSwitched)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{ ..comma_app_state::routines_none, workspace: "w2", state: "fresh", has_snapshot: true, cards: [] }))
+  t.run_shown(16.0)
+  debug_assert(deck_count(m) == 0, "new workspace is empty")
+  debug_assert(!hd_shows(t, "Private agenda in workspace A"), "A label rendered after B is current")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "R3 review: active Refresh and genuine last-card completion" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [hd_row("r", "Last item", "https://example.com/1")])])))
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
+  t.run_shown(100.0)
+  debug_assert(m.recommendations.get().refreshing && deck_count(m) == 1, "refresh in progress, last card remains visible")
+  let marks = t.all(view::Role::Button, label="Mark as done")
+  let (x, y, w, h) = marks[0].rect
+  t.tap(x + w / 2.0, y + h / 2.0)
+  t.run_shown(180.0)
+  debug_assert(deck_count(m) == 0, "user cleared final card")
+  let during = hd_confetti(t)
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([])))
+  t.run_shown(300.0)
+  debug_assert(hd_shows(t, msg("home_deck_cleared_title")), "settled cleared")
+  debug_assert(during > 0 || hd_confetti(t) > 0, "no celebration during or after refresh")
+  t.dispose()
+  ui::set_reduced_motion(None)
+}
+
+test "R4 review: refreshing an already celebrated empty deck cannot replay the burst" {
+  ui::set_reduced_motion(Some(false))
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let t = hd_page(m)
+  let item = hd_row("r-only", "Handle last card", "https://example.com/last")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([hd_card("c", "text-list@1", [item])])))
+  t.run_shown(400.0)
+  let mark = t.get(view::Role::Button, label="Mark as done").rect
+  t.tap(mark.0 + mark.2 / 2.0, mark.1 + mark.3 / 2.0)
+  t.run_shown(300.0)
+  debug_assert(deck_count(m) == 0 && hd_confetti(t) > 0, "one genuine clearance")
+  t.run_shown(3200.0)
+  debug_assert(hd_confetti(t) == 0, "first burst finished")
+  t.click(view::Role::Button, label=msg("home_review_refresh_briefing"))
+  t.run_shown(180.0)
+  debug_assert(m.recommendations.get().refreshing && deck_count(m) == 0, "refresh in progress with zero cards")
+  m.act(comma_app_state::AppAction::RecommendationsLoaded(hd_feed([])))
+  t.run_shown(300.0)
+  debug_assert(hd_shows(t, msg("home_deck_cleared_title")), "empty response settled")
+  debug_assert(hd_confetti(t) == 0, "second burst on refresh only: " + hd_confetti(t).to_string())
+  t.dispose()
+  ui::set_reduced_motion(None)
 }

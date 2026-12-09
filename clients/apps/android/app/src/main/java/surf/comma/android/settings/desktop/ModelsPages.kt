@@ -349,7 +349,7 @@ internal class RouterSettingsPage(ctx: SettingsContext) : WorkspacePage(ctx, R.s
         loading.isVisible = !model.loaded
         if (nameField.text.toString() != model.draftName) nameField.setText(model.draftName)
         renderSave()
-        style.choices(listOf("default" to activity.getString(R.string.ds_default), "concise" to activity.getString(R.string.ds_router_concise)),
+        style.choices(listOf("chat" to activity.getString(R.string.ds_router_chat), "default" to activity.getString(R.string.ds_router_standard)),
             model.style) { launch { model.setStyle(it) } }
         style.isEnabled = model.loaded
     }

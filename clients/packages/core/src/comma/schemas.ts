@@ -246,6 +246,17 @@ export const pluginPersonalSourcesSchema = lazySchema(() =>
         ]),
         selectedAccountId: z.string().nullable().optional(),
         accountLabels: z.array(z.string()).optional(),
+        accounts: z
+          .array(
+            z
+              .object({
+                id: z.string(),
+                label: z.string().nullable().optional(),
+                state: z.enum(["ready", "needs_reauthorization"]),
+              })
+              .strip()
+          )
+          .optional(),
         candidates: z.array(z.object({ id: z.string() })),
         mcpIds: z.array(z.string()).optional(),
         /** The scopes a member's own Lark or Feishu bot lacks; Reconnect scans again to update the app. */
@@ -278,6 +289,17 @@ export const pluginConfirmedAccountSchema = lazySchema(() =>
     toolkit: z.string(),
     connectionId: z.string(),
   })
+);
+
+export const pluginRemovedAccountSchema = lazySchema(() =>
+  z
+    .object({
+      removed: z.literal(true),
+      toolkit: z.string(),
+      accountId: z.string(),
+      remoteDeleted: z.boolean().optional(),
+    })
+    .strip()
 );
 
 /** A workspace as the task list keeps it. */
@@ -1906,14 +1928,20 @@ export const agentSelectionSchema = lazySchema(() =>
   ])
 );
 
-export const replyStyleSchema = lazySchema(() => z.enum(["default", "concise"]));
+export const replyStyleSchema = lazySchema(() => z.enum(["default", "chat"]));
+
+export const wireReplyStyleSchema = lazySchema(() =>
+  z
+    .enum(["default", "chat", "concise"])
+    .transform((style) => (style === "concise" ? ("chat" as const) : style))
+);
 
 const settingsAgentSchema = lazySchema(() =>
   z.object({
     agent_id: z.string(),
     name: z.string(),
     role: z.enum(["router", "worker"]),
-    reply_style: replyStyleSchema.optional().catch(undefined),
+    reply_style: wireReplyStyleSchema.optional().catch(undefined),
     selection: agentSelectionSchema.optional(),
     model: z.string().nullable().optional(),
     model_display_name: z.string().nullable().optional(),

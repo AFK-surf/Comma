@@ -173,3 +173,203 @@ test "session_history: parse_json_tree decodes \\b, \\f, \\uXXXX and surrogate p
     _ => debug_assert(false, "expected JObj")
   }
 }
+
+fn ref_sh_entry_order_key(id : String) -> String {
+  let n = id.length()
+  if n == 0 || n > 20 {
+    return id
+  }
+  for i in 0..<n {
+    let c = id.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return id
+    }
+  }
+  let sb = StringBuilder::new()
+  for _ in 0..<(32 - n) {
+    sb.write_char('0')
+  }
+  sb.write_string(id)
+  sb.to_string()
+}
+
+test "session_history: zero-alloc sh_compare_entry_ids matches 32-digit padded reference on all edge pairs" {
+  let samples : Array[String] = [
+    "",
+    "/",
+    "0",
+    "00",
+    "000",
+    "1",
+    "01",
+    "9",
+    "10",
+    "12",
+    "00000000000000000000000000000012",
+    "000000000000000000000000000000120",
+    "12345678901234567890",
+    "123456789012345678901",
+    "01HZZZ",
+    "tool:c1",
+    ":",
+    "中",
+  ]
+  for a in samples {
+    let ka = ref_sh_entry_order_key(a)
+    for b in samples {
+      let kb = ref_sh_entry_order_key(b)
+      let want = if ka < kb { -1 } else if ka > kb { 1 } else { 0 }
+      let got = sh_compare_entry_ids(a, b)
+      debug_assert(got == want, "sh_compare_entry_ids(" + a + ", " + b + ")=" + got.to_string() + " != " + want.to_string())
+    }
+  }
+}
+
+test "session_history: 1000-record unsorted projection, tool folding, and timeline axis parity" {
+  // Build 1005 unsorted records with tied timestamps, overlapping tool calls, and idle gaps.
+  let recs : Array[SessionHistoryRichRecord] = []
+  let mut i = 335
+  while i >= 1 {
+    let base_ts = 1720000000000L + (i / 10).to_int64() * 10000L + (i % 5).to_int64() * 200L
+    let cid = "c_" + i.to_string()
+    let tc = SessionHistoryToolCall::{
+      id: cid,
+      name: "fs.read_file",
+      summary: "read " + i.to_string(),
+      operation: "src/f" + i.to_string() + ".pion",
+      dest_id: "",
+      dest_name: "",
+      action: "Read",
+    }
+    recs.push(mk_sh_rec(
+      (i * 3 - 2).to_string(),
+      "assistant",
+      "model",
+      base_ts,
+      tool_calls=[tc],
+      duration_ms=120L,
+      execution=Some(SessionHistoryExecution::{
+        id: "m_" + i.to_string(),
+        lane: "model",
+        started_at_ms: base_ts,
+        first_token_at_ms: Some(base_ts + 20L),
+        observed_at_ms: base_ts + 120L,
+        completed_at_ms: Some(base_ts + 120L),
+        duration_ms: 120L,
+        live: false,
+      }),
+    ))
+    recs.push(mk_sh_rec(
+      (i * 3 - 1).to_string(),
+      "tool",
+      "running",
+      base_ts + 130L,
+      call_id=cid,
+      is_tool_event=true,
+      duration_ms=50L,
+    ))
+    recs.push(mk_sh_rec(
+      (i * 3).to_string(),
+      "tool",
+      "success",
+      base_ts + 180L,
+      summary="done " + i.to_string(),
+      call_id=cid,
+      is_tool_event=true,
+      duration_ms=90L,
+      execution=Some(SessionHistoryExecution::{
+        id: cid,
+        lane: "tool",
+        started_at_ms: base_ts + 130L,
+        first_token_at_ms: None,
+        observed_at_ms: base_ts + 220L,
+        completed_at_ms: Some(base_ts + 220L),
+        duration_ms: 90L,
+        live: false,
+      }),
+    ))
+    i = i - 1
+  }
+  let entries = project_session_history_entries(recs)
+  debug_assert(entries.length() == 670, "335 assistant + 335 folded tool entries: " + entries.length().to_string())
+  for k in 1..<entries.length() {
+    let ta = session_record_start_time(entries[k - 1].record)
+    let tb = session_record_start_time(entries[k].record)
+    let cmp_t = match (ta, tb) {
+      (None, None) => 0
+      (None, Some(_)) => -1
+      (Some(_), None) => 1
+      (Some(x), Some(y)) => if x < y { -1 } else if x > y { 1 } else { 0 }
+    }
+    debug_assert(cmp_t <= 0, "non-decreasing start times at " + k.to_string())
+    if cmp_t == 0 {
+      let ka = ref_sh_entry_order_key(entries[k - 1].id)
+      let kb = ref_sh_entry_order_key(entries[k].id)
+      debug_assert(ka <= kb, "timestamp tie broken by padded key at " + k.to_string())
+    }
+  }
+  let mut tool_checked = 0
+  for e in entries {
+    if e.tool {
+      debug_assert(e.kind == "success", "folded tool ended in success")
+      debug_assert(e.record_ids.length() == 2, "2 tool event record_ids folded")
+      debug_assert(e.debug_records.length() == 3, "assistant + running + success debug_records")
+      tool_checked = tool_checked + 1
+    }
+  }
+  debug_assert(tool_checked == 335, "all 335 tool entries verified")
+
+  let tl = session_timeline(entries, 1720001000000L)
+  debug_assert(tl.spans.length() == 670, "670 timeline spans: " + tl.spans.length().to_string())
+  let axis = session_timeline_axis(tl)
+  let raw_span = axis.model_end - axis.model_start
+  debug_assert(raw_span > 0.0 && axis.duration == raw_span, "axis duration matches unfolded span without user input boundaries")
+  // Also add a trailing user input after a final model response + 10s quiet gap to verify fold calculation on large timelines.
+  let end_ts = 1720000000000L + 350000L
+  let with_gap = entries.copy()
+  with_gap.push(SessionHistoryEntry::{
+    id: "9998",
+    record: mk_sh_rec("9998", "assistant", "model", end_ts, summary="wrap", duration_ms=100L, execution=Some(SessionHistoryExecution::{
+      id: "m_wrap",
+      lane: "model",
+      started_at_ms: end_ts,
+      first_token_at_ms: Some(end_ts + 20L),
+      observed_at_ms: end_ts + 100L,
+      completed_at_ms: Some(end_ts + 100L),
+      duration_ms: 100L,
+      live: false,
+    })),
+    kind: "model",
+    summary: "wrap",
+    summary_code: "",
+    tools: [],
+    duration_ms: 100L,
+    operation: "",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    record_ids: ["9998"],
+    debug_records: [],
+    tool: false,
+  })
+  with_gap.push(SessionHistoryEntry::{
+    id: "9999",
+    record: mk_sh_rec("9999", "user", "input", end_ts + 10100L, summary="next"),
+    kind: "input",
+    summary: "next",
+    summary_code: "",
+    tools: [],
+    duration_ms: 0L,
+    operation: "",
+    action: "",
+    dest_id: "",
+    dest_name: "",
+    record_ids: ["9999"],
+    debug_records: [],
+    tool: false,
+  })
+  let tl_gap = session_timeline(with_gap, end_ts + 10200L)
+  let axis_gap = session_timeline_axis(tl_gap)
+  debug_assert(axis_gap.folds.length() == 1, "10s quiet gap after final model folded")
+  debug_assert(axis_gap.duration < axis_gap.model_end - axis_gap.model_start, "folded duration shorter than raw span")
+}

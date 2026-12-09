@@ -1,15 +1,20 @@
 import { useCommaMessages } from "@comma/i18n/react";
-import { useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@comma/ui/components/Button";
 import { Dialog } from "@comma/ui/components/dialog";
 import { Dropdown } from "@comma/ui/components/dropdown";
 import {
+  ArrowUpIcon,
+  CircleInfoIcon,
   CloudOffIcon,
+  CrossLargeIcon,
   ExclamationTriangleIcon,
   GlobeIcon,
   MoreHorizontalIcon,
-  ReloadIcon,
+  PictureInPictureIcon,
   WindowCursorIcon,
+  ReloadIcon,
+  SidebarSimpleRightSquareFilledIcon,
 } from "@comma/ui/components/icons";
 import { InputField } from "@comma/ui/components/input";
 import { LoadingIndicator } from "@comma/ui/components/LoadingIndicator";
@@ -26,6 +31,7 @@ import {
   type BrowserError,
 } from "./browserMessages";
 import { BrowserScreen } from "./BrowserScreen";
+import { addressInput } from "./browserInput";
 import { useBrowserSession } from "./useBrowserSession";
 
 export function AgentBrowserTrigger({
@@ -61,8 +67,8 @@ function hostOf(url: string): string {
   }
 }
 
-/** The tab on screen: a picker when the browser has several, else its title and site. */
-function TabTitle({
+/** The browser's tabs, as a compact picker; shown only when it has several. */
+function TabPicker({
   tabs,
   tab,
   onSelect,
@@ -72,56 +78,98 @@ function TabTitle({
   onSelect: (tab: string) => void;
 }) {
   const messages = useCommaMessages();
-  const title = (item: BrowserViewTab) =>
-    item.title || item.url || messages.chat_browser_new_tab();
-  if (tabs.length > 1)
-    return (
-      <div className="flex min-w-0 flex-1">
-        <Dropdown
-          ariaLabel={messages.chat_browser_tab_picker()}
-          className="min-w-0 max-w-[var(--container-xxs)] flex-1"
-          items={tabs.map((item) => ({
-            id: item.tab_id,
-            label: title(item),
-            subtitle: hostOf(item.url),
-          }))}
-          size="xs"
-          value={tab}
-          onChange={onSelect}
-        />
-      </div>
-    );
-  const shown = tabs.find((item) => item.tab_id === tab);
+  if (tabs.length < 2) return null;
   return (
-    <div className="flex min-w-0 flex-1 items-center gap-sm">
-      <GlobeIcon className="size-4 shrink-0 text-fg-quaternary" />
-      {/* The site comes first: it is what the reader signs in to. */}
-      <span className="shrink-0 text-sm font-medium text-primary">
-        {shown?.url ? hostOf(shown.url) : messages.chat_browser_panel()}
-      </span>
-      {shown?.title ? (
-        <span className="min-w-0 truncate text-sm text-tertiary">{shown.title}</span>
-      ) : null}
-    </div>
+    <Dropdown
+      ariaLabel={messages.chat_browser_tab_picker()}
+      className="w-auto max-w-40 shrink-0"
+      items={tabs.map((item) => ({
+        id: item.tab_id,
+        label: item.title || item.url || messages.chat_browser_new_tab(),
+        subtitle: hostOf(item.url),
+      }))}
+      size="xs"
+      value={tab}
+      onChange={onSelect}
+    />
   );
 }
 
-/** The core streams the browser (`browserView`); the panel draws it and sends the reader's control and input. */
+/** Who drives the browser, as a dot: the agent (brand, pulsing), this reader (success), someone else or nobody. */
+function StatusDot({ status, controlling }: { status: string; controlling: boolean }) {
+  const tone =
+    status === "agent"
+      ? "animate-pulse bg-brand-solid"
+      : controlling
+        ? "bg-success-solid"
+        : status === "waiting" || status === "human"
+          ? "bg-warning-solid"
+          : "bg-quaternary";
+  return <span aria-hidden className={`block size-2 shrink-0 rounded-full ${tone}`} />;
+}
+
+/** One of the bar's icon actions, named by its tooltip. */
+function iconButton(
+  label: string,
+  icon: ReactNode,
+  onPress: () => void,
+  disabled = false
+) {
+  return (
+    <Tooltip content={label}>
+      <Button
+        aria-label={label}
+        hierarchy="tertiary-gray"
+        size="xs"
+        iconOnly
+        iconLeading={icon}
+        isDisabled={disabled}
+        onPress={onPress}
+      />
+    </Tooltip>
+  );
+}
+
+/** The tab's address in the address bar; a blank tab shows none. */
+const shownAddress = (url: string | undefined) =>
+  !url || url === "about:blank" ? "" : url;
+
+/**
+ * The core streams the browser (`browserView`); the panel draws it and sends the reader's control and input. Its
+ * screen spans its width at the page's proportions, and its height follows its content: a floating window over the
+ * chat (`floating`) is as tall as that, a Chat Sidebar tab (`docked`) leaves the rest of the tab empty below. It moves
+ * between them with `onPlace`.
+ */
 export function AgentBrowserPanel({
   workspaceId,
   id,
   binding,
   onRefresh,
+  place = "docked",
+  onPlace,
+  canDock = true,
 }: {
   workspaceId: string;
   id: string;
   binding: BrowserBinding;
   onRefresh: () => void;
+  place?: "floating" | "docked";
+  onPlace?: ((place: "closed" | "floating" | "docked") => void) | undefined;
+  /** Whether a floating panel can go into a Chat Sidebar here. */
+  canDock?: boolean;
 }) {
   const messages = useCommaMessages();
   const session = useBrowserSession(workspaceId, binding, onRefresh);
   const [text, setText] = useState("");
+  // What the reader types in the address bar, until they go there or leave it; the tab's address otherwise.
+  const [address, setAddress] = useState<string>();
+  const [addressInvalid, setAddressInvalid] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
+  const root = useRef<HTMLElement>(null);
+  const tabUrl = shownAddress(
+    session.tabs.find((item) => item.tab_id === session.tab)?.url
+  );
   const status = browserStatusText(messages, session.status, session.controlling);
   const settled = session.status !== "loading" && session.status !== "connecting";
   // Only a view that stopped (its tabs or stream failed) covers the screen; a refused command leaves it live.
@@ -134,38 +182,120 @@ export function AgentBrowserPanel({
     ...(session.storageError
       ? [browserStorageErrorText(messages, session.storageError)]
       : []),
+    ...(addressInvalid ? [messages.chat_browser_address_invalid()] : []),
   ];
+  const pageTitle = session.tabs.find((item) => item.tab_id === session.tab)?.title;
+  // A browser on no page yet says so on its screen, instead of showing a blank one.
+  const blank = settled && session.hasFrame && !screenError && !tabUrl;
+  // Taking control of a browser on no page yet puts the caret in its address bar, where the reader goes on from.
+  const focusAddress = session.controlling && !tabUrl;
+  useEffect(() => {
+    if (focusAddress)
+      root.current?.querySelector<HTMLInputElement>("input[inputmode=url]")?.focus();
+  }, [focusAddress]);
   return (
     <section
+      ref={root}
       id={id}
       aria-label={messages.chat_browser_panel()}
-      className="mx-auto my-sm flex w-4/5 min-h-0 shrink-0 flex-col overflow-hidden rounded-xl border border-secondary bg-primary shadow-xs"
+      data-place={place}
+      className={`@container ${
+        place === "floating"
+          ? "flex w-full min-w-0 flex-col overflow-hidden rounded-xl border border-secondary bg-primary shadow-xl"
+          : "flex size-full min-h-0 min-w-0 flex-col overflow-y-auto bg-primary"
+      }`}
     >
-      <div className="flex h-12 shrink-0 items-center gap-md border-b border-secondary pr-sm pl-lg">
-        <TabTitle tabs={session.tabs} tab={session.tab} onSelect={session.selectTab} />
-        {/* While it loads, the screen says so. */}
-        <div className="flex shrink-0 items-center gap-xs">
-          <Button
-            hierarchy={session.status === "waiting" ? "primary" : "secondary-gray"}
-            size="xs"
-            isDisabled={!session.tab || session.pending}
-            onPress={session.toggleControl}
-          >
-            {session.controlling
-              ? messages.chat_browser_return_control()
-              : messages.chat_browser_take_control()}
-          </Button>
-          <Tooltip content={messages.common_refresh()}>
-            <Button
-              aria-label={messages.common_refresh()}
-              hierarchy="tertiary-gray"
-              size="xs"
-              iconOnly
-              iconLeading={<ReloadIcon />}
-              isDisabled={session.pending}
-              onPress={session.reconnect}
-            />
-          </Tooltip>
+      {/* One bar: who drives, the address, the hand-over, and the window's own actions. A floating window is moved by
+          it, away from its controls. */}
+      <div
+        data-agent-browser-drag={place === "floating" ? "" : undefined}
+        className={`flex h-11 shrink-0 items-center gap-xs border-b border-secondary px-sm${
+          place === "floating" ? " cursor-grab select-none active:cursor-grabbing" : ""
+        }`}
+      >
+        {/* Who drives: the dot, told on hover and to assistive technology by the status. */}
+        <span
+          title={status}
+          className="flex size-6 shrink-0 items-center justify-center"
+        >
+          <StatusDot status={session.status} controlling={session.controlling} />
+          <span className="sr-only">{status}</span>
+        </span>
+        <TabPicker tabs={session.tabs} tab={session.tab} onSelect={session.selectTab} />
+        <form
+          className="min-w-0 flex-1"
+          title={pageTitle || undefined}
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!session.controlling || address === undefined) return;
+            const input = addressInput(address);
+            setAddressInvalid(!input);
+            if (!input) return;
+            session.send(input);
+            setAddress(undefined);
+          }}
+        >
+          <InputField
+            aria-label={messages.chat_browser_address()}
+            className="w-full min-w-0"
+            fieldSize="sm"
+            inputMode="url"
+            autoComplete="off"
+            // The browser goes where the reader says only while they control it.
+            readOnly={!session.controlling}
+            placeholder={
+              session.controlling
+                ? messages.chat_browser_address_placeholder()
+                : messages.chat_browser_address_hint()
+            }
+            // Read only, the address leaves out its scheme so more of it shows; in control, it is all there to edit.
+            value={
+              address ??
+              (session.controlling ? tabUrl : tabUrl.replace(/^https?:\/\//, ""))
+            }
+            maxLength={4096}
+            onChange={(event) => {
+              setAddress(event.target.value);
+              setAddressInvalid(false);
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== "Escape") return;
+              setAddress(undefined);
+              setAddressInvalid(false);
+            }}
+          />
+        </form>
+        <Button
+          hierarchy={session.status === "waiting" ? "primary" : "secondary-gray"}
+          size="xs"
+          className="shrink-0"
+          isDisabled={!session.tab || session.pending}
+          onPress={session.toggleControl}
+        >
+          {session.controlling
+            ? messages.chat_browser_return_control()
+            : messages.chat_browser_take_control()}
+        </Button>
+        <div className="flex shrink-0 items-center">
+          {iconButton(
+            messages.common_refresh(),
+            <ReloadIcon />,
+            session.reconnect,
+            session.pending
+          )}
+          {onPlace && (place === "docked" || canDock)
+            ? iconButton(
+                place === "floating"
+                  ? messages.chat_browser_dock()
+                  : messages.chat_browser_pop_out(),
+                place === "floating" ? (
+                  <SidebarSimpleRightSquareFilledIcon />
+                ) : (
+                  <PictureInPictureIcon />
+                ),
+                () => onPlace(place === "floating" ? "docked" : "floating")
+              )
+            : null}
           <MenuTrigger>
             <Button
               aria-label={messages.chat_browser_more()}
@@ -196,9 +326,15 @@ export function AgentBrowserPanel({
               </Menu>
             </MenuPopover>
           </MenuTrigger>
+          {onPlace && place === "floating"
+            ? iconButton(messages.chat_browser_hide(), <CrossLargeIcon />, () =>
+                onPlace("closed")
+              )
+            : null}
         </div>
       </div>
-      <div className="relative flex justify-center bg-secondary">
+      {/* The screen spans the panel's width at the page's proportions; what is under it follows it directly. */}
+      <div className="relative shrink-0 bg-secondary">
         <BrowserScreen
           canvas={session.canvas}
           controlling={session.controlling}
@@ -209,21 +345,10 @@ export function AgentBrowserPanel({
         {session.status === "agent" && session.hasFrame && !screenError ? (
           <span
             aria-hidden
-            className="pointer-events-none absolute inset-0 rounded-b-[calc(var(--radius-xl)-1px)] ring-1 ring-border-brand ring-inset"
+            className={`pointer-events-none absolute inset-0 ring-2 ring-border-brand ring-inset${
+              place === "floating" ? " rounded-b-[calc(var(--radius-xl)-1px)]" : ""
+            }`}
           />
-        ) : null}
-        {settled && session.hasFrame && !screenError ? (
-          <span className="pointer-events-none absolute bottom-md left-1/2 flex -translate-x-1/2 items-center gap-xs rounded-full border border-secondary bg-primary py-xxs pr-md pl-sm text-xs font-medium whitespace-nowrap text-secondary shadow-xs">
-            {session.controlling ? (
-              <WindowCursorIcon className="size-3.5 text-utility-brand-400" />
-            ) : null}
-            {/* The agent at work: the shared "still working" shine, which runs on the compositor. */}
-            <output
-              className={session.status === "agent" ? "comma-shiny-text" : undefined}
-            >
-              {status}
-            </output>
-          </span>
         ) : null}
         {screenError ? (
           <div className="absolute inset-0 flex items-center justify-center p-xl">
@@ -232,14 +357,27 @@ export function AgentBrowserPanel({
               <p className="text-sm text-secondary">
                 {browserErrorText(messages, screenError)}
               </p>
-              <Button
-                hierarchy="secondary-gray"
-                size="xs"
-                iconLeading={<ReloadIcon />}
-                onPress={session.reconnect}
-              >
-                {messages.chat_browser_reconnect()}
-              </Button>
+              <div className="flex flex-wrap items-center justify-center gap-sm">
+                <Button
+                  hierarchy="secondary-gray"
+                  size="xs"
+                  iconLeading={<ReloadIcon />}
+                  onPress={session.reconnect}
+                >
+                  {messages.chat_browser_reconnect()}
+                </Button>
+                {/* Busy may be a running action or one with an unknown outcome, which only closing ends. */}
+                {screenError === "busy" ? (
+                  <Button
+                    hierarchy="secondary-gray"
+                    size="xs"
+                    isDisabled={session.pending}
+                    onPress={() => setConfirmClose(true)}
+                  >
+                    {messages.chat_browser_close()}
+                  </Button>
+                ) : null}
+              </div>
             </div>
           </div>
         ) : !session.hasFrame ? (
@@ -247,56 +385,111 @@ export function AgentBrowserPanel({
             <LoadingIndicator label={status} />
             <span aria-hidden>{status}</span>
           </div>
+        ) : blank ? (
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-xs bg-primary p-xl text-center">
+            <GlobeIcon className="mb-xs size-6 text-fg-quaternary" />
+            <p className="text-sm font-medium text-primary">
+              {messages.chat_browser_blank_title()}
+            </p>
+            <p className="max-w-[var(--container-xxs)] text-xs text-tertiary">
+              {session.controlling
+                ? messages.chat_browser_blank_controlling()
+                : messages.chat_browser_blank_agent()}
+            </p>
+          </div>
         ) : null}
       </div>
       {notices.map((notice) => (
         <p
           key={notice}
           role="alert"
-          className="flex items-start gap-sm border-t border-secondary px-lg py-sm text-xs text-warning-primary"
+          className="flex items-start gap-sm border-t border-secondary px-md py-sm text-xs text-warning-primary"
         >
           <ExclamationTriangleIcon className="mt-px size-4 shrink-0" />
           {notice}
         </p>
       ))}
+      {/* In control, the keyboard reaches the page on the screen; this row only pastes longer text into it. */}
       {session.controlling ? (
-        <div className="flex flex-col gap-sm border-t border-secondary px-lg py-md">
-          <form
-            className="flex items-center gap-sm"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (text) {
-                session.send({ type: "text", text });
-                setText("");
-              }
-            }}
+        <form
+          className="flex h-11 shrink-0 items-center gap-xs border-t border-secondary px-sm"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (text) {
+              session.send({ type: "text", text });
+              setText("");
+            }
+          }}
+        >
+          {/* The same leading column as the bar's dot, so both fields start at one edge. */}
+          <span
+            aria-hidden
+            className="flex size-6 shrink-0 items-center justify-center"
           >
-            <InputField
-              aria-label={messages.chat_browser_text()}
-              className="w-auto min-w-0 flex-1"
-              fieldSize="sm"
-              placeholder={messages.chat_browser_text()}
-              value={text}
-              maxLength={4096}
-              onChange={(event) => setText(event.target.value)}
-            />
+            <WindowCursorIcon className="size-4 text-fg-quaternary" />
+          </span>
+          <InputField
+            aria-label={messages.chat_browser_text()}
+            className="w-auto min-w-0 flex-1"
+            fieldSize="sm"
+            placeholder={messages.chat_browser_text()}
+            value={text}
+            maxLength={4096}
+            onChange={(event) => setText(event.target.value)}
+          />
+          <Tooltip content={messages.chat_browser_send_text()}>
             <Button
               type="submit"
-              hierarchy="secondary-gray"
-              size="sm"
+              aria-label={messages.chat_browser_send_text()}
+              hierarchy="tertiary-gray"
+              size="xs"
+              iconOnly
+              iconLeading={<ArrowUpIcon />}
               isDisabled={!text}
-            >
-              {messages.chat_browser_send_text()}
-            </Button>
-          </form>
+            />
+          </Tooltip>
           {/* What the reader signs in to here stays for the workspace's other tasks. */}
-          <p className="text-xs text-tertiary">
-            {session.sharedStorage
-              ? messages.chat_browser_storage_shared()
-              : messages.chat_browser_storage_temporary()}
-          </p>
-        </div>
+          <Tooltip
+            content={
+              session.sharedStorage
+                ? messages.chat_browser_storage_shared()
+                : messages.chat_browser_storage_temporary()
+            }
+          >
+            <Button
+              aria-label={messages.chat_browser_storage_info()}
+              hierarchy="tertiary-gray"
+              size="xs"
+              iconOnly
+              iconLeading={<CircleInfoIcon />}
+            />
+          </Tooltip>
+        </form>
       ) : null}
+      <Dialog
+        isOpen={confirmClose}
+        isDismissable={!session.pending}
+        onOpenChange={setConfirmClose}
+        title={messages.chat_browser_close_busy_label()}
+        description={messages.chat_browser_close_busy_confirm()}
+        actions={[
+          {
+            label: messages.chat_browser_clear_cancel(),
+            hierarchy: "secondary-gray",
+            disabled: session.pending,
+            onPress: () => setConfirmClose(false),
+          },
+          {
+            label: messages.chat_browser_close(),
+            hierarchy: "destructive",
+            disabled: session.pending,
+            onPress: () => {
+              setConfirmClose(false);
+              session.closeBrowser();
+            },
+          },
+        ]}
+      />
       <Dialog
         isOpen={confirmClear}
         isDismissable={!session.pending}

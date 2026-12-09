@@ -26,8 +26,10 @@ defmodule CommaWeb.MemberSourceAdoption do
   """
   def adopt(workspace, user_id, accounts) do
     if adopts?(workspace, user_id) do
+      excluded = Comma.Recommendations.excluded_composio_accounts(workspace["id"], user_id)
+
       accounts
-      |> Enum.filter(&(&1.toolkit in @toolkits))
+      |> Enum.filter(&(&1.toolkit in @toolkits and not MapSet.member?(excluded, &1.id)))
       |> Enum.group_by(& &1.toolkit)
       |> Enum.each(fn {toolkit, active} -> adopt_toolkit(workspace, user_id, toolkit, active) end)
     end
@@ -43,7 +45,30 @@ defmodule CommaWeb.MemberSourceAdoption do
       subject =
         case Map.fetch(receipts, account.id) do
           {:ok, stored} when is_map(stored) ->
-            stored
+            if is_nil(MemberSourceConsents.label(stored)) do
+              case subject(workspace, toolkit, account.id) do
+                identified when is_map(identified) ->
+                  if MemberSourceConsents.identity_key(identified) ==
+                       MemberSourceConsents.identity_key(stored) do
+                    MemberSourceConsents.put_subject(
+                      workspace["id"],
+                      user_id,
+                      toolkit,
+                      account.id,
+                      identified
+                    )
+
+                    identified
+                  else
+                    stored
+                  end
+
+                _ ->
+                  stored
+              end
+            else
+              stored
+            end
 
           {:ok, nil} ->
             with subject when is_map(subject) <- subject(workspace, toolkit, account.id) do
@@ -65,9 +90,10 @@ defmodule CommaWeb.MemberSourceAdoption do
       {account, subject}
     end)
     |> Enum.reject(fn {_account, subject} -> is_nil(subject) end)
-    |> Enum.group_by(fn {_account, subject} -> subject end, fn {account, _} -> account end)
-    |> Enum.each(fn {subject, connections} ->
-      [newest | older] = Enum.sort_by(connections, &{-&1.connected_at, &1.id})
+    |> Enum.group_by(fn {_account, subject} -> MemberSourceConsents.identity_key(subject) end)
+    |> Enum.each(fn {_identity_key, entries} ->
+      [{newest, newest_subject} | older_entries] =
+        Enum.sort_by(entries, fn {account, _subject} -> {-account.connected_at, account.id} end)
 
       # The older receipts go only once the newest connection holds one.
       adopted =
@@ -78,7 +104,7 @@ defmodule CommaWeb.MemberSourceAdoption do
                  workspace["id"],
                  toolkit,
                  newest.id,
-                 subject
+                 newest_subject
                ) do
             {:ok, :ok} ->
               true
@@ -91,7 +117,7 @@ defmodule CommaWeb.MemberSourceAdoption do
       if adopted,
         do:
           for(
-            account <- older,
+            {account, _subject} <- older_entries,
             Map.has_key?(receipts, account.id),
             do: MemberSourceConsents.forget(workspace["id"], user_id, toolkit, account.id)
           )
@@ -101,8 +127,12 @@ defmodule CommaWeb.MemberSourceAdoption do
   # A bot account or one Comma cannot identify is not the owner's.
   defp subject(workspace, toolkit, id) do
     case RecommendationComposioMemberSource.identify(workspace, toolkit, id) do
-      {:ok, %{"subject" => subject}} when is_map(subject) and map_size(subject) > 0 -> subject
-      _ -> nil
+      {:ok, %{"subject" => subject} = identity}
+      when is_map(subject) and map_size(subject) > 0 ->
+        MemberSourceConsents.with_display(subject, identity["display"])
+
+      _ ->
+        nil
     end
   end
 

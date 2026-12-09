@@ -1,0 +1,279 @@
+// Settings › Devices through the model, the bridge and the core over a scripted server (three computers and the
+// Cloud VM): the page shown reads the list, the window back in front reads it again, access, rename and removal go
+// out on their paths from the model's commands, a removal waits for its confirmation, and this computer and the Cloud
+// VM are never removed.
+
+import "comma_app_state"
+import "comma_core"
+import "comma_ui"
+import "ui"
+import "view"
+
+let SDB_WS : String = "/v1/comma/workspaces/ws_demo/devices"
+
+fn sdb_dev(id : String, name : String, connected : Bool, access : String) -> String {
+  "{\"device_id\":\"" + id + "\",\"name\":\"" + name + "\",\"status\":\"" + (if connected { "connected" } else { "disconnected" }) + "\",\"allows_operations\":" + (if access == "full" { "true" } else { "false" }) + ",\"access\":\"" + access + "\",\"os\":\"darwin\",\"system_info\":{\"client_source\":\"comma\",\"hostname\":\"" + id + ".local\"}}"
+}
+
+// (the server's answers to the page's requests: the list with the Cloud VM, this computer, and each change)
+fn sdb_answer(h : comma_core::FakeHost, names : Map[String, String]) -> Unit {
+  let page = fn() {
+    "{\"devices\":[" + sdb_dev("mac-1", names.get("mac-1").unwrap_or("Lin Mac"), true, "full") + "," + sdb_dev("mbp-2", names.get("mbp-2").unwrap_or("Studio"), true, "read") + "," + sdb_dev("pc-3", "Desk", false, "off") + "],\"cloud_vm\":" + sdb_dev("vm-1", "Cloud VM", true, "full") + ",\"next_cursor\":null}"
+  }
+  let mut more = true
+  while more {
+    more = false
+    if h.respond("GET", SDB_WS + "?limit=20", 200, page()) {
+      more = true
+    }
+    if h.respond("GET", SDB_WS + "/mac-1", 200, sdb_dev("mac-1", "Lin Mac", true, "full")) {
+      more = true
+    }
+    if h.respond("PUT", SDB_WS + "/mbp-2/access", 200, "{\"access\":\"full\",\"allows_operations\":true}") {
+      more = true
+    }
+    match h.find("PUT", SDB_WS + "/mbp-2") {
+      Some(r) if r.req.path == SDB_WS + "/mbp-2" => {
+        names.set("mbp-2", "Studio Mac")
+        let _ = h.respond("PUT", SDB_WS + "/mbp-2", 200, sdb_dev("mbp-2", "Studio Mac", true, "read"))
+        more = true
+      }
+      _ => ()
+    }
+    if h.respond("DELETE", SDB_WS + "/pc-3", 200, "{\"removed\":true}") {
+      more = true
+    }
+  }
+}
+
+fn sdb_count(h : comma_core::FakeHost, method : String, path : String) -> Int {
+  let mut n = 0
+  for r in h.sent {
+    if r.req.method == method && r.req.path == path {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn sdb_signed_in() -> (DemoApp, Bridge) {
+  let names : Map[String, String] = Map::new()
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      sdb_answer(app.host, names)
+      app.settle()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.set_local_device("mac-1")
+  (app, b)
+}
+
+fn sdb_settings(b : Bridge, a : comma_app_state::SettingsAction) -> Unit {
+  b.act(comma_app_state::AppAction::Settings(a))
+}
+
+test "devices bridge e2e: shown, read; real blur/focus refreshes once; access, rename, real Esc cancel (0 DELETE) and confirmed removal; this computer and Cloud VM kept" {
+  let (app, b) = sdb_signed_in()
+  let h = app.host
+  let t = ui::Tester::tree(fn(root : view::View) {
+    render_app(root, b)
+    install_keys(root, b)
+  }, w=1440.0, h=900.0, dark=false, theme=comma_ui::ui_theme, platform=0)
+  debug_assert(sdb_count(h, "GET", SDB_WS + "?limit=20") == 0, "nothing read before the page shows")
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  app.settle()
+  t.run_shown(300.0)
+  let feed = b.model.devices.get()
+  debug_assert(sdb_count(h, "GET", SDB_WS + "?limit=20") == 1 && feed.loaded && !feed.failed, "the page read on opening")
+  debug_assert(feed.rows.length() == 3 && feed.local == "mac-1" && (match feed.cloud { Some(c) => c.id; None => "" }) == "vm-1", "three computers, this one, the Cloud VM: \{feed.rows.length()}")
+  // (P2-2: real window blur → refocus event refreshes exactly once)
+  t.app_state(true, false)
+  t.run_shown(100.0)
+  app.settle()
+  debug_assert(sdb_count(h, "GET", SDB_WS + "?limit=20") == 1, "blur alone does not refresh")
+  t.app_state(true, true)
+  t.run_shown(100.0)
+  app.settle()
+  debug_assert(sdb_count(h, "GET", SDB_WS + "?limit=20") == 2, "real refocus reads exactly once")
+  // (access: Read → Full, one PUT; the list read after it)
+  sdb_settings(b, comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetDeviceAccess("mbp-2", "full")))
+  app.settle()
+  debug_assert(sdb_count(h, "PUT", SDB_WS + "/mbp-2/access") == 1 && b.model.devices.get().access_busy.length() == 0, "access sent")
+  // (rename through its dialog: the new name on the server, the dialog closed once done)
+  sdb_settings(b, comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RenameDevice("mbp-2")))
+  sdb_settings(b, comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RenameDevice("mbp-2", "Studio Mac")))
+  app.settle()
+  debug_assert(sdb_count(h, "PUT", SDB_WS + "/mbp-2") == 1, "rename sent")
+  debug_assert(b.model.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "rename dialog closed")
+  debug_assert((match b.model.devices.get().row("mbp-2") { Some(r) => r.name; None => "" }) == "Studio Mac", "new name shown")
+  // (this computer and the Cloud VM: no removal dialog, nothing sent)
+  sdb_settings(b, comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RemoveDevice("mac-1")))
+  sdb_settings(b, comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RemoveDevice("vm-1")))
+  debug_assert(b.model.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "no removal offered")
+  sdb_settings(b, comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RemoveDevice("mac-1")))
+  sdb_settings(b, comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RemoveDevice("vm-1")))
+  app.settle()
+  debug_assert(sdb_count(h, "DELETE", SDB_WS + "/mac-1") == 0 && sdb_count(h, "DELETE", SDB_WS + "/vm-1") == 0, "protected")
+  // (P2-2: real keyboard Escape dismisses the confirmation dialog with 0 DELETE; confirmed sends 1 DELETE)
+  sdb_settings(b, comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RemoveDevice("pc-3")))
+  t.run_shown(600.0)
+  debug_assert(b.model.settings_dialog.get() == comma_app_state::SettingsDialog::RemoveDevice("pc-3"), "confirmation open")
+  t.key(ui::key_escape)
+  t.run_shown(600.0)
+  app.settle()
+  debug_assert(b.model.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "Escape closed dialog")
+  debug_assert(sdb_count(h, "DELETE", SDB_WS + "/pc-3") == 0, "cancelled by Escape: 0 DELETE")
+  sdb_settings(b, comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RemoveDevice("pc-3")))
+  sdb_settings(b, comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RemoveDevice("pc-3")))
+  app.settle()
+  debug_assert(sdb_count(h, "DELETE", SDB_WS + "/pc-3") == 1, "removed once confirmed")
+  debug_assert(b.model.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog, "removal dialog closed")
+  // (the page left: real blur → refocus does not read again)
+  let reads = sdb_count(h, "GET", SDB_WS + "?limit=20")
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::General))
+  app.settle()
+  t.run_shown(300.0)
+  t.app_state(true, false)
+  t.run_shown(100.0)
+  t.app_state(true, true)
+  t.run_shown(100.0)
+  app.settle()
+  debug_assert(sdb_count(h, "GET", SDB_WS + "?limit=20") == reads, "not read once left")
+  t.dispose()
+}
+
+test "P1-2 devices bridge e2e: offline local computer rejects Off, routes Read/Full to local Connector setScope (0 remote PUT), surfaces honest local error when unavailable" {
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let answer = fn(h : comma_core::FakeHost) -> Unit {
+    let page = "{\"devices\":[" + sdb_dev("mac-1", "Lin Mac", false, "read") + "],\"cloud_vm\":null,\"next_cursor\":null}"
+    let mut more = true
+    while more {
+      more = false
+      if h.respond("GET", SDB_WS + "?limit=20", 200, page) { more = true }
+      if h.respond("GET", SDB_WS + "/mac-1", 200, sdb_dev("mac-1", "Lin Mac", false, "read")) { more = true }
+    }
+  }
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      answer(app.host)
+      app.settle()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.set_local_device("mac-1")
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  app.settle()
+  let h = app.host
+
+  // 1. Offline local + no running Connector handler: Full fails honestly with 0 remote PUT.
+  sdb_settings(b, comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetDeviceAccess("mac-1", "full")))
+  app.settle()
+  debug_assert(sdb_count(h, "PUT", SDB_WS + "/mac-1/access") == 0, "0 remote PUT when connector absent")
+  debug_assert(b.model.devices.get().access_failed && b.model.devices.get().access_error == "local_connector_unavailable", "honest local error")
+  debug_assert((match b.model.devices.get().row("mac-1") { Some(r) => r.access; None => "" }) == "read", "row keeps old access")
+
+  // 2. Wire local Connector setScope callback: Off rejected (not sent to setScope or server), Full -> "", Read -> "local_file_read".
+  let scopes : Array[(String, String)] = []
+  b.on_local_connector_scope(fn(ws : String, sc : String) {
+    scopes.push((ws, sc))
+    Ok(())
+  })
+  sdb_settings(b, comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetDeviceAccess("mac-1", "off")))
+  app.settle()
+  debug_assert(b.model.devices.get().access_failed && scopes.length() == 0 && sdb_count(h, "PUT", SDB_WS + "/mac-1/access") == 0, "Off rejected locally, 0 setScope, 0 remote PUT")
+
+  sdb_settings(b, comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetDeviceAccess("mac-1", "full")))
+  app.settle()
+  debug_assert(scopes == [("ws_demo", "")] && !b.model.devices.get().access_failed && sdb_count(h, "PUT", SDB_WS + "/mac-1/access") == 0, "Full -> local setScope(\"\"), 0 remote PUT")
+  debug_assert((match b.model.devices.get().row("mac-1") { Some(r) => r.access; None => "" }) == "full", "updated to full")
+
+  sdb_settings(b, comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetDeviceAccess("mac-1", "read")))
+  app.settle()
+  debug_assert(scopes == [("ws_demo", ""), ("ws_demo", "local_file_read")] && !b.model.devices.get().access_failed && sdb_count(h, "PUT", SDB_WS + "/mac-1/access") == 0, "Read -> local setScope(\"local_file_read\"), 0 remote PUT")
+  debug_assert((match b.model.devices.get().row("mac-1") { Some(r) => r.access; None => "" }) == "read", "updated to read")
+}
+
+test "P1-3 & P2-1 devices bridge e2e: late write from workspace A never closes B's open dialog; 200 removed:false keeps row and dialog open" {
+  let ws_a = "/v1/comma/workspaces/ws_demo/devices"
+  let ws_b = "/v1/comma/workspaces/ws_team/devices"
+  let app = DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let ports = BridgePorts::{
+    core: app.host.core,
+    signals: app.signals,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      app.host.cmd(c)
+      match app.host.find("GET", "/v1/comma/workspaces") {
+        Some(r) if r.req.path == "/v1/comma/workspaces" => {
+          let _ = app.host.respond("GET", "/v1/comma/workspaces", 200, "{\"data\":[{\"group_id\":\"g_demo\",\"id\":\"ws_demo\",\"name\":\"Smoke Workspace\",\"status\":\"ready\"},{\"group_id\":\"g_team\",\"id\":\"ws_team\",\"name\":\"Team Workspace\",\"status\":\"ready\"}]}")
+        }
+        _ => ()
+      }
+      let _ = app.host.respond("GET", ws_a + "?limit=20", 200, "{\"devices\":[" + sdb_dev("a-1", "Alpha", true, "read") + "],\"cloud_vm\":null,\"next_cursor\":null}")
+      let _ = app.host.respond("GET", ws_b + "?limit=20", 200, "{\"devices\":[" + sdb_dev("b-1", "Beta", true, "read") + "],\"cloud_vm\":null,\"next_cursor\":null}")
+      app.settle()
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = Bridge::new(ports)
+  app.on_step(fn() { b.sync() })
+  app.start()
+  let h = app.host
+  // Sign in with two workspaces (ws_demo and ws_team).
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  b.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Devices))
+  b.sync()
+  app.settle()
+  let f0 = b.model.devices.get()
+  debug_assert(f0.row("a-1") is Some(_), "ws_a loaded: ws=" + f0.workspace + " loading=" + f0.loading.to_string() + " failed=" + f0.failed.to_string() + " rows=" + f0.rows.length().to_string() + " core_ws=" + h.core.current_workspace().unwrap_or("") + " sent_a=" + sdb_count(h, "GET", ws_a + "?limit=20").to_string())
+  // Start rename in ws_demo (leave PUT in flight).
+  sdb_settings(b, comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RenameDevice("a-1")))
+  sdb_settings(b, comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RenameDevice("a-1", "Alpha 2")))
+  app.settle()
+  debug_assert(b.model.devices.get().manage_busy == "a-1", "ws_a rename in flight")
+  // Switch to ws_team and open a RemoveDevice dialog there.
+  h.cmd(comma_core::CoreCmd::SelectWorkspace("ws_team"))
+  b.sync()
+  app.settle()
+  debug_assert(b.model.devices.get().workspace == "ws_team" && b.model.devices.get().row("b-1") is Some(_), "ws_b loaded")
+  sdb_settings(b, comma_app_state::SettingsAction::Dialog(comma_app_state::SettingsDialog::RemoveDevice("b-1")))
+  debug_assert(b.model.settings_dialog.get() == comma_app_state::SettingsDialog::RemoveDevice("b-1"), "ws_b dialog open")
+  // Now ws_demo's late 200 rename arrives: MUST NOT close ws_team's open dialog or pollute error!
+  debug_assert(h.respond("PUT", ws_a + "/a-1", 200, sdb_dev("a-1", "Alpha 2", true, "read")), "late ws_a 200")
+  app.settle()
+  debug_assert(b.model.settings_dialog.get() == comma_app_state::SettingsDialog::RemoveDevice("b-1"), "ws_b dialog stays open")
+  debug_assert(b.model.devices.get().manage_error == "", "ws_b error clean")
+  // P2-1: confirm removal in ws_team, server answers 200 {"removed":false} -> dialog stays open, row kept, error shown!
+  sdb_settings(b, comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::RemoveDevice("b-1")))
+  debug_assert(h.respond("DELETE", ws_b + "/b-1", 200, "{\"removed\":false}"), "removed false")
+  app.settle()
+  debug_assert(b.model.settings_dialog.get() == comma_app_state::SettingsDialog::RemoveDevice("b-1"), "dialog stays open on removed:false")
+  debug_assert(b.model.devices.get().manage_error == "failed" && b.model.devices.get().row("b-1") is Some(_), "row kept and error surfaced")
+}

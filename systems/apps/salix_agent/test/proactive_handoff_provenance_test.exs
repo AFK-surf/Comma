@@ -155,5 +155,15 @@ defmodule SalixAgent.ProactiveHandoffProvenanceTest do
 
       assert {:ok, _context} = ToolCallProvenance.select(@station_send, context)
     end
+
+    test "still blocks station:* sends during close_advice handoffs while allowing Home replies" do
+      close_advice = Map.put(@handoff, "proactive_handoff_kind", "close_advice")
+
+      assert {:error, "proactive_handoff_not_delegation"} =
+               ToolCallProvenance.select(@station_send, %{trusted_origins: [close_advice]})
+
+      assert {:ok, _context} =
+               ToolCallProvenance.select(@home_send, %{trusted_origins: [close_advice]})
+    end
   end
 end

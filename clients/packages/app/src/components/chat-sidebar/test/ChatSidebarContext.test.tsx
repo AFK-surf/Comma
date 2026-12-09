@@ -87,6 +87,25 @@ const tabCases: {
     close: (sidebar) =>
       sidebar.closeMailPreview(host, sidebar.activeSession!.mailPreviews![0]!.id),
   },
+  {
+    name: "agent browser",
+    open: (sidebar) =>
+      sidebar.openAgentBrowser(host, {
+        id: "agent-browser",
+        workspaceId: host.workspaceId,
+        binding: {
+          agent_id: "agent",
+          session_id: "session",
+          status: "ready",
+          control: "agent",
+          busy: false,
+          updated_at: "2026-09-28T00:00:00.000000Z",
+        },
+        conversationId: host.conversationId,
+        participantId: "worker",
+      }),
+    close: (sidebar) => sidebar.closeAgentBrowser(host, "agent-browser"),
+  },
 ];
 
 function useRegisteredSidebar() {

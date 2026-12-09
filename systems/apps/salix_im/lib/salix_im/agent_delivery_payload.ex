@@ -223,7 +223,7 @@ defmodule SalixIM.AgentDeliveryPayload do
         "provider_context" =>
           metadata
           |> Map.take(
-            ~w(connect_id workspace_id channel_id channel_type thread_ts message_ts event_ts user_id event_type event_id app_authored meeting_id summary_request_id meeting_activation_ref lark_meeting_activation_ref chat_id chat_type conversation_id message_thread_id message_id reply_to_message_id source_message_ids root_message_id trigger_message_id tenant_key sender_open_id sender_union_id sender_user_id sender_type from_user_id from_username from_member_role from_is_bot wechat_id api_key_id api_key_name sender_name sender_id)
+            ~w(connect_id workspace_id channel_id channel_type thread_ts message_ts event_ts user_id event_type event_id app_authored meeting_id summary_request_id meeting_activation_ref lark_meeting_activation_ref chat_id chat_type conversation_id message_thread_id message_id reply_to_message_id source_message_ids root_message_id trigger_message_id tenant_key sender_open_id sender_union_id sender_user_id sender_app_id sender_type from_user_id from_username from_member_role from_is_bot wechat_id api_key_id api_key_name sender_name sender_id)
           )
           |> stringify()
           |> reject_blank()
@@ -265,6 +265,7 @@ defmodule SalixIM.AgentDeliveryPayload do
       metadata["user_id"],
       metadata["sender_open_id"],
       metadata["sender_user_id"],
+      metadata["sender_app_id"],
       metadata["from_user_id"],
       metadata["wechat_id"]
     ]

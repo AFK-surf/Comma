@@ -1,43 +1,359 @@
 // The system's file picker for the surfaces (comma_app_state desk.pion `PickFiles`), the same for the desktop app and
 // the phone app, through Invar's `hostapi::pick` only (the open panel, IFileOpenDialog, the GTK chooser; the document
 // picker on iOS, ACTION_OPEN_DOCUMENT on Android): the system asks on its own, its answer is read each frame until it
-// comes, and the files with their bytes go to the bridge (`Bridge::picked`: an attachment uploaded to the workspace's
-// files, a Drive upload refused). Voice: Invar's host has no audio capture, so a press says so at once.
+// comes, bound explicitly to the `(thread, workspace, account)` active when the picker opened.
+// Chat attachments (`PickAttach`, `PickNewTask`, `PickSplitNewTask`, `PickRebindAttachment`) pass both `hold=true` and
+// `by_path=true` (bits 16 + 32):
+// - On macOS / Windows / Linux desktop (local files): Invar honors `by_path=true` and returns zero-copy path metadata
+//   (`held == 0`, empty `bytes`, exact `stat` `size`, local path `src`) up to 512 MiB / 50 files; non-images stream
+//   directly from disk via `Effect::HttpFile` and images resize on the background `FilesHost` worker (`FitPath`).
+// - On mobile (iOS / Android) and Linux non-local GVFS: Invar `955c0d60` honors `hold=true` for all files (including
+//   unknown-size streams, multi-select batches, and 0-byte items) and returns host-held handles (`held > 0`, empty
+//   `bytes`, `size`). Note that iOS document picks use `asCopy` (APFS CoW / 64 KiB streaming to temp storage) and Linux
+//   GVFS stages non-local files with a bounded cap; before calling `hostapi::picked_read`, this host enforces single-file
+//   `MOBILE_ATTACH_FILE_MAX` (16 MiB) and remaining per-message count quota (50), rejecting oversized/over-quota items
+//   with 0 calls to `picked_read` and immediately releasing them via `hostapi::picked_release`. Unknown-size handles are
+//   read in bounded 4 MiB chunks capped at 16 MiB; every handle is released on success, rejection, error, or stale pick.
+// - On Web: Invar keeps hybrid delivery (`<= 16 MiB` readable directly in Pion; `> 16 MiB` held via `H.heldFile` and
+//   auto-released on `pickEnd`); any unreadable held handle is released via `picked_release` and reported as skipped.
+// Voice: Invar's host has no audio capture, so a press says so at once.
 
 import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "hostapi"
+import "signals"
 import "ui"
 
 ///|
-/// A pick under way: what it is for and the system's ask.
+/// A pick under way: what it is for, the system's ask, the originating thread/workspace/account, and whether the scope
+/// became stale (in which case we still drain/release the native pick slot and any held handles without delivering).
 pub struct PickWait {
   purpose : comma_app_state::PickFor
   ask : hostapi::Pick
+  thread : String
+  workspace : String
+  account : String
+  mut stale : Bool
+}
+
+fn pick_is_chat_attachment(purpose : comma_app_state::PickFor) -> Bool {
+  match purpose {
+    comma_app_state::PickFor::PickAttach | comma_app_state::PickFor::PickNewTask | comma_app_state::PickFor::PickSplitNewTask | comma_app_state::PickFor::PickRebindAttachment(_, _, _) => true
+    _ => false
+  }
+}
+
+fn pick_target_thread(purpose : comma_app_state::PickFor, thread : String) -> String {
+  match purpose {
+    comma_app_state::PickFor::PickNewTask => comma_app_state::new_task_thread
+    comma_app_state::PickFor::PickSplitNewTask => comma_app_state::split_new_task_thread
+    comma_app_state::PickFor::PickRebindAttachment(conv, _, _) => conv
+    _ => thread
+  }
+}
+
+fn release_all_held(files : Array[hostapi::Picked]) -> Unit {
+  for f in files {
+    if f.held > 0 {
+      hostapi::picked_release(f.held)
+    }
+  }
+}
+
+// Reads a host-held file (`f.held > 0`) bounded to `max_bytes`, ALWAYS releasing `f.held` via `hostapi::picked_release`.
+// Delegates to the shared `read_held_bounded_with` (enforcing known-size exact EOF match & global budget cap).
+fn read_held_bounded(f : hostapi::Picked, max_bytes : Int64) -> Result[Bytes, Option[Refusal]] {
+  let expected_size = if f.size > 0.0 { f.size.to_int64() } else { 0L }
+  read_held_bounded_with(f.held, f.name, expected_size, max_bytes, fn() { false })
+}
+
+fn notify_pick_refusals(bridge : comma_bridge::Bridge, refused : Array[Refusal]) -> Unit {
+  let said : Array[Refusal] = []
+  for r in refused {
+    if !(r is Refusal::Folder(_)) {
+      said.push(r)
+    }
+  }
+  if said.length() > 0 {
+    bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(refusal_words(said), "", comma_app_state::NoticeTone::NoticeFailed)))
+  }
+}
+
+fn notify_unsupported_held(bridge : comma_bridge::Bridge, count : Int) -> Unit {
+  if count <= 0 {
+    return
+  }
+  bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+    comma_app::en_zh(
+      "Skipped " + count.to_string() + (if count == 1 { " file" } else { " files" }) + " (could not read host-held file)",
+      "已跳过 " + count.to_string() + " 个文件（无法读取宿主托管文件）",
+    ),
+    "",
+    comma_app_state::NoticeTone::NoticeFailed,
+  )))
+}
+
+///|
+/// Delivers files answered by a chat-attachment picker (`PickAttach`, `PickNewTask`, `PickSplitNewTask`) onto `thread`:
+/// - Desktop zero-copy path entries (`held == 0`, empty `bytes`, non-empty `src`) route through `take_dropped_paths`
+///   so non-images stream directly from disk via `Effect::HttpFile` with zero core byte buffering and images resize off
+///   the render thread via `FilesHost::FitPath`.
+/// - Host-held entries (`held > 0`, mobile / Linux non-local GVFS) enforce single-file `MOBILE_ATTACH_FILE_MAX` (16 MiB),
+///   remaining count quota (50), and global 128 MiB in-memory attachment budget BEFORE calling `hostapi::picked_read`.
+///   When `FilesHost` is installed, `picked_read` runs asynchronously one file at a time on the background worker thread
+///   (0 bytes read in the render callback); every rejected/stale handle is released immediately via `picked_release`.
+/// - Inline byte entries route through `take_files_for` (which also enforces limits before image fitting).
+pub fn take_picked_attachments(bridge : comma_bridge::Bridge, thread : String, files : Array[hostapi::Picked]) -> Unit {
+  let path_items : Array[ui::DroppedPath] = []
+  let byte_items : Array[(String, Bytes)] = []
+  let worker_held : Array[(String, Int, Int64, Int64)] = []
+  let pre_refused : Array[Refusal] = []
+  let mut unsupported_held = 0
+  let mut remaining = ATTACH_FILES_MAX - thread_attach_count(bridge.model, thread) - files_host_pending_count(thread)
+  if remaining < 0 {
+    remaining = 0
+  }
+  let mut avail_budget = comma_bridge::BYTE_BUFFER_MAX - bridge.more.buffered_bytes() - files_host_reserved_bytes()
+  if avail_budget < 0L {
+    avail_budget = 0L
+  }
+  let use_worker = files_hosts.length() > 0
+  // Flush adjacent runs of the same transport kind in exact picker selection order so `attachment_order` never reorders
+  // held / path / byte entries from one multi-select batch.
+  let flush_held = fn() {
+    if worker_held.length() > 0 {
+      let batch = worker_held.copy()
+      worker_held.clear()
+      enqueue_held_attachments(thread, batch, [], fn(_any : Bool, refused : Array[Refusal]) {
+        notify_pick_refusals(bridge, refused)
+      })
+    }
+  }
+  let flush_paths = fn() {
+    if path_items.length() > 0 {
+      let batch = path_items.copy()
+      path_items.clear()
+      take_dropped_paths(bridge, thread, batch, fn(_any : Bool, refused : Array[Refusal]) {
+        notify_pick_refusals(bridge, refused)
+      })
+    }
+  }
+  let flush_bytes = fn() {
+    if byte_items.length() > 0 {
+      let batch = byte_items.copy()
+      byte_items.clear()
+      take_files_for(bridge, thread, batch, fn(_any : Bool, refused : Array[Refusal]) {
+        notify_pick_refusals(bridge, refused)
+      })
+    }
+  }
+  for f in files {
+    if f.name.ends_with("/") {
+      if f.held > 0 {
+        hostapi::picked_release(f.held)
+      }
+      continue
+    }
+    if f.held > 0 {
+      if remaining <= 0 {
+        hostapi::picked_release(f.held)
+        pre_refused.push(Refusal::TooMany(f.name))
+        continue
+      }
+      let expected_size = if f.size > 0.0 { f.size.to_int64() } else { 0L }
+      if expected_size > MOBILE_ATTACH_FILE_MAX {
+        hostapi::picked_release(f.held)
+        pre_refused.push(Refusal::TooLarge(f.name, expected_size))
+        continue
+      }
+      if avail_budget <= 0L || (expected_size > 0L && expected_size > avail_budget) {
+        hostapi::picked_release(f.held)
+        pre_refused.push(Refusal::OverBudget(f.name))
+        continue
+      }
+      let max_read = if MOBILE_ATTACH_FILE_MAX < avail_budget { MOBILE_ATTACH_FILE_MAX } else { avail_budget }
+      if use_worker {
+        flush_paths()
+        flush_bytes()
+        worker_held.push((f.name, f.held, expected_size, max_read))
+        remaining = remaining - 1
+        if expected_size > 0L {
+          avail_budget = avail_budget - expected_size
+        }
+      } else {
+        match read_held_bounded(f, max_read) {
+          Ok(bytes) => {
+            flush_held()
+            flush_paths()
+            let actual = bytes.length().to_int64()
+            avail_budget = if actual > avail_budget { 0L } else { avail_budget - actual }
+            byte_items.push((f.name, bytes))
+            remaining = remaining - 1
+          }
+          Err(Some(r)) => pre_refused.push(r)
+          Err(None) => unsupported_held = unsupported_held + 1
+        }
+      }
+    } else if f.bytes.length() == 0 && f.src != "" {
+      flush_held()
+      flush_bytes()
+      path_items.push(ui::DroppedPath::{ path: f.src, dir: false, size: f.size })
+      if f.size > 0.0 && f.size <= ATTACH_STREAM_MAX.to_double() && remaining > 0 {
+        remaining = remaining - 1
+      }
+    } else {
+      let sz = f.bytes.length().to_int64()
+      if sz > 0L && sz <= byte_attach_file_max() {
+        if sz > avail_budget {
+          pre_refused.push(Refusal::OverBudget(f.name))
+          continue
+        }
+        avail_budget = avail_budget - sz
+        if remaining > 0 {
+          remaining = remaining - 1
+        }
+      }
+      flush_held()
+      flush_paths()
+      byte_items.push((f.name, f.bytes))
+    }
+  }
+  flush_held()
+  flush_paths()
+  flush_bytes()
+  if pre_refused.length() > 0 {
+    notify_pick_refusals(bridge, pre_refused)
+  }
+  notify_unsupported_held(bridge, unsupported_held)
+}
+
+// Delivers the first valid re-selected file for an explicit failed-message attachment rebind (`PickRebindAttachment`),
+// enforcing the same desktop 512 MiB / mobile 16 MiB & global 128 MiB budget pre-read limits, releasing every host-held
+// handle, and reusing the `FilesHost` `ReadHeld` / `Fit` / `FitPath` background worker pipeline.
+fn take_rebind_attachment(bridge : comma_bridge::Bridge, conv : String, crid : String, att_id : String, files : Array[hostapi::Picked]) -> Unit {
+  let refused : Array[Refusal] = []
+  let mut unsupported_held = 0
+  let mut bound = false
+  let mut avail_budget = comma_bridge::BYTE_BUFFER_MAX - bridge.more.buffered_bytes() - files_host_reserved_bytes()
+  if avail_budget < 0L {
+    avail_budget = 0L
+  }
+  let use_worker = files_hosts.length() > 0
+  for f in files {
+    if bound || f.name.ends_with("/") {
+      if f.held > 0 {
+        hostapi::picked_release(f.held)
+      }
+      continue
+    }
+    if f.held > 0 {
+      let expected_size = if f.size > 0.0 { f.size.to_int64() } else { 0L }
+      if expected_size > MOBILE_ATTACH_FILE_MAX {
+        hostapi::picked_release(f.held)
+        refused.push(Refusal::TooLarge(f.name, expected_size))
+        continue
+      }
+      if avail_budget <= 0L || (expected_size > 0L && expected_size > avail_budget) {
+        hostapi::picked_release(f.held)
+        refused.push(Refusal::OverBudget(f.name))
+        continue
+      }
+      let max_read = if MOBILE_ATTACH_FILE_MAX < avail_budget { MOBILE_ATTACH_FILE_MAX } else { avail_budget }
+      if use_worker {
+        rebind_file_held(conv, crid, att_id, f.name, f.held, expected_size, max_read, fn(_any : Bool, rs : Array[Refusal]) {
+          notify_pick_refusals(bridge, rs)
+        })
+        bound = true
+      } else {
+        match read_held_bounded(f, max_read) {
+          Ok(bytes) => {
+            rebind_file_bytes(bridge, conv, crid, att_id, f.name, bytes)
+            bound = true
+          }
+          Err(Some(r)) => refused.push(r)
+          Err(None) => unsupported_held = unsupported_held + 1
+        }
+      }
+    } else if f.bytes.length() == 0 && f.src != "" {
+      let sz = f.size.to_int64()
+      let name = if f.name != "" { f.name } else { file_basename(f.src) }
+      if sz <= 0L {
+        refused.push(Refusal::Empty(name))
+      } else if sz > ATTACH_STREAM_MAX {
+        refused.push(Refusal::TooLarge(name, sz))
+      } else {
+        rebind_file_path(bridge, conv, crid, att_id, name, f.src, sz)
+        bound = true
+      }
+    } else {
+      let sz = f.bytes.length().to_int64()
+      if sz <= 0L {
+        refused.push(Refusal::Empty(f.name))
+      } else if sz > byte_attach_file_max() {
+        refused.push(Refusal::TooLarge(f.name, sz))
+      } else if sz > avail_budget {
+        refused.push(Refusal::OverBudget(f.name))
+      } else {
+        rebind_file_bytes(bridge, conv, crid, att_id, f.name, f.bytes)
+        bound = true
+      }
+    }
+  }
+  if refused.length() > 0 {
+    notify_pick_refusals(bridge, refused)
+  }
+  notify_unsupported_held(bridge, unsupported_held)
 }
 
 ///|
 /// The picks under way in `waits`, read before each frame: an answered one's files handed to `bridge`.
+/// Stale picks (after sign-out or workspace/account switch) still release their native Invar pick slot (`pk_end`)
+/// and any host-held file handles (`picked_release`) without copying or delivering files.
 pub fn follow_picks(bridge : comma_bridge::Bridge, waits : Array[PickWait]) -> Unit {
   let _ = ui::on_before_frame(fn() {
     if waits.length() == 0 {
       return
     }
+    let signed_out = signals::untracked(fn() { bridge.model.route.get() }) == comma_app_state::Route::Login
+    let main_ws = signals::untracked(fn() { bridge.model.ui.workspace_id.get() })
+    let qc_ws = signals::untracked(fn() { bridge.model.quick_chat_workspace() })
+    let cur_acct = signals::untracked(fn() { bridge.model.account.get().email })
     let keep : Array[PickWait] = []
     for w in waits {
+      let cur_ws = if comma_app_state::quick_chat_thread_workspace(w.thread).is_some() { qc_ws } else { main_ws }
+      if signed_out || (w.workspace != "" && w.workspace != cur_ws) || (w.account != "" && w.account != cur_acct) {
+        w.stale = true
+      }
+      if w.stale {
+        // Poll until the OS dialog finishes so `w.ask.files()` consumes and frees the native slot (`pk_end`)
+        // and `release_all_held` drops every host-held file handle (`picked_release`) without delivering content.
+        match w.ask.files() {
+          None => keep.push(w)
+          Some(files) => release_all_held(files)
+        }
+        continue
+      }
       match w.ask.files() {
         None => keep.push(w)
-        Some(files) => {
-          let got : Array[(String, Bytes)] = []
-          for f in files {
-            // (a folder's own entry carries no bytes)
-            if !f.name.ends_with("/") {
-              got.push((f.name, f.bytes))
+        Some(files) =>
+          match w.purpose {
+            comma_app_state::PickFor::PickRebindAttachment(conv, crid, att_id) =>
+              take_rebind_attachment(bridge, conv, crid, att_id, files)
+            _ if pick_is_chat_attachment(w.purpose) =>
+              take_picked_attachments(bridge, pick_target_thread(w.purpose, w.thread), files)
+            _ => {
+              let got : Array[(String, Bytes)] = []
+              for f in files {
+                if f.held > 0 {
+                  hostapi::picked_release(f.held)
+                } else if !f.name.ends_with("/") {
+                  got.push((f.name, f.bytes))
+                }
+              }
+              bridge.picked_for(w.thread, w.purpose, got)
             }
           }
-          bridge.picked(w.purpose, got)
-        }
       }
     }
     waits.clear()
@@ -50,19 +366,35 @@ pub fn follow_picks(bridge : comma_bridge::Bridge, waits : Array[PickWait]) -> U
   })
 }
 
+fn start_pick_wait(bridge : comma_bridge::Bridge, waits : Array[PickWait], p : comma_app_state::PickFor, explicit_thread : String) -> Unit {
+  let ask = if pick_is_chat_attachment(p) {
+    hostapi::pick(hostapi::PickKind::Files, hold=true, by_path=true)
+  } else {
+    hostapi::pick(hostapi::PickKind::Files)
+  }
+  match ask {
+    Some(ask) => {
+      let base_thread = if explicit_thread != "" { explicit_thread } else { bridge.model.thread_now() }
+      let thread = pick_target_thread(p, base_thread)
+      let workspace = match comma_app_state::quick_chat_thread_workspace(thread) {
+        Some(ws) if ws != "" => ws
+        _ => signals::untracked(fn() { bridge.model.ui.workspace_id.get() })
+      }
+      let account = signals::untracked(fn() { bridge.model.account.get().email })
+      waits.push(PickWait::{ purpose: p, ask, thread, workspace, account, stale: false })
+      ui::wake_after(100.0)
+    }
+    None => bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("This system has no file picker for the app", "此系统没有可供应用使用的文件选择器"), "", comma_app_state::NoticeTone::NoticeFailed)))
+  }
+}
+
 ///|
 /// A surface's effect for the host carried out: the picker asked (its answer followed in `waits`), or voice (said
 /// unavailable: `voice_why`).
 pub fn pick_effect(bridge : comma_bridge::Bridge, waits : Array[PickWait], fx : comma_app_state::SurfaceFx, voice_why~ : String = "") -> Unit {
   match fx {
-    comma_app_state::SurfaceFx::PickFiles(p) =>
-      match hostapi::pick(hostapi::PickKind::Files) {
-        Some(ask) => {
-          waits.push(PickWait::{ purpose: p, ask })
-          ui::wake_after(100.0)
-        }
-        None => bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(comma_app::en_zh("This system has no file picker for the app", "此系统没有可供应用使用的文件选择器"), "", comma_app_state::NoticeTone::NoticeFailed)))
-      }
+    comma_app_state::SurfaceFx::PickFiles(p) => start_pick_wait(bridge, waits, p, "")
+    comma_app_state::SurfaceFx::PickFilesFor(thread, p) => start_pick_wait(bridge, waits, p, thread)
     comma_app_state::SurfaceFx::StartVoice => {
       let why = if voice_why != "" { voice_why } else { comma_app::en_zh("This app takes no microphone input yet; type the message instead.", "此应用暂不支持麦克风输入，请直接输入文字。") }
       bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::VoiceSaid(comma_app_state::VoiceState::VoiceUnavailable(why))))

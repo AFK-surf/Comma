@@ -66,7 +66,7 @@ describe("a guest's message in a Task together", () => {
 });
 
 describe("the runtime's watch notes in a Task", () => {
-  it("hides task_status_pending, task_worker_nudge, task_worker_stopped, task_cancelled, and task_manual_status from people", () => {
+  it("hides task_status_pending, task_worker_nudge, task_worker_stopped, task_cancelled, task_manual_status, and child_task_report from people", () => {
     const shown = normalizeServerMessages(
       [
         {
@@ -164,12 +164,42 @@ describe("the runtime's watch notes in a Task", () => {
             },
           ],
         },
+        {
+          message_id: "child_report_note",
+          actor_type: "system",
+          role_label: "runtime",
+          kind: "message",
+          metadata: {
+            message_type: "child_task_report",
+            child_task_conversation_id: "cnv1_demo_child",
+            child_task_status: "ready_for_review",
+          },
+          content: [
+            {
+              type: "text",
+              text: 'The child Task you created ("Render chart", conversation_id cnv1_demo_child) is now ready_for_review.\n\nIts Worker\'s last result:\nRendered chart.',
+            },
+          ],
+        },
+        {
+          message_id: "followup_after_child_report",
+          actor_type: "agent",
+          agent_id: "agt_worker",
+          role_label: "worker",
+          kind: "message",
+          reply_to_message_id: "child_report_note",
+          content: [{ type: "text", text: "Here is the rendered chart." }],
+        },
       ] as SalixMessage[],
       [],
       "agent_task",
       "task"
     );
-    expect(shown.map((row) => row.messageId)).toEqual(["report"]);
+    expect(shown.map((row) => row.messageId)).toEqual([
+      "report",
+      "followup_after_child_report",
+    ]);
+    expect(shown[1]?.replyToMessageId).toBeUndefined();
   });
 
   it("re-points replies to a hidden task_worker_nudge to its delegation or clears legacy self-roots", () => {

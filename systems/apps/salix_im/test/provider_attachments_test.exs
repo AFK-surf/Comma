@@ -4,7 +4,7 @@ defmodule SalixIM.ProviderAttachmentsTest do
   alias SalixIM.{ProviderAttachments, ProviderConversationInput}
 
   defmodule BillingDecisionStruct do
-    defstruct [:reason]
+    defstruct [:reason, :exhaustion_scope]
   end
 
   defmodule StubWorkspace do
@@ -119,6 +119,68 @@ defmodule SalixIM.ProviderAttachmentsTest do
                  "reason" => "insufficient_credits"
                }
              ]
-           } = Jason.decode!(json)
+           } = decoded = Jason.decode!(json)
+
+    refute Map.has_key?(hd(decoded["failures"]), "exhaustion_scope")
+  end
+
+  test "provider_attachment_error preserves allowlisted team exhaustion_scope and drops unknown values" do
+    prepared = [
+      %{
+        "attachment" => %{
+          "provider" => "slack",
+          "path" => "/slack/attachments/spec.png",
+          "file_name" => "spec.png",
+          "mime" => "image/png"
+        },
+        "ref" => %{"uuid" => "blob-2", "size" => 256}
+      }
+    ]
+
+    for {decision, expected_scope} <- [
+          {%BillingDecisionStruct{
+             reason: "insufficient_credits",
+             exhaustion_scope: :team_member_cap
+           }, "team_member_cap"},
+          {%{"reason" => "insufficient_credits", "exhaustion_scope" => "team_pool_exhausted"},
+           "team_pool_exhausted"},
+          {%{reason: "insufficient_credits", exhaustion_scope: :org_spend_cap_exceeded},
+           "org_spend_cap_exceeded"},
+          {%{reason: "insufficient_credits", exhaustion_scope: :unknown_scope}, nil}
+        ] do
+      SystemsRuntime.put_env(
+        :salix_im,
+        :provider_attachments_test_put_ref_result,
+        {:error, {:billing_unavailable, decision}}
+      )
+
+      assert {:ok, [], [failure]} = ProviderAttachments.publish("agt1_test", prepared)
+      assert failure["stage_error"] == "insufficient_credits"
+      assert failure["stage_exhaustion_scope"] == expected_scope
+
+      assert {:ok, message} =
+               ProviderConversationInput.provider_message_attrs(
+                 %{
+                   "content" => "",
+                   "metadata" => %{
+                     "provider" => "slack",
+                     "connect_id" => "imc1_test",
+                     "chat_id" => "C123",
+                     "user_id" => "U123"
+                   }
+                 },
+                 "prt1_provider",
+                 "prt1_router",
+                 [],
+                 [failure]
+               )
+
+      assert [%{"type" => "text", "text" => "Provider attachment staging error: " <> json}] =
+               message["content"]
+
+      [entry] = Jason.decode!(json)["failures"]
+      assert entry["reason"] == "insufficient_credits"
+      assert Map.get(entry, "exhaustion_scope") == expected_scope
+    end
   end
 end

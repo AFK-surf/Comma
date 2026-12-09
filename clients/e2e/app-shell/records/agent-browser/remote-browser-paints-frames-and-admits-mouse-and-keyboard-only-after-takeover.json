@@ -104,6 +104,7 @@
     "result": {
      "scopedReads": 0,
      "inputs": [],
+     "navigations": [],
      "streams": 0,
      "cleared": false
     }
@@ -834,6 +835,17 @@
    "data": {
     "id": 28,
     "subscribe": {
+     "topic": "upcomingMeetings",
+     "prefer": "ws-smoke"
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "out",
+   "data": {
+    "id": 29,
+    "subscribe": {
      "topic": "router",
      "workspace": "ws-smoke",
      "read": "0"
@@ -844,7 +856,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 29,
+    "id": 30,
     "call": "tasks.focus",
     "params": {
      "workspace": "ws-smoke"
@@ -1097,7 +1109,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 30,
+    "id": 31,
     "call": "profile.update",
     "params": {
      "locale": "en"
@@ -1124,7 +1136,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 29,
+    "id": 30,
     "ok": null
    }
   },
@@ -1184,7 +1196,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 31,
+    "id": 32,
     "subscribe": {
      "topic": "chatView",
      "workspace": "ws-smoke",
@@ -1239,6 +1251,21 @@
    "dir": "in",
    "data": {
     "id": 28,
+    "value": {
+     "workspace": null,
+     "groupId": null,
+     "calendarConnected": false,
+     "meetings": [],
+     "dismissedKeys": [],
+     "error": false
+    }
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 29,
     "value": null
    }
   },
@@ -1266,7 +1293,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 30,
+    "id": 31,
     "ok": {
      "avatar_id": null,
      "email": "smoke@comma.local",
@@ -1357,7 +1384,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 32,
+    "id": 33,
     "call": "taskFiles.list",
     "params": {
      "group": "grp-smoke",
@@ -1369,7 +1396,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 33,
+    "id": 34,
     "subscribe": {
      "topic": "taskSummaries",
      "group": "grp-smoke",
@@ -1381,7 +1408,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 34,
+    "id": 35,
     "subscribe": {
      "topic": "agentRequests",
      "group": "grp-smoke",
@@ -1414,7 +1441,34 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 28,
+    "delta": [
+     {
+      "path": [
+       "error"
+      ],
+      "set": true
+     },
+     {
+      "path": [
+       "groupId"
+      ],
+      "set": "grp-smoke"
+     },
+     {
+      "path": [
+       "workspace"
+      ],
+      "set": "ws-smoke"
+     }
+    ]
+   }
+  },
+  {
+   "at": 50,
+   "dir": "in",
+   "data": {
+    "id": 32,
     "value": {
      "session": {
       "sessionId": "e2e-session:smoke@comma.local",
@@ -1473,7 +1527,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -1511,7 +1565,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 33,
+    "id": 34,
     "value": {
      "summaries": [
       {
@@ -1532,7 +1586,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 34,
+    "id": 35,
     "value": {
      "requests": [],
      "loading": true,
@@ -1548,7 +1602,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 32,
+    "id": 33,
     "ok": {
      "status": "ready",
      "files": [],
@@ -1575,7 +1629,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -1610,7 +1664,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 34,
+    "id": 35,
     "delta": [
      {
       "path": [
@@ -1660,7 +1714,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 33,
+    "id": 34,
     "delta": [
      {
       "path": [
@@ -1726,7 +1780,7 @@
    "at": 50,
    "dir": "out",
    "data": {
-    "id": 35,
+    "id": 36,
     "subscribe": {
      "topic": "sessionBrowser",
      "workspace": "ws-smoke",
@@ -1739,7 +1793,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -1758,7 +1812,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 35,
+    "id": 36,
     "value": null
    }
   },
@@ -1770,7 +1824,7 @@
    "at": 50,
    "dir": "in",
    "data": {
-    "id": 35,
+    "id": 36,
     "value": {
      "browser": null
     }
@@ -1789,6 +1843,7 @@
     "result": {
      "scopedReads": 1,
      "inputs": [],
+     "navigations": [],
      "streams": 0,
      "cleared": false
     }
@@ -1839,7 +1894,7 @@
    "at": 3050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -1873,7 +1928,7 @@
    "at": 3050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -1923,7 +1978,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -1957,7 +2012,7 @@
    "at": 6050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -2003,7 +2058,7 @@
    "at": 9050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -2037,7 +2092,7 @@
    "at": 9050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -2064,7 +2119,7 @@
    "at": 10100,
    "dir": "in",
    "data": {
-    "id": 35,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -2091,7 +2146,7 @@
    "at": 10160,
    "dir": "out",
    "data": {
-    "id": 36,
+    "id": 37,
     "subscribe": {
      "topic": "browserView",
      "workspace": "ws-smoke",
@@ -2109,7 +2164,7 @@
    "at": 10160,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "value": {
      "tabs": [],
      "tab": "",
@@ -2129,7 +2184,7 @@
    "at": 10160,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "delta": [
      {
       "path": [
@@ -2168,7 +2223,7 @@
    "at": 10160,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "delta": [
      {
       "path": [
@@ -2209,6 +2264,7 @@
     "result": {
      "scopedReads": 2,
      "inputs": [],
+     "navigations": [],
      "streams": 1,
      "cleared": false
     }
@@ -2218,7 +2274,7 @@
    "at": 10320,
    "dir": "out",
    "data": {
-    "id": 37,
+    "id": 38,
     "call": "browserView.command",
     "params": {
      "workspace": "ws-smoke",
@@ -2237,7 +2293,7 @@
    "at": 10320,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "delta": [
      {
       "path": [
@@ -2256,7 +2312,7 @@
    "at": 10320,
    "dir": "in",
    "data": {
-    "id": 37,
+    "id": 38,
     "ok": {
      "closed": false
     }
@@ -2266,7 +2322,7 @@
    "at": 10320,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "delta": [
      {
       "path": [
@@ -2291,7 +2347,7 @@
    "at": 10368,
    "dir": "out",
    "data": {
-    "id": 38,
+    "id": 39,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2300,8 +2356,8 @@
      "viewer": "2f602cd2-be96-495c-b40c-4645050daf91",
      "input": {
       "type": "mouseMoved",
-      "x": 67.50164798945286,
-      "y": 45.0021973729186,
+      "x": 53.48189415041783,
+      "y": 35.65459610027855,
       "button": "none",
       "buttons": 0,
       "clickCount": 1,
@@ -2318,7 +2374,7 @@
    "at": 10368,
    "dir": "in",
    "data": {
-    "id": 38,
+    "id": 39,
     "ok": null
    }
   },
@@ -2330,7 +2386,7 @@
    "at": 10384,
    "dir": "out",
    "data": {
-    "id": 39,
+    "id": 40,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2339,8 +2395,8 @@
      "viewer": "2f602cd2-be96-495c-b40c-4645050daf91",
      "input": {
       "type": "mousePressed",
-      "x": 67.50164798945286,
-      "y": 45.0021973729186,
+      "x": 53.48189415041783,
+      "y": 35.65459610027855,
       "button": "left",
       "buttons": 1,
       "clickCount": 1,
@@ -2357,7 +2413,7 @@
    "at": 10384,
    "dir": "in",
    "data": {
-    "id": 39,
+    "id": 40,
     "ok": null
    }
   },
@@ -2369,7 +2425,7 @@
    "at": 10400,
    "dir": "out",
    "data": {
-    "id": 40,
+    "id": 41,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2378,8 +2434,8 @@
      "viewer": "2f602cd2-be96-495c-b40c-4645050daf91",
      "input": {
       "type": "mouseReleased",
-      "x": 67.50164798945286,
-      "y": 45.0021973729186,
+      "x": 53.48189415041783,
+      "y": 35.65459610027855,
       "button": "left",
       "buttons": 0,
       "clickCount": 1,
@@ -2396,7 +2452,7 @@
    "at": 10400,
    "dir": "in",
    "data": {
-    "id": 40,
+    "id": 41,
     "ok": null
    }
   },
@@ -2412,7 +2468,7 @@
    "at": 10410,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "delta": [
      {
       "path": [
@@ -2438,7 +2494,7 @@
    "at": 10416,
    "dir": "out",
    "data": {
-    "id": 41,
+    "id": 42,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2459,7 +2515,7 @@
    "at": 10416,
    "dir": "out",
    "data": {
-    "id": 42,
+    "id": 43,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2484,7 +2540,7 @@
    "at": 10416,
    "dir": "in",
    "data": {
-    "id": 41,
+    "id": 42,
     "ok": null
    }
   },
@@ -2492,7 +2548,7 @@
    "at": 10416,
    "dir": "in",
    "data": {
-    "id": 42,
+    "id": 43,
     "ok": null
    }
   },
@@ -2504,7 +2560,7 @@
    "at": 10464,
    "dir": "out",
    "data": {
-    "id": 43,
+    "id": 44,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2525,7 +2581,7 @@
    "at": 10464,
    "dir": "out",
    "data": {
-    "id": 44,
+    "id": 45,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2546,7 +2602,7 @@
    "at": 10464,
    "dir": "out",
    "data": {
-    "id": 45,
+    "id": 46,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2567,7 +2623,7 @@
    "at": 10464,
    "dir": "out",
    "data": {
-    "id": 46,
+    "id": 47,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2592,14 +2648,6 @@
    "at": 10464,
    "dir": "in",
    "data": {
-    "id": 43,
-    "ok": null
-   }
-  },
-  {
-   "at": 10464,
-   "dir": "in",
-   "data": {
     "id": 44,
     "ok": null
    }
@@ -2622,13 +2670,21 @@
   },
   {
    "at": 10464,
+   "dir": "in",
+   "data": {
+    "id": 47,
+    "ok": null
+   }
+  },
+  {
+   "at": 10464,
    "dir": "rest"
   },
   {
    "at": 10528,
    "dir": "out",
    "data": {
-    "id": 47,
+    "id": 48,
     "call": "browserView.input",
     "params": {
      "workspace": "ws-smoke",
@@ -2650,7 +2706,7 @@
    "at": 10528,
    "dir": "in",
    "data": {
-    "id": 47,
+    "id": 48,
     "ok": null
    }
   },
@@ -2669,8 +2725,8 @@
      "inputs": [
       {
        "type": "mouseMoved",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "none",
        "clickCount": 1,
        "buttons": 0,
@@ -2678,8 +2734,8 @@
       },
       {
        "type": "mousePressed",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 1,
@@ -2687,8 +2743,8 @@
       },
       {
        "type": "mouseReleased",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 0,
@@ -2741,6 +2797,7 @@
        "text": "中文輸入"
       }
      ],
+     "navigations": [],
      "streams": 2,
      "cleared": false
     }
@@ -2757,8 +2814,8 @@
      "inputs": [
       {
        "type": "mouseMoved",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "none",
        "clickCount": 1,
        "buttons": 0,
@@ -2766,8 +2823,8 @@
       },
       {
        "type": "mousePressed",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 1,
@@ -2775,8 +2832,8 @@
       },
       {
        "type": "mouseReleased",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 0,
@@ -2829,6 +2886,7 @@
        "text": "中文輸入"
       }
      ],
+     "navigations": [],
      "streams": 2,
      "cleared": false
     }
@@ -2845,8 +2903,8 @@
      "inputs": [
       {
        "type": "mouseMoved",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "none",
        "clickCount": 1,
        "buttons": 0,
@@ -2854,8 +2912,8 @@
       },
       {
        "type": "mousePressed",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 1,
@@ -2863,8 +2921,8 @@
       },
       {
        "type": "mouseReleased",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 0,
@@ -2917,16 +2975,172 @@
        "text": "中文輸入"
       }
      ],
+     "navigations": [],
      "streams": 2,
      "cleared": false
     }
    }
   },
   {
-   "at": 10608,
+   "at": 10576,
    "dir": "out",
    "data": {
-    "id": 48,
+    "id": 49,
+    "call": "browserView.input",
+    "params": {
+     "workspace": "ws-smoke",
+     "agent": "agent-browser-e2e",
+     "session": "browser-e2e",
+     "viewer": "2f602cd2-be96-495c-b40c-4645050daf91",
+     "input": {
+      "type": "navigate",
+      "url": "https://docs.example.com/start"
+     }
+    }
+   }
+  },
+  {
+   "at": 10576,
+   "dir": "rest"
+  },
+  {
+   "at": 10576,
+   "dir": "in",
+   "data": {
+    "id": 49,
+    "ok": null
+   }
+  },
+  {
+   "at": 10576,
+   "dir": "rest"
+  },
+  {
+   "at": 10576,
+   "dir": "in",
+   "data": {
+    "id": 37,
+    "delta": [
+     {
+      "path": [
+       "tabs"
+      ],
+      "key": [
+       "tab_id"
+      ],
+      "patch": "tab",
+      "ops": [
+       {
+        "path": [
+         "url"
+        ],
+        "set": "https://docs.example.com/start"
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "at": 10576,
+   "dir": "rest"
+  },
+  {
+   "at": 10592,
+   "dir": "step",
+   "data": {
+    "name": "stub.browserState",
+    "args": [],
+    "result": {
+     "scopedReads": 2,
+     "inputs": [
+      {
+       "type": "mouseMoved",
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
+       "button": "none",
+       "clickCount": 1,
+       "buttons": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "mousePressed",
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
+       "button": "left",
+       "clickCount": 1,
+       "buttons": 1,
+       "modifiers": 0
+      },
+      {
+       "type": "mouseReleased",
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
+       "button": "left",
+       "clickCount": 1,
+       "buttons": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyDown",
+       "key": "Tab",
+       "code": "Tab",
+       "keyCode": 9,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Tab",
+       "code": "Tab",
+       "keyCode": 9,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Shift",
+       "code": "Shift",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Control",
+       "code": "Control",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Alt",
+       "code": "Alt",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Meta",
+       "code": "Meta",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "text",
+       "text": "中文輸入"
+      }
+     ],
+     "navigations": [
+      "https://docs.example.com/start"
+     ],
+     "streams": 2,
+     "cleared": false
+    }
+   }
+  },
+  {
+   "at": 10656,
+   "dir": "out",
+   "data": {
+    "id": 50,
     "call": "browserView.command",
     "params": {
      "workspace": "ws-smoke",
@@ -2938,14 +3152,14 @@
    }
   },
   {
-   "at": 10608,
+   "at": 10656,
    "dir": "rest"
   },
   {
-   "at": 10608,
+   "at": 10656,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "delta": [
      {
       "path": [
@@ -2957,24 +3171,24 @@
    }
   },
   {
-   "at": 10608,
+   "at": 10656,
    "dir": "rest"
   },
   {
-   "at": 10608,
+   "at": 10656,
    "dir": "in",
    "data": {
-    "id": 48,
+    "id": 50,
     "ok": {
      "closed": false
     }
    }
   },
   {
-   "at": 10608,
+   "at": 10656,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "delta": [
      {
       "path": [
@@ -2998,7 +3212,7 @@
    }
   },
   {
-   "at": 10608,
+   "at": 10656,
    "dir": "rest"
   },
   {
@@ -3009,7 +3223,7 @@
    "at": 10660,
    "dir": "in",
    "data": {
-    "id": 36,
+    "id": 37,
     "delta": [
      {
       "path": [
@@ -3032,198 +3246,10 @@
    "dir": "rest"
   },
   {
-   "at": 10688,
+   "at": 10736,
    "dir": "out",
    "data": {
-    "id": 36,
-    "unsubscribe": true
-   }
-  },
-  {
-   "at": 10688,
-   "dir": "rest"
-  },
-  {
-   "at": 10704,
-   "dir": "step",
-   "data": {
-    "name": "stub.browserState",
-    "args": [],
-    "result": {
-     "scopedReads": 2,
-     "inputs": [
-      {
-       "type": "mouseMoved",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
-       "button": "none",
-       "clickCount": 1,
-       "buttons": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "mousePressed",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
-       "button": "left",
-       "clickCount": 1,
-       "buttons": 1,
-       "modifiers": 0
-      },
-      {
-       "type": "mouseReleased",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
-       "button": "left",
-       "clickCount": 1,
-       "buttons": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "keyDown",
-       "key": "Tab",
-       "code": "Tab",
-       "keyCode": 9,
-       "modifiers": 0
-      },
-      {
-       "type": "keyUp",
-       "key": "Tab",
-       "code": "Tab",
-       "keyCode": 9,
-       "modifiers": 0
-      },
-      {
-       "type": "keyUp",
-       "key": "Shift",
-       "code": "Shift",
-       "keyCode": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "keyUp",
-       "key": "Control",
-       "code": "Control",
-       "keyCode": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "keyUp",
-       "key": "Alt",
-       "code": "Alt",
-       "keyCode": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "keyUp",
-       "key": "Meta",
-       "code": "Meta",
-       "keyCode": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "text",
-       "text": "中文輸入"
-      }
-     ],
-     "streams": 3,
-     "cleared": false
-    }
-   }
-  },
-  {
-   "at": 11204,
-   "dir": "step",
-   "data": {
-    "name": "stub.browserState",
-    "args": [],
-    "result": {
-     "scopedReads": 2,
-     "inputs": [
-      {
-       "type": "mouseMoved",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
-       "button": "none",
-       "clickCount": 1,
-       "buttons": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "mousePressed",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
-       "button": "left",
-       "clickCount": 1,
-       "buttons": 1,
-       "modifiers": 0
-      },
-      {
-       "type": "mouseReleased",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
-       "button": "left",
-       "clickCount": 1,
-       "buttons": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "keyDown",
-       "key": "Tab",
-       "code": "Tab",
-       "keyCode": 9,
-       "modifiers": 0
-      },
-      {
-       "type": "keyUp",
-       "key": "Tab",
-       "code": "Tab",
-       "keyCode": 9,
-       "modifiers": 0
-      },
-      {
-       "type": "keyUp",
-       "key": "Shift",
-       "code": "Shift",
-       "keyCode": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "keyUp",
-       "key": "Control",
-       "code": "Control",
-       "keyCode": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "keyUp",
-       "key": "Alt",
-       "code": "Alt",
-       "keyCode": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "keyUp",
-       "key": "Meta",
-       "code": "Meta",
-       "keyCode": 0,
-       "modifiers": 0
-      },
-      {
-       "type": "text",
-       "text": "中文輸入"
-      }
-     ],
-     "streams": 3,
-     "cleared": false
-    }
-   }
-  },
-  {
-   "at": 11264,
-   "dir": "out",
-   "data": {
-    "id": 49,
+    "id": 51,
     "subscribe": {
      "topic": "browserView",
      "workspace": "ws-smoke",
@@ -3234,14 +3260,22 @@
    }
   },
   {
-   "at": 11264,
+   "at": 10736,
+   "dir": "out",
+   "data": {
+    "id": 37,
+    "unsubscribe": true
+   }
+  },
+  {
+   "at": 10736,
    "dir": "rest"
   },
   {
-   "at": 11264,
+   "at": 10736,
    "dir": "in",
    "data": {
-    "id": 49,
+    "id": 51,
     "value": {
      "tabs": [],
      "tab": "",
@@ -3254,14 +3288,14 @@
    }
   },
   {
-   "at": 11264,
+   "at": 10736,
    "dir": "rest"
   },
   {
-   "at": 11264,
+   "at": 10736,
    "dir": "in",
    "data": {
-    "id": 49,
+    "id": 51,
     "delta": [
      {
       "path": [
@@ -3285,7 +3319,7 @@
       "put": {
        "tab_id": "tab",
        "title": "Remote test page",
-       "url": "https://example.com"
+       "url": "https://docs.example.com/start"
       },
       "before": null
      }
@@ -3293,14 +3327,14 @@
    }
   },
   {
-   "at": 11264,
+   "at": 10736,
    "dir": "rest"
   },
   {
-   "at": 11264,
+   "at": 10736,
    "dir": "in",
    "data": {
-    "id": 49,
+    "id": 51,
     "delta": [
      {
       "path": [
@@ -3329,18 +3363,446 @@
    }
   },
   {
-   "at": 11264,
+   "at": 10736,
    "dir": "rest"
   },
   {
-   "at": 11514,
+   "at": 10976,
+   "dir": "out",
+   "data": {
+    "id": 52,
+    "subscribe": {
+     "topic": "browserView",
+     "workspace": "ws-smoke",
+     "agent": "agent-browser-e2e",
+     "session": "browser-e2e",
+     "viewer": "534335b4-fb87-489e-83e1-272d534a08b6"
+    }
+   }
+  },
+  {
+   "at": 10976,
+   "dir": "out",
+   "data": {
+    "id": 51,
+    "unsubscribe": true
+   }
+  },
+  {
+   "at": 10976,
+   "dir": "rest"
+  },
+  {
+   "at": 10976,
+   "dir": "in",
+   "data": {
+    "id": 52,
+    "value": {
+     "tabs": [],
+     "tab": "",
+     "status": "loading",
+     "controlling": false,
+     "error": null,
+     "pending": false,
+     "frame": null
+    }
+   }
+  },
+  {
+   "at": 10976,
+   "dir": "rest"
+  },
+  {
+   "at": 10976,
+   "dir": "in",
+   "data": {
+    "id": 52,
+    "delta": [
+     {
+      "path": [
+       "status"
+      ],
+      "set": "connecting"
+     },
+     {
+      "path": [
+       "tab"
+      ],
+      "set": "tab"
+     },
+     {
+      "path": [
+       "tabs"
+      ],
+      "key": [
+       "tab_id"
+      ],
+      "put": {
+       "tab_id": "tab",
+       "title": "Remote test page",
+       "url": "https://docs.example.com/start"
+      },
+      "before": null
+     }
+    ]
+   }
+  },
+  {
+   "at": 10976,
+   "dir": "rest"
+  },
+  {
+   "at": 10976,
+   "dir": "in",
+   "data": {
+    "id": 52,
+    "delta": [
+     {
+      "path": [
+       "frame"
+      ],
+      "set": {
+       "seq": 1,
+       "data": "/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAJABADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABwn/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCdAAYqm//Z",
+       "width": 1280,
+       "height": 720
+      }
+     },
+     {
+      "path": [
+       "status"
+      ],
+      "set": "agent"
+     },
+     {
+      "path": [
+       "storageError"
+      ],
+      "set": "browser_storage_partially_saved"
+     }
+    ]
+   }
+  },
+  {
+   "at": 10976,
+   "dir": "rest"
+  },
+  {
+   "at": 11056,
+   "dir": "out",
+   "data": {
+    "id": 52,
+    "unsubscribe": true
+   }
+  },
+  {
+   "at": 11056,
+   "dir": "rest"
+  },
+  {
+   "at": 11072,
+   "dir": "step",
+   "data": {
+    "name": "stub.browserState",
+    "args": [],
+    "result": {
+     "scopedReads": 2,
+     "inputs": [
+      {
+       "type": "mouseMoved",
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
+       "button": "none",
+       "clickCount": 1,
+       "buttons": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "mousePressed",
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
+       "button": "left",
+       "clickCount": 1,
+       "buttons": 1,
+       "modifiers": 0
+      },
+      {
+       "type": "mouseReleased",
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
+       "button": "left",
+       "clickCount": 1,
+       "buttons": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyDown",
+       "key": "Tab",
+       "code": "Tab",
+       "keyCode": 9,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Tab",
+       "code": "Tab",
+       "keyCode": 9,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Shift",
+       "code": "Shift",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Control",
+       "code": "Control",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Alt",
+       "code": "Alt",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Meta",
+       "code": "Meta",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "text",
+       "text": "中文輸入"
+      }
+     ],
+     "navigations": [
+      "https://docs.example.com/start"
+     ],
+     "streams": 5,
+     "cleared": false
+    }
+   }
+  },
+  {
+   "at": 11572,
+   "dir": "step",
+   "data": {
+    "name": "stub.browserState",
+    "args": [],
+    "result": {
+     "scopedReads": 2,
+     "inputs": [
+      {
+       "type": "mouseMoved",
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
+       "button": "none",
+       "clickCount": 1,
+       "buttons": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "mousePressed",
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
+       "button": "left",
+       "clickCount": 1,
+       "buttons": 1,
+       "modifiers": 0
+      },
+      {
+       "type": "mouseReleased",
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
+       "button": "left",
+       "clickCount": 1,
+       "buttons": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyDown",
+       "key": "Tab",
+       "code": "Tab",
+       "keyCode": 9,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Tab",
+       "code": "Tab",
+       "keyCode": 9,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Shift",
+       "code": "Shift",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Control",
+       "code": "Control",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Alt",
+       "code": "Alt",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "keyUp",
+       "key": "Meta",
+       "code": "Meta",
+       "keyCode": 0,
+       "modifiers": 0
+      },
+      {
+       "type": "text",
+       "text": "中文輸入"
+      }
+     ],
+     "navigations": [
+      "https://docs.example.com/start"
+     ],
+     "streams": 5,
+     "cleared": false
+    }
+   }
+  },
+  {
+   "at": 11632,
+   "dir": "out",
+   "data": {
+    "id": 53,
+    "subscribe": {
+     "topic": "browserView",
+     "workspace": "ws-smoke",
+     "agent": "agent-browser-e2e",
+     "session": "browser-e2e",
+     "viewer": "4104c8c1-5e94-492d-9feb-b114b683d526"
+    }
+   }
+  },
+  {
+   "at": 11632,
+   "dir": "rest"
+  },
+  {
+   "at": 11632,
+   "dir": "in",
+   "data": {
+    "id": 53,
+    "value": {
+     "tabs": [],
+     "tab": "",
+     "status": "loading",
+     "controlling": false,
+     "error": null,
+     "pending": false,
+     "frame": null
+    }
+   }
+  },
+  {
+   "at": 11632,
+   "dir": "rest"
+  },
+  {
+   "at": 11632,
+   "dir": "in",
+   "data": {
+    "id": 53,
+    "delta": [
+     {
+      "path": [
+       "status"
+      ],
+      "set": "connecting"
+     },
+     {
+      "path": [
+       "tab"
+      ],
+      "set": "tab"
+     },
+     {
+      "path": [
+       "tabs"
+      ],
+      "key": [
+       "tab_id"
+      ],
+      "put": {
+       "tab_id": "tab",
+       "title": "Remote test page",
+       "url": "https://docs.example.com/start"
+      },
+      "before": null
+     }
+    ]
+   }
+  },
+  {
+   "at": 11632,
+   "dir": "rest"
+  },
+  {
+   "at": 11632,
+   "dir": "in",
+   "data": {
+    "id": 53,
+    "delta": [
+     {
+      "path": [
+       "frame"
+      ],
+      "set": {
+       "seq": 1,
+       "data": "/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAJABADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABwn/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCdAAYqm//Z",
+       "width": 1280,
+       "height": 720
+      }
+     },
+     {
+      "path": [
+       "status"
+      ],
+      "set": "agent"
+     },
+     {
+      "path": [
+       "storageError"
+      ],
+      "set": "browser_storage_partially_saved"
+     }
+    ]
+   }
+  },
+  {
+   "at": 11632,
+   "dir": "rest"
+  },
+  {
+   "at": 11882,
    "dir": "due"
   },
   {
-   "at": 11514,
+   "at": 11882,
    "dir": "in",
    "data": {
-    "id": 49,
+    "id": 53,
     "delta": [
      {
       "path": [
@@ -3353,33 +3815,33 @@
    }
   },
   {
-   "at": 11514,
+   "at": 11882,
    "dir": "rest"
   },
   {
-   "at": 11536,
+   "at": 11904,
    "dir": "out",
    "data": {
-    "id": 50,
+    "id": 54,
     "call": "browserView.command",
     "params": {
      "workspace": "ws-smoke",
      "agent": "agent-browser-e2e",
      "session": "browser-e2e",
-     "viewer": "36b97e54-3012-4e40-b59f-34f45f9c21aa",
+     "viewer": "4104c8c1-5e94-492d-9feb-b114b683d526",
      "operation": "close"
     }
    }
   },
   {
-   "at": 11536,
+   "at": 11904,
    "dir": "rest"
   },
   {
-   "at": 11536,
+   "at": 11904,
    "dir": "in",
    "data": {
-    "id": 49,
+    "id": 53,
     "delta": [
      {
       "path": [
@@ -3391,24 +3853,24 @@
    }
   },
   {
-   "at": 11536,
+   "at": 11904,
    "dir": "rest"
   },
   {
-   "at": 11536,
+   "at": 11904,
    "dir": "in",
    "data": {
-    "id": 50,
+    "id": 54,
     "ok": {
      "closed": true
     }
    }
   },
   {
-   "at": 11536,
+   "at": 11904,
    "dir": "out",
    "data": {
-    "id": 51,
+    "id": 55,
     "call": "sessionBrowser.refresh",
     "params": {
      "workspace": "ws-smoke",
@@ -3418,10 +3880,10 @@
    }
   },
   {
-   "at": 11536,
+   "at": 11904,
    "dir": "in",
    "data": {
-    "id": 49,
+    "id": 53,
     "delta": [
      {
       "path": [
@@ -3433,30 +3895,30 @@
    }
   },
   {
-   "at": 11536,
+   "at": 11904,
    "dir": "rest"
   },
   {
-   "at": 11536,
+   "at": 11904,
    "dir": "in",
    "data": {
-    "id": 51,
+    "id": 55,
     "ok": null
    }
   },
   {
-   "at": 11536,
+   "at": 11904,
    "dir": "rest"
   },
   {
-   "at": 11586,
+   "at": 11954,
    "dir": "due"
   },
   {
-   "at": 11586,
+   "at": 11954,
    "dir": "in",
    "data": {
-    "id": 35,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -3468,19 +3930,19 @@
    }
   },
   {
-   "at": 11586,
+   "at": 11954,
    "dir": "out",
    "data": {
-    "id": 49,
+    "id": 53,
     "unsubscribe": true
    }
   },
   {
-   "at": 11586,
+   "at": 11954,
    "dir": "rest"
   },
   {
-   "at": 11586,
+   "at": 11954,
    "dir": "step",
    "data": {
     "name": "stub.setBrowserActive",
@@ -3512,7 +3974,7 @@
    "at": 12050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -3546,7 +4008,7 @@
    "at": 12050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -3588,7 +4050,7 @@
    "at": 15050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -3622,7 +4084,7 @@
    "at": 15050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -3668,7 +4130,7 @@
    "at": 18050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -3702,7 +4164,7 @@
    "at": 18050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -3752,7 +4214,7 @@
    "at": 21050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -3786,7 +4248,7 @@
    "at": 21050,
    "dir": "in",
    "data": {
-    "id": 31,
+    "id": 32,
     "delta": [
      {
       "path": [
@@ -3802,18 +4264,18 @@
    "dir": "rest"
   },
   {
-   "at": 21536,
+   "at": 21904,
    "dir": "due"
   },
   {
-   "at": 21586,
+   "at": 21954,
    "dir": "due"
   },
   {
-   "at": 21586,
+   "at": 21954,
    "dir": "in",
    "data": {
-    "id": 35,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -3833,32 +4295,32 @@
    }
   },
   {
-   "at": 21586,
+   "at": 21954,
    "dir": "rest"
   },
   {
-   "at": 21648,
+   "at": 22016,
    "dir": "out",
    "data": {
-    "id": 52,
+    "id": 56,
     "subscribe": {
      "topic": "browserView",
      "workspace": "ws-smoke",
      "agent": "agent-browser-e2e",
      "session": "browser-e2e",
-     "viewer": "534335b4-fb87-489e-83e1-272d534a08b6"
+     "viewer": "a7e91cd2-28f7-412f-9b8f-41046f2ebf60"
     }
    }
   },
   {
-   "at": 21648,
+   "at": 22016,
    "dir": "rest"
   },
   {
-   "at": 21648,
+   "at": 22016,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 56,
     "value": {
      "tabs": [],
      "tab": "",
@@ -3871,14 +4333,14 @@
    }
   },
   {
-   "at": 21648,
+   "at": 22016,
    "dir": "rest"
   },
   {
-   "at": 21648,
+   "at": 22016,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 56,
     "delta": [
      {
       "path": [
@@ -3902,7 +4364,7 @@
       "put": {
        "tab_id": "tab",
        "title": "Remote test page",
-       "url": "https://example.com"
+       "url": "https://docs.example.com/start"
       },
       "before": null
      }
@@ -3910,14 +4372,14 @@
    }
   },
   {
-   "at": 21648,
+   "at": 22016,
    "dir": "rest"
   },
   {
-   "at": 21648,
+   "at": 22016,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 56,
     "delta": [
      {
       "path": [
@@ -3946,18 +4408,22 @@
    }
   },
   {
-   "at": 21648,
+   "at": 22016,
    "dir": "rest"
   },
   {
-   "at": 21898,
+   "at": 22050,
    "dir": "due"
   },
   {
-   "at": 21898,
+   "at": 22266,
+   "dir": "due"
+  },
+  {
+   "at": 22266,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 56,
     "delta": [
      {
       "path": [
@@ -3970,11 +4436,11 @@
    }
   },
   {
-   "at": 21898,
+   "at": 22266,
    "dir": "rest"
   },
   {
-   "at": 21936,
+   "at": 22304,
    "dir": "step",
    "data": {
     "name": "stub.browserState",
@@ -3984,8 +4450,8 @@
      "inputs": [
       {
        "type": "mouseMoved",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "none",
        "clickCount": 1,
        "buttons": 0,
@@ -3993,8 +4459,8 @@
       },
       {
        "type": "mousePressed",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 1,
@@ -4002,8 +4468,8 @@
       },
       {
        "type": "mouseReleased",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 0,
@@ -4056,24 +4522,23 @@
        "text": "中文輸入"
       }
      ],
-     "streams": 7,
+     "navigations": [
+      "https://docs.example.com/start"
+     ],
+     "streams": 9,
      "cleared": false
     }
    }
   },
   {
-   "at": 22050,
+   "at": 22516,
    "dir": "due"
   },
   {
-   "at": 22148,
-   "dir": "due"
-  },
-  {
-   "at": 22148,
+   "at": 22516,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 56,
     "delta": [
      {
       "path": [
@@ -4086,18 +4551,18 @@
    }
   },
   {
-   "at": 22148,
+   "at": 22516,
    "dir": "rest"
   },
   {
-   "at": 22398,
+   "at": 22766,
    "dir": "due"
   },
   {
-   "at": 22398,
+   "at": 22766,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 56,
     "delta": [
      {
       "path": [
@@ -4110,11 +4575,11 @@
    }
   },
   {
-   "at": 22398,
+   "at": 22766,
    "dir": "rest"
   },
   {
-   "at": 22496,
+   "at": 22864,
    "dir": "step",
    "data": {
     "name": "stub.browserState",
@@ -4124,8 +4589,8 @@
      "inputs": [
       {
        "type": "mouseMoved",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "none",
        "clickCount": 1,
        "buttons": 0,
@@ -4133,8 +4598,8 @@
       },
       {
        "type": "mousePressed",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 1,
@@ -4142,8 +4607,8 @@
       },
       {
        "type": "mouseReleased",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 0,
@@ -4196,20 +4661,23 @@
        "text": "中文輸入"
       }
      ],
-     "streams": 9,
+     "navigations": [
+      "https://docs.example.com/start"
+     ],
+     "streams": 11,
      "cleared": false
     }
    }
   },
   {
-   "at": 22648,
+   "at": 23016,
    "dir": "due"
   },
   {
-   "at": 22648,
+   "at": 23016,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 56,
     "delta": [
      {
       "path": [
@@ -4222,18 +4690,18 @@
    }
   },
   {
-   "at": 22648,
+   "at": 23016,
    "dir": "rest"
   },
   {
-   "at": 22898,
+   "at": 23266,
    "dir": "due"
   },
   {
-   "at": 22898,
+   "at": 23266,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 56,
     "delta": [
      {
       "path": [
@@ -4246,33 +4714,33 @@
    }
   },
   {
-   "at": 22898,
+   "at": 23266,
    "dir": "rest"
   },
   {
-   "at": 23120,
+   "at": 23488,
    "dir": "out",
    "data": {
-    "id": 53,
+    "id": 57,
     "call": "browserView.command",
     "params": {
      "workspace": "ws-smoke",
      "agent": "agent-browser-e2e",
      "session": "browser-e2e",
-     "viewer": "534335b4-fb87-489e-83e1-272d534a08b6",
+     "viewer": "a7e91cd2-28f7-412f-9b8f-41046f2ebf60",
      "operation": "clear_storage"
     }
    }
   },
   {
-   "at": 23120,
+   "at": 23488,
    "dir": "rest"
   },
   {
-   "at": 23120,
+   "at": 23488,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 56,
     "delta": [
      {
       "path": [
@@ -4284,24 +4752,24 @@
    }
   },
   {
-   "at": 23120,
+   "at": 23488,
    "dir": "rest"
   },
   {
-   "at": 23120,
+   "at": 23488,
    "dir": "in",
    "data": {
-    "id": 53,
+    "id": 57,
     "ok": {
      "closed": true
     }
    }
   },
   {
-   "at": 23120,
+   "at": 23488,
    "dir": "out",
    "data": {
-    "id": 54,
+    "id": 58,
     "call": "sessionBrowser.refresh",
     "params": {
      "workspace": "ws-smoke",
@@ -4311,10 +4779,10 @@
    }
   },
   {
-   "at": 23120,
+   "at": 23488,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 56,
     "delta": [
      {
       "path": [
@@ -4326,23 +4794,23 @@
    }
   },
   {
-   "at": 23120,
+   "at": 23488,
    "dir": "rest"
   },
   {
-   "at": 23120,
+   "at": 23488,
    "dir": "in",
    "data": {
-    "id": 54,
+    "id": 58,
     "ok": null
    }
   },
   {
-   "at": 23120,
+   "at": 23488,
    "dir": "rest"
   },
   {
-   "at": 23136,
+   "at": 23504,
    "dir": "step",
    "data": {
     "name": "stub.browserState",
@@ -4352,8 +4820,8 @@
      "inputs": [
       {
        "type": "mouseMoved",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "none",
        "clickCount": 1,
        "buttons": 0,
@@ -4361,8 +4829,8 @@
       },
       {
        "type": "mousePressed",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 1,
@@ -4370,8 +4838,8 @@
       },
       {
        "type": "mouseReleased",
-       "x": 67.50164798945286,
-       "y": 45.0021973729186,
+       "x": 53.48189415041783,
+       "y": 35.65459610027855,
        "button": "left",
        "clickCount": 1,
        "buttons": 0,
@@ -4424,20 +4892,23 @@
        "text": "中文輸入"
       }
      ],
-     "streams": 11,
+     "navigations": [
+      "https://docs.example.com/start"
+     ],
+     "streams": 13,
      "cleared": true
     }
    }
   },
   {
-   "at": 23148,
+   "at": 23516,
    "dir": "due"
   },
   {
-   "at": 23148,
+   "at": 23516,
    "dir": "in",
    "data": {
-    "id": 35,
+    "id": 36,
     "delta": [
      {
       "path": [
@@ -4449,10 +4920,10 @@
    }
   },
   {
-   "at": 23148,
+   "at": 23516,
    "dir": "in",
    "data": {
-    "id": 52,
+    "id": 56,
     "delta": [
      {
       "path": [
@@ -4465,15 +4936,15 @@
    }
   },
   {
-   "at": 23148,
+   "at": 23516,
    "dir": "out",
    "data": {
-    "id": 52,
+    "id": 56,
     "unsubscribe": true
    }
   },
   {
-   "at": 23148,
+   "at": 23516,
    "dir": "rest"
   }
  ]

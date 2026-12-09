@@ -103,6 +103,7 @@ fn Core::forget_account_state(self : Core) -> Unit {
   self.tasks.station_dirty = false
   self.tasks.station_ws_gen = self.tasks.station_ws_gen + 1
   self.tasks.participants.clear()
+  self.tasks.bound_workers.clear()
   self.tasks.error = None
   self.tasks.next_cursor = None
   self.tasks.loading_more = false
@@ -322,14 +323,25 @@ fn Core::select_workspace(self : Core, id : String) -> Unit {
     }
     self.live.home = new_home()
     self.bump_home()
+    self.forget_recommendations()
+    self.clear_task_previews()
+    self.fail_all_held("workspace_switched")
+    self.abort_all_group_uploads(clear=true)
     self.forget_team_files()
     self.clear_session_history()
+    self.clear_worker_steps()
+    self.devices.workspace = ""
+    self.devices.devices = []
+    self.devices.loading = false
+    self.devices.error = None
+    self.devices.ver = self.devices.ver + 1
     self.tasks.items = []
     self.tasks.station_items = []
     self.tasks.station_loading = false
     self.tasks.station_dirty = false
     self.tasks.station_ws_gen = self.tasks.station_ws_gen + 1
     self.tasks.participants.clear()
+  self.tasks.bound_workers.clear()
     self.tasks.next_cursor = None
     self.tasks.loading_more = false
     self.tasks.facets = comma_protocol::no_task_facets()
@@ -459,16 +471,26 @@ fn Core::on_task_list(self : Core, ws : String, v : json::Json) -> Unit {
   }
   match comma_protocol::decode_page(v, "$", comma_protocol::decode_task) {
     Ok(page) => {
-      let ids : Array[String] = []
+      let ids : Array[String] = Array::with_capacity(page.data.length())
       for t in page.data {
         ids.push(t.id)
       }
       if self.tasks.paged {
         // (a first page read again: what later pages loaded stays, less the Tasks the new first page has and the old
         // first page's; their cursor stays the last page's)
-        let items = page.data.copy()
+        let skip : Map[String, Bool] = Map::new()
+        for id in ids {
+          skip.set(id, true)
+        }
+        for id in self.tasks.first_ids {
+          skip.set(id, true)
+        }
+        let items : Array[comma_protocol::TaskConversation] = Array::with_capacity(page.data.length() + self.tasks.items.length())
+        for t in page.data {
+          items.push(t)
+        }
         for t in self.tasks.items {
-          if !ids.contains(t.id) && !self.tasks.first_ids.contains(t.id) {
+          if !skip.contains(t.id) {
             items.push(t)
           }
         }
@@ -506,6 +528,7 @@ fn Core::ensure_tasks_stream(self : Core, group : String) -> Unit {
   self.tasks.stream_id = self.open_stream(comma_protocol::conversation_list_events_path(group))
   self.tasks.stream_group = group
   self.tasks.participants.clear()
+  self.tasks.bound_workers.clear()
   self.tasks.stream_reader = comma_protocol::SseReader::new()
 }
 
@@ -516,6 +539,17 @@ fn Core::on_tasks_stream_chunk(self : Core, bytes : Bytes) -> Unit {
     if e.event == Some("task_participant_statuses") {
       // (what the Task runs on and its Worker sessions, for its details)
       self.took_task_run_event(e.value)
+      match comma_protocol::decode_task_worker(e.value, "$") {
+        Ok(w) => {
+          if w.participant != "" {
+            self.tasks.bound_workers.set(w.conversation, w.participant)
+          } else {
+            self.tasks.bound_workers.remove(w.conversation)
+          }
+          self.ver_tasks = self.ver_tasks + 1
+        }
+        Err(_) => ()
+      }
       match comma_protocol::decode_task_participant_statuses(e.value, "$") {
         Ok((conv, ps)) => {
           if ps.length() == 0 {
@@ -606,15 +640,33 @@ pub fn Core::tasks_in(self : Core, bucket : Option[comma_protocol::TaskBucket]) 
 }
 
 fn sort_by_updated(xs : Array[comma_protocol::TaskConversation]) -> Unit {
-  // Insertion sort: lists are at most `TASK_LIST_LIMIT` per page.
-  let mut i = 1
-  while i < xs.length() {
-    let mut j = i
-    while j > 0 && xs[j - 1].updated_at.unwrap_or(0.0) < xs[j].updated_at.unwrap_or(0.0) {
-      xs.swap(j - 1, j)
-      j = j - 1
+  let n = xs.length()
+  if n <= 1 {
+    return
+  }
+  if n <= 32 {
+    let mut i = 1
+    while i < n {
+      let cur = xs[i]
+      let cur_ts = cur.updated_at.unwrap_or(0.0)
+      let mut j = i
+      while j > 0 && xs[j - 1].updated_at.unwrap_or(0.0) < cur_ts {
+        xs[j] = xs[j - 1]
+        j = j - 1
+      }
+      xs[j] = cur
+      i = i + 1
     }
-    i = i + 1
+    return
+  }
+  // Stable O(N log N) single-scratch-buffer merge sort for paged task lists (> 32 items).
+  let sorted = core_mergesort(xs, fn(a, b) {
+    let ta = a.updated_at.unwrap_or(0.0)
+    let tb = b.updated_at.unwrap_or(0.0)
+    if ta > tb { -1 } else if ta < tb { 1 } else { 0 }
+  })
+  for i in 0..<n {
+    xs[i] = sorted[i]
   }
 }
 

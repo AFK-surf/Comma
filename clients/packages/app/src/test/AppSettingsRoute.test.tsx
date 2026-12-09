@@ -1415,13 +1415,29 @@ describe("AppSettingsRoute", () => {
     const trigger = setting("replies.style").getByRole("button", {
       name: /Reply style/,
     });
-    expect(trigger).toHaveTextContent("Default");
+    expect(trigger).toHaveTextContent("Standard");
     await user.click(trigger);
-    await user.click(dropdownOptions().getByRole("option", { name: "Concise" }));
+    await user.click(dropdownOptions().getByRole("option", { name: "Chat" }));
     await flush();
     expect(core.sentTo("models.setReplyStyle")).toEqual([
-      { workspace: "ws-2", style: "concise" },
+      { workspace: "ws-2", style: "chat" },
     ]);
+  });
+
+  it("defaults the Router reply style to Chat when the Router record omits it", async () => {
+    const core = createScriptedCore({
+      values: (topic) => {
+        if (topic.topic === "workspace") return resolvedWorkspace("ws-2");
+        if (topic.topic === "router" && topic.workspace === "ws-2")
+          return { agent: "router", name: "Comma" };
+        return undefined;
+      },
+    });
+    renderSettings(undefined, undefined, core);
+    await flush();
+    expect(
+      setting("replies.style").getByRole("button", { name: /Reply style/ })
+    ).toHaveTextContent("Chat");
   });
 
   it("turns Share location on only once the system lets Comma read the location", async () => {
@@ -1555,7 +1571,7 @@ describe("AppSettingsRoute", () => {
       values: (topic) => {
         if (topic.topic === "workspace") return resolvedWorkspace("ws-2");
         if (topic.topic === "router" && topic.workspace === "ws-2")
-          return { agent: "router", name: "Comma", reply_style: "concise" };
+          return { agent: "router", name: "Comma", reply_style: "chat" };
         return undefined;
       },
       calls: (name, params) => {
@@ -1590,7 +1606,7 @@ describe("AppSettingsRoute", () => {
     // The prompt adds to the reply style; it does not replace it.
     expect(
       document.querySelector('[data-setting-id="replies.style"]')
-    ).toHaveTextContent("Concise");
+    ).toHaveTextContent("Chat");
 
     // Drive saved it meanwhile: the save is refused and the typed text stays for a save over it.
     held = { content: "From Drive.", hash: "h2" };

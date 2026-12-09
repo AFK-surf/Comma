@@ -36,6 +36,8 @@ export type DriveSpaceMenuAction = "delete" | "rename";
 
 /** The rail's own menu, from a right click on its empty area: make or bring a folder. */
 function DriveRailMenuPopover({
+  canAddFolder,
+  canUploadFolder,
   isOpen,
   newFolderLabel,
   onAction,
@@ -44,6 +46,8 @@ function DriveRailMenuPopover({
   triggerRef,
   uploadFolderLabel,
 }: {
+  canAddFolder: boolean;
+  canUploadFolder: boolean;
   isOpen: boolean;
   newFolderLabel: string;
   onAction: (action: DriveRailMenuAction) => void;
@@ -52,7 +56,7 @@ function DriveRailMenuPopover({
   triggerRef: RefObject<HTMLElement | null>;
   uploadFolderLabel: string;
 }) {
-  if (!isOpen) return null;
+  if (!isOpen || (!canAddFolder && !canUploadFolder)) return null;
   return (
     <MenuPopover
       className="min-w-52 motion-reduce:animate-none"
@@ -70,12 +74,16 @@ function DriveRailMenuPopover({
         onAction={(key) => onAction(key as DriveRailMenuAction)}
         onClose={() => onOpenChange(false)}
       >
-        <MenuItem icon={<FolderAddRightIcon />} id="new-folder">
-          {newFolderLabel}
-        </MenuItem>
-        <MenuItem icon={<FolderUploadIcon />} id="upload-folder">
-          {uploadFolderLabel}
-        </MenuItem>
+        {canAddFolder ? (
+          <MenuItem icon={<FolderAddRightIcon />} id="new-folder">
+            {newFolderLabel}
+          </MenuItem>
+        ) : null}
+        {canUploadFolder ? (
+          <MenuItem icon={<FolderUploadIcon />} id="upload-folder">
+            {uploadFolderLabel}
+          </MenuItem>
+        ) : null}
       </Menu>
     </MenuPopover>
   );
@@ -281,6 +289,8 @@ function DriveSpaceRow({
 }
 
 export function DriveSpaceRail({
+  canAddFolder,
+  canUploadFolder,
   onMenuAction,
   onRailAction,
   onSelect,
@@ -288,6 +298,8 @@ export function DriveSpaceRail({
   selectedSpaceId,
   spaces,
 }: {
+  canAddFolder: boolean;
+  canUploadFolder: boolean;
   onMenuAction: (action: DriveSpaceMenuAction, space: DriveSpace) => void;
   onRailAction: (action: DriveRailMenuAction) => void;
   onSelect: (spaceId: string) => void;
@@ -306,7 +318,7 @@ export function DriveSpaceRail({
       onContextMenu={(event) => {
         // Rows stop propagation of their own right click; anything that
         // reaches here is the rail's blank space.
-        if (!railRef.current) return;
+        if (!railRef.current || (!canAddFolder && !canUploadFolder)) return;
         event.preventDefault();
         railMenu.open(
           getMenuPointerOffsets(railRef.current, event.clientX, event.clientY)
@@ -334,6 +346,8 @@ export function DriveSpaceRail({
         </div>
       </ScrollArea>
       <DriveRailMenuPopover
+        canAddFolder={canAddFolder}
+        canUploadFolder={canUploadFolder}
         isOpen={railMenu.isOpen}
         newFolderLabel={messages.drive_rail_menu_new_folder()}
         onAction={onRailAction}

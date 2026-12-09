@@ -1,0 +1,589 @@
+// Quick Chat wire protocol and pure speech/transcript helpers:
+// - `clients/packages/core/src/contract.ts` (`QUICK_CHAT_TEXT_MAX_BYTES`, `QuickChatDictationTicket`)
+// - `clients/packages/core/src/quick-chat.ts` (`POST /v1/comma/me/dictation/tickets`, `message_type: "quick_chat"`)
+// - `clients/apps/electron/native/macos/QuickChatHost/Sources/QuickChatCore/`
+//   (`DictationEvent.swift`, `SpeechText.swift`, `SpeechPause.swift`, `TranscriptFit.swift`,
+//    `TranscriptScroll.swift`, `QuickChatSends.swift`)
+
+import "json"
+
+///|
+/// Maximum UTF-8 byte length of a Quick Chat message (`QUICK_CHAT_TEXT_MAX_BYTES`).
+pub let QUICK_CHAT_TEXT_MAX_BYTES : Int = 16000
+
+///|
+/// Live dictation ticket endpoint (`POST /v1/comma/me/dictation/tickets`).
+pub let DICTATION_TICKET_PATH : String = "/v1/comma/me/dictation/tickets"
+
+///|
+/// A ticket for opening `CommaWeb.DictationSocket` (`url` with `?ticket=<ticket>` before `expires_at`).
+#derive(Eq, Debug)
+pub struct DictationTicket {
+  pub url : String
+  pub ticket : String
+  pub expires_at : Int64
+}
+
+///|
+/// Decodes `{ url, ticket, expires_at }` from `POST /v1/comma/me/dictation/tickets`.
+pub fn decode_dictation_ticket(v : json::Json, path : String) -> Result[DictationTicket, DecodeError] {
+  let _ = obj_of(v, path)?
+  let url = req_str_bounded(v, "url", path, 1, 2048)?
+  let ticket = req_str_bounded(v, "ticket", path, 1, 512)?
+  let expires_at = match v.get("expires_at") {
+    Some(json::Json::Int(n)) => n
+    Some(json::Json::Float(d)) => d.to_int64()
+    _ => return Err(DecodeError::new(path + ".expires_at", "expected number"))
+  }
+  Ok(DictationTicket::{ url, ticket, expires_at })
+}
+
+///|
+/// The full WebSocket URL for live dictation (`<url>?ticket=<encoded-ticket>`).
+pub fn dictation_socket_url(t : DictationTicket) -> String {
+  let sep = if t.url.contains("?") { "&" } else { "?" }
+  t.url + sep + "ticket=" + enc(t.ticket)
+}
+
+///|
+/// `ensureGroupChat` route used by Quick Chat when Home is not yet known (`quick-chat.ts:155`).
+pub fn quick_chat_assistant_chat_path(group : String) -> String {
+  assistant_chat_path(group) + "?message_limit=1"
+}
+
+///|
+/// Request body for a Quick Chat message (`message_type: "quick_chat"`, `chat/http.ts:590`).
+pub fn quick_chat_send_body(
+  text : String,
+  client_request_id : String,
+  client_timezone : Option[String],
+) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [
+    ("message", jobj([("type", jstr("text")), ("text", jstr(text))])),
+    ("client_request_id", jstr(client_request_id)),
+    ("message_type", jstr("quick_chat")),
+  ]
+  match client_timezone {
+    Some(tz) => if tz != "" { pairs.push(("client_timezone", jstr(tz))) }
+    None => ()
+  }
+  jobj(pairs)
+}
+
+///|
+/// Builds an M4A container directly around raw 16-bit little-endian PCM bytes (`rate` Hz, `channels`).
+/// Used by Quick Chat clip fallback (`ClipTranscriptions`) without building an intermediate WAV.
+pub fn m4a_of_pcm16(pcm : Bytes, rate : Int, channels : Int) -> Option[Bytes] {
+  if rate <= 0 || rate >= 65536 || channels <= 0 || channels > 2 {
+    return None
+  }
+  let frame = 2 * channels
+  let len = pcm.length() - pcm.length() % frame
+  if len <= 0 {
+    return None
+  }
+  let wav = Bytes::new(44 + len)
+  let put_ascii = fn(at : Int, s : String) {
+    for i in 0..<s.length() {
+      wav[at + i] = s.code_unit_at(i).to_byte()
+    }
+  }
+  let put32 = fn(at : Int, v : Int) {
+    wav[at] = (v % 256).to_byte()
+    wav[at + 1] = (v / 256 % 256).to_byte()
+    wav[at + 2] = (v / 65536 % 256).to_byte()
+    wav[at + 3] = (v / 16777216 % 256).to_byte()
+  }
+  let put16 = fn(at : Int, v : Int) {
+    wav[at] = (v % 256).to_byte()
+    wav[at + 1] = (v / 256 % 256).to_byte()
+  }
+  put_ascii(0, "RIFF")
+  put32(4, 36 + len)
+  put_ascii(8, "WAVE")
+  put_ascii(12, "fmt ")
+  put32(16, 16)
+  put16(20, 1)
+  put16(22, channels)
+  put32(24, rate)
+  put32(28, rate * frame)
+  put16(32, frame)
+  put16(34, 16)
+  put_ascii(36, "data")
+  put32(40, len)
+  for i in 0..<len {
+    wav[44 + i] = pcm[i]
+  }
+  let arr : Array[Byte] = []
+  for i in 0..<wav.length() {
+    arr.push(wav[i])
+  }
+  m4a_of_wav(arr.to_imm())
+}
+
+// --- Live dictation socket events (`DictationEvent.swift`) ---------------------------------------------------------
+
+///|
+/// What `CommaWeb.DictationSocket` sends over the WebSocket (`DictationEvent.swift`).
+#derive(Eq, Debug)
+pub enum DictationSocketEvent {
+  Partial(Int, String)
+  Final(Int, String)
+  Done
+  Unavailable
+}
+
+///|
+/// Parses one JSON text frame from `CommaWeb.DictationSocket`; None for unknown/ignored messages.
+pub fn parse_dictation_event(message : String) -> Option[DictationSocketEvent] {
+  let v = match json::parse(message) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let kind = match v.get("type") {
+    Some(json::Json::Str(s)) => s
+    _ => return None
+  }
+  if kind == "done" {
+    return Some(DictationSocketEvent::Done)
+  }
+  let seg = match v.get("segment") {
+    Some(json::Json::Int(n)) => n.to_int()
+    Some(json::Json::Float(d)) => d.to_int()
+    _ => return None
+  }
+  let text = match v.get("text") {
+    Some(json::Json::Str(s)) => s
+    _ => return None
+  }
+  if kind == "partial" {
+    Some(DictationSocketEvent::Partial(seg, text))
+  } else if kind == "final" {
+    Some(DictationSocketEvent::Final(seg, text))
+  } else {
+    None
+  }
+}
+
+// --- Speech pause detector (`SpeechPause.swift`) -------------------------------------------------------------------
+
+///|
+/// Detects speech pauses against a slowly rising noise floor (`SpeechPause.swift`).
+pub struct SpeechPause {
+  mut has_floor : Bool
+  mut floor : Double
+  mut spoke : Bool
+  mut quiet : Double
+}
+
+///|
+pub let SPEECH_PAUSE_LENGTH : Double = 0.6
+
+///|
+pub let SPEECH_PAUSE_SPEECH_DB : Double = 12.0
+
+///|
+pub let SPEECH_PAUSE_FLOOR_RISE : Double = 2.0
+
+///|
+pub fn SpeechPause::new() -> SpeechPause {
+  SpeechPause::{ has_floor: false, floor: -140.0, spoke: false, quiet: 0.0 }
+}
+
+///|
+/// Feeds one audio buffer (`decibels` RMS dBFS, `seconds` duration). Returns true on the buffer that completes a pause.
+pub fn SpeechPause::hear(self : SpeechPause, decibels : Double, seconds : Double) -> Bool {
+  let prev = if self.has_floor { self.floor } else { decibels }
+  let risen = prev + SPEECH_PAUSE_FLOOR_RISE * seconds
+  let floor = if decibels < risen { decibels } else { risen }
+  self.has_floor = true
+  self.floor = floor
+  if decibels > floor + SPEECH_PAUSE_SPEECH_DB {
+    self.spoke = true
+    self.quiet = 0.0
+    return false
+  }
+  self.quiet = self.quiet + seconds
+  if self.spoke && self.quiet >= SPEECH_PAUSE_LENGTH {
+    self.spoke = false
+    return true
+  }
+  false
+}
+
+// --- Speech text joining & normalization (`SpeechText.swift`) ------------------------------------------------------
+
+fn qc_is_ws(cp : Int) -> Bool {
+  cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0D || cp == 0x0B || cp == 0x0C || cp == 0xA0 || cp == 0x3000
+}
+
+fn qc_is_cjk(cp : Int) -> Bool {
+  (cp >= 0x1100 && cp <= 0x11FF) ||
+  (cp >= 0x2E80 && cp <= 0x2FDF) ||
+  (cp >= 0x3000 && cp <= 0x303F) ||
+  (cp >= 0x3040 && cp <= 0x30FF) ||
+  (cp >= 0x3100 && cp <= 0x312F) ||
+  (cp >= 0x3130 && cp <= 0x318F) ||
+  (cp >= 0x31A0 && cp <= 0x31FF) ||
+  (cp >= 0x3200 && cp <= 0x9FFF) ||
+  (cp >= 0xAC00 && cp <= 0xD7AF) ||
+  (cp >= 0xF900 && cp <= 0xFAFF) ||
+  (cp >= 0xFE30 && cp <= 0xFE4F) ||
+  (cp >= 0xFF00 && cp <= 0xFFEF) ||
+  (cp >= 0x20000 && cp <= 0x3134F)
+}
+
+fn qc_is_cjk_letter(cp : Int) -> Bool {
+  (cp >= 0x1100 && cp <= 0x11FF) ||
+  (cp >= 0x2E80 && cp <= 0x2FDF) ||
+  (cp >= 0x3040 && cp <= 0x30FF) ||
+  (cp >= 0x3100 && cp <= 0x312F) ||
+  (cp >= 0x3130 && cp <= 0x318F) ||
+  (cp >= 0x31A0 && cp <= 0x31FF) ||
+  (cp >= 0x3200 && cp <= 0x9FFF) ||
+  (cp >= 0xAC00 && cp <= 0xD7AF) ||
+  (cp >= 0xF900 && cp <= 0xFAFF) ||
+  (cp >= 0x20000 && cp <= 0x3134F)
+}
+
+fn qc_is_latin_word(cp : Int) -> Bool {
+  (cp >= 0x30 && cp <= 0x39) ||
+  (cp >= 0x41 && cp <= 0x5A) ||
+  (cp >= 0x61 && cp <= 0x7A) ||
+  (cp >= 0xC0 && cp <= 0x24F && cp != 0xD7 && cp != 0xF7)
+}
+
+fn qc_is_ascii_punct_end(cp : Int) -> Bool {
+  cp == 0x2E || cp == 0x2C || cp == 0x21 || cp == 0x3F || cp == 0x3B || cp == 0x3A
+}
+
+fn qc_is_comma(cp : Int) -> Bool {
+  cp == 0xFF0C || cp == 0x2C || cp == 0x3001
+}
+
+fn qc_is_punct(cp : Int) -> Bool {
+  qc_is_ascii_punct_end(cp) || qc_is_comma(cp) || cp == 0x3002 || cp == 0xFF01 || cp == 0xFF1F || cp == 0xFF1B || cp == 0xFF1A || cp == 0x2D
+}
+
+fn qc_is_boundary(cp : Int) -> Bool {
+  qc_is_ws(cp) || qc_is_punct(cp)
+}
+
+fn qc_decode_cps(s : String) -> Array[(Int, Int, Int)] {
+  // Decodes UTF-8 bytes of `s` into (Unicode scalar, start_byte, end_byte).
+  let out : Array[(Int, Int, Int)] = []
+  let bs = s.to_bytes()
+  let n = bs.length()
+  let mut i = 0
+  while i < n {
+    let b0 = bs[i].to_int()
+    if b0 < 0x80 {
+      out.push((b0, i, i + 1))
+      i = i + 1
+    } else if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+      let cp = ((b0 & 0x1F) << 6) | (bs[i + 1].to_int() & 0x3F)
+      out.push((cp, i, i + 2))
+      i = i + 2
+    } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+      let cp = ((b0 & 0x0F) << 12) | ((bs[i + 1].to_int() & 0x3F) << 6) | (bs[i + 2].to_int() & 0x3F)
+      out.push((cp, i, i + 3))
+      i = i + 3
+    } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+      let cp = ((b0 & 0x07) << 18) | ((bs[i + 1].to_int() & 0x3F) << 12) | ((bs[i + 2].to_int() & 0x3F) << 6) | (bs[i + 3].to_int() & 0x3F)
+      out.push((cp, i, i + 4))
+      i = i + 4
+    } else {
+      out.push((b0, i, i + 1))
+      i = i + 1
+    }
+  }
+  out
+}
+
+fn qc_needs_space(last : Int, next : Int, heard : Bool) -> Bool {
+  let lcjk = qc_is_cjk(last)
+  let ncjk = qc_is_cjk(next)
+  if !lcjk && !ncjk {
+    return heard
+  }
+  if lcjk {
+    return qc_is_cjk_letter(last) && qc_is_latin_word(next)
+  }
+  qc_is_cjk_letter(next) && (qc_is_latin_word(last) || qc_is_ascii_punct_end(last))
+}
+
+fn qc_is_filler_word(token : String, latin : Bool) -> Bool {
+  if latin {
+    // Uppercase "UM" / "ER" are names.
+    let lower = ascii_lower(token)
+    if token != lower && token == qc_ascii_upper(token) {
+      return false
+    }
+    lower == "um" || lower == "umm" || lower == "uh" || lower == "uhh" || lower == "uhm" || lower == "er" || lower == "erm" || lower == "hm" || lower == "hmm"
+  } else {
+    token == "额" || token == "啊"
+  }
+}
+
+fn qc_ascii_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 97 && c <= 122 {
+      let b = Bytes::new(1)
+      b[0] = (c - 32).to_byte()
+      sb.write_string(b.to_string())
+    } else {
+      sb.write_string(s.slice(i, i + 1))
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Removes filler words (`呃`, `嗯`, standalone `额`/`啊`/`um`/`uh`/`er`/`hmm`, `SpeechText.withoutFillers`).
+pub fn speech_without_fillers(text : String) -> String {
+  let cps = qc_decode_cps(text)
+  let n = cps.length()
+  let kept : Array[(Int, String)] = []
+  let mut idx = 0
+  while idx < n {
+    let cp = cps[idx].0
+    let latin = qc_is_latin_word(cp)
+    let mut end = idx + 1
+    if latin {
+      while end < n && qc_is_latin_word(cps[end].0) {
+        end = end + 1
+      }
+    }
+    let token = text.slice(cps[idx].1, cps[end - 1].2)
+    let alone = (idx == 0 || qc_is_boundary(cps[idx - 1].0)) && (end == n || qc_is_boundary(cps[end].0))
+    let filler = if latin {
+      alone && qc_is_filler_word(token, true)
+    } else {
+      cp == 0x5443 || cp == 0x55EF || (alone && qc_is_filler_word(token, false))
+    }
+    if !filler {
+      for k in idx..<end {
+        kept.push((cps[k].0, text.slice(cps[k].1, cps[k].2)))
+      }
+      idx = end
+      continue
+    }
+    let mut next = end
+    while next < n && qc_is_ws(cps[next].0) {
+      next = next + 1
+    }
+    if next < n && qc_is_comma(cps[next].0) {
+      next = next + 1
+    } else if next == n || qc_is_punct(cps[next].0) {
+      let mut last = kept.length() - 1
+      while last >= 0 && qc_is_ws(kept[last].0) {
+        last = last - 1
+      }
+      if last >= 0 && qc_is_comma(kept[last].0) {
+        while kept.length() > last {
+          let _ = kept.pop()
+        }
+      }
+    }
+    idx = next
+  }
+  let sb = StringBuilder::new()
+  for pair in kept {
+    sb.write_string(pair.1)
+  }
+  sb.to_string()
+}
+
+///|
+/// Joins two spoken segments using Comma's CJK/Latin spacing rules (`SpeechText.joined`).
+pub fn speech_join(head : String, tail : String) -> String {
+  if head == "" {
+    return tail
+  }
+  if tail == "" {
+    return head
+  }
+  let hc = qc_decode_cps(head)
+  let tc = qc_decode_cps(tail)
+  if hc.length() == 0 {
+    return tail
+  }
+  if tc.length() == 0 {
+    return head
+  }
+  let last = hc[hc.length() - 1].0
+  let first = tc[0].0
+  if qc_is_ws(last) || qc_is_ws(first) {
+    return head + tail
+  }
+  let latin = (qc_is_latin_word(last) || qc_is_ascii_punct_end(last)) && qc_is_latin_word(first)
+  if latin || qc_needs_space(last, first, false) {
+    head + " " + tail
+  } else {
+    head + tail
+  }
+}
+
+///|
+/// Normalizes spacing and strips speech fillers (`SpeechText.normalized`).
+pub fn speech_normalize(text : String) -> String {
+  let clean = speech_without_fillers(text).trim()
+  let cps = qc_decode_cps(clean)
+  let sb = StringBuilder::new()
+  let mut has_last = false
+  let mut last_cp = 0
+  let mut heard_space = false
+  for item in cps {
+    let cp = item.0
+    if qc_is_ws(cp) {
+      heard_space = true
+      continue
+    }
+    if has_last && qc_needs_space(last_cp, cp, heard_space) {
+      sb.write_string(" ")
+    }
+    heard_space = false
+    sb.write_string(clean.slice(item.1, item.2))
+    last_cp = cp
+    has_last = true
+  }
+  sb.to_string()
+}
+
+// --- Transcript sizing & scrolling (`TranscriptFit.swift`, `TranscriptScroll.swift`) -------------------------------
+
+///|
+/// Result of fitting transcript text into its target box height (`TranscriptFit.Result`).
+#derive(Eq, Debug)
+pub struct TranscriptFitResult {
+  pub font_size : Double
+  pub overflow : Double
+}
+
+///|
+/// Binary searches the largest font size in `step` increments from `minimum` to `maximum` whose measured height fits
+/// within `height` (`TranscriptFit.fit`).
+pub fn transcript_fit(
+  height : Double,
+  maximum : Double,
+  minimum : Double,
+  step~ : Double = 0.5,
+  text_height : (Double) -> Double,
+) -> TranscriptFitResult {
+  let largest = text_height(maximum)
+  if largest <= height {
+    return TranscriptFitResult::{ font_size: maximum, overflow: 0.0 }
+  }
+  let smallest = text_height(minimum)
+  if smallest > height {
+    return TranscriptFitResult::{ font_size: minimum, overflow: smallest - height }
+  }
+  let mut low = 0
+  let mut high = ((maximum - minimum) / step).ceil().to_int()
+  while high - low > 1 {
+    let mid = (low + high) / 2
+    if text_height(minimum + mid.to_double() * step) <= height {
+      low = mid
+    } else {
+      high = mid
+    }
+  }
+  TranscriptFitResult::{ font_size: minimum + low.to_double() * step, overflow: 0.0 }
+}
+
+///|
+/// Tracks scroll position for a transcript taller than its box (`TranscriptScroll.swift`).
+pub struct TranscriptScroll {
+  pub mut overflow : Double
+  pub mut offset : Double
+}
+
+///|
+pub fn TranscriptScroll::new() -> TranscriptScroll {
+  TranscriptScroll::{ overflow: 0.0, offset: 0.0 }
+}
+
+///|
+/// Updates overflow as text grows; keeps scrolled-back lines steady until scrolled back to the bottom.
+pub fn TranscriptScroll::set_overflow(self : TranscriptScroll, next : Double) -> Unit {
+  let ov = if next > 0.0 { next } else { 0.0 }
+  if self.offset > 0.0 {
+    let shifted = self.offset + ov - self.overflow
+    self.offset = if shifted < 0.0 { 0.0 } else if shifted > ov { ov } else { shifted }
+  }
+  self.overflow = ov
+}
+
+///|
+/// Positive `delta` scrolls back toward earlier lines.
+pub fn TranscriptScroll::scroll(self : TranscriptScroll, delta : Double) -> Unit {
+  let v = self.offset + delta
+  self.offset = if v < 0.0 { 0.0 } else if v > self.overflow { self.overflow } else { v }
+}
+
+///|
+pub fn TranscriptScroll::hidden_above(self : TranscriptScroll) -> Double {
+  self.overflow - self.offset
+}
+
+///|
+pub fn TranscriptScroll::hidden_below(self : TranscriptScroll) -> Double {
+  self.offset
+}
+
+// --- Pending sends & kept draft (`QuickChatSends.swift`) -----------------------------------------------------------
+
+///|
+/// Tracks in-flight Quick Chat request ids and drafts kept from accidental dismissals (`QuickChatSends.swift`).
+pub struct QuickChatSends {
+  pending : Map[String, Bool]
+  kept : Array[String]
+}
+
+///|
+pub fn QuickChatSends::new() -> QuickChatSends {
+  QuickChatSends::{ pending: Map::new(), kept: [] }
+}
+
+///|
+pub fn QuickChatSends::send(self : QuickChatSends, request_id : String) -> Unit {
+  self.pending.set(request_id, true)
+}
+
+///|
+/// Records the outcome of `request_id`. Returns true when a pending send failed.
+pub fn QuickChatSends::result(self : QuickChatSends, request_id : String, ok : Bool) -> Bool {
+  match self.pending.get(request_id) {
+    Some(_) => {
+      self.pending.remove(request_id)
+      !ok
+    }
+    None => false
+  }
+}
+
+///|
+pub fn QuickChatSends::keep(self : QuickChatSends, text : String) -> Unit {
+  let t = text.trim()
+  if t != "" {
+    self.kept.push(t)
+  }
+}
+
+///|
+pub fn QuickChatSends::take_draft(self : QuickChatSends) -> String {
+  if self.kept.length() == 0 {
+    return ""
+  }
+  let joined = self.kept.join(" ")
+  self.kept.clear()
+  speech_normalize(joined)
+}
+
+///|
+pub fn QuickChatSends::clear(self : QuickChatSends) -> Unit {
+  self.pending.clear()
+  self.kept.clear()
+}

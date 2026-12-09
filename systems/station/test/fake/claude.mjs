@@ -1,6 +1,7 @@
 // A fake `claude -p --input-format stream-json --output-format stream-json`: frames as the real CLI writes them
 // (system/init, status, stream_event partial messages, assistant/user messages, result), driven by what the prompt says:
-//   say:<text>    a reply                       fail:auth|rate|model   a result with is_error
+//   say:<text>    a reply                       fail:auth|rate|model   a result with is_error (also as a line of its
+//                                                                      own in a message the station hands it)
 //   slow:<n>      n deltas, 50 ms apart          retry401               two api_retry 401 frames, then waits until interrupted
 //   hold:<k>      k deltas, then waits until steered (the steers its deltas) or interrupted
 //   gate:<n>:<k>:<name>   k of n deltas; the rest once FAKE_DUMP.<name>.a (a fifo) is written, then FAKE_DUMP.<name>.said
@@ -92,9 +93,10 @@ async function turn(text) {
   backgrounded = false;
   say({ type: "system", subtype: "init", session_id: sessionId, model: flag("--model") || "default", tools: [], mcp_servers: [] });
   say({ type: "system", subtype: "status", status: "requesting", session_id: sessionId });
-  if (text === "fail:auth") result({ is_error: true, result: "API Error: 401 invalid x-api-key" });
-  else if (text === "fail:rate") result({ is_error: true, result: "You've hit your weekly limit · resets Oct 8" });
-  else if (text === "fail:model") result({ is_error: true, result: "prompt is too long" });
+  const asks = (word) => text.split("\n").includes(word);
+  if (asks("fail:auth")) result({ is_error: true, result: "API Error: 401 invalid x-api-key" });
+  else if (asks("fail:rate")) result({ is_error: true, result: "You've hit your weekly limit · resets Oct 8" });
+  else if (asks("fail:model")) result({ is_error: true, result: "prompt is too long" });
   else if (text === "retry401") {
     for (const attempt of [1, 2]) say({ type: "system", subtype: "api_retry", attempt, retry_delay_ms: 100, error_status: 401, error: "invalid token", session_id: sessionId });
     while (!interrupted) await pause();

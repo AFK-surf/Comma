@@ -110,8 +110,20 @@ struct ConversationStateTests {
             roleLabel: "runtime",
             metadata: ["message_type": .string("task_cancelled")]
         )
+        let childReport = Message(
+            id: "child-report",
+            kind: "message",
+            actorType: "system",
+            content: [ContentBlock(type: "text", fields: ["text": .string("The child Task you created (\"Render chart\", conversation_id cnv1_demo_child) is now ready_for_review.")])],
+            roleLabel: "runtime",
+            metadata: [
+                "message_type": .string("child_task_report"),
+                "child_task_conversation_id": .string("cnv1_demo_child"),
+                "child_task_status": .string("ready_for_review"),
+            ]
+        )
         let reply = Message(id: "reply", kind: "message", actorType: "agent", content: [ContentBlock(type: "text", fields: ["text": .string("Done")])])
-        try state.reconcile(conversation: Conversation(id: "c1", groupID: "g1", title: "Task", status: "completed", kind: "agent_task", messages: [reply, manualDone, cancelled]))
+        try state.reconcile(conversation: Conversation(id: "c1", groupID: "g1", title: "Task", status: "completed", kind: "agent_task", messages: [reply, manualDone, cancelled, childReport]))
         #expect(state.messages.map(\.id) == ["reply"])
     }
 

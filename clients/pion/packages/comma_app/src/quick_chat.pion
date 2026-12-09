@@ -1,0 +1,1856 @@
+// Pure Invar Quick Chat: 1:1 port of the NameDrop GPU connection/shockwave shader (`effect.hlsl` / `effect.rs` /
+// `NameDropEffect.swift`) plus the floating interactive transcript, workspace switcher, and control bar panel.
+
+import "comma_app_state"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "dmath"
+import "hostapi"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+// --- NameDrop physics & timing (1:1 with NameDropEffect.swift / effect.rs) ------------------------------------------
+
+let nd_exposure : Double = 0.85
+let nd_dim : Double = 0.8
+let nd_lift : Double = 0.15
+let nd_blur : Double = 1.1
+let nd_glow : Double = 0.5
+let nd_ridge : Double = 1.0
+let nd_refraction : Double = 1.0
+let nd_recoil_damping : Double = 0.4
+let nd_chroma : Double = 1.0
+let nd_tempo : Double = 2.2
+let nd_light : Double = 0.5
+let nd_rise : Double = 0.99 / (nd_light * nd_tempo)
+let nd_hold_darkness : Double = 1.0 - nd_exposure * (1.0 - 0.5 * nd_dim)
+let nd_lift_speed : Double = 0.936
+let nd_ridge_from : Double = -0.18
+let nd_ridge_to : Double = 0.34
+
+///|
+/// Total duration of the NameDrop send shockwave in seconds (`effect.rs` `SEND_DURATION`).
+pub let QUICK_CHAT_SEND_DURATION : Double = (2.48 + 1.5) / nd_tempo
+
+///|
+/// Total duration of the NameDrop cancel ease-out in seconds (`effect.rs` `CANCEL_DURATION`).
+pub let QUICK_CHAT_CANCEL_DURATION : Double = 0.8 / nd_tempo
+
+fn nd_clamp(x : Double, lo : Double, hi : Double) -> Double {
+  if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+fn nd_smoothstep(a : Double, b : Double, x : Double) -> Double {
+  let denom = if b > a { b - a } else { 0.00001 }
+  let t = nd_clamp((x - a) / denom, 0.0, 1.0)
+  t * t * (3.0 - 2.0 * t)
+}
+
+fn nd_spring(time : Double, begin : Double, speed : Double) -> Double {
+  let local = (if time > begin { time - begin } else { 0.0 }) * 0.7 * speed
+  nd_clamp(1.0 - 3.0 * dmath::exp(-10.0 * local) + 2.0 * dmath::exp(-15.0 * local), 0.0, 1.0)
+}
+
+fn nd_bounce(time : Double, begin : Double, speed : Double) -> Double {
+  let local = (if time > begin { time - begin } else { 0.0 }) * 0.7 * speed
+  let natural = 12.24745
+  let decay = nd_recoil_damping * natural
+  let frequency = natural * dmath::sqrt(1.0 - nd_recoil_damping * nd_recoil_damping)
+  1.0 - dmath::exp(-decay * local) * (dmath::cos(frequency * local) + (decay / frequency) * dmath::sin(frequency * local))
+}
+
+fn nd_cleanup(t : Double) -> Double {
+  if t < 2.48 { 0.0 } else { nd_spring(t - 2.48, 0.0, 0.342) }
+}
+
+fn nd_removal(t : Double) -> Double {
+  1.0 - nd_smoothstep(2.48 + 1.3, 2.48 + 1.5, t)
+}
+
+fn nd_gone_before(travel : Double) -> Double {
+  1.0 - nd_smoothstep(0.5, 0.85, travel)
+}
+
+fn nd_ramp_in(t : Double) -> Double {
+  nd_smoothstep(0.0, 0.12, t)
+}
+
+fn nd_ridge_presence(time : Double) -> Double {
+  1.0 - nd_spring(time, 0.105, 0.46)
+}
+
+fn nd_mix(a : Double, b : Double, k : Double) -> Double {
+  a + (b - a) * k
+}
+
+fn nd_between(a : (Double, Double), b : (Double, Double), k : Double) -> (Double, Double) {
+  (nd_mix(a.0, b.0, k), nd_mix(a.1, b.1, k))
+}
+
+///|
+/// Every NameDrop shader layer value at one instant, packed into 12 `vec4` uniforms (`invar_u(0)..invar_u(11)`).
+pub struct NameDropValues {
+  pub size_x : Double
+  pub size_y : Double
+  pub has_screen : Double
+  pub has_blur : Double
+  pub stage_x : Double
+  pub stage_y : Double
+  pub stage_z : Double
+  pub lift : Double
+  pub blur : Double
+  pub backdrop : Double
+  pub shocking : Double
+  pub dim : Double
+  pub shock_x : Double
+  pub shock_y : Double
+  pub shock_z : Double
+  pub shock_w : Double
+  pub band_x : Double
+  pub band_y : Double
+  pub band_z : Double
+  pub rainbow_blur : Double
+  pub circle_x : Double
+  pub circle_y : Double
+  pub circle_z : Double
+  pub circle_w : Double
+  pub rainbow_x : Double
+  pub rainbow_y : Double
+  pub rainbow_z : Double
+  pub rainbow_w : Double
+  pub dark_arc_x : Double
+  pub dark_arc_y : Double
+  pub dark_arc_z : Double
+  pub dark_arc_w : Double
+  pub ridge_glow_x : Double
+  pub ridge_glow_y : Double
+  pub ridge_glow_z : Double
+  pub shock_sheen_x : Double
+  pub shock_sheen_y : Double
+  pub shock_sheen_z : Double
+  pub hint_x : Double
+  pub hint_y : Double
+  pub hint_z : Double
+  pub hint_w : Double
+  pub hint_move_x : Double
+  pub hint_move_y : Double
+}
+
+fn nd_values_zero() -> NameDropValues {
+  NameDropValues::{
+    size_x: 1.0, size_y: 1.0, has_screen: 0.0, has_blur: 0.0,
+    stage_x: 0.0, stage_y: 1.0, stage_z: 1.0, lift: 0.0,
+    blur: 0.0, backdrop: 1.0, shocking: 0.0, dim: 0.0,
+    shock_x: 0.0, shock_y: 0.0, shock_z: 0.0, shock_w: 0.0,
+    band_x: 0.0, band_y: 0.0, band_z: 0.0, rainbow_blur: 0.0,
+    circle_x: 0.0, circle_y: 0.0, circle_z: 1.0, circle_w: 0.0,
+    rainbow_x: 0.0, rainbow_y: 0.0, rainbow_z: 1.0, rainbow_w: 0.0,
+    dark_arc_x: 0.0, dark_arc_y: 0.0, dark_arc_z: 1.0, dark_arc_w: 0.0,
+    ridge_glow_x: 0.0, ridge_glow_y: 0.0, ridge_glow_z: 0.0,
+    shock_sheen_x: 0.0, shock_sheen_y: 0.0, shock_sheen_z: 0.0,
+    hint_x: 0.0, hint_y: 0.0, hint_z: 0.0, hint_w: 0.0,
+    hint_move_x: 0.0, hint_move_y: 0.0,
+  }
+}
+
+///|
+/// Packs all 48 floats into `invar_u(0)..invar_u(11)`.
+pub fn NameDropValues::to_uniforms(self : NameDropValues) -> Array[Double] {
+  [
+    self.size_x, self.size_y, self.has_screen, self.has_blur,
+    self.stage_x, self.stage_y, self.stage_z, self.lift,
+    self.blur, self.backdrop, self.shocking, self.dim,
+    self.shock_x, self.shock_y, self.shock_z, self.shock_w,
+    self.band_x, self.band_y, self.band_z, self.rainbow_blur,
+    self.circle_x, self.circle_y, self.circle_z, self.circle_w,
+    self.rainbow_x, self.rainbow_y, self.rainbow_z, self.rainbow_w,
+    self.dark_arc_x, self.dark_arc_y, self.dark_arc_z, self.dark_arc_w,
+    self.ridge_glow_x, self.ridge_glow_y, self.ridge_glow_z, 0.0,
+    self.shock_sheen_x, self.shock_sheen_y, self.shock_sheen_z, 0.0,
+    self.hint_x, self.hint_y, self.hint_z, self.hint_w,
+    self.hint_move_x, self.hint_move_y, 0.0, 0.0,
+  ]
+}
+
+enum NameDropPhase {
+  NdIdle
+  NdPresent(Double)
+  NdSend(Double, NameDropValues, Double)
+  NdCancel(Double, NameDropValues)
+}
+
+///|
+/// NameDrop animation state machine (`effect.rs` `Effect`).
+pub struct NameDropEffect {
+  mut phase : NameDropPhase
+  mut presented_at : Double
+  mut voice : Double
+  mut width : Double
+  mut height : Double
+  mut stage_left : Double
+  mut stage_width : Double
+  mut stage_height : Double
+}
+
+pub fn NameDropEffect::new() -> NameDropEffect {
+  NameDropEffect::{
+    phase: NameDropPhase::NdIdle,
+    presented_at: 0.0,
+    voice: 0.0,
+    width: 1.0,
+    height: 1.0,
+    stage_left: 0.0,
+    stage_width: 1.0,
+    stage_height: 1.0,
+  }
+}
+
+///|
+/// Computes the NameDrop canvas stage width in physical/logical pixels for a screen `w × h`.
+pub fn quick_chat_stage_width(w : Double, h : Double) -> Double {
+  let by_w = w * 0.46
+  let by_h = h * 0.72
+  let pick = if by_w < by_h { by_w } else { by_h }
+  nd_clamp(pick, 420.0, 880.0)
+}
+
+pub fn NameDropEffect::layout(self : NameDropEffect, width : Double, height : Double, stage_width : Double) -> Unit {
+  self.width = if width > 1.0 { width } else { 1.0 }
+  self.height = if height > 1.0 { height } else { 1.0 }
+  self.stage_width = if stage_width > 1.0 { stage_width } else { 1.0 }
+  self.stage_height = 2556.0 * self.stage_width / 1179.0
+  self.stage_left = (self.width - self.stage_width) * 0.5
+}
+
+pub fn NameDropEffect::present(self : NameDropEffect, now : Double) -> Unit {
+  self.phase = NameDropPhase::NdPresent(now)
+  self.presented_at = now
+  self.voice = 0.0
+}
+
+pub fn NameDropEffect::set_voice_level(self : NameDropEffect, level : Double) -> Unit {
+  self.voice = nd_clamp(level, 0.0, 1.0)
+}
+
+pub fn NameDropEffect::send(self : NameDropEffect, now : Double) -> Unit {
+  let from = self.values(now, false, false)
+  let lifted = nd_lift * nd_spring((now - self.presented_at) * nd_tempo, 0.0, nd_lift_speed)
+  self.phase = NameDropPhase::NdSend(now, from, lifted)
+}
+
+pub fn NameDropEffect::cancel(self : NameDropEffect, now : Double) -> Unit {
+  let from = self.values(now, false, false)
+  self.phase = NameDropPhase::NdCancel(now, from)
+}
+
+pub fn NameDropEffect::finished(self : NameDropEffect, now : Double) -> Bool {
+  match self.phase {
+    NameDropPhase::NdSend(at, _, _) => now - at >= QUICK_CHAT_SEND_DURATION
+    NameDropPhase::NdCancel(at, _) => now - at >= QUICK_CHAT_CANCEL_DURATION
+    NameDropPhase::NdIdle => true
+    NameDropPhase::NdPresent(_) => false
+  }
+}
+
+pub fn NameDropEffect::reset(self : NameDropEffect) -> Unit {
+  self.phase = NameDropPhase::NdIdle
+}
+
+fn NameDropEffect::canvas_pt(self : NameDropEffect, x : Double, y : Double) -> (Double, Double) {
+  let scale = self.stage_width / 1179.0
+  (self.stage_left + x * scale, (2556.0 - y) * scale)
+}
+
+pub fn NameDropEffect::values(self : NameDropEffect, now : Double, has_screen : Bool, has_blur : Bool) -> NameDropValues {
+  let scale = self.stage_width / 1179.0
+  let base_hint_y = self.canvas_pt(589.0, 694.5).1
+  let still = NameDropValues::{
+    ..nd_values_zero(),
+    size_x: self.width,
+    size_y: self.height,
+    has_screen: if has_screen { 1.0 } else { 0.0 },
+    has_blur: if has_blur { 1.0 } else { 0.0 },
+    stage_x: self.stage_left,
+    stage_y: self.stage_width,
+    stage_z: self.stage_height,
+    backdrop: 1.0,
+    hint_move_x: base_hint_y,
+    hint_move_y: 0.0,
+  }
+  let with_frame = fn(v : NameDropValues) -> NameDropValues {
+    NameDropValues::{
+      ..v,
+      size_x: still.size_x,
+      size_y: still.size_y,
+      has_screen: still.has_screen,
+      has_blur: still.has_blur,
+      stage_x: still.stage_x,
+      stage_y: still.stage_y,
+      stage_z: still.stage_z,
+    }
+  }
+  match self.phase {
+    NameDropPhase::NdIdle => still
+    NameDropPhase::NdPresent(at) => {
+      let t = (now - at) * nd_tempo
+      let sheen_end = self.canvas_pt(589.0, 2385.5).1
+      NameDropValues::{
+        ..still,
+        lift: nd_lift * nd_spring(t, 0.0, nd_lift_speed),
+        blur: 8.0 * scale * nd_spring(t, 0.0, 0.64),
+        dim: nd_hold_darkness * nd_spring(t, 0.0, 0.4),
+        hint_x: 0.346357 * nd_glow * nd_spring(t, 0.0, 0.76),
+        hint_y: 0.75 * nd_glow * nd_spring(t, 0.0, 0.592),
+        hint_z: self.voice * 0.55 * nd_glow,
+        hint_w: 0.4 * nd_glow * nd_spring(t, 0.0, 0.596),
+        hint_move_x: nd_mix(base_hint_y, sheen_end, nd_spring(t, 0.0, 0.602)),
+        hint_move_y: 0.0,
+      }
+    }
+    NameDropPhase::NdCancel(at, from) => {
+      let k = nd_spring((now - at) * nd_tempo, 0.0, 1.4)
+      let keep = 1.0 - k
+      with_frame(NameDropValues::{
+        ..from,
+        lift: from.lift * keep,
+        blur: from.blur * keep,
+        backdrop: from.backdrop * keep,
+        dim: from.dim * keep,
+        hint_x: from.hint_x * keep,
+        hint_y: from.hint_y * keep,
+        hint_z: from.hint_z * keep,
+        hint_w: from.hint_w * keep,
+        hint_move_x: from.hint_move_x,
+        hint_move_y: nd_mix(from.hint_move_y, -40.0 * scale, k),
+      })
+    }
+    NameDropPhase::NdSend(at, from, lifted) => {
+      let t = (now - at) * nd_tempo
+      let wave = t * nd_rise
+      let fringe = 0.858 * 0.0026 * nd_chroma * nd_refraction * self.stage_height
+      let held = from.dim / nd_hold_darkness
+      let sp_on = nd_spring(t, 0.0, 1.1)
+      let on = (if held > sp_on { held } else { sp_on }) * (1.0 - nd_cleanup(t)) * nd_removal(t)
+      let dim_raw = (0.5 + (0.123 - 0.5) * nd_spring(t, 0.36, 0.5)) * on * nd_dim
+      let dim_clamped = if dim_raw > 1.0 { 1.0 } else { dim_raw }
+      let arc_scale = nd_mix(0.72, 4.14, nd_spring(wave, 0.105, 1.0))
+      let arc_opacity = nd_ridge * nd_ramp_in(wave) * (1.0 - nd_spring(wave, 0.15, 0.652))
+      let hint_fade = 1.0 - nd_smoothstep(0.1, 0.6, nd_spring(t, 0.0, 0.3))
+      let ridge_travel = nd_spring(wave, 0.105, 1.068)
+      let rainbow = nd_between(self.canvas_pt(589.5, 2612.0), self.canvas_pt(575.5, 1908.0), nd_spring(wave, 0.105, 1.0))
+      let dark_arc = nd_between(self.canvas_pt(589.5, 2612.0), self.canvas_pt(589.5, 1635.0), nd_spring(wave, 0.105, 1.044))
+      let ridge_glow = nd_between(self.canvas_pt(589.5, 2866.5), self.canvas_pt(589.5, 1572.5), nd_spring(wave, 0.105, 0.828))
+      let shock_sheen = nd_between(self.canvas_pt(589.0, 1794.5), self.canvas_pt(589.0, 1243.5), nd_spring(wave, 0.26, 1.0))
+      let circle = self.canvas_pt(589.5, 2768.0)
+      let band_blur = 0.875 * nd_blur
+      let band_cap = if band_blur > 1.0 { 1.0 } else { band_blur }
+      with_frame(NameDropValues::{
+        ..nd_values_zero(),
+        lift: lifted * (1.0 - nd_spring(t, 0.0, 1.0)),
+        blur: from.blur * (1.0 - nd_spring(t, 0.0, 1.0)),
+        backdrop: (1.0 - nd_cleanup(t)) * nd_removal(t),
+        shocking: 1.0,
+        shock_x: nd_ridge_from + (nd_ridge_to - nd_ridge_from) * ridge_travel,
+        shock_y: nd_ridge_presence(wave),
+        shock_z: 0.12 + 0.16 * nd_bounce(t, 0.105, 0.7) + 0.035 * nd_spring(t, 0.105, 0.3),
+        shock_w: nd_spring(t, 0.105, 3.0) * (1.0 - nd_cleanup(t)),
+        band_x: nd_mix(nd_ridge_from, nd_ridge_to, ridge_travel) * self.stage_height,
+        band_y: band_cap * (1.0 - nd_spring(wave, 0.13, 0.46)) * nd_removal(t),
+        band_z: fringe * nd_ridge_presence(wave),
+        dim: 1.0 - (1.0 - (1.0 - nd_exposure) * on) * (1.0 - dim_clamped),
+        circle_x: circle.0,
+        circle_y: circle.1,
+        circle_z: nd_mix(0.81, 4.53, nd_spring(wave, 0.105, 1.0)),
+        circle_w: 0.681387 * nd_ridge * nd_ramp_in(wave) * (1.0 - nd_spring(wave, 0.105, 0.652)),
+        rainbow_x: rainbow.0,
+        rainbow_y: rainbow.1,
+        rainbow_z: arc_scale,
+        rainbow_w: arc_opacity,
+        rainbow_blur: 5.0 * scale * nd_spring(wave, 0.25, 1.0),
+        dark_arc_x: dark_arc.0,
+        dark_arc_y: dark_arc.1,
+        dark_arc_z: arc_scale,
+        dark_arc_w: arc_opacity,
+        ridge_glow_x: ridge_glow.0,
+        ridge_glow_y: ridge_glow.1,
+        ridge_glow_z: 0.629671 * nd_ridge * nd_ramp_in(wave) * (1.0 - nd_spring(wave, 0.105, 0.808)) * nd_gone_before(nd_spring(wave, 0.105, 0.828)),
+        shock_sheen_x: shock_sheen.0,
+        shock_sheen_y: shock_sheen.1,
+        shock_sheen_z: 0.5 * nd_ridge * nd_spring(wave, 0.105, 1.0) * (1.0 - nd_spring(wave, 0.315, 0.5)) * nd_gone_before(nd_spring(wave, 0.26, 1.0)),
+        hint_x: from.hint_x * hint_fade,
+        hint_y: from.hint_y * hint_fade,
+        hint_z: from.hint_z * (1.0 - nd_smoothstep(0.0, 0.2, t)),
+        hint_w: from.hint_w * hint_fade,
+        hint_move_x: nd_mix(from.hint_move_x, self.canvas_pt(589.0, 2263.81).1, nd_spring(t, 0.0, 1.0)),
+        hint_move_y: nd_mix(from.hint_move_y, -1703.0 * scale, nd_spring(t, 0.0, 0.3)),
+      })
+    }
+  }
+}
+
+// --- Portable GLSL ES 3.00 shaders (Metal / Vulkan / GLES3 / D3D11 FXC) ---------------------------------------------
+
+///|
+/// Separable 9-tap Gaussian pre-blur pass for captured desktop textures (`invar_tex0` -> blurred target `invar_tex1`).
+/// `u0 = (step_x, step_y, 0.0, 0.0)` in UV coordinates. Passes `ShaderSource::try_portable`.
+pub fn namedrop_blur_shader() -> String {
+  "vec4 invar_frag(vec2 uv) {\n" +
+  "  vec4 u0 = invar_u(0);\n" +
+  "  vec2 step_uv = u0.xy;\n" +
+  "  vec4 acc = invar_tex0(clamp(uv, vec2(0.0), vec2(1.0))) * 0.204164;\n" +
+  "  acc = acc + invar_tex0(clamp(uv + step_uv * 1.407333, vec2(0.0), vec2(1.0))) * 0.304005;\n" +
+  "  acc = acc + invar_tex0(clamp(uv - step_uv * 1.407333, vec2(0.0), vec2(1.0))) * 0.304005;\n" +
+  "  acc = acc + invar_tex0(clamp(uv + step_uv * 3.294215, vec2(0.0), vec2(1.0))) * 0.093913;\n" +
+  "  acc = acc + invar_tex0(clamp(uv - step_uv * 3.294215, vec2(0.0), vec2(1.0))) * 0.093913;\n" +
+  "  return vec4(clamp(acc.rgb, vec3(0.0), vec3(1.0)), 1.0);\n" +
+  "}\n"
+}
+
+///|
+/// Exact 1:1 separable dim factor from `effect.hlsl:226`:
+/// `dim_v * (1 - smoothstep(0.40, 0.64, q.y)) * (1 - smoothstep(0.4, 1.6, |q.x|))`.
+pub fn namedrop_dim_alpha(dim_v : Double, qx : Double, qy : Double) -> Double {
+  let ax = if qx < 0.0 { 0.0 - qx } else { qx }
+  dim_v * (1.0 - nd_smoothstep(0.40, 0.64, qy)) * (1.0 - nd_smoothstep(0.4, 1.6, ax))
+}
+
+///|
+/// 1:1 portable GLSL ES 3.00 port of `effect.hlsl` / `NameDropEffect.swift`.
+/// Zero top-level `static const`, zero `pow(0, ...)` NaN, zero division by zero, all `invar_u`/`invar_tex*` inside
+/// `invar_frag`. Verified by `ShaderSource::try_portable` across Metal, Vulkan/GLES3, and Windows D3D11 FXC.
+pub fn namedrop_shader() -> String {
+  "float nd_sq(float x) { return x * x; }\n" +
+  "float nd_sstep(float a, float b, float x) {\n" +
+  "  float d = max(abs(b - a), 0.00001);\n" +
+  "  float t = clamp((x - a) / d, 0.0, 1.0);\n" +
+  "  return t * t * (3.0 - 2.0 * t);\n" +
+  "}\n" +
+  "vec2 nd_canvas_pt(vec2 p, float stage_x, float su) {\n" +
+  "  return vec2(stage_x + p.x * su, (2556.0 - p.y) * su);\n" +
+  "}\n" +
+  "vec2 nd_phone(vec2 px, vec3 stage) {\n" +
+  "  float hw = max(stage.y * 0.5, 1.0);\n" +
+  "  float hh = max(stage.z, 1.0);\n" +
+  "  return vec2((px.x - (stage.x + hw)) / hw, px.y / hh);\n" +
+  "}\n" +
+  "float nd_strength_across(float x) { return 1.0 - nd_sstep(0.25, 1.3, abs(x)); }\n" +
+  "float nd_lift_at(float y, float stretch) {\n" +
+  "  float span = 1243.55 / 2556.0;\n" +
+  "  float depth = clamp((span - y) / span, 0.0, 1.0);\n" +
+  "  float ratio = 0.25 + 0.09 * nd_sstep(0.75, 1.0, depth);\n" +
+  "  return depth * ratio * span * stretch;\n" +
+  "}\n" +
+  "vec2 nd_displacement(vec2 q, float lift_v, float shocking_v, vec4 shock_v) {\n" +
+  "  float strength = nd_strength_across(q.x);\n" +
+  "  if (shocking_v < 0.5) { return vec2(0.0, nd_lift_at(q.y, lift_v) * strength); }\n" +
+  "  float across = clamp(q.x, -1.0, 1.0);\n" +
+  "  float curve = abs(across);\n" +
+  "  vec2 nrm = normalize(vec2(-0.09 * across, 1.0));\n" +
+  "  float mesh_dist = q.y - (shock_v.x + 0.045 * curve * curve);\n" +
+  "  float mesh_q = mesh_dist / 0.090;\n" +
+  "  float mesh_deriv = -2.0 * mesh_q * exp(-mesh_q * mesh_q);\n" +
+  "  float mesh_body = exp(-nd_sq(mesh_dist / 0.17));\n" +
+  "  float recoil_q = (q.y - (shock_v.z + 0.030 * curve * curve)) / 0.085;\n" +
+  "  float recoil_deriv = -2.0 * recoil_q * exp(-recoil_q * recoil_q);\n" +
+  "  float lens = mesh_deriv * 0.010 * shock_v.y + mesh_body * 0.00105 * shock_v.y + recoil_deriv * 0.0035 * shock_v.w;\n" +
+  "  float dx = nrm.x * lens - 0.03 * across * curve * mesh_body * shock_v.y;\n" +
+  "  return vec2(dx, nrm.y * lens + nd_lift_at(q.y, lift_v)) * strength;\n" +
+  "}\n" +
+  "float nd_glow_alpha(vec2 px, vec2 ctr, vec2 sz) {\n" +
+  "  vec2 half_sz = max(sz * 0.5, vec2(1.0));\n" +
+  "  float r = length((px - ctr) / half_sz);\n" +
+  "  return exp(-(r * r) / (2.0 * 0.295 * 0.295));\n" +
+  "}\n" +
+  "vec3 nd_stops9(float t, vec3 c0, vec3 c1, vec3 c2, vec3 c3, vec3 c4, vec3 c5, vec3 c6, vec3 c7, vec3 c8) {\n" +
+  "  float u = clamp(t, 0.0, 1.0);\n" +
+  "  if (u < 0.2) { return mix(c0, c1, u / 0.2); }\n" +
+  "  if (u < 0.3) { return mix(c1, c2, (u - 0.2) / 0.1); }\n" +
+  "  if (u < 0.4) { return mix(c2, c3, (u - 0.3) / 0.1); }\n" +
+  "  if (u < 0.5) { return mix(c3, c4, (u - 0.4) / 0.1); }\n" +
+  "  if (u < 0.6) { return mix(c4, c5, (u - 0.5) / 0.1); }\n" +
+  "  if (u < 0.7) { return mix(c5, c6, (u - 0.6) / 0.1); }\n" +
+  "  if (u < 0.8) { return mix(c6, c7, (u - 0.7) / 0.1); }\n" +
+  "  return mix(c7, c8, (u - 0.8) / 0.2);\n" +
+  "}\n" +
+  "vec3 nd_sheen_color(float t) {\n" +
+  "  return nd_stops9(t, vec3(0.13, 0.13, 0.13), vec3(0.11, 0.12, 0.27), vec3(0.11, 0.27, 0.53),\n" +
+  "    vec3(0.23, 0.58, 0.72), vec3(0.82, 0.88, 0.55), vec3(0.91, 0.52, 0.27), vec3(0.46, 0.12, 0.12),\n" +
+  "    vec3(0.16, 0.15, 0.15), vec3(0.30, 0.30, 0.30));\n" +
+  "}\n" +
+  "vec3 nd_pale_sheen_color(float t) {\n" +
+  "  return nd_stops9(t, vec3(0.44, 0.44, 0.44), vec3(0.45, 0.50, 0.58), vec3(0.49, 0.59, 0.74),\n" +
+  "    vec3(0.55, 0.75, 0.81), vec3(0.86, 0.91, 0.63), vec3(0.93, 0.69, 0.55), vec3(0.69, 0.45, 0.44),\n" +
+  "    vec3(0.40, 0.37, 0.37), vec3(0.37, 0.37, 0.37));\n" +
+  "}\n" +
+  "vec3 nd_sheen(vec2 px, vec2 ctr, vec2 sz, bool pale) {\n" +
+  "  float a = nd_glow_alpha(px, ctr, sz);\n" +
+  "  float y_down = 0.5 - (px.y - ctr.y) / max(sz.y, 1.0);\n" +
+  "  return (pale ? nd_pale_sheen_color(y_down) : nd_sheen_color(y_down)) * a;\n" +
+  "}\n" +
+  "float nd_arc_y(float x, float bottom, float hw, float depth) {\n" +
+  "  float dx = min(abs(x - 0.5) / max(hw, 0.001), 1.0);\n" +
+  "  return bottom - depth + depth * sqrt(max(0.0, 1.0 - dx * dx));\n" +
+  "}\n" +
+  "float nd_arc_fade(float x, float reach) {\n" +
+  "  float dx = abs(x - 0.5) / max(reach, 0.001);\n" +
+  "  return max(0.0, 1.0 - dx * dx * dx);\n" +
+  "}\n" +
+  "vec3 nd_arc_color(float t) {\n" +
+  "  float u = clamp(t, 0.0, 1.0);\n" +
+  "  if (u <= 5.0 / 39.0) { return mix(vec3(0.24, 0.28, 0.43), vec3(0.29, 0.37, 0.53), u / (5.0 / 39.0)); }\n" +
+  "  if (u <= 9.0 / 39.0) { return mix(vec3(0.29, 0.37, 0.53), vec3(0.35, 0.49, 0.56), (u - 5.0 / 39.0) / (4.0 / 39.0)); }\n" +
+  "  if (u <= 13.0 / 39.0) { return mix(vec3(0.35, 0.49, 0.56), vec3(0.45, 0.62, 0.53), (u - 9.0 / 39.0) / (4.0 / 39.0)); }\n" +
+  "  if (u <= 16.0 / 39.0) { return mix(vec3(0.45, 0.62, 0.53), vec3(0.58, 0.72, 0.56), (u - 13.0 / 39.0) / (3.0 / 39.0)); }\n" +
+  "  if (u <= 19.0 / 39.0) { return mix(vec3(0.58, 0.72, 0.56), vec3(0.75, 0.78, 0.69), (u - 16.0 / 39.0) / (3.0 / 39.0)); }\n" +
+  "  if (u <= 21.0 / 39.0) { return mix(vec3(0.75, 0.78, 0.69), vec3(0.79, 0.78, 0.71), (u - 19.0 / 39.0) / (2.0 / 39.0)); }\n" +
+  "  if (u <= 24.0 / 39.0) { return mix(vec3(0.79, 0.78, 0.71), vec3(0.78, 0.67, 0.57), (u - 21.0 / 39.0) / (3.0 / 39.0)); }\n" +
+  "  if (u <= 27.0 / 39.0) { return mix(vec3(0.78, 0.67, 0.57), vec3(0.70, 0.50, 0.38), (u - 24.0 / 39.0) / (3.0 / 39.0)); }\n" +
+  "  if (u <= 31.0 / 39.0) { return mix(vec3(0.70, 0.50, 0.38), vec3(0.60, 0.30, 0.24), (u - 27.0 / 39.0) / (4.0 / 39.0)); }\n" +
+  "  if (u <= 35.0 / 39.0) { return mix(vec3(0.60, 0.30, 0.24), vec3(0.47, 0.18, 0.17), (u - 31.0 / 39.0) / (4.0 / 39.0)); }\n" +
+  "  return mix(vec3(0.47, 0.18, 0.17), vec3(0.30, 0.13, 0.13), (u - 35.0 / 39.0) / (4.0 / 39.0));\n" +
+  "}\n" +
+  "vec3 nd_rainbow_arc(vec2 luv) {\n" +
+  "  float rows = (luv.y - nd_arc_y(luv.x, 0.648, 0.45, 0.927)) * 398.0;\n" +
+  "  float env = rows < 0.0 ? 1.0 - nd_sstep(21.0, 27.0, -rows) : 1.0 - nd_sstep(18.0, 24.0, rows);\n" +
+  "  return nd_arc_color((rows + 21.0) / 39.0) * env * nd_arc_fade(luv.x, 0.33);\n" +
+  "}\n" +
+  "vec3 nd_blurred_rainbow(vec2 luv, float dev) {\n" +
+  "  if (dev < 0.0005) { return nd_rainbow_arc(luv); }\n" +
+  "  vec3 acc = vec3(0.0, 0.0, 0.0);\n" +
+  "  float tot = 0.0;\n" +
+  "  for (int i = -4; i <= 4; i = i + 1) {\n" +
+  "    float k = float(i) * 0.75;\n" +
+  "    float w = exp(-0.5 * k * k);\n" +
+  "    acc = acc + nd_rainbow_arc(luv + vec2(0.0, k * dev)) * w;\n" +
+  "    tot = tot + w;\n" +
+  "  }\n" +
+  "  return acc / max(tot, 0.0001);\n" +
+  "}\n" +
+  "float nd_dark_arc(vec2 luv) {\n" +
+  "  float d = luv.y - nd_arc_y(luv.x, 0.633, 1.0, 4.42);\n" +
+  "  return 1.0 - 0.31 * exp(-(d * d) / (2.0 * 0.071 * 0.071)) * nd_arc_fade(luv.x, 0.36);\n" +
+  "}\n" +
+  "vec2 nd_layer_uv(vec2 px, vec2 ctr, vec2 sz) {\n" +
+  "  return (px - ctr) / max(sz, vec2(1.0)) + vec2(0.5);\n" +
+  "}\n" +
+  "bool nd_in_layer(vec2 luv) {\n" +
+  "  return luv.x >= 0.0 && luv.x <= 1.0 && luv.y >= 0.0 && luv.y <= 1.0;\n" +
+  "}\n" +
+  "vec3 nd_lights(vec2 px, float stage_x, float su, vec3 ridge_g, vec3 shock_sh, vec4 hint_v, vec2 hint_mv) {\n" +
+  "  vec3 light = vec3(0.0, 0.0, 0.0);\n" +
+  "  if (ridge_g.z > 0.0) {\n" +
+  "    light = light + vec3(nd_glow_alpha(px, ridge_g.xy, vec2(413.0 * 8.54, 165.0 * 5.92) * su) * ridge_g.z);\n" +
+  "  }\n" +
+  "  if (shock_sh.z > 0.0) {\n" +
+  "    light = light + nd_sheen(px, shock_sh.xy, vec2(1130.0, 391.0) * 4.47 * su, true) * shock_sh.z;\n" +
+  "  }\n" +
+  "  vec2 hint_off = vec2(0.0, hint_mv.y);\n" +
+  "  if (hint_v.x > 0.0) {\n" +
+  "    light = light + vec3(nd_glow_alpha(px, nd_canvas_pt(vec2(589.0, 2532.5), stage_x, su) + hint_off, vec2(1130.0, 391.0) * 2.64 * su) * hint_v.x);\n" +
+  "  }\n" +
+  "  if (hint_v.y > 0.0) {\n" +
+  "    light = light + vec3(nd_glow_alpha(px, nd_canvas_pt(vec2(589.0, 2509.5), stage_x, su) + hint_off, vec2(648.0, 391.0) * 1.98 * su) * hint_v.y);\n" +
+  "  }\n" +
+  "  if (hint_v.z > 0.0) {\n" +
+  "    light = light + vec3(nd_glow_alpha(px, nd_canvas_pt(vec2(589.0, 2556.0), stage_x, su) + hint_off, vec2(560.0, 300.0) * 1.4 * su) * hint_v.z);\n" +
+  "  }\n" +
+  "  if (hint_v.w > 0.0) {\n" +
+  "    light = light + nd_sheen(px, vec2(nd_canvas_pt(vec2(589.0, 0.0), stage_x, su).x, hint_mv.x) + hint_off, vec2(1346.0, 1600.0) * 1.89 * su, false) * hint_v.w;\n" +
+  "  }\n" +
+  "  return light;\n" +
+  "}\n" +
+  "vec3 nd_bloom(vec2 px, float su, vec4 circle_v) {\n" +
+  "  if (circle_v.w <= 0.0) { return vec3(0.0, 0.0, 0.0); }\n" +
+  "  vec2 sz = max(vec2(1000.0, 1000.0) * su * circle_v.z, vec2(1.0));\n" +
+  "  float r = length((px - circle_v.xy) / (sz * 0.5)) * 2.0;\n" +
+  "  return vec3(1.0, 0.985, 0.94) * exp(-r * r * 2.2) * circle_v.w;\n" +
+  "}\n" +
+  "vec4 invar_frag(vec2 uv) {\n" +
+  "  vec4 u0 = invar_u(0);\n" +
+  "  vec4 u1 = invar_u(1);\n" +
+  "  vec4 u2 = invar_u(2);\n" +
+  "  vec4 u3 = invar_u(3);\n" +
+  "  vec4 u4 = invar_u(4);\n" +
+  "  vec4 u5 = invar_u(5);\n" +
+  "  vec4 u6 = invar_u(6);\n" +
+  "  vec4 u7 = invar_u(7);\n" +
+  "  vec4 u8 = invar_u(8);\n" +
+  "  vec4 u9 = invar_u(9);\n" +
+  "  vec4 u10 = invar_u(10);\n" +
+  "  vec4 u11 = invar_u(11);\n" +
+  "  vec2 sz = max(u0.xy, vec2(1.0));\n" +
+  "  float has_scr = u0.z;\n" +
+  "  float has_blr = u0.w;\n" +
+  "  vec3 stage = u1.xyz;\n" +
+  "  float lift_v = u1.w;\n" +
+  "  float blur_v = u2.x;\n" +
+  "  float backdrop_v = u2.y;\n" +
+  "  float shocking_v = u2.z;\n" +
+  "  float dim_v = u2.w;\n" +
+  "  vec2 px = vec2(uv.x * sz.x, (1.0 - uv.y) * sz.y);\n" +
+  "  if (px.y > stage.z * 0.95) { return vec4(0.0, 0.0, 0.0, 0.0); }\n" +
+  "  float su = max(stage.y / 1179.0, 0.001);\n" +
+  "  vec2 q = nd_phone(px, stage);\n" +
+  "  float dim_a = dim_v * (1.0 - nd_sstep(0.40, 0.64, q.y)) * (1.0 - nd_sstep(0.4, 1.6, abs(q.x)));\n" +
+  "  vec3 bloom_rgb = nd_bloom(px, su, u5);\n" +
+  "  vec3 light_rgb = nd_lights(px, stage.x, su, u8.xyz, u9.xyz, u10, u11.xy);\n" +
+  "  vec3 rainbow_rgb = vec3(0.0, 0.0, 0.0);\n" +
+  "  if (u6.w > 0.0) {\n" +
+  "    vec2 ruv = nd_layer_uv(px, u6.xy, vec2(795.0, 398.0) * su * max(u6.z, 0.001));\n" +
+  "    if (nd_in_layer(ruv)) {\n" +
+  "      rainbow_rgb = nd_blurred_rainbow(ruv, u4.w / max(398.0 * su * u6.z, 0.001));\n" +
+  "    }\n" +
+  "  }\n" +
+  "  float dark_mul = 1.0;\n" +
+  "  if (u7.w > 0.0) {\n" +
+  "    vec2 duv = nd_layer_uv(px, u7.xy, vec2(795.0, 398.0) * su * max(u7.z, 0.001));\n" +
+  "    if (nd_in_layer(duv)) {\n" +
+  "      dark_mul = mix(1.0, nd_dark_arc(duv), u7.w);\n" +
+  "    }\n" +
+  "  }\n" +
+  "  if (has_scr < 0.5) {\n" +
+  "    float dark_a = clamp(dim_a * 0.35 + (1.0 - dark_mul), 0.0, 0.65);\n" +
+  "    vec3 add_rgb = bloom_rgb + rainbow_rgb * u6.w + light_rgb;\n" +
+  "    float add_m = max(add_rgb.r, max(add_rgb.g, add_rgb.b));\n" +
+  "    float out_a = clamp(max(dark_a, add_m), 0.0, 1.0);\n" +
+  "    vec3 pm = clamp(add_rgb, vec3(0.0), vec3(out_a));\n" +
+  "    return vec4(pm, out_a);\n" +
+  "  }\n" +
+  "  vec2 base_uv = clamp(vec2(px.x / sz.x, 1.0 - px.y / sz.y), vec2(0.0), vec2(1.0));\n" +
+  "  vec3 base = invar_tex0(base_uv).rgb;\n" +
+  "  vec3 color = base;\n" +
+  "  vec2 ctr = vec2(stage.x + stage.y * 0.5, 0.0);\n" +
+  "  float half_w = min(sz.x * 0.5, stage.y * 0.5 * 1.36);\n" +
+  "  float area_h = max(stage.z * 0.63, 1.0);\n" +
+  "  vec2 area = vec2((px.x - (ctr.x - half_w)) / max(half_w * 2.0, 1.0), px.y / area_h);\n" +
+  "  float in_area = step(0.0, area.x) * step(area.x, 1.0) * step(area.y, 1.0);\n" +
+  "  float fade = (1.0 - nd_sstep(0.93, 1.0, area.y)) * (1.0 - nd_sstep(0.93, 1.0, abs(area.x - 0.5) * 2.0)) * in_area;\n" +
+  "  if (fade > 0.0 && backdrop_v > 0.0) {\n" +
+  "    vec2 disp = nd_displacement(q, lift_v, shocking_v, u3);\n" +
+  "    vec2 lo = vec2(ctr.x - half_w, 0.0);\n" +
+  "    vec2 hi = lo + vec2(half_w * 2.0, area_h);\n" +
+  "    vec2 src_px = clamp(px + vec2(disp.x * stage.y, disp.y * stage.z), lo, hi);\n" +
+  "    float boundary = 0.44 + 0.020 * q.x * q.x;\n" +
+  "    float blur_mask = min(1.0, (1.0 - nd_sstep(boundary - 0.055, boundary + 0.13, q.y)) * 1.1) * nd_strength_across(q.x);\n" +
+  "    float sigma = blur_v * blur_mask;\n" +
+  "    vec2 suv = clamp(vec2(src_px.x / sz.x, 1.0 - src_px.y / sz.y), vec2(0.0), vec2(1.0));\n" +
+  "    vec3 moved = invar_tex0(suv).rgb;\n" +
+  "    if (sigma >= 0.5) {\n" +
+  "      float bmix = has_blr > 0.5 ? clamp(sigma / 10.0, 0.0, 1.0) : 0.0;\n" +
+  "      vec3 c0 = mix(invar_tex0(suv).rgb, invar_tex1(suv).rgb, bmix);\n" +
+  "      vec3 acc = c0 * 0.2;\n" +
+  "      float rad = sigma * 1.1;\n" +
+  "      for (int i = 0; i < 8; i = i + 1) {\n" +
+  "        float ang = 6.2831853 * (float(i) + 0.5) / 8.0;\n" +
+  "        vec2 tp = src_px + vec2(cos(ang), sin(ang)) * rad;\n" +
+  "        vec2 tuv = clamp(vec2(tp.x / sz.x, 1.0 - tp.y / sz.y), vec2(0.0), vec2(1.0));\n" +
+  "        acc = acc + mix(invar_tex0(tuv).rgb, invar_tex1(tuv).rgb, bmix) * 0.1;\n" +
+  "      }\n" +
+  "      moved = acc;\n" +
+  "    }\n" +
+  "    if (u4.y > 0.0) {\n" +
+  "      float curve = min(abs(q.x), 1.0);\n" +
+  "      float dist_y = (px.y - u4.x) / max(stage.z, 1.0) - 0.045 * curve * curve;\n" +
+  "      float band = exp(-nd_sq(dist_y / 0.17)) * nd_strength_across(q.x) * u4.y;\n" +
+  "      if (band > 0.002) {\n" +
+  "        float fr_sigma = 8.0 * su;\n" +
+  "        float fr_bmix = has_blr > 0.5 ? clamp(fr_sigma / 10.0, 0.0, 1.0) : 0.0;\n" +
+  "        float fr_rad = fr_sigma * 1.1;\n" +
+  "        vec2 r_px = src_px + vec2(0.0, u4.z);\n" +
+  "        vec2 b_px = src_px - vec2(0.0, u4.z);\n" +
+  "        vec2 ruv = clamp(vec2(r_px.x / sz.x, 1.0 - r_px.y / sz.y), vec2(0.0), vec2(1.0));\n" +
+  "        vec2 buv = clamp(vec2(b_px.x / sz.x, 1.0 - b_px.y / sz.y), vec2(0.0), vec2(1.0));\n" +
+  "        float fr_r = mix(invar_tex0(ruv).r, invar_tex1(ruv).r, fr_bmix) * 0.2;\n" +
+  "        float fr_g = mix(invar_tex0(suv).g, invar_tex1(suv).g, fr_bmix) * 0.2;\n" +
+  "        float fr_b = mix(invar_tex0(buv).b, invar_tex1(buv).b, fr_bmix) * 0.2;\n" +
+  "        for (int j = 0; j < 8; j = j + 1) {\n" +
+  "          float jang = 6.2831853 * (float(j) + 0.5) / 8.0;\n" +
+  "          vec2 joff = vec2(cos(jang), sin(jang)) * fr_rad;\n" +
+  "          vec2 tr = clamp(vec2((r_px.x + joff.x) / sz.x, 1.0 - (r_px.y + joff.y) / sz.y), vec2(0.0), vec2(1.0));\n" +
+  "          vec2 tg = clamp(vec2((src_px.x + joff.x) / sz.x, 1.0 - (src_px.y + joff.y) / sz.y), vec2(0.0), vec2(1.0));\n" +
+  "          vec2 tb = clamp(vec2((b_px.x + joff.x) / sz.x, 1.0 - (b_px.y + joff.y) / sz.y), vec2(0.0), vec2(1.0));\n" +
+  "          fr_r = fr_r + mix(invar_tex0(tr).r, invar_tex1(tr).r, fr_bmix) * 0.1;\n" +
+  "          fr_g = fr_g + mix(invar_tex0(tg).g, invar_tex1(tg).g, fr_bmix) * 0.1;\n" +
+  "          fr_b = fr_b + mix(invar_tex0(tb).b, invar_tex1(tb).b, fr_bmix) * 0.1;\n" +
+  "        }\n" +
+  "        moved = mix(moved, vec3(fr_r, fr_g, fr_b), band);\n" +
+  "      }\n" +
+  "    }\n" +
+  "    color = mix(base, moved, fade * backdrop_v);\n" +
+  "  }\n" +
+  "  color = color * (1.0 - dim_a);\n" +
+  "  color = color + bloom_rgb;\n" +
+  "  if (u6.w > 0.0) {\n" +
+  "    vec3 dodge = min(color / max(vec3(1.0) - rainbow_rgb * 0.999, vec3(0.001)), vec3(1.0));\n" +
+  "    color = mix(color, dodge, u6.w);\n" +
+  "  }\n" +
+  "  color = color * dark_mul;\n" +
+  "  color = color + light_rgb;\n" +
+  "  float edge_top = 1.0 - nd_sstep(stage.z * 0.85, stage.z * 0.95, px.y);\n" +
+  "  float light_m = max(light_rgb.r, max(light_rgb.g, light_rgb.b)) + max(bloom_rgb.r, max(bloom_rgb.g, bloom_rgb.b));\n" +
+  "  float cov = clamp(max(fade * backdrop_v, max(dim_a, max(u6.w, light_m * 2.0))), 0.0, 1.0) * edge_top;\n" +
+  "  float alpha = nd_sstep(0.0, 0.04, cov);\n" +
+  "  vec3 out_rgb = clamp(color, vec3(0.0), vec3(1.0)) * alpha;\n" +
+  "  return vec4(out_rgb, alpha);\n" +
+  "}\n"
+}
+
+// --- Full-screen NameDrop GPU effect view ---------------------------------------------------------------------------
+
+///|
+/// Mounts the full-screen transparent click-through NameDrop GPU effect inside `parent`.
+/// All animation ticks and exit-completion timers are anchored on `parent`'s own visible `View` clock (so hiding
+/// the main window never stalls Quick Chat animations). Cleanly releases all `ShaderTarget` / `GpuPass` resources
+/// on unmount.
+pub fn quick_chat_effect_node(
+  parent : view::View,
+  model : comma_app_state::AppModel,
+  screen_target~ : Option[ui::ShaderTarget] = None,
+  screen_target_by~ : Option[() -> Option[ui::ShaderTarget]] = None,
+  on_exit_done~ : () -> Unit = fn() { () },
+  on_frame~ : (NameDropValues) -> Unit = fn(_v : NameDropValues) { () },
+  preview_time~ : Option[Double] = None,
+  preview_phase~ : Option[String] = None,
+) -> Unit {
+  let _ = parent.box(fn(fx : view::View) -> Unit {
+    let _ = fx.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true)).hides(view::Live::Is(true))
+    let effect = NameDropEffect::new()
+    let main_pass = ui::GpuPass::portable(namedrop_shader())
+    let blur_pass = ui::GpuPass::portable(namedrop_blur_shader())
+    let canvas = ui::GpuCanvas::new(fx, cap=2.0)
+    let blur_tmp : signals::Ref[Option[ui::ShaderTarget]] = signals::ref_new(None)
+    let blur_out : signals::Ref[Option[ui::ShaderTarget]] = signals::ref_new(None)
+    let blur_rev = signals::ref_new(-1)
+    let blur_tex_id = signals::ref_new(-1)
+    let origin_ms = hostapi::now()
+    let clock_s = signals::ref_new(0.0)
+    let phase_seen : signals::Ref[comma_app_state::QuickChatOverlayPhase] = signals::ref_new(comma_app_state::QuickChatOverlayPhase::QcClosed)
+    let exit_fired = signals::ref_new(false)
+    let pumping = signals::ref_new(false)
+    let gpu_on = signals::signal(false)
+    let frame_tick = signals::signal(0)
+
+    let current_target = fn() -> Option[ui::ShaderTarget] {
+      match screen_target_by {
+        Some(f) => f()
+        None => screen_target
+      }
+    }
+
+    fx.owns(fn() {
+      match blur_tmp.v { Some(t) => t.destroy(); None => () }
+      match blur_out.v { Some(t) => t.destroy(); None => () }
+      blur_tmp.v = None
+      blur_out.v = None
+      blur_rev.v = -1
+      blur_tex_id.v = -1
+    })
+
+    let ensure_blur = fn(src : ui::ShaderTarget) -> Option[ui::ShaderTarget] {
+      if !src.is_alive() || src.rev() <= 0 {
+        return None
+      }
+      let tid = src.texture_id()
+      if blur_tex_id.v == tid && blur_rev.v == src.rev() {
+        return blur_out.v
+      }
+      let bw = if src.width() / 2 > 1 { src.width() / 2 } else { 1 }
+      let bh = if src.height() / 2 > 1 { src.height() / 2 } else { 1 }
+      let tmp = match blur_tmp.v {
+        Some(t) if t.is_alive() => { t.resize(bw, bh); t }
+        _ => { let t = ui::ShaderTarget::new(bw, bh, float16=false); blur_tmp.v = Some(t); t }
+      }
+      let out = match blur_out.v {
+        Some(t) if t.is_alive() => { t.resize(bw, bh); t }
+        _ => { let t = ui::ShaderTarget::new(bw, bh, float16=false); blur_out.v = Some(t); t }
+      }
+      match blur_pass.get(fx) {
+        Some(sh) => {
+          let sx = 1.0 / bw.to_double()
+          let sy = 1.0 / bh.to_double()
+          let ok1 = sh.run(tmp, uniforms=[sx, 0.0, 0.0, 0.0], inputs=[tid])
+          let ok2 = if ok1 { sh.run(out, uniforms=[0.0, sy, 0.0, 0.0], inputs=[tmp.texture_id()]) } else { false }
+          if ok2 {
+            blur_tex_id.v = tid
+            blur_rev.v = src.rev()
+            Some(out)
+          } else {
+            None
+          }
+        }
+        None => None
+      }
+    }
+
+    let _ = fx.box(fn(img : view::View) -> Unit {
+      let _ = canvas.show_in(img.over(view::Live::Is(true)).points(view::Live::Is(false)))
+    })
+
+    // Sync NameDropEffect state machine with QuickChatState phase & voice level.
+    let sync_phase = fn(st : comma_app_state::QuickChatState, now : Double) -> Unit {
+      effect.set_voice_level(st.voice_level)
+      match preview_phase {
+        Some("send") => {
+          if phase_seen.v != comma_app_state::QuickChatOverlayPhase::QcLeaving(true) {
+            phase_seen.v = comma_app_state::QuickChatOverlayPhase::QcLeaving(true)
+            effect.present(0.0)
+            effect.set_voice_level(st.voice_level)
+            effect.send(1.0)
+          }
+          return
+        }
+        Some("present") => {
+          if phase_seen.v != comma_app_state::QuickChatOverlayPhase::QcListening {
+            phase_seen.v = comma_app_state::QuickChatOverlayPhase::QcListening
+            effect.present(0.0)
+          }
+          effect.set_voice_level(st.voice_level)
+          return
+        }
+        _ => ()
+      }
+      if st.phase != phase_seen.v {
+        let prev = phase_seen.v
+        phase_seen.v = st.phase
+        match st.phase {
+          comma_app_state::QuickChatOverlayPhase::QcClosed => {
+            effect.reset()
+            exit_fired.v = false
+          }
+          comma_app_state::QuickChatOverlayPhase::QcListening
+          | comma_app_state::QuickChatOverlayPhase::QcEditing
+          | comma_app_state::QuickChatOverlayPhase::QcSending =>
+            match prev {
+              comma_app_state::QuickChatOverlayPhase::QcClosed | comma_app_state::QuickChatOverlayPhase::QcLeaving(_) => {
+                exit_fired.v = false
+                effect.present(now)
+              }
+              _ => ()
+            }
+          comma_app_state::QuickChatOverlayPhase::QcLeaving(sent) => {
+            exit_fired.v = false
+            if sent { effect.send(now) } else { effect.cancel(now) }
+          }
+        }
+      }
+    }
+
+    let now_elapsed_s = fn() -> Double {
+      let dt = (hostapi::now() - origin_ms) / 1000.0
+      if dt > clock_s.v { dt } else { clock_s.v + 0.016 }
+    }
+
+    let step : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+    step.v = fn() {
+      if !fx.alive() || preview_time.is_some() {
+        pumping.v = false
+        return
+      }
+      let st = signals::untracked(fn() { model.quick_chat.state.get() })
+      if !st.is_open() {
+        pumping.v = false
+        return
+      }
+      clock_s.v = now_elapsed_s()
+      sync_phase(st, clock_s.v)
+      frame_tick.set(frame_tick.untracked() + 1)
+      match st.phase {
+        comma_app_state::QuickChatOverlayPhase::QcLeaving(_) =>
+          if (ui::reduced_motion() || effect.finished(clock_s.v)) && !exit_fired.v {
+            exit_fired.v = true
+            pumping.v = false
+            on_exit_done()
+            return
+          }
+        _ => ()
+      }
+      let _ = ui::after(fx, 16.0, fn() { (step.v)() }, later=true)
+    }
+
+    fx.reacts(fn() {
+      let st = model.quick_chat.state.get()
+      let (w, h) = fx.laid_size_told().unwrap_or((0.0, 0.0))
+      let tick = frame_tick.get()
+      let (scr_tid, scr_rev) = match current_target() {
+        Some(t) if t.is_alive() => { let _ = t.src(); (t.texture_id(), t.rev()) }
+        _ => (-1, 0)
+      }
+      // Include `tick` and `(scr_tid, scr_rev)` in the observed tuple so Invar's `view.pion` triggers
+      // per-frame redraws during exit shockwave and switches immediately when a new capture generation lands.
+      (st, w, h, scr_tid, scr_rev, tick)
+    }, fn(arg : (comma_app_state::QuickChatState, Double, Double, Int, Int, Int)) {
+      let (st, w, h, _scr_tid, _scr_rev, _tick) = arg
+      if w < 1.0 || h < 1.0 {
+        return
+      }
+      let now = match preview_time {
+        Some(t) => t
+        None => {
+          let dt = (hostapi::now() - origin_ms) / 1000.0
+          if dt > clock_s.v { clock_s.v = dt }
+          clock_s.v
+        }
+      }
+      sync_phase(st, now)
+      let (pw, ph) = signals::untracked(fn() { canvas.pixels(w, h) })
+      let pw_d = pw.to_double()
+      let ph_d = ph.to_double()
+      let stage_w = quick_chat_stage_width(pw_d, ph_d)
+      effect.layout(pw_d, ph_d, stage_w)
+      let mut has_scr = false
+      let mut has_blr = false
+      let ins : Array[Int] = []
+      match signals::untracked(current_target) {
+        Some(t) if t.is_alive() && t.rev() > 0 => {
+          has_scr = true
+          ins.push(t.texture_id())
+          match ensure_blur(t) {
+            Some(bt) => {
+              has_blr = true
+              ins.push(bt.texture_id())
+            }
+            None => ()
+          }
+        }
+        _ => ()
+      }
+      let vals = effect.values(now, has_scr, has_blr)
+      on_frame(vals)
+      if hostapi::layer_supported() && canvas.draw(main_pass, w, h, uniforms=vals.to_uniforms(), inputs=ins) {
+        if !gpu_on.untracked() {
+          gpu_on.set(true)
+        }
+      }
+      if preview_time is None && st.is_open() && !pumping.v {
+        pumping.v = true
+        let _ = ui::after(fx, 16.0, fn() { (step.v)() }, later=true)
+      }
+    })
+
+    // Lightweight gradient fallback when running in headless Tester (where GPU shader hooks are absent).
+    fx.show(fn() { !gpu_on.get() }, fn(flat : view::View) -> Unit {
+      let _ = flat.over(view::Live::Is(true)).points(view::Live::Is(false))
+      let vis = comma_ui::eased_by(flat, fn() {
+        let p = model.quick_chat.state.get().phase
+        p != comma_app_state::QuickChatOverlayPhase::QcClosed && !(p is comma_app_state::QuickChatOverlayPhase::QcLeaving(_))
+      }, comma_tokens::ms_dialog_enter, comma_tokens::ease_smooth_out)
+      let _ = flat.box(fn(g : view::View) -> Unit {
+        let _ = g
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .alpha(view::Live::By(fn() { vis.shown(g) * 0.55 }))
+        .gradient(view::Live::Is(Some(paint_gradient(with_alpha(comma_tokens::palette_brand_900, 0.0), with_alpha(comma_tokens::palette_brand_600, 0.72)))))
+      })
+    })
+  })
+}
+
+// --- Transcript auto-fit font size (1:1 with TranscriptFit.swift) ---------------------------------------------------
+
+fn quick_chat_font_size(text : String) -> Double {
+  let n = text.length()
+  if n <= 36 {
+    20.0
+  } else if n <= 72 {
+    18.5
+  } else if n <= 120 {
+    17.0
+  } else if n <= 180 {
+    15.5
+  } else {
+    15.0
+  }
+}
+
+///|
+/// Resolved Quick Chat resume trigger derived from the same `quickChatShortcut` + `quickChatEnabled` preferences
+/// registered by desktop (`Electron quick-chat.ts:626-656`).
+struct QuickChatResumeTrigger {
+  tap_mod : Option[Int]
+  chord : Option[(Int, Int)]
+  hint_key : String
+}
+
+fn quick_chat_chord_key_code(token : String) -> Int {
+  let t = token.trim().to_string()
+  if t == "Space" || t == "space" || t == " " {
+    return ui::key_space
+  }
+  if t.length() == 1 {
+    let u = t.code_unit_at(0)
+    if u >= 65 && u <= 90 {
+      return ui::key_of_char('a') + (u - 65)
+    }
+    if u >= 97 && u <= 122 {
+      return ui::key_of_char('a') + (u - 97)
+    }
+    if u >= 48 && u <= 57 {
+      return ui::key_of_char('0') + (u - 48)
+    }
+    if t == "," { return ui::key_of_char(',') }
+    if t == "[" { return ui::key_of_char('[') }
+    if t == "]" { return ui::key_of_char(']') }
+    if t == "." { return ui::key_of_char('.') }
+    if t == "/" { return ui::key_of_char('/') }
+    if t == ";" { return ui::key_of_char(';') }
+    if t == "-" { return ui::key_of_char('-') }
+    if t == "=" { return ui::key_of_char('=') }
+  }
+  0
+}
+
+fn quick_chat_resume_trigger(model : comma_app_state::AppModel) -> QuickChatResumeTrigger {
+  let mac = model.platform == comma_app_state::Platform::MacOS
+  if !model.pref_on("quickChatEnabled", true) {
+    return QuickChatResumeTrigger::{ tap_mod: None, chord: None, hint_key: "" }
+  }
+  let raw = model.quick_chat_shortcut().trim().to_string()
+  if raw == "" || raw == "off" {
+    return QuickChatResumeTrigger::{ tap_mod: None, chord: None, hint_key: "" }
+  }
+  if raw.starts_with("tap:") {
+    let m = raw.slice(4, raw.length()).to_string()
+    let tap_mod = if m == "meta" || m == "cmd" {
+      Some(ui::mod_cmd)
+    } else if m == "control" || m == "ctrl" {
+      Some(ui::mod_ctrl)
+    } else if m == "alt" || m == "option" {
+      Some(ui::mod_alt)
+    } else if m == "shift" {
+      Some(ui::mod_shift_key)
+    } else {
+      None
+    }
+    let caps = comma_app_state::accel_caps(raw, model.platform)
+    let hint_key = if caps.length() > 0 { caps[0] } else { "" }
+    return QuickChatResumeTrigger::{ tap_mod, chord: None, hint_key }
+  }
+  // Chord preset (e.g. `Alt+Space`): NEVER allow bare single-modifier resume; match only the configured chord.
+  let mut mods = 0
+  let mut key_code = 0
+  for part in raw.split("+") {
+    let p = part.trim().to_string()
+    if p == "Ctrl" || p == "Control" || p == "control" || p == "ctrl" {
+      mods = mods | ui::mod_ctrl
+    } else if p == "Alt" || p == "Option" || p == "alt" || p == "option" {
+      mods = mods | ui::mod_alt
+    } else if p == "Shift" || p == "shift" {
+      mods = mods | ui::mod_shift_key
+    } else if p == "Cmd" || p == "Meta" || p == "Super" || p == "meta" || p == "cmd" {
+      mods = mods | ui::mod_cmd
+    } else if p == "CmdOrCtrl" {
+      mods = mods | (if mac { ui::mod_cmd } else { ui::mod_ctrl })
+    } else if p != "" {
+      key_code = quick_chat_chord_key_code(p)
+    }
+  }
+  let chord = if mods != 0 && key_code != 0 { Some((mods, key_code)) } else { None }
+  let caps = comma_app_state::accel_caps(raw, model.platform)
+  let hint_key = caps.join(if mac { "" } else { "+" })
+  QuickChatResumeTrigger::{ tap_mod: None, chord, hint_key }
+}
+
+fn quick_chat_status_label(st : comma_app_state::QuickChatState, model : comma_app_state::AppModel) -> (String, Bool) {
+  let platform = model.platform
+  if st.error_banner != "" {
+    let key = if st.error_banner == "quick_chat_send_failed" && platform == comma_app_state::Platform::Windows {
+      "quick_chat_send_failed_windows"
+    } else {
+      st.error_banner
+    }
+    return (msg(key), true)
+  }
+  if st.phase == comma_app_state::QuickChatOverlayPhase::QcSending {
+    return (msg("quick_chat_preparing"), false)
+  }
+  let resume_hint = fn() -> String {
+    let hint = quick_chat_resume_trigger(model).hint_key
+    if hint != "" { msg("quick_chat_resume", args=[("key", hint)]) } else { "" }
+  }
+  match st.mic_status {
+    comma_app_state::QuickChatMicStatus::QcMicDenied =>
+      (msg(if platform == comma_app_state::Platform::Windows { "quick_chat_microphone_denied_windows" } else { "quick_chat_microphone_denied" }), true)
+    comma_app_state::QuickChatMicStatus::QcMicUnavailable => (msg("quick_chat_speech_unavailable"), false)
+    comma_app_state::QuickChatMicStatus::QcMicMuted => (resume_hint(), false)
+    comma_app_state::QuickChatMicStatus::QcMicStarting
+    | comma_app_state::QuickChatMicStatus::QcMicLive
+    | comma_app_state::QuickChatMicStatus::QcMicClips => (msg("quick_chat_listening"), false)
+    comma_app_state::QuickChatMicStatus::QcMicOff => (resume_hint(), false)
+  }
+}
+
+fn quick_chat_workspace_label(model : comma_app_state::AppModel, ws_id : String) -> String {
+  let spaces = model.ui.workspaces.get()
+  for w in spaces {
+    if w.id == ws_id {
+      return if w.name != "" { w.name } else { w.id }
+    }
+  }
+  if spaces.length() > 0 {
+    if spaces[0].name != "" { spaces[0].name } else { spaces[0].id }
+  } else {
+    let acct = model.account.get()
+    if acct.workspace != "" { acct.workspace } else { "Personal" }
+  }
+}
+
+// --- Interactive floating Quick Chat panel --------------------------------------------------------------------------
+
+///|
+/// Mounts the interactive Quick Chat floating panel inside `parent` (TranscriptEditor, live status/voice meter,
+/// explicit target workspace switcher, mic toggle, close and primary send buttons).
+pub fn quick_chat_panel_node(
+  parent : view::View,
+  model : comma_app_state::AppModel,
+  auto_focus~ : Bool = true,
+) -> Unit {
+  let field = ui::Field::new(text=signals::untracked(fn() { model.quick_chat.state.get().text }))
+  let field_view : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let prev_mods = signals::ref_new(0)
+  let mod_down_ms = signals::ref_new(0.0)
+  let mod_cancelled = signals::ref_new(false)
+  let downs_at_mod = signals::ref_new(0)
+  let key_down_seq_at_mod = signals::ref_new(0)
+  // Live set of currently held non-modifier keys (`ModifierTapMonitor.swift:100-111` `anyKeyHeld()` parity):
+  // combines view-level `held_non_mod_keys` with host-level physical `ui::non_mod_keys_held()` (`invar#804`)
+  // and monotonic `ui::non_mod_key_down_seq()` (`invar#806`) so BOTH held keys (e.g. holding `A` while tapping
+  // `Shift`) AND keys pressed+released completely between modifier edges without logical/text callbacks (e.g.
+  // empty-clipboard `⌘V`, empty-selection `⌘C`, empty-undo `⌘Z`) are observed and suppress standalone tap resume.
+  let held_non_mod_keys : Map[Int, Bool] = Map::new()
+  let any_non_mod_held = fn() -> Bool {
+    held_non_mod_keys.length() > 0 || ui::non_mod_keys_held() > 0
+  }
+  let cancel_mod_tap = fn() {
+    mod_down_ms.v = 0.0
+    mod_cancelled.v = true
+  }
+  let _ = parent.box(fn(stage : view::View) -> Unit {
+    let _ = stage
+    .over(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::End))
+    .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_xl, comma_tokens::space_xl, 44.0)))
+    // Query BEFORE focused `ui::field` consumes `⌘/Ctrl + A/C/V/X` or other shortcuts (`ModifierTapMonitor.swift:131-141`).
+    .on_key_first(fn(k : view::Key) -> Bool {
+      if k.code != 0 {
+        held_non_mod_keys.set(k.code, true)
+        cancel_mod_tap()
+      }
+      if k.code == ui::key_escape && k.mods == 0 {
+        let st = signals::untracked(fn() { model.quick_chat.state.get() })
+        if st.workspace_picker_open {
+          model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleWorkspacePicker))
+        } else {
+          model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+        }
+        return true
+      }
+      let st = signals::untracked(fn() { model.quick_chat.state.get() })
+      if st.phase == comma_app_state::QuickChatOverlayPhase::QcEditing && k.code != 0 {
+        let trig = signals::untracked(fn() { quick_chat_resume_trigger(model) })
+        match trig.chord {
+          Some((c_mods, c_code)) if k.code == c_code && k.mods == c_mods => {
+            model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+            return true
+          }
+          _ => ()
+        }
+      }
+      false
+    })
+    .on_wheel_moves(fn(_w : view::Wheel) -> Bool {
+      cancel_mod_tap()
+      false
+    })
+
+    // Any pointer press anywhere in the window (including inside the editor) cancels a standalone modifier tap.
+    stage.reacts(fn() { stage.window_downs() }, fn(_n : Int) {
+      cancel_mod_tap()
+    }, at_start=false)
+
+    // Window focus loss clears held non-modifier keys (OS may not deliver key_up after blur) and cancels pending tap.
+    stage.reacts(fn() { ui::this_window_focused() }, fn(focused : Bool) {
+      if !focused {
+        held_non_mod_keys.clear()
+        cancel_mod_tap()
+      }
+    }, at_start=false)
+
+    // Any non-modifier key release removes it from `held_non_mod_keys` and cancels any in-progress modifier tap.
+    let drop_key_up = ui::on_window_key_up(fn(code : Int, _mods : Int) -> Bool {
+      if code != 0 {
+        held_non_mod_keys.remove(code)
+        cancel_mod_tap()
+      }
+      false
+    })
+    let _ = stage.on_leaving(fn() {
+      held_non_mod_keys.clear()
+      drop_key_up()
+    })
+
+    // Single tap of the configured Quick Chat tap modifier while editing resumes dictation from the current draft
+    // ONLY when the user configured a tap modifier (disabled in chord/off modes), `held_non_mod_keys.is_empty()` at
+    // both press and release (`ModifierTapMonitor.swift:100-111`), and zero other keys/clicks/scrolls/edits intervened.
+    stage.reacts(fn() { ui::key_modifiers() }, fn(now : Int) {
+      let prev = prev_mods.v
+      prev_mods.v = now
+      let st = signals::untracked(fn() { model.quick_chat.state.get() })
+      if st.phase != comma_app_state::QuickChatOverlayPhase::QcEditing {
+        cancel_mod_tap()
+        return
+      }
+      let resume_mod = match signals::untracked(fn() { quick_chat_resume_trigger(model).tap_mod }) {
+        Some(m) => m
+        None => {
+          cancel_mod_tap()
+          return
+        }
+      }
+      let others_prev = prev - (prev & resume_mod)
+      let others_now = now - (now & resume_mod)
+      if others_prev != 0 || others_now != 0 {
+        cancel_mod_tap()
+        return
+      }
+      let was = (prev & resume_mod) != 0
+      let is_on = (now & resume_mod) != 0
+      let t = hostapi::now()
+      if !was && is_on {
+        if any_non_mod_held() {
+          cancel_mod_tap()
+        } else {
+          mod_down_ms.v = t
+          mod_cancelled.v = false
+          downs_at_mod.v = signals::untracked(fn() { stage.window_downs() })
+          key_down_seq_at_mod.v = ui::non_mod_key_down_seq()
+        }
+      } else if was && !is_on {
+        let down = mod_down_ms.v
+        let cancelled = mod_cancelled.v
+        let down_seq = key_down_seq_at_mod.v
+        mod_down_ms.v = 0.0
+        mod_cancelled.v = false
+        let downs_now = signals::untracked(fn() { stage.window_downs() })
+        let held_now = signals::untracked(fn() { stage.window_held() })
+        if !cancelled &&
+           down > 0.0 &&
+           t - down <= 400.0 &&
+           !any_non_mod_held() &&
+           ui::non_mod_key_down_seq() == down_seq &&
+           downs_now == downs_at_mod.v &&
+           !held_now {
+          model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Open))
+        }
+      } else if was && is_on && (any_non_mod_held() || ui::non_mod_key_down_seq() != key_down_seq_at_mod.v) {
+        cancel_mod_tap()
+      }
+    }, at_start=false)
+
+    let entered = comma_ui::eased_by(stage, fn() {
+      let p = model.quick_chat.state.get().phase
+      p != comma_app_state::QuickChatOverlayPhase::QcClosed && !(p is comma_app_state::QuickChatOverlayPhase::QcLeaving(_))
+    }, comma_tokens::ms_dialog_enter, comma_tokens::ease_smooth_out)
+
+    // Keep ui::Field synced with external voice transcripts or draft restoration without breaking caret.
+    stage.reacts(fn() { model.quick_chat.state.get() }, fn(st : comma_app_state::QuickChatState) {
+      if field.text() != st.text {
+        field.set(st.text)
+      }
+      if auto_focus && st.is_open() && !(st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_)) {
+        match field_view.v {
+          Some(fv) if fv.alive() => { let _ = fv.ask_focus() }
+          _ => ()
+        }
+      }
+    })
+
+    // Workspace picker menu floats cleanly right above the capsule when toggled open (never during QcSending).
+    stage.show(fn() {
+      let st = model.quick_chat.state.get()
+      st.is_open() && !(st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_)) && st.phase != comma_app_state::QuickChatOverlayPhase::QcSending && st.workspace_picker_open
+    }, fn(pop_wrap : view::View) -> Unit {
+      let _ = pop_wrap
+      .width(view::Live::Is(Some(580.0)))
+      .row(view::Live::Is(true))
+      .lies_along(view::Live::Is(view::Lies::End))
+      .padding(view::Live::Is((0.0, 0.0, 0.0, comma_tokens::space_sm)))
+      let _ = pop_wrap.box(fn(menu : view::View) -> Unit {
+        let _ = menu
+        .min_width(view::Live::Is(Some(220.0)))
+        .max_width(view::Live::Is(Some(300.0)))
+        .padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs, comma_tokens::space_xs)))
+        .gap(view::Live::Is(2.0))
+        comma_ui::face(
+          menu,
+          fn() { comma_tokens::radius_lg },
+          fn() { if comma_ui::is_dark() { 0x181A20F2L } else { 0xFFFFFFF5L } },
+          edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF22L } else { 0x0F172A1AL }) },
+          shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
+        )
+        let spaces = signals::untracked(fn() { model.ui.workspaces.get() })
+        for ws in spaces {
+          let ws_id = ws.id
+          let ws_name = if ws.name != "" { ws.name } else { ws.id }
+          let _ = comma_ui::plain_button_node(
+            menu,
+            fn() { ws_name },
+            fn() {
+              model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SelectWorkspace(ws_id)))
+            },
+            fn(item : view::View) -> Unit {
+              let selected = fn() {
+                let cur = model.quick_chat.state.get().workspace_id
+                if cur != "" { cur == ws_id } else { model.ui.workspace_id.get() == ws_id }
+              }
+              let _ = item
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Between))
+              .gap(view::Live::Is(comma_tokens::space_sm))
+              .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
+              comma_ui::face(
+                item,
+                fn() { comma_tokens::radius_md },
+                fn() {
+                  if selected() {
+                    if comma_ui::is_dark() { 0xFFFFFF18L } else { 0x0F172A0EL }
+                  } else {
+                    0L
+                  }
+                },
+              )
+              let _ = item.box(fn(lbl : view::View) -> Unit {
+                let _ = lbl
+                .words(view::Live::Is(ws_name), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_medium))
+                .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+              })
+              item.show(selected, fn(chk : view::View) -> Unit {
+                let _ = comma_ui::icon_node(chk, comma_icons::outlined_checkmark_1_small, 14.0, fn() { comma_ui::colors().fg_brand_primary })
+              })
+            },
+            hover_ground=false,
+          )
+        }
+      })
+    })
+
+    // Main floating Quick Chat glass capsule.
+    let _ = stage.box(fn(card : view::View) -> Unit {
+      let _ = card
+      .width(view::Live::Is(Some(580.0)))
+      .padding(view::Live::Is((20.0, 16.0, 20.0, 14.0)))
+      .gap(view::Live::Is(12.0))
+      .alpha(view::Live::By(fn() { entered.shown(card) }))
+      .shift(view::Live::By(fn() { (0.0, (1.0 - entered.shown(card)) * 18.0) }))
+      comma_ui::face(
+        card,
+        fn() { 22.0 },
+        fn() { if comma_ui::is_dark() { 0x12141AE8L } else { 0xFFFFFFEBL } },
+        edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF26L } else { 0x0F172A18L }) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xl, comma_tokens::shadow_dark_xl) },
+      )
+
+      // Top bar: status / voice pulse pill on left, workspace switcher pill on right.
+      let _ = card.box(fn(top : view::View) -> Unit {
+        let _ = top
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Between))
+        .gap(view::Live::Is(comma_tokens::space_sm))
+
+        // Left: live status indicator + voice energy bar.
+        let _ = top.box(fn(status_row : view::View) -> Unit {
+          let _ = status_row
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(8.0))
+
+          let _ = status_row.box(fn(dot : view::View) -> Unit {
+            let _ = dot
+            .width(view::Live::By(fn() {
+              let st = model.quick_chat.state.get()
+              Some(if st.mic_status.is_active() { 8.0 + st.voice_level * 6.0 } else { 7.0 })
+            }))
+            .height(view::Live::Is(Some(7.0)))
+            comma_ui::face(
+              dot,
+              fn() { 999.0 },
+              fn() {
+                let st = model.quick_chat.state.get()
+                if st.error_banner != "" || st.mic_status == comma_app_state::QuickChatMicStatus::QcMicDenied {
+                  comma_ui::colors().fg_error_primary
+                } else if st.mic_status.is_active() {
+                  comma_ui::colors().fg_brand_primary
+                } else {
+                  comma_ui::colors().text_quaternary
+                }
+              },
+            )
+          })
+
+          let _ = status_row.box(fn(lbl : view::View) -> Unit {
+            let _ = lbl
+            .words(
+              view::Live::By(fn() {
+                let st = model.quick_chat.state.get()
+                quick_chat_status_label(st, model).0
+              }),
+              look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium),
+            )
+            .ink(view::Live::By(fn() {
+              let st = model.quick_chat.state.get()
+              let (_, is_err) = quick_chat_status_label(st, model)
+              if is_err { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_secondary }
+            }))
+          })
+        })
+
+        // Right: target workspace switcher pill (locked during QcSending so a prepared message cannot be retargeted).
+        let _ = comma_ui::plain_button_node(
+          top,
+          fn() {
+            let st = model.quick_chat.state.get()
+            quick_chat_workspace_label(model, st.workspace_id)
+          },
+          fn() {
+            let st = signals::untracked(fn() { model.quick_chat.state.get() })
+            if st.phase != comma_app_state::QuickChatOverlayPhase::QcSending {
+              model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleWorkspacePicker))
+            }
+          },
+          fn(ws_btn : view::View) -> Unit {
+            let _ = ws_btn
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(4.0))
+            .padding(view::Live::Is((10.0, 4.0, 8.0, 4.0)))
+            .alpha(view::Live::By(fn() {
+              if model.quick_chat.state.get().phase == comma_app_state::QuickChatOverlayPhase::QcSending { 0.55 } else { 1.0 }
+            }))
+            comma_ui::face(
+              ws_btn,
+              fn() { 999.0 },
+              fn() { if comma_ui::is_dark() { 0xFFFFFF14L } else { 0x0F172A0BL } },
+              edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF1FL } else { 0x0F172A14L }) },
+            )
+            let _ = ws_btn.box(fn(wlbl : view::View) -> Unit {
+              let _ = wlbl
+              .words(
+                view::Live::By(fn() {
+                  let st = model.quick_chat.state.get()
+                  quick_chat_workspace_label(model, st.workspace_id)
+                }),
+                look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium),
+              )
+              .ink(view::Live::By(fn() { comma_ui::colors().text_secondary }))
+            })
+            let _ = comma_ui::icon_node(ws_btn, comma_icons::outlined_chevron_down_small, 12.0, fn() { comma_ui::colors().text_tertiary })
+          },
+          disabled=fn() { model.quick_chat.state.get().phase == comma_app_state::QuickChatOverlayPhase::QcSending },
+          hover_ground=false,
+        )
+      })
+
+      // Staged attachment row bound explicitly to Quick Chat's active target workspace (`__quick_chat__:<ws_id>`),
+      // completely isolated from the main window's `"home"` composer and across workspace switches.
+      let qc_ws_live = fn() -> String {
+        let st = model.quick_chat.state.get()
+        match st.pending_prep {
+          Some(p) if p.workspace_id != "" => return p.workspace_id
+          _ => ()
+        }
+        if st.workspace_id != "" {
+          st.workspace_id
+        } else {
+          let active = model.ui.workspace_id.get()
+          if active != "" {
+            active
+          } else {
+            let spaces = model.ui.workspaces.get()
+            if spaces.length() > 0 { spaces[0].id } else { "" }
+          }
+        }
+      }
+      let qc_thread_live = fn() -> String {
+        comma_app_state::quick_chat_thread_for(qc_ws_live())
+      }
+      let qc_thread_now = fn() -> String {
+        comma_app_state::quick_chat_thread_for(model.quick_chat_workspace())
+      }
+      let told_layer = chat_layer()
+      let qc_layer = fn() { layer_over(card, told_layer) }
+      let qc_has_files = fn() -> Bool {
+        for f in staged_files(model, qc_thread_live()) {
+          if f.state != StagedState::StagedFailed {
+            return true
+          }
+        }
+        false
+      }
+      let qc_has_failed = fn() -> Bool {
+        for f in staged_files(model, qc_thread_live()) {
+          if f.state == StagedState::StagedFailed {
+            return true
+          }
+        }
+        false
+      }
+      let submit_quick_chat = fn() {
+        if signals::untracked(qc_has_failed) {
+          return
+        }
+        let thr = signals::untracked(qc_thread_now)
+        let pasted = signals::untracked(fn() { model.pasted_for(thr) })
+        let picked = signals::untracked(fn() { model.attachments_for(thr) })
+        let preps = signals::untracked(fn() { preparing_for(thr) })
+        let ordered : Array[(Int, comma_app_state::QuickChatAttachment)] = []
+        for d in pasted.items {
+          let rp = match d.status {
+            comma_app_state::AttachmentStatus::Uploaded(path) => path
+            _ => ""
+          }
+          ordered.push((model.attachment_order_of(d.key), comma_app_state::QuickChatAttachment::{ name: d.name, upload_key: d.key, ready_path: rp }))
+        }
+        for a in picked {
+          let pk = comma_app_state::picked_key(a.id)
+          match a.stage {
+            comma_app_state::AttachStage::Attached(path) =>
+              ordered.push((model.attachment_order_of(pk), comma_app_state::QuickChatAttachment::{ name: a.name, upload_key: pk, ready_path: path }))
+            comma_app_state::AttachStage::Attaching =>
+              ordered.push((model.attachment_order_of(pk), comma_app_state::QuickChatAttachment::{ name: a.name, upload_key: pk, ready_path: "" }))
+            comma_app_state::AttachStage::AttachRefused(_) => ()
+          }
+        }
+        for p in preps {
+          ordered.push((model.attachment_order_of(p.key), comma_app_state::QuickChatAttachment::{ name: p.name, upload_key: p.key, ready_path: "" }))
+        }
+        let mut i = 1
+        while i < ordered.length() {
+          let cur = ordered[i]
+          let mut j = i - 1
+          while j >= 0 && ordered[j].0 > cur.0 {
+            ordered[j + 1] = ordered[j]
+            j = j - 1
+          }
+          ordered[j + 1] = cur
+          i = i + 1
+        }
+        let files : Array[comma_app_state::QuickChatAttachment] = []
+        for item in ordered {
+          files.push(item.1)
+        }
+        // Never remove staged tiles or cancel uploads here: `comma_app_state` emits `ClearStaged`
+        // strictly AFTER Core takes ownership (never during dictation finalization or validation rejection).
+        model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SubmitPayload(files)))
+      }
+
+      card.show(fn() { staged_files(model, qc_thread_live()).length() > 0 }, fn(wrap : view::View) -> Unit {
+        wrap.switch_by(qc_thread_live, fn(slot : view::View, thr : String) -> Unit {
+          staged_row(slot, field, model, thr, qc_layer, fn(id : Int) {
+            for x in signals::untracked(fn() { model.snippets_for(thr) }) {
+              if x.id == id {
+                model.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveSnippet(id))))
+                let d = signals::untracked(fn() { field.text() })
+                let next = if d == "" { x.text } else { d + "\n\n" + x.text }
+                field.set(next)
+                model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText(next)))
+                field.focus()
+              }
+            }
+          })
+        })
+      })
+
+      // Center: Auto-fitting TranscriptEditor (20pt -> 15pt on 26px leading, direct typing OR live voice transcript).
+      let _ = card.box(fn(editor_wrap : view::View) -> Unit {
+        let _ = editor_wrap
+        .min_height(view::Live::Is(Some(32.0)))
+        .max_height(view::Live::Is(Some(164.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        let tf = ui::field(
+          editor_wrap,
+          field,
+          placeholder=msg("quick_chat_listening"),
+          label=msg("settings_quick_chat"),
+          min_lines=1,
+          max_lines=6,
+          enter_sends=true,
+          edited=fn(next : String) {
+            cancel_mod_tap()
+            model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SetText(next)))
+          },
+          submitted=fn(_s : String) {
+            submit_quick_chat()
+          },
+          files=fn(fs : Array[(String, Bytes)]) {
+            let thr = qc_thread_now()
+            match composer_files_drop.v {
+              Some(take) => take(thr, fs)
+              None => attach_files(model, fs, true, thread=thr)
+            }
+          },
+          size_by=fn() { quick_chat_font_size(model.quick_chat.state.get().text) },
+          line=26.0,
+          colors_by=fn() {
+            let c = comma_ui::colors()
+            (c.text_primary, c.text_placeholder, c.fg_brand_primary)
+          },
+        )
+        let _ = ui::paths_into(
+          card,
+          field,
+          fn(paths : Array[ui::DroppedPath]) {
+            let thr = qc_thread_now()
+            match composer_path_drop.v {
+              Some(take) => take(thr, paths)
+              None => ()
+            }
+          },
+          takes=fn() { composer_path_drop.v is Some(_) },
+        )
+        let _ = tf
+        .grow(view::Live::Is(1.0))
+        .presses(view::Live::Is(true))
+        .focusable(view::Live::Is(true), keys=0)
+        .cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+        .on_key(fn(k : view::Key) -> Bool {
+          if k.code != 0 {
+            cancel_mod_tap()
+          }
+          if k.code == ui::key_escape && k.mods == 0 {
+            model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+            true
+          } else {
+            false
+          }
+        })
+        field_view.v = Some(tf)
+      })
+
+      // Bottom row: byte count hint (when near/over cap) + Mic / Close / Send action buttons.
+      let _ = card.box(fn(foot : view::View) -> Unit {
+        let _ = foot
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Between))
+        .gap(view::Live::Is(comma_tokens::space_sm))
+
+        // Left: subtle mic toggle button + optional byte cap counter.
+        let _ = foot.box(fn(left : view::View) -> Unit {
+          let _ = left
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(10.0))
+
+          let _ = comma_ui::plain_button_node(
+            left,
+            fn() { msg("ui_ai_add_attachment") },
+            fn() {
+              let thr = qc_thread_now()
+              model.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPickFor(thr, comma_app_state::PickFor::PickAttach)))
+            },
+            fn(add_btn : view::View) -> Unit {
+              let _ = add_btn
+              .width(view::Live::Is(Some(32.0)))
+              .height(view::Live::Is(Some(32.0)))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              comma_ui::face(
+                add_btn,
+                fn() { 999.0 },
+                fn() { if comma_ui::is_dark() { 0xFFFFFF12L } else { 0x0F172A0AL } },
+                edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF1FL } else { 0x0F172A14L }) },
+              )
+              let _ = comma_ui::icon_node(add_btn, comma_icons::outlined_plus_small, 15.0, fn() { comma_ui::colors().text_secondary })
+            },
+            hover_ground=false,
+          )
+
+          let active = fn() { model.quick_chat.state.get().mic_status.is_active() }
+          let _ = comma_ui::plain_button_node(
+            left,
+            fn() {
+              if active() {
+                msg("quick_chat_listening")
+              } else {
+                let hint = quick_chat_resume_trigger(model).hint_key
+                if hint != "" { msg("quick_chat_resume", args=[("key", hint)]) } else { msg("settings_quick_chat") }
+              }
+            },
+            fn() {
+              model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::ToggleMic))
+            },
+            fn(mic_btn : view::View) -> Unit {
+              let _ = mic_btn
+              .width(view::Live::Is(Some(32.0)))
+              .height(view::Live::Is(Some(32.0)))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              comma_ui::face(
+                mic_btn,
+                fn() { 999.0 },
+                fn() {
+                  if active() {
+                    with_alpha(comma_ui::colors().fg_brand_primary, 0.16)
+                  } else if comma_ui::is_dark() {
+                    0xFFFFFF12L
+                  } else {
+                    0x0F172A0AL
+                  }
+                },
+                edge=fn() {
+                  if active() {
+                    (1.0, with_alpha(comma_ui::colors().fg_brand_primary, 0.45))
+                  } else {
+                    (1.0, if comma_ui::is_dark() { 0xFFFFFF1FL } else { 0x0F172A14L })
+                  }
+                },
+              )
+              mic_btn.switch_by(fn() { if active() { 1 } else { 0 } }, fn(slot : view::View, on : Int) -> Unit {
+                let ic = if on == 1 { comma_icons::filled_microphone } else { comma_icons::filled_microphone_off }
+                let _ = comma_ui::icon_node(slot, ic, 15.0, fn() {
+                  if on == 1 { comma_ui::colors().fg_brand_primary } else { comma_ui::colors().text_secondary }
+                })
+              })
+            },
+            hover_ground=false,
+          )
+
+          // Show byte counter only when approaching or exceeding the 16 KB cap.
+          left.show(fn() {
+            comma_app_state::quick_chat_text_bytes(model.quick_chat.state.get().text) > 12000
+          }, fn(cnt : view::View) -> Unit {
+            let _ = cnt
+            .words(
+              view::Live::By(fn() {
+                let n = comma_app_state::quick_chat_text_bytes(model.quick_chat.state.get().text)
+                "\{n} / \{comma_app_state::QUICK_CHAT_TEXT_MAX_BYTES}"
+              }),
+              look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_medium),
+            )
+            .ink(view::Live::By(fn() {
+              let n = comma_app_state::quick_chat_text_bytes(model.quick_chat.state.get().text)
+              if n > comma_app_state::QUICK_CHAT_TEXT_MAX_BYTES { comma_ui::colors().text_error_primary } else { comma_ui::colors().text_tertiary }
+            }))
+          })
+        })
+
+        // Right: Close (secondary round 32px) + Send (primary round 32px), matching QuickChatControls.swift.
+        let _ = foot.box(fn(right : view::View) -> Unit {
+          let _ = right
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(10.0))
+
+          let _ = comma_ui::plain_button_node(
+            right,
+            fn() { msg("quick_chat_close") },
+            fn() {
+              model.act(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::Close))
+            },
+            fn(close_btn : view::View) -> Unit {
+              let _ = close_btn
+              .width(view::Live::Is(Some(32.0)))
+              .height(view::Live::Is(Some(32.0)))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              comma_ui::face(
+                close_btn,
+                fn() { 999.0 },
+                fn() { if comma_ui::is_dark() { 0xFFFFFF14L } else { 0x0F172A0CL } },
+                edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF22L } else { 0x0F172A18L }) },
+              )
+              let _ = comma_ui::icon_node(close_btn, comma_icons::outlined_cross_medium, 14.0, fn() { comma_ui::colors().text_secondary })
+            },
+            hover_ground=false,
+          )
+
+          let can_send = fn() {
+            let st = model.quick_chat.state.get()
+            let trimmed = st.text.trim().to_string()
+            (trimmed != "" || qc_has_files()) &&
+            !qc_has_failed() &&
+            comma_app_state::quick_chat_text_bytes(trimmed) <= comma_app_state::QUICK_CHAT_TEXT_MAX_BYTES &&
+            !(st.phase is comma_app_state::QuickChatOverlayPhase::QcLeaving(_))
+          }
+          let _ = comma_ui::plain_button_node(
+            right,
+            fn() { msg("quick_chat_send") },
+            fn() {
+              if can_send() {
+                submit_quick_chat()
+              }
+            },
+            fn(send_btn : view::View) -> Unit {
+              let _ = send_btn
+              .width(view::Live::Is(Some(32.0)))
+              .height(view::Live::Is(Some(32.0)))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .lies_along(view::Live::Is(view::Lies::Middle))
+              .alpha(view::Live::By(fn() { if can_send() { 1.0 } else { 0.42 } }))
+              comma_ui::face(
+                send_btn,
+                fn() { 999.0 },
+                fn() { comma_ui::colors().bg_brand_solid },
+              )
+              let _ = comma_ui::icon_node(send_btn, comma_icons::outlined_arrow_up, 15.0, fn() { 0xFFFFFFFFL })
+            },
+            disabled=fn() { !can_send() },
+            hover_ground=false,
+          )
+        })
+      })
+    })
+  })
+}
+
+///|
+/// Self-contained preview scene combining a realistic desktop backdrop, the live NameDrop GPU glow shader,
+/// and the interactive Quick Chat floating panel (used for deterministic 2x Light/Dark offscreen rendering).
+pub fn quick_chat_preview_scene(
+  root : view::View,
+  model : comma_app_state::AppModel,
+  preview_time~ : Double = 1.6,
+  preview_phase~ : String = "present",
+) -> Unit {
+  let _ = root.box(fn(bg : view::View) -> Unit {
+    let _ = bg
+    .over(view::Live::Is(true))
+    .gradient(view::Live::By(fn() {
+      Some(if comma_ui::is_dark() {
+        paint_gradient(0x0E131FFFL, 0x1A2438FFL)
+      } else {
+        paint_gradient(0xE8EEF7FFL, 0xCEDAEBFFL)
+      })
+    }))
+    // Subtle mock desktop app window in background so transparency & NameDrop glow read clearly.
+    let _ = bg.box(fn(desk : view::View) -> Unit {
+      let _ = desk
+      .over(view::Live::Is(true), edges=(Some(88.0), Some(48.0), Some(88.0), Some(140.0)))
+      .padding(view::Live::Is((24.0, 20.0, 24.0, 20.0)))
+      .gap(view::Live::Is(12.0))
+      comma_ui::face(
+        desk,
+        fn() { 16.0 },
+        fn() { if comma_ui::is_dark() { 0x161B26D8L } else { 0xFFFFFFD8L } },
+        edge=fn() { (1.0, if comma_ui::is_dark() { 0xFFFFFF18L } else { 0x0F172A14L }) },
+      )
+      let _ = desk.box(fn(hdr : view::View) -> Unit {
+        let _ = hdr
+        .words(view::Live::Is("Comma Workspace"), look=comma_ui::words_in(comma_tokens::type_regular, weight=comma_tokens::weight_semibold))
+        .ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+      })
+      let _ = desk.box(fn(sub : view::View) -> Unit {
+        let _ = sub
+        .words(view::Live::Is("Quarterly metrics and release checklist ready for review."), look=comma_ui::words_in(comma_tokens::type_small))
+        .ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+      })
+    })
+    quick_chat_effect_node(bg, model, preview_time=Some(preview_time), preview_phase=Some(preview_phase))
+    quick_chat_panel_node(bg, model, auto_focus=false)
+  })
+}

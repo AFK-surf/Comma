@@ -1,10 +1,14 @@
 // The native hosts' shared parts, each against the Electron app's contract it takes (named in each test).
 
+import "comma_app"
 import "comma_app_state"
 import "comma_bridge"
 import "comma_core"
 import "comma_protocol"
+import "comma_ui"
+import "hostapi"
 import "json"
+import "pixels"
 import "signals"
 import "ui"
 import "view"
@@ -58,21 +62,22 @@ fn attached(b : comma_bridge::Bridge) -> Array[String] {
   out
 }
 
-test "attachments: a message takes at most 8 files of at most 10 MB, a folder's entry and an empty file left out" {
-  let files : Array[(String, Bytes)] = [("a.txt", bytes_of(3)), ("big.bin", Bytes::new(ATTACH_FILE_MAX + 1)), ("dir/", Bytes::new(0)), ("empty.txt", Bytes::new(0))]
-  for i in 0..<8 {
-    files.push(("f" + i.to_string() + ".txt", bytes_of(2)))
+test "attachments: a message takes up to 50 files up to 512 MiB, a folder's entry and an empty file left out" {
+  let files : Array[(String, Bytes)] = [("a.txt", bytes_of(3)), ("big.dmg", Bytes::new(ATTACH_FILE_MAX + 1)), ("dir/", Bytes::new(0)), ("empty.txt", Bytes::new(0))]
+  for i in 0..<12 {
+    files.push(("f" + i.to_string() + ".zip", bytes_of(2)))
   }
   let a = admit_files(1, files)
-  let names : Array[String] = []
-  for t in a.taken {
-    names.push(t.0)
-  }
-  debug_assert(names == ["a.txt", "f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt"], "8 in all with the one already on the message, in order: " + names.join(","))
-  debug_assert(a.refused.contains(Refusal::TooLarge("big.bin", ATTACH_FILE_MAX + 1)) && a.refused.contains(Refusal::Folder("dir/")) && a.refused.contains(Refusal::Empty("empty.txt")), "each refusal says why")
-  debug_assert(a.refused.contains(Refusal::TooMany("f6.txt")) && a.refused.contains(Refusal::TooMany("f7.txt")), "past 8 refused")
-  debug_assert(admit_files(0, [("exact.bin", Bytes::new(ATTACH_FILE_MAX))]).taken.length() == 1, "exactly 10 MB is taken")
-  debug_assert(refusal_words(a.refused).contains("over 10 MB") && refusal_words([]) == "", "the notice says the bounds")
+  debug_assert(a.taken.length() == 14, "all 14 valid files (including >10 MB .dmg and 12 .zip) taken: " + a.taken.length().to_string())
+  debug_assert(a.refused.contains(Refusal::Folder("dir/")) && a.refused.contains(Refusal::Empty("empty.txt")), "folder and empty refused")
+  let (_, loc_refused) = admit_local_paths(49, [
+    LocalDroppedFile::{ name: "last.dmg", path: "/tmp/last.dmg", size: ATTACH_STREAM_MAX, dir: false },
+    LocalDroppedFile::{ name: "past50.zip", path: "/tmp/past50.zip", size: 1024L, dir: false },
+    LocalDroppedFile::{ name: "huge.iso", path: "/tmp/huge.iso", size: ATTACH_STREAM_MAX + 1L, dir: false },
+  ])
+  debug_assert(loc_refused.contains(Refusal::TooMany("past50.zip")) && loc_refused.contains(Refusal::TooLarge("huge.iso", ATTACH_STREAM_MAX + 1L)), "50-file and 512 MiB caps enforced")
+  let words = refusal_words(loc_refused)
+  debug_assert(words.contains("over 512 MB") && words.contains("50 files") && refusal_words([]) == "", "the notice says 512 MB and 50 files: " + words)
 }
 
 test "clipboard: a pasted picture or files attach; words alone do not; no picture is not claimed copied (clipboard-image)" {
@@ -98,7 +103,7 @@ test "clipboard: a pasted picture or files attach; words alone do not; no pictur
   debug_assert(picture_kind(png()) == "png" && picture_kind("GIF89a".to_bytes()) == "gif" && picture_kind(Bytes::new(0)) == "", "the kinds by their first bytes")
 }
 
-test "drops: files let go on the window attach within bounds; signed out they are let go unread" {
+test "drops: >10 MB binaries and 12 local paths attach cleanly; >512 MiB refuses honestly; signed out ignores drops" {
   let b = signed_in()
   let hosts : Array[DropHost] = []
   let t = ui::Tester::tree(fn(root : view::View) {
@@ -110,11 +115,41 @@ test "drops: files let go on the window attach within bounds; signed out they ar
   t.frame(ms=16.0)
   let held = signals::untracked(fn() { hosts[0].held.get() })
   let told = signals::untracked(fn() { b.model.files_held.get() })
-  t.drop_files(40.0, 40.0, [("photo.jpg", bytes_of(10)), ("album/", Bytes::new(0)), ("huge.mov", Bytes::new(ATTACH_FILE_MAX + 1))])
+  // Raw-byte drop (Windows fallback): >10 MB .mov AND .jpg both attach, folder ignored
+  t.drop_files(40.0, 40.0, [("photo.jpg", bytes_of(10)), ("album/", Bytes::new(0)), ("clip.mov", Bytes::new(ATTACH_FILE_MAX + 1))])
   for _i in 0..<4 {
     t.frame(ms=40.0)
   }
   let names = attached(b)
+  // Local-path drop (macOS/Linux zero-copy): 12 archives dropped at once -> all 12 stream from path with zero bytes kept
+  let drop_files_12 : Array[(String, Bytes)] = []
+  let drop_paths_12 : Array[String] = []
+  for i in 0..<12 {
+    drop_files_12.push(("bundle-" + i.to_string() + ".tar.gz", bytes_of(64)))
+    drop_paths_12.push("/Users/lin/Downloads/bundle-" + i.to_string() + ".tar.gz")
+  }
+  t.drop_files(40.0, 40.0, drop_files_12, paths=drop_paths_12)
+  for _i in 0..<4 {
+    t.frame(ms=40.0)
+  }
+  let streamed = signals::untracked(fn() { b.model.pasted_for("home").items.length() })
+  let mut zero_cached = true
+  let mut kept_found = 0
+  for it in signals::untracked(fn() { b.model.pasted_for("home").items }) {
+    for k in b.more.kept {
+      if k.key == it.key {
+        kept_found = kept_found + 1
+        if k.path == "" || k.bytes.length() != 0 {
+          zero_cached = false
+        }
+      }
+    }
+  }
+  if kept_found != streamed {
+    zero_cached = false
+  }
+  // >512 MiB local path -> honest refusal notice
+  hosts[0].take_paths_for("home", [ui::DroppedPath::{ path: "/Users/lin/huge.dmg", dir: false, size: (ATTACH_STREAM_MAX + 1L).to_double() }])
   let refused = hosts[0].refused
   let let_go = signals::untracked(fn() { b.model.files_held.get() })
   b.sign_out()
@@ -124,8 +159,9 @@ test "drops: files let go on the window attach within bounds; signed out they ar
   let composing = hosts[0].composing()
   t.dispose()
   debug_assert(held && told == Some((40.0, 40.0)), "files held over the window are said, and where to the model")
-  debug_assert(names == ["photo.jpg"], "the file attached, the folder's own entry left out: " + names.join(","))
-  debug_assert(refused == 1, "the file past 10 MB said in a notice")
+  debug_assert(names == ["photo.jpg", "clip.mov"], "both photo and >10 MB clip attached, folder left out: " + names.join(","))
+  debug_assert(streamed == 12 && zero_cached, "all 12 local-path archives attached with zero bytes buffered: " + streamed.to_string())
+  debug_assert(refused == 1, "the file past 512 MiB said in a notice")
   debug_assert(let_go == None, "let go: held no more")
   debug_assert(!composing, "signed out, nothing takes a drop")
 }
@@ -396,4 +432,1284 @@ test "windows: a kind's windows are made in every run, not the first only, and c
     debug_assert(made_now == ["doc:a"], "round " + round.to_string() + ": its kind made its tree: " + made_now.join(","))
     debug_assert(left == 0, "round " + round.to_string() + ": closed and let go of")
   }
+}
+
+test "P1-301 host: FilesHost runs fit_image & FitPath on background worker, binds explicitly to thread, and aborts on sign-out" {
+  let b = signed_in()
+  let w = held_worker()
+  let host_box : Array[FilesHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    host_box.push(install_files(b, w.worker))
+  })
+  let big_png = wide_png()
+  let done_flag : Array[Bool] = []
+  take_files_for(b, "c-target", [("wide.png", big_png), ("archive.dmg", bytes_of(128))], fn(any : Bool, _refused : Array[Refusal]) {
+    done_flag.push(any)
+  })
+  // Render thread is NOT blocked; image sits in held worker before answering
+  debug_assert(w.held.length() == 1 && done_flag.length() == 0, "worker queued Fit off render thread")
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 0, "nothing leaked to home")
+  w.answer()
+  for _i in 0..<6 {
+    t.frame(ms=20.0)
+  }
+  let target_atts = signals::untracked(fn() { b.model.attachments_for("c-target") })
+  let home_atts = signals::untracked(fn() { b.model.attachments_for("home") })
+  debug_assert(done_flag == [true], "batch finished once worker answered")
+  debug_assert(home_atts.length() == 0, "explicit thread binding prevents leaking into home")
+  debug_assert(target_atts.length() == 2 && target_atts[1].name == "archive.dmg", "both fitted image and .dmg attached to c-target in order")
+
+  // Local-path drop mixing a disk image (.png) and a binary (.tar.gz): image goes to FitPath worker, binary streams by path
+  let path_done : Array[Bool] = []
+  take_dropped_paths(
+    b,
+    "c-target",
+    [
+      ui::DroppedPath::{ path: "/tmp/shot.png", dir: false, size: 12000000.0 },
+      ui::DroppedPath::{ path: "/tmp/logs.tar.gz", dir: false, size: 25000000.0 },
+    ],
+    fn(any : Bool, _r : Array[Refusal]) { path_done.push(any) },
+  )
+  debug_assert(w.held.length() == 2 && w.held[1].0 is FilesCmd::FitPath(_, "shot.png", "/tmp/shot.png", _, _), "disk image sent to FitPath on background worker")
+  w.answer()
+  for _i in 0..<6 {
+    t.frame(ms=20.0)
+  }
+  debug_assert(path_done == [true], "mixed local-path drop finished")
+  debug_assert(signals::untracked(fn() { b.model.pasted_for("c-target").items.length() }) == 2, "both local-path items attached to c-target")
+
+  // Queue another image then sign out before worker finishes -> batch is aborted cleanly
+  let aborted_flag : Array[Bool] = []
+  take_files_for(b, "home", [("cancel-me.png", big_png)], fn(any : Bool, _r : Array[Refusal]) {
+    aborted_flag.push(any)
+  })
+  b.sign_out()
+  t.frame(ms=20.0)
+  w.answer()
+  for _i in 0..<4 {
+    t.frame(ms=20.0)
+  }
+  debug_assert(aborted_flag.length() == 0 && signals::untracked(fn() { b.model.attachments_for("home").length() }) == 0, "sign-out cancels pending worker batch")
+  host_box[0].close()
+  t.dispose()
+}
+
+test "P1-301 review: delayed paste keeps original thread and discards on workspace switch or sign-out" {
+  let b = signed_in()
+  let clip = install_clipboard(b, port=fake_clip_port([
+    ClipSaid::{ text: "", png: Bytes::new(0), files: [("fixture.txt", bytes_of(5))], picture_problem: "" },
+    ClipSaid::{ text: "", png: Bytes::new(0), files: [("stale.txt", bytes_of(5))], picture_problem: "" },
+  ], []))
+  debug_assert(b.model.thread_now() == "home" && clip.paste(), "paste started on home")
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Chat("another-thread")))
+  clip.pump()
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("another-thread").length() == 0 }), "paste landed on later thread")
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() == 1 }), "paste delivered to originating home thread")
+
+  // Second paste invalidated by sign-out before clipboard resolves -> discarded silently
+  debug_assert(clip.paste(), "second paste started")
+  b.sign_out()
+  clip.pump()
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("another-thread").length() == 0 }), "stale paste after sign-out discarded")
+}
+
+test "P1-301 review: nested file drop receives path over its own surface instead of Home hijacking it" {
+  let b = signed_in()
+  let local = signals::ref_new(0)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = root.box(fn(panel : view::View) {
+      let _ = panel.fill()
+      let _ = comma_ui::file_drop(panel, signals::signal(false), fn(_p : ui::Pick) { local.v = local.v + 1 })
+    })
+    let _ = install_drops(root, b)
+  })
+  t.frame(ms=16.0)
+  t.drop_files(40.0, 40.0, [("fixture.zip", bytes_of(16))])
+  for _i in 0..<4 { t.frame(ms=40.0) }
+  debug_assert(local.v == 1, "inner target receives byte-only drop")
+  t.drop_files(40.0, 40.0, [("fixture.zip", bytes_of(16))], paths=["/fixture/fixture.zip"])
+  for _i in 0..<4 { t.frame(ms=40.0) }
+  let wrong = signals::untracked(fn() { b.model.pasted_for("home").items.length() })
+  t.dispose()
+  debug_assert(wrong == 0 && local.v == 2, "root staged path on Home instead of inner target")
+
+  // Inner surface with on_paths (New Task / Task page) receives zero-copy paths bound to its own thread, never Home
+  let b2 = signed_in()
+  let host2 : Array[DropHost] = []
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = root.box(fn(modal : view::View) {
+      let _ = modal.fill()
+      let _ = comma_ui::file_drop(
+        modal,
+        signals::signal(false),
+        fn(_p : ui::Pick) { () },
+        on_paths=Some(fn(ps : Array[ui::DroppedPath]) {
+          if host2.length() > 0 {
+            host2[0].take_paths_for(comma_app_state::new_task_thread, ps)
+          }
+        }),
+      )
+    })
+    host2.push(install_drops(root, b2))
+  })
+  t2.frame(ms=16.0)
+  t2.drop_files(40.0, 40.0, [("installer.dmg", bytes_of(32))], paths=["/fixture/installer.dmg"])
+  for _i in 0..<4 { t2.frame(ms=40.0) }
+  let on_home = signals::untracked(fn() { b2.model.pasted_for("home").items.length() })
+  let on_new_task = signals::untracked(fn() { b2.model.pasted_for(comma_app_state::new_task_thread).items.length() })
+  t2.dispose()
+  debug_assert(on_home == 0 && on_new_task == 1, "inner on_paths routed directly to new_task_thread without leaking to Home")
+}
+
+test "P1-301 review: picked and page-dropped files share a unified 50-item quota" {
+  let b = signed_in()
+  take_files_for(b, "home", [("picked.txt", bytes_of(1))], fn(_yes : Bool, _r : Array[Refusal]) { () })
+  let fs : Array[(String, String, Bytes)] = []
+  for i in 0..<50 {
+    fs.push(("drop-" + i.to_string(), "file-" + i.to_string() + ".txt", bytes_of(1)))
+  }
+  b.attach("home", fs, false)
+  let total1 = signals::untracked(fn() { b.model.attachments_for("home").length() + b.model.pasted_for("home").items.length() })
+  debug_assert(total1 == 50, "combined draft exceeded 50: " + total1.to_string())
+
+  // Reverse direction: 1 dropped + 50 picked -> still capped at 50 total
+  let b2 = signed_in()
+  b2.attach("home", [("drop-0", "drop-0.txt", bytes_of(1))], false)
+  let picked50 : Array[(String, Bytes)] = []
+  for i in 0..<50 {
+    picked50.push(("pick-" + i.to_string() + ".txt", bytes_of(1)))
+  }
+  b2.picked_for("home", comma_app_state::PickFor::PickAttach, picked50)
+  let total2 = signals::untracked(fn() { b2.model.attachments_for("home").length() + b2.model.pasted_for("home").items.length() })
+  debug_assert(total2 == 50, "reverse combined draft exceeded 50: " + total2.to_string())
+}
+
+test "P1-301 review: stale pickers across 35 workspace switches drain native slots without delivering content and allow new picks" {
+  let b = signed_in()
+  let waits : Array[PickWait] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_picks(b, waits)
+  })
+  t.picks_by_hand()
+  t.picks([("stale.txt", bytes_of(4))])
+  for i in 0..<35 {
+    // Open picker in current workspace, then switch workspace before picker answers
+    pick_effect(b, waits, comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickAttach))
+    b.model.ui.workspace_id.set("ws-next-" + i.to_string())
+    t.pick_answer(i + 1)
+    t.frame(ms=16.0)
+    t.frame(ms=16.0)
+  }
+  debug_assert(waits.length() == 0, "all 35 stale picks drained and native slots released: " + waits.length().to_string())
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 0, "no stale pick delivered after workspace switches")
+
+  // 36th picker in the active workspace opens and attaches normally
+  t.picks([("fresh.txt", bytes_of(6))])
+  pick_effect(b, waits, comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickAttach))
+  t.pick_answer(36)
+  t.frame(ms=16.0)
+  t.frame(ms=16.0)
+  let names = attached(b)
+  t.dispose()
+  debug_assert(names == ["fresh.txt"], "36th picker opened and attached cleanly: " + names.join(","))
+}
+
+test "P1-301 R2: desktop zero-copy by_path picker streams >10 MiB files without RAM buffering and preserves tab paths" {
+  let b = signed_in()
+  let tab_path = "/Users/lin/builds/release\t2026.dmg"
+  let big_size = 12582912.0 // 12 MiB > 10 MiB inline cap, <= 512 MiB streaming cap
+  take_picked_attachments(b, "home", [
+    hostapi::Picked::{ name: "release\t2026.dmg", bytes: Bytes::new(0), held: 0, size: big_size, src: tab_path },
+  ])
+  let staged = signals::untracked(fn() { b.model.pasted_for("home").items })
+  debug_assert(staged.length() == 1, "12 MiB zero-copy by_path pick staged on home: " + staged.length().to_string())
+  debug_assert(staged[0].name == "release\t2026.dmg", "basename preserved literal tab: " + staged[0].name)
+  debug_assert(staged[0].size == 12582912L, "exact stat size preserved: " + staged[0].size.to_string())
+  debug_assert(b.more.buffered_bytes() == 0L, "zero bytes buffered in bridge RAM for by_path pick")
+
+  // Verify > 512 MiB zero-copy pick is refused with zero RAM buffering
+  take_picked_attachments(b, "home", [
+    hostapi::Picked::{ name: "huge.iso", bytes: Bytes::new(0), held: 0, size: (ATTACH_STREAM_MAX + 1L).to_double(), src: "/Users/lin/huge.iso" },
+  ])
+  let after_huge = signals::untracked(fn() { b.model.pasted_for("home").items.length() })
+  debug_assert(after_huge == 1 && b.more.buffered_bytes() == 0L, "over-512 MiB by_path pick refused without buffering")
+
+  // Verify New Task picker routes to new_task_thread with zero-copy path
+  take_picked_attachments(b, comma_app_state::new_task_thread, [
+    hostapi::Picked::{ name: "bundle.tar.gz", bytes: Bytes::new(0), held: 0, size: 20971520.0, src: "/Users/lin/bundle.tar.gz" },
+  ])
+  let nt_items = signals::untracked(fn() { b.model.pasted_for(comma_app_state::new_task_thread).items })
+  debug_assert(nt_items.length() == 1 && nt_items[0].size == 20971520L && b.more.buffered_bytes() == 0L, "New Task by_path pick staged zero-copy")
+
+  // Verify disk image picked by_path dispatches to background FilesHost FitPath worker
+  let w = held_worker()
+  let host_box : Array[FilesHost] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    host_box.push(install_files(b, w.worker))
+  })
+  take_picked_attachments(b, "c-img", [
+    hostapi::Picked::{ name: "large-shot.png", bytes: Bytes::new(0), held: 0, size: 2097152.0, src: "/tmp/large-shot.png" },
+  ])
+  let dispatched_fit = w.held.length() == 1 && (match w.held[0].0 {
+    FilesCmd::FitPath(_, n, p, sz, _) => n == "large-shot.png" && p == "/tmp/large-shot.png" && sz == 2097152L
+    _ => false
+  })
+  debug_assert(dispatched_fit, "by_path picked image routed to FitPath worker")
+  w.answer()
+  for _i in 0..<4 { t.frame(ms=20.0) }
+  let img_staged = signals::untracked(fn() { b.model.pasted_for("c-img").items.length() })
+  debug_assert(img_staged == 1, "by_path picked image finished staging on c-img")
+  host_box[0].close()
+  t.dispose()
+}
+
+test "P1-301 R2: paths_onto over a text Field attaches zero-copy without pasting path text into the editor" {
+  let b = signed_in()
+  let f = ui::Field::new()
+  f.set("hello")
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = ui::field(root, f).fill()
+    let _ = install_drops(root, b)
+  })
+  t.frame(ms=16.0)
+  t.drop_files(40.0, 40.0, [("spec.pdf", bytes_of(16))], paths=["/Users/lin/spec.pdf"])
+  for _i in 0..<4 { t.frame(ms=40.0) }
+  let staged = signals::untracked(fn() { b.model.pasted_for("home").items })
+  let text_after = f.text()
+  t.dispose()
+  debug_assert(staged.length() == 1 && staged[0].name == "spec.pdf", "drop over Field attached via paths_onto")
+  debug_assert(text_after == "hello", "path text was NOT pasted into Field: " + text_after)
+  debug_assert(b.more.buffered_bytes() == 0L, "zero bytes buffered on paths_onto drop over Field")
+}
+
+test "P1-301 R3: New Task dialog above Drive keeps its dropped file" {
+  let b = signed_in()
+  b.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Drive)))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    comma_bridge::render_app(root, b)
+    let _ = install_drops(root, b)
+  }, w=1000.0, h=760.0)
+  t.frame(ms=16.0)
+  b.act(comma_app_state::AppAction::OpenNewTask)
+  for _i in 0..<5 { t.frame(ms=60.0) }
+  let box = t.get(view::Role::Dialog, label=comma_app::msg("station_task_new")).rect
+  let (x, y, w, h) = box
+  t.drop_files(x + w / 2.0, y + h / 2.0, [("report.txt", bytes_of(2))], paths=["/fixture/report.txt"])
+  for _i in 0..<4 { t.frame(ms=40.0) }
+  let n = signals::untracked(fn() { b.model.pasted_for(comma_app_state::new_task_thread).items.length() })
+  t.dispose()
+  debug_assert(n == 1, "visible New Task on Drive lost drop: " + n.to_string())
+}
+
+test "P1-301 R3: explicit composer owns its paperclip answer and focused composer paste target" {
+  let b = signed_in()
+  let field = ui::Field::new()
+  let clip = install_clipboard(b, port=fake_clip_port([
+    ClipSaid::{ text: "", png: Bytes::new(0), files: [("pasted.txt", bytes_of(5))], picture_problem: "" },
+  ], []))
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(_words : String) { () }, model=b.model, thread="second-task")
+    install_picker(b)
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  t.picks_by_hand()
+  t.picks([("report.txt", bytes_of(2))])
+  t.click(view::Role::Button, label=comma_app::msg("ui_ai_add_attachment"))
+  t.pick_answer(1)
+  for _i in 0..<4 { t.frame(ms=40.0) }
+  let n = signals::untracked(fn() { b.model.attachments_for("second-task").length() })
+  let wrong = signals::untracked(fn() { b.model.attachments_for("home").length() })
+  debug_assert(n == 1 && wrong == 0, "paperclip explicit thread=" + n.to_string() + ", route=" + wrong.to_string())
+
+  // Focus the explicit composer's field while route stays Home -> window-level clipboard paste targets "second-task"
+  field.focus()
+  t.frame(ms=16.0)
+  debug_assert(clip.paste(), "clipboard paste started while explicit composer focused")
+  clip.pump()
+  let n_after_paste = signals::untracked(fn() { b.model.attachments_for("second-task").length() })
+  let wrong_after_paste = signals::untracked(fn() { b.model.attachments_for("home").length() })
+  t.dispose()
+  debug_assert(n_after_paste == 2 && wrong_after_paste == 0, "focused composer paste target=" + n_after_paste.to_string() + ", home=" + wrong_after_paste.to_string())
+}
+
+test "P1-301 R4: host-held mobile picks enforce 16 MiB, quota, unknown-size bound, and stale release before reading" {
+  // 1. Over-limit held file (> 16 MiB) is rejected from metadata and released immediately via picked_release.
+  let b = signed_in()
+  let waits : Array[PickWait] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_picks(b, waits)
+  })
+  t.frame(ms=16.0)
+  let over_16m = Bytes::new(MOBILE_ATTACH_FILE_MAX.to_int() + 1)
+  t.picks_held([("too-big.bin", over_16m, "")])
+  pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))
+  for _i in 0..<4 { t.frame(ms=40.0) }
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 0, "over-16MiB held file rejected")
+  debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "over-16MiB held handle was released via picked_release")
+  let notice = signals::untracked(fn() { b.model.ui.notice.get() })
+  debug_assert(match notice { Some(n) => n.title.contains("16 MB"); None => false }, "visible 16 MB refusal notice shown")
+
+  // 2. Valid held file (<= 16 MiB) is read via picked_read, attached, and released.
+  t.picks_held([("ok.txt", bytes_of(128), "")])
+  pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))
+  for _i in 0..<4 { t.frame(ms=40.0) }
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 1, "valid held file attached")
+  debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "admitted held handle released after read")
+
+  // 3. Unknown-size held file (size == 0.0, actual stream > 16 MiB) aborts bounded chunk read and releases handle.
+  t.picks_held([("unknown-huge.bin", over_16m, "")])
+  let fake_unknown = hostapi::Picked::{ name: "unknown-huge.bin", bytes: Bytes::new(0), held: 1, size: 0.0, src: "" }
+  take_picked_attachments(b, "home", [fake_unknown])
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 1, "unknown-size over-16MiB rejected")
+  debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "unknown-size over-16MiB handle released")
+
+  // 4. Remaining quota check: fill to 50 files, then pick another held file -> released with 0 bytes read.
+  let fill : Array[(String, Bytes)] = []
+  for i in 0..<49 {
+    fill.push(("f" + i.to_string() + ".txt", bytes_of(2)))
+  }
+  b.picked_for("home", comma_app_state::PickFor::PickAttach, fill)
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 50, "filled to 50")
+  t.picks_held([("51st.txt", bytes_of(64), "")])
+  pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))
+  for _i in 0..<4 { t.frame(ms=40.0) }
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 50, "51st held file refused by quota")
+  debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "over-quota held handle released")
+
+  // 5. Stale held pick (after sign-out) releases held handle without delivering.
+  t.picks_by_hand()
+  t.picks_held([("stale.txt", bytes_of(32), "")])
+  pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))
+  let stale_id = waits[waits.length() - 1].ask.id()
+  b.sign_out()
+  t.frame(ms=16.0)
+  t.pick_answer(stale_id)
+  for _i in 0..<4 { t.frame(ms=40.0) }
+  debug_assert(waits.length() == 0, "stale held pick drained")
+  debug_assert(hostapi::picked_read(1, 0L, 1L) is None, "stale held handle released on sign-out")
+  t.dispose()
+}
+
+test "P1-301 R5: multi-select >50 held batch with mixed >16 MiB, empty, and unknown-size handles releases every rejected handle" {
+  let b = signed_in()
+  let waits : Array[PickWait] = []
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    follow_picks(b, waits)
+  })
+  t.frame(ms=16.0)
+  // Build one multi-select batch of 54 held items: 1 known >16 MiB, 1 empty (0 bytes), 50 valid, and 2 past the 50-file cap.
+  let over_16m = Bytes::new(MOBILE_ATTACH_FILE_MAX.to_int() + 1)
+  let batch : Array[(String, Bytes, String)] = [
+    ("known-huge.bin", over_16m, ""),
+    ("zero.txt", Bytes::new(0), ""),
+  ]
+  for i in 0..<52 {
+    batch.push(("item-" + i.to_string() + ".txt", bytes_of(16), ""))
+  }
+  t.picks_held(batch)
+  pick_effect(b, waits, comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))
+  for _i in 0..<4 { t.frame(ms=40.0) }
+  debug_assert(signals::untracked(fn() { b.model.attachments_for("home").length() }) == 50, "exact 50 valid held items admitted from 54-item batch")
+  // Every single held handle (1..54) — including known >16 MiB, empty, valid 1..50, and over-quota 51..52 — MUST be released!
+  for hid in 1..<55 {
+    debug_assert(hostapi::picked_read(hid, 0L, 1L) is None, "held handle not released: " + hid.to_string())
+  }
+  let notice = signals::untracked(fn() { b.model.ui.notice.get() })
+  debug_assert(match notice { Some(n) => n.title.contains("16 MB") && n.title.contains("50 files"); None => false }, "combined refusal notice reports 16 MB and 50-file cap")
+  t.dispose()
+}
+
+test "P1-301 R5: real Home Core failure flows through Bridge into send_failed_node with working Re-attach and Discard buttons" {
+  let app = comma_bridge::DemoApp::new(test_info(), fn(_s : comma_core::Settings) { () })
+  let b = comma_bridge::Bridge::new(app.ports(fn(_u : String) { () }, comma_app_state::Platform::Linux, false))
+  app.on_step(fn() { b.sync() })
+  app.start()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  b.act(comma_app_state::AppAction::TypeCode("424242"))
+  let conv = match app.host.core.home_chat().conversation_id { Some(c) => c; None => panic("no Home") }
+  app.host.cmd(comma_core::CoreCmd::UploadGroupFilePath("lost-home-src", "", "report.txt", "", 3L))
+  app.host.cmd(comma_core::CoreCmd::SendAfterUploads("home", "recover on home", [("report.txt", "lost-home-src")].to_imm()))
+  let _ = app.signals.apply(app.host.core)
+  b.sync()
+  let v = match app.host.core.chat_view(conv) { Some(x) => x; None => panic("no Home chat") }
+  let mut crid = ""
+  for row in v.rows {
+    match row {
+      comma_core::ChatRow::Outgoing(s) if s.text == "recover on home" => crid = s.client_request_id
+      _ => ()
+    }
+  }
+  debug_assert(crid != "", "real failed Home send created")
+  let miss = app.host.core.missing_send_attachments(conv, crid)
+  debug_assert(miss.length() == 1 && miss[0].1 == "report.txt", "Core exposes real missing attachment on Home")
+  let att_id = miss[0].0
+
+  let asked : Array[comma_app_state::Effect] = []
+  b.on_shell(fn(e : comma_app_state::Effect) { asked.push(e) })
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    comma_app::send_failed_node(root, b.model, "home", crid)
+  }, w=640.0, h=240.0)
+  t.frame(ms=16.0)
+  t.click(view::Role::Button, label=comma_app::en_zh("Re-attach report.txt", "重选 report.txt"))
+  b.sync()
+  t.frame(ms=16.0)
+  debug_assert(
+    asked.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickRebindAttachment("home", crid, att_id)))),
+    "clicking Re-attach on Home emitted explicit PickRebindAttachment effect",
+  )
+
+  // Clicking Discard on Home resolves "home" to the real Home conversation and clears the failed row in Core + model
+  t.click(view::Role::Button, label=comma_app::msg("common_discard"))
+  b.sync()
+  t.frame(ms=16.0)
+  t.dispose()
+  debug_assert(app.host.core.missing_send_attachments(conv, crid).length() == 0, "Discard button on Home cleared Core row")
+  debug_assert(signals::untracked(fn() { b.model.send_missing_attachments(crid).length() }) == 0, "Discard button on Home cleared model")
+}
+
+fn r10_held_message(expected : Int, edit_next~ : Bool = false) -> (String, String, Array[String]) {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, ws), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\"}}"), "bootstrap")
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(s : String) {
+      b.act(comma_app_state::AppAction::SendTo("home", s))
+    }, model=b.model, thread="home")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let file_ep = "/v1/comma/groups/g_1/files"
+  b.attach("home", [("ready", "ready.txt", bytes_of(6))], false)
+  debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/ready.txt\",\"name\":\"ready.txt\",\"size\":6}"), "first upload")
+  settle()
+  t.picks_held([("report.txt", bytes_of(4), "")])
+  take_picked_attachments(b, "home", [hostapi::Picked::{ name: "report.txt", size: expected.to_double(), held: 1, bytes: Bytes::new(0), src: "" }])
+  debug_assert(w.held.length() == 1, "file in worker")
+  field.focus()
+  frames(t, 2)
+  t.type_text("send both")
+  t.key(ui::key_enter)
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  debug_assert(host.find("POST", endpoint).is_none(), "nothing sent while preparing")
+  if edit_next {
+    t.type_text(" still drafting")
+    b.attach("home", [("later", "later.txt", bytes_of(3))], false)
+    debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/later.txt\",\"name\":\"later.txt\",\"size\":3}"), "later upload")
+    settle()
+  }
+  w.answer()
+  frames(t, 6)
+  let second_uploaded = host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":4}")
+  debug_assert(second_uploaded == (expected == 4), "partial file refused; complete file accepted")
+  settle()
+  frames(t, 2)
+  let body = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  let remaining_text = signals::untracked(fn() { field.text() })
+  let remaining_files : Array[String] = []
+  for d in signals::untracked(fn() { b.model.pasted_for("home").items }) {
+    remaining_files.push(d.name)
+  }
+  h.close()
+  t.dispose()
+  (body, remaining_text, remaining_files)
+}
+
+test "P1-301 R10: queued Enter-while-preparing freezes snapshot (excludes later edits/files) and blocks incomplete POST on worker refusal" {
+  // 1. Normal complete worker read sends both original files
+  let (ok_body, _, _) = r10_held_message(4)
+  debug_assert(ok_body.contains("send both") && ok_body.contains("/uploads/ready.txt") && ok_body.contains("/uploads/report.txt"), "complete send: " + ok_body)
+
+  // 2. Early EOF worker refusal marks durable Core failed row (0 POSTs) and keeps composer clean
+  let (fail_body, fail_draft, fail_files) = r10_held_message(12)
+  debug_assert(fail_body == "", "refused file must never send incomplete POST: " + fail_body)
+  debug_assert(fail_draft == "" && fail_files.length() == 0, "failed row owned durably by Core, composer clean: " + fail_draft)
+
+  // 3. Post-Enter edits and later.txt stay in next draft and NEVER leak into first message POST
+  let (iso_body, next_draft, next_files) = r10_held_message(4, edit_next=true)
+  debug_assert(
+    iso_body.contains("send both") && iso_body.contains("/uploads/ready.txt") && iso_body.contains("/uploads/report.txt") && !iso_body.contains("still drafting") && !iso_body.contains("/uploads/later.txt"),
+    "snapshot isolation: " + iso_body,
+  )
+  debug_assert(next_draft == " still drafting" && next_files == ["later.txt"], "next draft preserved: [" + next_draft + "] files=" + next_files.join(","))
+}
+
+fn r11_host_app(ws : String) -> (comma_core::FakeHost, comma_bridge::Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(test_info())
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+  b.act(comma_app_state::AppAction::SubmitEmail)
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+  settle()
+  b.act(comma_app_state::AppAction::TypeCode("123456"))
+  debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+  settle()
+  debug_assert(host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}"), "profile")
+  debug_assert(host.respond("GET", "/v1/comma/workspaces", 200, ws), "workspaces")
+  debug_assert(host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\"}}"), "bootstrap")
+  settle()
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  (host, b, settle)
+}
+
+fn r11_observed_send(mode : String, expected : Int) -> (String, String, String, Bool) {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r11_host_app(ws)
+  let field = ui::Field::new()
+  let mounted = signals::signal(true)
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    root.show(fn() { mounted.get() }, at_once=true, fn(v : view::View) {
+      let _ = comma_app::compact_composer(v, field, fn(s : String) {
+        b.act(comma_app_state::AppAction::SendTo("home", s))
+      }, model=b.model, thread="home")
+    })
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let file_ep = "/v1/comma/groups/g_1/files"
+  b.attach("home", [("ready", "ready.txt", bytes_of(6))], false)
+  debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/ready.txt\",\"name\":\"ready.txt\",\"size\":6}"), "first upload")
+  settle()
+  t.picks_held([("report.txt", bytes_of(4), "")])
+  take_picked_attachments(b, "home", [hostapi::Picked::{ name: "report.txt", size: expected.to_double(), held: 1, bytes: Bytes::new(0), src: "" }])
+  debug_assert(w.held.length() == 1, "file in worker")
+  field.focus()
+  frames(t, 2)
+  t.type_text("send both")
+  t.key(ui::key_enter)
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  debug_assert(host.find("POST", endpoint).is_none(), "nothing sent while preparing")
+  if mode == "navigate" {
+    mounted.set(false)
+    frames(t, 3)
+  }
+  if mode == "typing" || mode == "two" {
+    t.type_text("next draft")
+  }
+  if mode == "two" {
+    t.key(ui::key_enter)
+  }
+  w.answer()
+  frames(t, 6)
+  let second_uploaded = host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":4}")
+  debug_assert(second_uploaded == (expected == 4), "partial file refused; complete file accepted")
+  settle()
+  frames(t, 2)
+  let body = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  let _ = host.respond("POST", endpoint, 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"kind\":\"user_chat\",\"status\":\"active\",\"accepted_message_id\":\"m_a\"}")
+  settle()
+  if mode == "navigate" {
+    mounted.set(true)
+  }
+  frames(t, 4)
+  let second = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  let visible = signals::untracked(fn() { field.text() })
+  let mut saved = false
+  for k in host.store.keys() {
+    if host.store.get(k).unwrap_or("").contains("send both") {
+      saved = true
+    }
+  }
+  h.close()
+  t.dispose()
+  (body, second, visible, saved)
+}
+
+fn r11_ready_wire() -> String {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r11_host_app(ws)
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(s : String) {
+      b.act(comma_app_state::AppAction::SendTo("home", s))
+    }, model=b.model, thread="home")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let file_ep = "/v1/comma/groups/g_1/files"
+  b.attach("home", [("ready", "ready.txt", bytes_of(6))], false)
+  debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/ready.txt\",\"name\":\"ready.txt\",\"size\":6}"), "first upload")
+  settle()
+  t.picks_held([("report.txt", bytes_of(4), "")])
+  take_picked_attachments(b, "home", [hostapi::Picked::{ name: "report.txt", size: 4.0, held: 1, bytes: Bytes::new(0), src: "" }])
+  debug_assert(w.held.length() == 1, "file in worker")
+  field.focus()
+  frames(t, 2)
+  t.type_text("send both")
+  t.key(ui::key_enter)
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  debug_assert(host.find("POST", endpoint).is_none(), "nothing sent while preparing")
+  t.type_text(" still drafting")
+  b.picked_for("home", comma_app_state::PickFor::PickAttach, [("later.txt", bytes_of(3))])
+  debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/later.txt\",\"name\":\"later.txt\",\"size\":3}"), "later upload")
+  settle()
+  let seen : Array[Bool] = []
+  let hook = ui::on_before_frame(fn() {
+    if host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":4}") {
+      seen.push(true)
+      settle()
+    }
+  })
+  w.answer()
+  frames(t, 8)
+  ui::remove_before_frame(hook)
+  debug_assert(seen.length() == 1, "upload completed")
+  let body = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  h.close()
+  t.dispose()
+  body
+}
+
+fn r11_reply_send(prepare : Bool) -> String {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r11_host_app(ws)
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(s : String) {
+      b.act(comma_app_state::AppAction::SendTo("r_1", s))
+    }, model=b.model, thread="r_1")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let file_ep = "/v1/comma/groups/g_1/files"
+  b.attach("r_1", [("ready", "ready.txt", bytes_of(6))], false)
+  debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/ready.txt\",\"name\":\"ready.txt\",\"size\":6}"), "first upload")
+  settle()
+  if prepare {
+    t.picks_held([("report.txt", bytes_of(4), "")])
+    take_picked_attachments(b, "r_1", [hostapi::Picked::{ name: "report.txt", size: 4.0, held: 1, bytes: Bytes::new(0), src: "" }])
+    debug_assert(w.held.length() == 1, "file in worker")
+  }
+  b.act(comma_app_state::AppAction::SetReplyTarget(comma_app_state::ReplyTarget::{ message_id: "m_original", thread: "r_1", from: "Pat", excerpt: "original" }))
+  field.focus()
+  frames(t, 2)
+  t.type_text("send both")
+  t.key(ui::key_enter)
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  if prepare {
+    w.answer()
+    frames(t, 6)
+    debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":4}"), "finished upload")
+    settle()
+    frames(t, 2)
+  }
+  let body = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  h.close()
+  t.dispose()
+  body
+}
+
+test "P1-301 R11: session-level preparing queue survives unmount, preserves failed draft in Core, keeps FIFO for rapid Enters, isolates ready picks, and preserves reply_to_message_id" {
+  // 1. P1 #1a: failed file while composing next draft persists failed original in Core (0 POSTs) without clobbering next draft
+  let (sent_t, _, vis_t, saved_t) = r11_observed_send("typing", 12)
+  debug_assert(sent_t == "" && vis_t == "next draft" && saved_t, "typing failure: sent=[" + sent_t + "] vis=[" + vis_t + "] saved=" + saved_t.to_string())
+
+  // 2. P1 #1b: leaving/unmounting composer preserves queued Enter submission
+  let (sent_n, _, vis_n, saved_n) = r11_observed_send("navigate", 4)
+  debug_assert(sent_n.contains("send both") && sent_n.contains("/uploads/report.txt"), "navigate survival: sent=[" + sent_n + "] vis=[" + vis_n + "] saved=" + saved_n.to_string())
+
+  // 3. P2 #3: two rapid Enters while preparing send both in strict FIFO order without leaking attachments to 2nd
+  let (first_2, second_2, vis_2, _) = r11_observed_send("two", 4)
+  debug_assert(first_2.contains("send both") && first_2.contains("/uploads/report.txt") && second_2.contains("next draft") && !second_2.contains("/uploads/"), "two rapid Enters: first=[" + first_2 + "] second=[" + second_2 + "] vis=[" + vis_2 + "]")
+
+  // 4. Control: failed file persists durable failed row in Core (0 POSTs) with clean composer
+  let (first_c, _, vis_c, saved_c) = r11_observed_send("no edit", 12)
+  debug_assert(first_c == "" && vis_c == "" && saved_c, "durable failed row control: first=[" + first_c + "] vis=[" + vis_c + "] saved=" + saved_c.to_string())
+
+  // 5. P1 #2 wire: both host and upload completion before next frame keep later pick out of POST
+  let wire_body = r11_ready_wire()
+  debug_assert(wire_body.contains("report.txt") && !wire_body.contains("/uploads/later.txt"), "ready wire: [" + wire_body + "]")
+
+  // 6. P2 #4: both immediate and preparing replies preserve reply_to_message_id in HTTP POST
+  let ctrl_reply = r11_reply_send(false)
+  debug_assert(ctrl_reply.contains("m_original"), "ordinary reply: [" + ctrl_reply + "]")
+  let prep_reply = r11_reply_send(true)
+  debug_assert(prep_reply.contains("m_original") && prep_reply.contains("/uploads/report.txt"), "preparing reply: [" + prep_reply + "]")
+}
+
+fn r12_host_app_disk(disk : Map[String, String], ws : String) -> (comma_core::FakeHost, comma_bridge::Bridge, () -> Unit) {
+  let host = comma_core::FakeHost::new(test_info())
+  for k in disk.keys() {
+    host.store.set(k, disk.get(k).unwrap_or(""))
+  }
+  let sig = comma_core::CoreSignals::new(host.core)
+  let ports = comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sig,
+    dispatch: fn(c : comma_core::CoreCmd) {
+      host.cmd(c)
+      let _ = sig.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::Linux,
+    traffic_lights: false,
+  }
+  let b = comma_bridge::Bridge::new(ports)
+  let settle = fn() {
+    let _ = sig.apply(host.core)
+    b.sync()
+  }
+  host.start()
+  settle()
+  if signals::untracked(fn() { b.model.route.get() }) == comma_app_state::Route::Login {
+    b.act(comma_app_state::AppAction::TypeEmail("lin@example.com"))
+    b.act(comma_app_state::AppAction::SubmitEmail)
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/login", 200, "{\"challenge_id\":\"ch_1\",\"expires_in\":600}"), "login")
+    settle()
+    b.act(comma_app_state::AppAction::TypeCode("123456"))
+    debug_assert(host.respond("POST", "/v1/comma/auth/email/verify", 200, "{\"expires_at\":2000000000,\"session_id\":\"s_1\",\"token\":\"tok_1\",\"user\":{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}}"), "verify")
+    settle()
+  }
+  let _ = host.respond("GET", "/v1/comma/me/profile", 200, "{\"id\":\"u_1\",\"email\":\"lin@example.com\",\"name\":\"Lin\"}")
+  let _ = host.respond("GET", "/v1/comma/workspaces", 200, ws)
+  let _ = host.respond("POST", "/v1/comma/me/bootstrap", 200, "{\"status\":\"ready\",\"workspace\":{\"id\":\"ws_1\",\"group_id\":\"g_1\",\"name\":\"Mine\"}}")
+  settle()
+  (host, b, settle)
+}
+
+fn r12_transition(mode : String) -> (String, String, String) {
+  let expected = if mode == "two failed" { 12 } else { 4 }
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"},{\"group_id\":\"g_2\",\"id\":\"ws_2\",\"name\":\"Two\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r12_host_app_disk(Map::new(), ws)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(s : String) {
+      b.act(comma_app_state::AppAction::SendTo("home", s))
+    }, model=b.model, thread="home")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let file_ep = "/v1/comma/groups/g_1/files"
+  b.attach("home", [("ready", "ready.txt", bytes_of(6))], false)
+  debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/ready.txt\",\"name\":\"ready.txt\",\"size\":6}"), "first upload")
+  settle()
+  t.picks_held([("report.txt", bytes_of(4), "")])
+  take_picked_attachments(b, "home", [hostapi::Picked::{ name: "report.txt", size: expected.to_double(), held: 1, bytes: Bytes::new(0), src: "" }])
+  debug_assert(w.held.length() == 1, "file in worker")
+  field.focus()
+  frames(t, 2)
+  t.type_text("send both")
+  t.key(ui::key_enter)
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  debug_assert(host.find("POST", endpoint).is_none(), "nothing sent while preparing")
+  if mode == "workspace" || mode == "two failed" {
+    t.type_text("followup from one")
+    t.key(ui::key_enter)
+  }
+  if mode == "workspace" {
+    b.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::SelectWorkspace("ws_2")))
+    settle()
+    debug_assert(host.respond("POST", "/v1/comma/groups/g_2/assistant-chat", 200, "{\"group_id\":\"g_2\",\"id\":\"r_2\",\"title\":\"Workspace Two\",\"kind\":\"user_chat\",\"status\":\"active\"}"), "second Home resolved")
+    settle()
+  }
+  if mode == "crash" {
+    host.advance(1200L)
+    let disk : Map[String, String] = Map::new()
+    for k in host.store.keys() {
+      disk.set(k, host.store.get(k).unwrap_or(""))
+    }
+    let (new_host, new_bridge, new_settle) = r12_host_app_disk(disk, ws)
+    let _ = new_host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Workspace One\",\"kind\":\"user_chat\",\"status\":\"active\"}")
+    new_settle()
+    let rows = match new_host.core.chat_view("r_1") { Some(v) => v.rows.length(); None => 0 }
+    let words : Array[String] = []
+    for k in disk.keys() {
+      if disk.get(k).unwrap_or("").contains("send both") {
+        words.push(k)
+      }
+    }
+    let restored = new_bridge.model.draft_for("home")
+    h.close()
+    t.dispose()
+    return (restored, words.join(","), rows.to_string())
+  }
+  if mode == "removed" {
+    t.type_text("separate draft")
+    b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment("ready"))))
+    debug_assert(b.model.pasted_for("home").items.length() == 0, "user removed earlier ready file")
+  }
+  w.answer()
+  frames(t, 6)
+  if mode == "removed" {
+    debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":4}"), "remaining upload")
+    settle()
+  }
+  host.advance(1000L)
+  settle()
+  frames(t, 2)
+  let first = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  let other = match host.find("POST", "/v1/comma/groups/g_2/conversations/r_2/messages") { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  let visible = signals::untracked(fn() { field.text() })
+  h.close()
+  t.dispose()
+  (first, other, visible)
+}
+
+test "P1-301 R12: unified Core queue enforces workspace isolation, crash recovery during preparation, FIFO barrier on refusal, and immutable attachment ownership" {
+  // 1. P1 #1: workspace switch never posts or leaks ws_1 followup/draft into ws_2
+  let (w_first, w_other, w_vis) = r12_transition("workspace")
+  debug_assert(w_other == "" && !w_vis.contains("send both"), "workspace isolation: ws1=[" + w_first + "] ws2=[" + w_other + "] vis=[" + w_vis + "]")
+
+  // 2. P2 #4: preparation refusal retains FIFO barrier so 2nd Enter never overtakes failed 1st
+  let (f_first, _, f_vis) = r12_transition("two failed")
+  debug_assert(!f_first.contains("followup from one"), "FIFO refusal barrier: first=[" + f_first + "] vis=[" + f_vis + "]")
+
+  // 3. P1 #2: cold restart during preparation recovers durable message from disk
+  let (c_draft, c_disk, c_rows) = r12_transition("crash")
+  debug_assert(c_disk != "" && c_rows != "0", "cold crash recovery: disk=[" + c_disk + "] draft=[" + c_draft + "] rows=" + c_rows)
+
+  // 4. P1 #3: removing earlier staged key after Enter cannot release a partial POST without ready.txt
+  let (r_sent, _, r_draft) = r12_transition("removed")
+  debug_assert(r_sent.contains("/uploads/ready.txt") && r_sent.contains("/uploads/report.txt") && r_draft == "separate draft", "immutable attachment ownership: sent=[" + r_sent + "] draft=[" + r_draft + "]")
+}
+
+fn r13_repair_and_send_text(pending : Bool) -> (String, String, String) {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r12_host_app_disk(Map::new(), ws)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(s : String) {
+      b.act(comma_app_state::AppAction::SendTo("r_1", s))
+    }, model=b.model, thread="r_1")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let file_ep = "/v1/comma/groups/g_1/files"
+  host.cmd(comma_core::CoreCmd::UploadGroupFilePath("unavailable", "", "report.txt", "", 4L))
+  host.cmd(comma_core::CoreCmd::SendAfterUploads("r_1", "original file", [("report.txt", "unavailable")].to_imm()))
+  settle()
+  let mut id = ""
+  let mut aid = ""
+  let v = match host.core.chat_view("r_1") { Some(v) => v; None => panic("chat") }
+  for row in v.rows {
+    match row {
+      comma_core::ChatRow::Outgoing(x) if x.text == "original file" => {
+        id = x.client_request_id
+        let missing = host.core.missing_send_attachments("r_1", id)
+        debug_assert(missing.length() == 1, "one missing file")
+        aid = missing[0].0
+      }
+      _ => ()
+    }
+  }
+  debug_assert(aid != "", "original failed")
+  t.picks_held([("report.txt", bytes_of(4), "")])
+  take_rebind_attachment(b, "r_1", id, aid, [hostapi::Picked::{ name: "report.txt", size: 4.0, held: 1, bytes: Bytes::new(0), src: "" }])
+  debug_assert(w.held.length() == 1, "replacement in worker")
+  field.focus()
+  frames(t, 2)
+  if pending {
+    t.type_text("next plain message")
+    t.key(ui::key_enter)
+  }
+  w.answer()
+  frames(t, 6)
+  debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/report.txt\",\"name\":\"report.txt\",\"size\":4}"), "replacement uploaded")
+  settle()
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let first = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  debug_assert(first.contains("original file") && first.contains("/uploads/report.txt"), "repair sends original: " + first)
+  debug_assert(host.respond("POST", endpoint, 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"kind\":\"user_chat\",\"status\":\"active\",\"accepted_message_id\":\"m_a\"}"), "original accepted")
+  settle()
+  frames(t, 4)
+  if !pending {
+    t.type_text("next plain message")
+    t.key(ui::key_enter)
+  }
+  host.advance(1000L)
+  settle()
+  frames(t, 3)
+  let second = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  let disk = host.store.get("acct:u_1:sends:r_1").unwrap_or("")
+  h.close()
+  t.dispose()
+  (first, second, disk)
+}
+
+fn r13_attachment_quota(n : Int) -> (Int, String) {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r12_host_app_disk(Map::new(), ws)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(s : String) {
+      b.act(comma_app_state::AppAction::SendTo("r_1", s))
+    }, model=b.model, thread="r_1")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let file_ep = "/v1/comma/groups/g_1/files"
+  t.picks_held([("report.txt", bytes_of(4), "")])
+  take_picked_attachments(b, "r_1", [hostapi::Picked::{ name: "report.txt", size: 4.0, held: 1, bytes: Bytes::new(0), src: "" }])
+  debug_assert(w.held.length() == 1, "first file preparing")
+  let fs : Array[(String, Bytes)] = []
+  for i in 0..<n {
+    fs.push(("ordinary-" + i.to_string() + ".txt", bytes_of(2)))
+  }
+  field.focus()
+  frames(t, 2)
+  t.type_text("batch to send")
+  take_files_for(b, "r_1", fs, fn(_any : Bool, _refused : Array[Refusal]) { () })
+  let offered = on_message(b, "r_1").length() + files_host_pending_count("r_1")
+  debug_assert(offered <= 50, "admitted " + offered.to_string() + " files for one message")
+  t.key(ui::key_enter)
+  w.answer()
+  frames(t, 6)
+  let mut count = 0
+  for i in 0..<55 {
+    if host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/u" + i.to_string() + ".txt\",\"name\":\"u.txt\",\"size\":2}") {
+      count = count + 1
+    }
+    settle()
+  }
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let body = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  h.close()
+  t.dispose()
+  (count, body)
+}
+
+fn r13_fitted_post(early : Bool) -> String {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r12_host_app_disk(Map::new(), ws)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(s : String) {
+      b.act(comma_app_state::AppAction::SendTo("r_1", s))
+    }, model=b.model, thread="r_1")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let file_ep = "/v1/comma/groups/g_1/files"
+  let bmp = pixels::png(4800, 1200, picture(4800, 1200, false))
+  take_files_for(b, "r_1", [("screenshot.png", bmp)], fn(_a : Bool, _r : Array[Refusal]) { () })
+  debug_assert(w.held.length() == 1, "image submitted to worker")
+  field.focus()
+  frames(t, 2)
+  t.type_text("screenshot")
+  if early {
+    t.key(ui::key_enter)
+  }
+  w.answer()
+  frames(t, 6)
+  let upload = match host.find("POST", file_ep) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  debug_assert(upload.contains("screenshot.jpg"), "upload used fitted filename")
+  let _ = host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/screenshot.jpg\",\"name\":\"screenshot.jpg\"}")
+  settle()
+  frames(t, 3)
+  if !early {
+    t.key(ui::key_enter)
+  }
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let body = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  h.close()
+  t.dispose()
+  body
+}
+
+fn r13_draft_after_discard(worker_pending : Bool) -> String {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r12_host_app_disk(Map::new(), ws)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(s : String) {
+      b.act(comma_app_state::AppAction::SendTo("r_1", s))
+    }, model=b.model, thread="r_1")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let file_ep = "/v1/comma/groups/g_1/files"
+  t.picks_held([("incomplete.txt", bytes_of(4), ""), ("old.txt", bytes_of(5), "")])
+  take_picked_attachments(b, "r_1", [
+    hostapi::Picked::{ name: "incomplete.txt", size: 12.0, held: 1, bytes: Bytes::new(0), src: "" },
+    hostapi::Picked::{ name: "old.txt", size: 5.0, held: 2, bytes: Bytes::new(0), src: "" },
+  ])
+  field.focus()
+  frames(t, 2)
+  t.type_text("original")
+  t.key(ui::key_enter)
+  w.answer()
+  frames(t, 5)
+  let mut id = ""
+  let v = match host.core.chat_view("r_1") { Some(v) => v; None => panic("chat") }
+  for row in v.rows {
+    match row {
+      comma_core::ChatRow::Outgoing(x) if x.text == "original" && x.status is comma_core::SendStatus::Failed(_) => id = x.client_request_id
+      _ => ()
+    }
+  }
+  debug_assert(id != "" && w.held.length() == 2, "original failed while second file is being read")
+  let discard = fn() { b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::DiscardSend("r_1", id)))) }
+  if worker_pending {
+    discard()
+  }
+  w.answer()
+  frames(t, 4)
+  let _ = host.respond("POST", file_ep, 201, "{\"name\":\"old.txt\",\"path\":\"/uploads/old.txt\",\"size\":5}")
+  settle()
+  if !worker_pending {
+    discard()
+  }
+  frames(t, 4)
+  t.type_text("new plain text")
+  t.key(ui::key_enter)
+  settle()
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let body = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  h.close()
+  t.dispose()
+  body
+}
+
+test "P1-301 R13: discard cancels owned preparing keys so late worker output never enters next draft" {
+  let d0 = r13_draft_after_discard(false)
+  debug_assert(d0.contains("new plain text") && !d0.contains("/uploads"), "control discard POST=" + d0)
+  let d1 = r13_draft_after_discard(true)
+  debug_assert(d1.contains("new plain text") && !d1.contains("/uploads"), "pending discard POST=" + d1)
+}
+
+test "P1-301 R13: rebind worker stays isolated from composer so plain followup posts cleanly in FIFO order" {
+  let (_, r0, _) = r13_repair_and_send_text(false)
+  debug_assert(r0.contains("next plain message") && !r0.contains("/uploads/"), "control rebind followup=" + r0)
+  let (_, r1, r1_disk) = r13_repair_and_send_text(true)
+  debug_assert(r1.contains("next plain message") && !r1.contains("/uploads/"), "pending rebind followup=[" + r1 + "] disk=[" + r1_disk + "]")
+}
+
+test "P1-301 R13: 50-file attachment quota counts ready + uploading + preparing across drop and pick" {
+  let (q49, b49) = r13_attachment_quota(49)
+  debug_assert(q49 == 50 && b49.contains("ordinary-48.txt") && b49.contains("report.txt"), "49+1 quota uploads=" + q49.to_string())
+  let (q50, b50) = r13_attachment_quota(50)
+  debug_assert(q50 == 50 && !b50.contains("ordinary-49.txt") && b50.contains("report.txt"), "50+1 quota capped at 50: uploads=" + q50.to_string())
+}
+
+test "P1-301 R13: transcoded image filename updates HeldAttachment so early Enter POST matches upload name" {
+  let f0 = r13_fitted_post(false)
+  debug_assert(f0.contains("- screenshot.jpg (workspace file: /uploads/screenshot.jpg)"), "control fitted POST=" + f0)
+  let f1 = r13_fitted_post(true)
+  debug_assert(f1.contains("- screenshot.jpg (workspace file: /uploads/screenshot.jpg)"), "early fitted POST=" + f1)
+}
+
+fn r15_json_str(req : String, k : String, message : Bool) -> String {
+  let v = match json::parse(req) { Ok(v) => v; _ => panic("invalid JSON " + req) }
+  let obj = if message { v.get("message").unwrap_or(json::Json::Null) } else { v }
+  match obj.get(k) { Some(json::Json::Str(s)) => s; _ => "" }
+}
+
+fn r15_native_selection_order(early : Bool) -> String {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r12_host_app_disk(Map::new(), ws)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(s : String) {
+      b.act(comma_app_state::AppAction::SendTo("r_1", s))
+    }, model=b.model, thread="r_1")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let file_ep = "/v1/comma/groups/g_1/files"
+  let img = wide_png()
+  host.files.set("/fixture/spec.pdf", 5L)
+  take_picked_attachments(b, "r_1", [
+    hostapi::Picked::{ name: "wide.png", src: "/fixture/wide.png", size: img.length().to_double(), held: 0, bytes: Bytes::new(0) },
+    hostapi::Picked::{ name: "spec.pdf", src: "/fixture/spec.pdf", size: 5.0, held: 0, bytes: Bytes::new(0) },
+  ])
+  debug_assert(w.held.length() == 1, "expected one image worker")
+  field.focus()
+  frames(t, 2)
+  t.type_text("Compare first to second")
+  if early {
+    t.key(ui::key_enter)
+  }
+  let (cmd, emit) = w.held[0]
+  files_step_with(fn(path : String, expected : Int64) -> Result[Bytes, String] {
+    if path == "/fixture/wide.png" && expected == img.length().to_int64() { Ok(img) } else { Err("wrong image") }
+  }, cmd, emit)
+  frames(t, 1)
+  h.tick()
+  debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/image.png\",\"name\":\"wide.png\"}"), "image upload")
+  let up = "/v1/comma/groups/g_1/uploads"
+  debug_assert(host.respond("POST", up, 201, "{\"upload_id\":\"doc\",\"part_size\":5242880}"), "path init")
+  debug_assert(host.respond("PUT", up + "/doc/parts/1", 200, "{\"etag\":\"part\"}"), "document part")
+  debug_assert(host.respond("POST", up + "/doc/complete", 201, "{\"path\":\"/uploads/spec.pdf\",\"name\":\"spec.pdf\",\"size\":5}"), "completed")
+  settle()
+  if !early {
+    t.key(ui::key_enter)
+  }
+  let req = match host.find("POST", "/v1/comma/groups/g_1/conversations/r_1/messages") { Some(p) => p.req.body.unwrap_or(""); None => panic("missing message") }
+  let parsed = comma_protocol::decode_user_message(r15_json_str(req, "text", true))
+  debug_assert(parsed.files.length() == 2 && parsed.body == "Compare first to second", "invalid body " + req)
+  h.close()
+  t.dispose()
+  parsed.files[0].path + " then " + parsed.files[1].path
+}
+
+test "P1-301 R15: single picker preserves image-then-document order whether Enter is pressed while preparing or after both ready" {
+  let ready_order = r15_native_selection_order(false)
+  debug_assert(ready_order == "/uploads/image.png then /uploads/spec.pdf", "ready order=" + ready_order)
+  let early_order = r15_native_selection_order(true)
+  debug_assert(early_order == "/uploads/image.png then /uploads/spec.pdf", "early order=" + early_order)
+}
+
+fn r16_mixed_provider_order(local_first : Bool, early : Bool, separate~ : Bool = false) -> String {
+  let ws = "{\"data\":[{\"group_id\":\"g_1\",\"id\":\"ws_1\",\"name\":\"Mine\",\"kind\":\"standard\",\"status\":\"ready\"}]}"
+  let (host, b, settle) = r12_host_app_disk(Map::new(), ws)
+  debug_assert(host.respond("POST", "/v1/comma/groups/g_1/assistant-chat", 200, "{\"group_id\":\"g_1\",\"id\":\"r_1\",\"title\":\"Comma\",\"status\":\"active\",\"kind\":\"user_chat\"}"), "router")
+  settle()
+  let field = ui::Field::new()
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let _ = root.fill()
+    let _ = comma_app::compact_composer(root, field, fn(s : String) {
+      b.act(comma_app_state::AppAction::SendTo("r_1", s))
+    }, model=b.model, thread="r_1")
+  }, w=720.0, h=360.0)
+  t.frame(ms=16.0)
+  let w = held_worker()
+  let h = install_files(b, w.worker)
+  let file_ep = "/v1/comma/groups/g_1/files"
+  t.picks_held([("remote.pdf", Bytes::new(4), "")])
+  host.files.set("/fixture/local.pdf", 5L)
+  let local = hostapi::Picked::{ name: "local.pdf", src: "/fixture/local.pdf", size: 5.0, held: 0, bytes: Bytes::new(0) }
+  let remote = hostapi::Picked::{ name: "remote.pdf", src: "resource:///review/remote.pdf", size: 4.0, held: 1, bytes: Bytes::new(0) }
+  let selection = if local_first { [local, remote] } else { [remote, local] }
+  if separate {
+    for file in selection {
+      take_picked_attachments(b, "r_1", [file])
+    }
+  } else {
+    take_picked_attachments(b, "r_1", selection)
+  }
+  debug_assert(w.held.length() == 1, "held document should be read by the worker")
+  field.focus()
+  frames(t, 2)
+  t.type_text("Compare first to second")
+  if early {
+    t.key(ui::key_enter)
+  }
+  w.answer()
+  frames(t, 1)
+  h.tick()
+  debug_assert(host.respond("POST", file_ep, 201, "{\"path\":\"/uploads/remote.pdf\",\"name\":\"remote.pdf\"}"), "held document upload")
+  let up = "/v1/comma/groups/g_1/uploads"
+  debug_assert(host.respond("POST", up, 201, "{\"upload_id\":\"doc\",\"part_size\":5242880}"), "path init")
+  debug_assert(host.respond("PUT", up + "/doc/parts/1", 200, "{\"etag\":\"part\"}"), "document part")
+  debug_assert(host.respond("POST", up + "/doc/complete", 201, "{\"path\":\"/uploads/local.pdf\",\"name\":\"local.pdf\",\"size\":5}"), "completed")
+  settle()
+  if !early {
+    t.key(ui::key_enter)
+  }
+  let endpoint = "/v1/comma/groups/g_1/conversations/r_1/messages"
+  let req = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => panic("missing message") }
+  let parsed = comma_protocol::decode_user_message(r15_json_str(req, "text", true))
+  debug_assert(parsed.files.length() == 2 && parsed.body == "Compare first to second", "invalid body " + req)
+  let id = r15_json_str(req, "client_request_id", false)
+  debug_assert(id != "" && host.respond("POST", endpoint, 400, "{}"), "first POST")
+  settle()
+  b.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RetrySend("r_1", id))))
+  settle()
+  let retried = match host.find("POST", endpoint) { Some(p) => p.req.body.unwrap_or(""); None => "" }
+  debug_assert(retried == req, "retry changed payload " + retried)
+  h.close()
+  t.dispose()
+  parsed.files[0].path + " then " + parsed.files[1].path
+}
+
+test "P1-301 R16: single multi-select preserves exact original order across local path and host-held providers before/after worker and on retry" {
+  debug_assert(r16_mixed_provider_order(true, true) == "/uploads/local.pdf then /uploads/remote.pdf", "local->remote early")
+  debug_assert(r16_mixed_provider_order(true, false) == "/uploads/local.pdf then /uploads/remote.pdf", "local->remote ready")
+  debug_assert(r16_mixed_provider_order(false, true) == "/uploads/remote.pdf then /uploads/local.pdf", "remote->local early")
+  debug_assert(r16_mixed_provider_order(false, false) == "/uploads/remote.pdf then /uploads/local.pdf", "remote->local ready")
+  debug_assert(r16_mixed_provider_order(true, false, separate=true) == "/uploads/local.pdf then /uploads/remote.pdf", "separate picks")
 }

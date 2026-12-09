@@ -1,0 +1,292 @@
+// Agent Browser UI regression tests (`agent_browser.pion`): floating over chat, docking in Chat Sidebar,
+// address bar navigation, blank state, busy screen Close browser confirmation (#6944), and busy live notice.
+
+fn ab_binding() -> comma_app_state::AgentBrowserBinding {
+  comma_app_state::AgentBrowserBinding::{
+    workspace_id: "w_1",
+    agent_id: "ag_1",
+    session_id: "s_1",
+    conversation_id: "t-1",
+    participant_id: "p_1",
+    shared_storage: true,
+  }
+}
+
+fn ab_model_on_task() -> comma_app_state::AppModel {
+  let tasks = [
+    comma_app_state::TaskItem::{
+      id: "t-1",
+      title: "Browser task",
+      state: comma_app_state::TaskState::InProgress,
+      assignee: "Lin",
+      priority: 1,
+      updated_ms: comma_app_state::fixture_now_ms,
+      report: "",
+    },
+  ]
+  let m = comma_app_state::AppModel::new(tasks~, clock=comma_app_state::fixture_now_ms, w=1440.0, h=900.0)
+  m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Tasks(comma_app_state::TasksView::List, None, Some("t-1"))))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetBinding(Some(ab_binding()))))
+  m
+}
+
+test "agent browser floats over chat, docks into Chat Sidebar, and pops out again" {
+  let m = ab_model_on_task()
+  let t = page(m)
+  // Popping the agent browser out of the Chat Sidebar closes the right sidebar, widening the task header by its width.
+  ui::sizes_across_known([("", 2)])
+  t.run_shown(300.0)
+  // Trigger in task header opens floating panel.
+  t.click(view::Role::Button, label=msg("chat_browser_open"))
+  t.run_shown(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "trigger opens floating panel")
+  let pr = t.get(view::Role::Region, label=msg("chat_browser_panel")).rect
+  debug_assert(pr.2 > 300.0 && pr.3 > 200.0, "floating panel has visible rect: \{pr.0},\{pr.1},\{pr.2},\{pr.3}")
+
+  // Dock to sidebar moves it into a Chat Sidebar tab.
+  t.click(view::Role::Button, label=msg("chat_browser_dock"))
+  t.run_shown(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Docked, "docked in sidebar")
+  debug_assert(m.right_sidebar_open.get(), "sidebar open")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_pop_out")) is Some(_), "pop out button shown when docked")
+
+  // Pop out floats it again.
+  t.click(view::Role::Button, label=msg("chat_browser_pop_out"))
+  t.run_shown(300.0)
+  debug_assert(m.agent_browser.get().place == comma_app_state::AgentBrowserPlace::Floating, "popped out to floating")
+  t.dispose()
+}
+
+test "agent browser busy screen offers Close browser with confirmation dialog" {
+  let m = ab_model_on_task()
+  let fx = effects_of(m)
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    status: comma_app_state::AgentBrowserStatus::Disconnected,
+    error: Some(comma_app_state::AgentBrowserError::Busy),
+    has_frame: false,
+  })))
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("chat_browser_error_busy")), "busy copy shown")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_reconnect")) is Some(_), "Reconnect button shown")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_close")) is Some(_), "Close browser button shown on busy screen")
+
+  // Clicking Close browser opens confirmation dialog; Cancel sends nothing.
+  t.click(view::Role::Button, label=msg("chat_browser_close"))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("chat_browser_close_busy_label")) && shows(t, msg("chat_browser_close_busy_confirm")), "busy close confirmation dialog shown")
+  fx.clear()
+  t.click(view::Role::Button, label=msg("chat_browser_clear_cancel"))
+  t.run_shown(300.0)
+  debug_assert(fx.length() == 0, "Cancel sends no close command")
+
+  // Confirming sends Command("close").
+  t.click(view::Role::Button, label=msg("chat_browser_close"))
+  t.run_shown(300.0)
+  // Click the destructive Close browser button inside the confirmation dialog.
+  let close_btns = t.all(view::Role::Button, label=msg("chat_browser_close"))
+  let confirm_btn = close_btns[close_btns.length() - 1]
+  t.tap(confirm_btn.rect.0 + confirm_btn.rect.2 / 2.0, confirm_btn.rect.1 + confirm_btn.rect.3 / 2.0)
+  t.run_shown(300.0)
+  debug_assert(fx.contains(comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Command("close"))), "confirming sends close command")
+  t.dispose()
+}
+
+test "agent browser live busy notice shows alert only with neither Reconnect nor Close browser" {
+  let m = ab_model_on_task()
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Docs", url: "https://example.com" }],
+    tab: "t1",
+    status: comma_app_state::AgentBrowserStatus::Agent,
+    controlling: false,
+    error: Some(comma_app_state::AgentBrowserError::Busy),
+    has_frame: true,
+  })))
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(t.query(view::Role::Alert, label=msg("chat_browser_error_busy")) is Some(_), "busy alert shown on live screen")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_reconnect")) is None, "no Reconnect button on live screen")
+  debug_assert(t.query(view::Role::Button, label=msg("chat_browser_close")) is None, "no Close browser button on live screen")
+  t.dispose()
+}
+
+test "agent browser blank tab shows empty state copy for agent and controlling viewer" {
+  let m = ab_model_on_task()
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "", url: "about:blank" }],
+    tab: "t1",
+    status: comma_app_state::AgentBrowserStatus::Agent,
+    controlling: false,
+    error: None,
+    has_frame: true,
+  })))
+  let t = page(m)
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("chat_browser_blank_title")) && shows(t, msg("chat_browser_blank_agent")), "blank state shown for agent")
+
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    status: comma_app_state::AgentBrowserStatus::Human,
+    controlling: true,
+  })))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("chat_browser_blank_controlling")), "blank state updates when controlling")
+  t.dispose()
+}
+
+test "agent browser screen renders JPEG frames and forwards mouse, wheel, and keyboard input when controlling" {
+  let m = ab_model_on_task()
+  let fx = effects_of(m)
+  let red_jpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z"
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Docs", url: "https://example.com" }],
+    tab: "t1",
+    status: comma_app_state::AgentBrowserStatus::Human,
+    controlling: true,
+    error: None,
+    has_frame: true,
+    frame_width: 1280.0,
+    frame_height: 720.0,
+    frame_seq: 1,
+    frame_data: red_jpeg,
+  })))
+  let t = page(m)
+  t.run_shown(300.0)
+  let sr = t.get(view::Role::TextField, label=msg("chat_browser_screen")).rect
+  debug_assert(sr.2 > 200.0 && sr.3 > 100.0, "screen viewport visible")
+  let cx = sr.0 + sr.2 / 2.0
+  let cy = sr.1 + sr.3 / 2.0
+  fx.clear()
+  t.drag(cx, cy, cx + 20.0, cy + 10.0)
+  t.wheel(cx, cy, -120.0)
+  // Native `ui::key_catcher_node` delivers verbatim text (CapsLock A, Polish Ł, É, Α, Я) and paired Key down/up
+  // for Insert, F1-F12 (without F2 colliding with ASCII '+'), PageDown, Ctrl+C/A/X, and Ctrl+Shift+ArrowLeft.
+  t.type_text("A")
+  t.type_text("Ł")
+  t.type_text("É")
+  t.type_text("Α")
+  t.type_text("Я")
+  t.key(ui::key_enter)
+  t.key(ui::key_code_insert)
+  t.key(ui::key_code_f1)
+  t.key(ui::key_code_f2)
+  t.key(ui::key_code_page_down)
+  t.key(ui::key_of_char('c'), mods=ui::mod_ctrl)
+  t.key(ui::key_of_char('a'), mods=ui::mod_ctrl)
+  t.key(ui::key_of_char('x'), mods=ui::mod_ctrl)
+  t.key(ui::key_code_left, mods=ui::mod_ctrl | ui::mod_shift_key)
+  t.run_shown(100.0)
+  let mut saw_down = false
+  let mut saw_move = false
+  let mut saw_up = false
+  let mut saw_wheel = false
+  let mut saw_key = false
+  let mut saw_text_A = false
+  let mut saw_text_L = false
+  let mut saw_text_Eacute = false
+  let mut saw_text_Alpha = false
+  let mut saw_text_Ya = false
+  let mut saw_plus_bug = false
+  let mut saw_insert_down = false
+  let mut saw_insert_up = false
+  let mut saw_f1_down = false
+  let mut saw_f2_down = false
+  let mut saw_f2_up = false
+  let mut saw_pagedown_down = false
+  let mut saw_pagedown_up = false
+  let mut saw_ctrl_c_down = false
+  let mut saw_ctrl_c_up = false
+  let mut saw_ctrl_a_down = false
+  let mut saw_ctrl_x_down = false
+  let mut saw_arrow_down = false
+  let mut saw_arrow_up = false
+  for e in fx {
+    match e {
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("down", _, _, "left")) => saw_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("move", _, _, "left")) => saw_move = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Mouse("up", _, _, "left")) => saw_up = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Wheel(_, _, _, _)) => saw_wheel = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "Enter", 0)) => saw_key = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("A")) => saw_text_A = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("Ł")) => saw_text_L = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("É")) => saw_text_Eacute = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("Α")) => saw_text_Alpha = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("Я")) => saw_text_Ya = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::SendText("+")) => saw_plus_bug = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "Insert", 0)) => saw_insert_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "Insert", 0)) => saw_insert_up = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "F1", 0)) => saw_f1_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "F2", 0)) => saw_f2_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "F2", 0)) => saw_f2_up = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "PageDown", 0)) => saw_pagedown_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "PageDown", 0)) => saw_pagedown_up = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "c", 2)) => saw_ctrl_c_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "c", 2)) => saw_ctrl_c_up = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "a", 2)) => saw_ctrl_a_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "x", 2)) => saw_ctrl_x_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("down", "ArrowLeft", 10)) => saw_arrow_down = true
+      comma_app_state::Effect::AgentBrowser(comma_app_state::AgentBrowserFx::Key("up", "ArrowLeft", 10)) => saw_arrow_up = true
+      _ => ()
+    }
+  }
+  debug_assert(saw_down && saw_move && saw_up, "mouse drag forwarded when controlling")
+  debug_assert(saw_wheel, "wheel forwarded when controlling")
+  debug_assert(saw_key, "keyboard Enter forwarded when controlling")
+  debug_assert(saw_text_A && saw_text_L && saw_text_Eacute && saw_text_Alpha && saw_text_Ya, "CapsLock A, Polish Ł, É, Α, Я forwarded verbatim")
+  debug_assert(!saw_plus_bug, "F2 must never collide with ASCII '+'")
+  debug_assert(saw_insert_down && saw_insert_up, "Insert forwards paired down+up")
+  debug_assert(saw_f1_down && saw_f2_down && saw_f2_up, "F1 and F2 forward paired down+up")
+  debug_assert(saw_pagedown_down && saw_pagedown_up, "PageDown forwards paired down+up")
+  debug_assert(saw_ctrl_c_down && saw_ctrl_c_up && saw_ctrl_a_down && saw_ctrl_x_down, "Ctrl+C/A/X forward with CDP ctrl mask 2")
+  debug_assert(saw_arrow_down && saw_arrow_up, "Ctrl+Shift+ArrowLeft forwards paired down+up with mask 10")
+  t.dispose()
+}
+
+test "agent browser releases superseded and closed JPEG frame keys from global image table" {
+  let m = ab_model_on_task()
+  let red_jpeg = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDi6KKK+ZP3E//Z"
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Floating)))
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{
+    ..m.agent_browser.get(),
+    tabs: [comma_app_state::AgentBrowserTab::{ tab_id: "t1", title: "Docs", url: "https://example.com" }],
+    tab: "t1",
+    status: comma_app_state::AgentBrowserStatus::Human,
+    controlling: true,
+    error: None,
+    has_frame: true,
+    frame_width: 1280.0,
+    frame_height: 720.0,
+    frame_seq: 1,
+    frame_data: red_jpeg,
+  })))
+  let t = page(m)
+  t.run_shown(300.0)
+  let keys : Array[String] = []
+  for seq in 2..<14 {
+    m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(comma_app_state::AgentBrowserState::{ ..m.agent_browser.get(), frame_seq: seq })))
+    t.run_shown(40.0)
+    let k = "mem:agent-browser/frame-" + ab_frame_serial.v.to_string()
+    if ui::has_image(k) && !keys.contains(k) {
+      keys.push(k)
+    }
+  }
+  debug_assert(keys.length() == 12, "all 12 frames registered")
+  m.act(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetPlace(comma_app_state::AgentBrowserPlace::Closed)))
+  t.run_shown(400.0)
+  let mut kept = 0
+  for k in keys {
+    if ui::has_image(k) {
+      kept = kept + 1
+    }
+  }
+  t.dispose()
+  debug_assert(kept == 0, "all JPEG frame keys released after panel closes; kept=" + kept.to_string())
+}

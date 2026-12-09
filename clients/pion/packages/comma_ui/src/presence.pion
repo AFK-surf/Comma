@@ -222,6 +222,25 @@ pub fn page_enter(v : view::View, ms~ : Double = comma_tokens::ms_state_swap_ent
 }
 
 ///|
+/// Replayable page entrance for a retained route slot: replays the exact `page_enter` opacity (0 -> 1) and
+/// `--motion-distance-menu-enter` slide-up over `ms` on surface-smooth-out whenever `active` becomes `true`,
+/// and snaps cleanly to 0 with no pending frames when `active` becomes `false`.
+pub fn page_enter_on(v : view::View, active : () -> Bool, ms~ : Double = comma_tokens::ms_state_swap_enter) -> Unit {
+  let e = Eased::new(if signals::untracked(fn() { active() && ui::reduced_motion() }) { 1.0 } else { 0.0 })
+  v.reacts(active, fn(now : Bool) -> Unit {
+    if now {
+      e.inner.put(if ui::reduced_motion() { 1.0 } else { 0.0 })
+      e.go(v, 1.0, ms, comma_tokens::ease_surface_smooth_out)
+    } else {
+      e.inner.put(0.0)
+    }
+  })
+  let _ = v
+  .alpha(view::Live::By(fn() { e.shown(v) }))
+  .offset(view::Live::By(fn() { (0.0, comma_tokens::motion_distance_menu_enter * (1.0 - e.shown(v))) }))
+}
+
+///|
 /// How much of a floating surface's ground shows as it comes in (`s` from 0 to 1): whole by a third of the way, so
 /// what it covers is hidden before its own words show (`words_share`): never words over words as it moves.
 pub fn ground_share(s : Double) -> Double {

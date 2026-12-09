@@ -550,6 +550,83 @@ describe("Settings › Task requests", () => {
     });
   });
 
+  it("forwards reasoning_effort when accepting into cloud, sandbox, or station", async () => {
+    const t = setup();
+    await t.time.pass(100);
+    const path = "/v1/comma/workspaces/wsp/task-requests/trq_1/accept";
+    t.api.on("POST", path, {
+      ...pending,
+      status: "accepted",
+      task: { group_id: "g", id: "t4" },
+    });
+    await t.client.call("taskRequests.accept", {
+      workspace: "wsp",
+      request: "trq_1",
+      content: "Deep review",
+      run: { kind: "cloud", model: "gpt-6-astra", effort: "xhigh" },
+    });
+    await t.client.call("taskRequests.accept", {
+      workspace: "wsp",
+      request: "trq_1",
+      content: "Fix tests",
+      run: {
+        kind: "sandbox",
+        repo: { owner: "acme", name: "api" },
+        provider: "codex",
+        model: "gpt-6-astra",
+        effort: "xhigh",
+      },
+    });
+    await t.client.call("taskRequests.accept", {
+      workspace: "wsp",
+      request: "trq_1",
+      content: "Run locally",
+      run: {
+        kind: "station",
+        station: "st_1",
+        provider: "codex",
+        model: "gpt-6-astra",
+        effort: "xhigh",
+      },
+    });
+    const bodies = t.api.seen("POST", path).map((r) => r.body);
+    expect(bodies).toEqual([
+      {
+        to: "task",
+        content: "Deep review",
+        model: {
+          kind: "catalog",
+          model: "gpt-6-astra",
+          reasoning_effort: "xhigh",
+          allow_paid: true,
+        },
+      },
+      {
+        to: "task",
+        content: "Fix tests",
+        runs_on: { kind: "sandbox" },
+        repo: { owner: "acme", name: "api" },
+        model: {
+          kind: "runtime",
+          provider: "codex",
+          model: "gpt-6-astra",
+          reasoning_effort: "xhigh",
+        },
+      },
+      {
+        to: "task",
+        content: "Run locally",
+        runs_on: { kind: "station", device_id: "st_1" },
+        model: {
+          kind: "runtime",
+          provider: "codex",
+          model: "gpt-6-astra",
+          reasoning_effort: "xhigh",
+        },
+      },
+    ]);
+  });
+
   it("accepts an invite from its link and sends through the grant once per key", async () => {
     const t = setup();
     await t.time.pass(100);
@@ -792,5 +869,123 @@ describe("Settings › Task requests", () => {
     expect(
       t.api.seen("POST", "/v1/comma/workspaces/wsp/task-requests/trq_1/decline")
     ).toHaveLength(1);
+  });
+
+  it("updates sender-owned sent request lifecycle and archives incoming requests", async () => {
+    const t = setup();
+    const sentItem = {
+      id: "trq_sent_1",
+      workspace: { id: "wsp2", name: "Theirs", owner },
+      title: "Check weather",
+      content: "Check weather today",
+      status: "accepted",
+      sender_status: "replied",
+      sender_archived_at: null,
+      decline_reason: null,
+      task_status: "completed",
+      reply: "Sunny 22C",
+      created_at: 10,
+      decided_at: 11,
+      task_updated_at: 12,
+    };
+    const receivedItem = {
+      ...pending,
+      id: "trq_in_done",
+      status: "accepted",
+      task: { id: "t1", group_id: "g" },
+      task_status: "archived",
+      sender_cancelled: true,
+      recipient_archived_at: null,
+    };
+    t.api.on("GET", "/v1/comma/sent-task-requests", { data: [sentItem] });
+    t.api.on("GET", "/v1/comma/workspaces/wsp/task-requests", { data: [receivedItem] });
+    await t.client.call("taskRequests.refresh", {});
+    await t.time.pass(100);
+
+    expect(t.shown()?.sent?.[0]).toMatchObject({
+      id: "trq_sent_1",
+      sender_status: "replied",
+      sender_archived_at: null,
+    });
+    expect(t.shown()?.received?.[0]).toMatchObject({
+      id: "trq_in_done",
+      task_status: "archived",
+      sender_cancelled: true,
+      recipient_archived_at: null,
+    });
+
+    t.api.on("PATCH", "/v1/comma/sent-task-requests/trq_sent_1", {
+      ...sentItem,
+      sender_status: "cancelled",
+      task_status: "cancelled",
+    });
+    await expect(
+      t.client.call("taskRequests.updateSent", {
+        request: "trq_sent_1",
+        action: "cancel",
+      })
+    ).resolves.toMatchObject({
+      id: "trq_sent_1",
+      sender_status: "cancelled",
+      task_status: "cancelled",
+    });
+    expect(
+      t.api.seen("PATCH", "/v1/comma/sent-task-requests/trq_sent_1")[0]?.body
+    ).toEqual({ action: "cancel" });
+
+    t.api.on("POST", "/v1/comma/workspaces/wsp/task-requests/trq_in_done/archive", {
+      ...receivedItem,
+      recipient_archived_at: 20,
+    });
+    await expect(
+      t.client.call("taskRequests.archiveIncoming", {
+        workspace: "wsp",
+        request: "trq_in_done",
+      })
+    ).resolves.toBeNull();
+    expect(
+      t.api.seen("POST", "/v1/comma/workspaces/wsp/task-requests/trq_in_done/archive")
+    ).toHaveLength(1);
+  });
+
+  it("drops a paginated incoming request from incomingExtras before re-reading on archiveIncoming", async () => {
+    const t = setup();
+    const path = "/v1/comma/workspaces/wsp/task-requests";
+    const page2Declined = {
+      ...pending,
+      id: "trq_page2_declined",
+      status: "declined",
+      recipient_archived_at: null,
+    };
+    let archived = false;
+    t.api.on("GET", path, (request) =>
+      json(
+        200,
+        request.path.includes("cursor=")
+          ? { data: archived ? [] : [page2Declined], next_cursor: null }
+          : { data: [pending], next_cursor: archived ? null : "cur_2" }
+      )
+    );
+    t.api.on("POST", `${path}/${page2Declined.id}/archive`, () => {
+      archived = true;
+      return json(200, { ...page2Declined, recipient_archived_at: 99 });
+    });
+
+    await t.time.pass(100);
+    await t.client.call("taskRequests.moreIncoming", { workspace: "wsp" });
+    await t.time.pass(100);
+    expect(t.shown()?.received?.map((r) => r.id)).toEqual([
+      "trq_1",
+      "trq_page2_declined",
+    ]);
+
+    await expect(
+      t.client.call("taskRequests.archiveIncoming", {
+        workspace: "wsp",
+        request: page2Declined.id,
+      })
+    ).resolves.toBeNull();
+    await t.time.pass(100);
+    expect(t.shown()?.received?.map((r) => r.id)).toEqual(["trq_1"]);
   });
 });

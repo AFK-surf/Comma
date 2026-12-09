@@ -535,9 +535,11 @@ defmodule SalixIM.TaskConversationInput do
 
   defp product_task_model(_group), do: nil
 
-  defp task_model(%{"kind" => "platform"} = choice)
-       when choice == %{"kind" => "platform", "tier" => "worker"},
+  defp task_model(%{"kind" => "platform"} = choice) do
+    if choice == %{"kind" => "platform", "tier" => "worker"} or
+         SalixAgent.PlatformModels.routed_model?(choice),
        do: choice
+  end
 
   defp task_model(%{"kind" => "catalog", "model" => model} = choice) when is_binary(model),
     do: choice
@@ -1790,6 +1792,49 @@ defmodule SalixIM.TaskConversationInput do
 
   defp stringify(list) when is_list(list), do: Enum.map(list, &stringify/1)
   defp stringify(value), do: value
+
+  @doc """
+  Keeps only messages emitted after the previous Task run ended (`run_ended_seq`).
+  """
+  def run_messages(messages, run_ended_seq)
+      when is_list(messages) and is_integer(run_ended_seq) and run_ended_seq > 0 do
+    Enum.filter(messages, fn m ->
+      seq = if is_integer(m["seq"]), do: m["seq"], else: 0
+      seq > run_ended_seq
+    end)
+  end
+
+  def run_messages(messages, _run_ended_seq) when is_list(messages), do: messages
+
+  @doc """
+  Keeps only persisted worker obligations from after the previous Task run ended.
+  """
+  def run_obligations(obligations, run_ended_seq)
+      when is_map(obligations) and is_integer(run_ended_seq) and run_ended_seq > 0 do
+    Map.reject(obligations, fn {_pid, ob} ->
+      seq =
+        case ob do
+          %{"seq" => s} when is_integer(s) -> s
+          s when is_integer(s) -> s
+          _ -> nil
+        end
+
+      is_integer(seq) and seq <= run_ended_seq
+    end)
+  end
+
+  def run_obligations(obligations, _run_ended_seq) when is_map(obligations), do: obligations
+  def run_obligations(_obligations, _run_ended_seq), do: %{}
+
+  @doc """
+  Clamps a wait start timestamp so a pre-reopen message or activity never
+  counts time spent while the Task was not active.
+  """
+  def clamp_wait_start(at_ms, run_started_at)
+      when is_integer(at_ms) and is_integer(run_started_at),
+      do: max(at_ms, run_started_at)
+
+  def clamp_wait_start(at_ms, _run_started_at), do: at_ms
 
   defp trim(nil), do: ""
   defp trim(value) when is_binary(value), do: String.trim(value)

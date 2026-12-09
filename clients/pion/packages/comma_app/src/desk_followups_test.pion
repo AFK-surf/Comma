@@ -154,6 +154,7 @@ fn briefing(items : Array[comma_app_state::RoutineItem]) -> comma_app_state::Rou
     ..comma_app_state::routines_none,
     workspace: "w-smoke",
     state: "fresh",
+    has_snapshot: true,
     cards: [comma_app_state::RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items }],
   }
 }
@@ -264,7 +265,7 @@ test "New task: the place chosen from the Machine chip: a Monoid workspace's sta
   let t = page(m)
   m.act(comma_app_state::AppAction::OpenNewTask)
   m.act(comma_app_state::AppAction::NewTaskDevicesLoaded([
-    comma_app_state::NewTaskDevice::{ id: "dev-1", name: "Smoke Lab", own_station: "st-a", stations: [("st-a", "alpha"), ("st-b", "beta")] },
+    comma_app_state::NewTaskDevice::{ id: "dev-1", name: "Smoke Lab", own_station: "st-a", stations: [("st-a", "alpha"), ("st-b", "beta")], task_models: [] },
   ]))
   t.run_shown(400.0)
   debug_assert(target_of(m) == Some(comma_app_state::NewTaskTarget::TargetCloud), "the cloud by default")

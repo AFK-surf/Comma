@@ -6278,10 +6278,28 @@ defmodule SalixIM.Provider.Internal do
               message_id
 
             {:error, :invalid_source_identity} ->
-              default_task_parent_reply_target(scope, conversation, context)
+              default_collaboration_wake_reply_target(conversation_id, context) ||
+                default_task_parent_reply_target(scope, conversation, context)
           end
 
         {:default_reply_to_message_id, target}
+    end
+  end
+
+  defp default_collaboration_wake_reply_target(conversation_id, context) do
+    case SalixStore.ActingPerson.origin(context) do
+      %{
+        "provider" => "collaboration_wake_gate",
+        "conversation_id" => ^conversation_id,
+        "triggered_message_ids" => ids
+      }
+      when is_list(ids) ->
+        ids
+        |> Enum.filter(&(is_binary(&1) and Ids.valid_message_id?(&1)))
+        |> List.last()
+
+      _other ->
+        nil
     end
   end
 

@@ -139,7 +139,7 @@ class WorkspaceStore internal constructor(
         val scope = scope ?: return null
         val workspaceId = workspace?.id ?: scope.workspaceId.takeIf(String::isNotEmpty) ?: return null
         val targetGroup = group?.takeIf(String::isNotEmpty) ?: scope.groupId
-        return WorkspaceCalls(api, workspaceId, targetGroup) {
+        return WorkspaceCalls(api, workspaceId, targetGroup, workspace?.kind) {
             isCurrent(scope) && (workspace?.id ?: scope.workspaceId) == workspaceId
         }
     }

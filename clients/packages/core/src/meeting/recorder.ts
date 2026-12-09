@@ -110,6 +110,8 @@ type Input =
   | {
       kind: "startManual";
       generation: number;
+      manualOnly?: boolean | undefined;
+      occurrenceKey?: string | undefined;
       reply: Reply;
     }
   | {
@@ -310,12 +312,19 @@ export class MeetingRecorder {
       "meetingRecorder.startManual": {
         run: (p) =>
           Effect.suspend(() => {
-            const { generation } = (p ?? {}) as Record<string, unknown>;
+            const { generation, manualOnly, occurrenceKey } = (p ?? {}) as Record<
+              string,
+              unknown
+            >;
             if (typeof generation !== "number")
               return Effect.fail(CoreError.invalid("generation"));
             return this.#ask((reply) => ({
               kind: "startManual",
               generation,
+              manualOnly: manualOnly === true,
+              ...(typeof occurrenceKey === "string" && occurrenceKey.length > 0
+                ? { occurrenceKey }
+                : {}),
               reply,
             }));
           }),
@@ -790,7 +799,7 @@ export class MeetingRecorder {
   }
 
   #startManual(input: Extract<Input, { kind: "startManual" }>): void {
-    const { generation, reply } = input;
+    const { generation, manualOnly, occurrenceKey, reply } = input;
     if (
       generation !== this.#generation ||
       this.#busy ||
@@ -815,6 +824,10 @@ export class MeetingRecorder {
       return;
     }
     if (this.#snapshot.phase === "detected" && this.#snapshot.meeting) {
+      if (manualOnly) {
+        this.#answer(reply);
+        return;
+      }
       this.#action({
         kind: "action",
         action: "start",
@@ -836,7 +849,9 @@ export class MeetingRecorder {
     const meeting = manualMeeting(this.#ctx.now(), ++this.#manualSequence);
     this.#busy = true;
     this.#set({
+      phase: "starting",
       meeting,
+      occurrenceKey,
       taskSync: { status: "pending" },
       error: undefined,
     });
@@ -1102,6 +1117,14 @@ export class MeetingRecorder {
       ...(pendingSyncs.length > 0 ? { pendingSyncs } : {}),
       revision: this.#snapshot.revision,
     };
+    if (
+      next.meeting?.kind !== "manual" ||
+      (next.phase !== "starting" &&
+        next.phase !== "recording" &&
+        next.phase !== "paused")
+    ) {
+      delete next.occurrenceKey;
+    }
     // A change that changes nothing is no new revision (two paths may say the same).
     if (JSON.stringify(next) === JSON.stringify(this.#snapshot)) return;
     this.#snapshot = { ...next, revision: next.revision + 1 };

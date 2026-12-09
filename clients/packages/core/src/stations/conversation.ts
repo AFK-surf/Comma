@@ -28,6 +28,7 @@ import {
   HOSTED_UNSUPPORTED,
   hostedChat,
   hostedId,
+  stationTaskArchiveAvailability,
   taskStatusOf,
   type StationTasks,
 } from "../station-tasks.ts";
@@ -54,6 +55,11 @@ import {
 } from "../chat/model/protocol.ts";
 import { decodeUserMessage, userParts } from "../chat/model/userMessageText.ts";
 import { STATION_RUNTIME_VENDORS } from "../chat/model/taskRunOptions.ts";
+import {
+  TASK_TURN_FAILED,
+  parseStationHostedTurnFailure,
+  taskTurnFailedOf,
+} from "../chat/model/turnFailure.ts";
 import type {
   ConversationHolder,
   HostedConversations,
@@ -290,6 +296,7 @@ export class StationConversations
             })()
           : {}),
       unsupported: HOSTED_UNSUPPORTED,
+      ...taskTurnFailedOf("agent_task", messages),
       reply: {
         coming: false,
         thinking: false,
@@ -347,11 +354,13 @@ export class StationConversations
     if (answer) parts.push(answer);
     const question = this.#question(id, m);
     if (question) parts.push(question);
+    const turnFailed = parseStationHostedTurnFailure(m.kind, words);
     return [
       {
         ...(actorId !== undefined ? { actorId } : {}),
         ...(actorRole !== undefined ? { actorRole } : {}),
         messageId: id,
+        ...(turnFailed ? { messageType: TASK_TURN_FAILED, turnFailed } : {}),
         seq: m.seq,
         role: person ? "user" : "assistant",
         actorType: person ? "user" : agent ? "agent" : "system",
@@ -1067,6 +1076,7 @@ export class StationConversations
     const workspace = this.#workspaceOf(account, group);
     const task = workspace ? this.#tasks.task(account, workspace, id) : null;
     if (!task) return null;
+    const status = this.#tasks.shownStatus(task).status;
     const model =
       task.model || task.runtime
         ? {
@@ -1079,11 +1089,12 @@ export class StationConversations
       id,
       group_id: group,
       kind: "agent_task",
-      status: this.#tasks.shownStatus(task).status,
+      status,
       title: task.title ?? "",
       labels: task.labels,
       ...(model ? { model } : {}),
-      ...(task.lastActivityAt ? { updated_at: task.lastActivityAt } : {}),
+      updated_at: task.lastActivityAt ?? task.createdAt ?? 1,
+      archive_availability: stationTaskArchiveAvailability(status),
     };
   }
 

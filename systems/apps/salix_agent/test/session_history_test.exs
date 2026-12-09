@@ -849,6 +849,24 @@ defmodule SalixAgent.SessionHistoryTest do
              "invalid_cursor"
   end
 
+  test "role user entries say when each message was sent", %{agent: agent, ctx: ctx} do
+    sent = %{"source_sent_at" => "2026-12-09T15:10:00Z", "received_at" => "2026-12-09T15:10:01Z"}
+
+    save(%{
+      state(agent, 3)
+      | messages: [
+          %{id: 1, seq: 1, role: "user", content: "old", created_at: 1_796_800_000},
+          %{id: 2, seq: 2, role: "assistant", content: "reply", created_at: 1_796_800_001},
+          %{id: 3, seq: 3, role: "user", content: "new", created_at: 1, input_time: sent}
+        ]
+    })
+
+    assert [
+             %{"seq" => 3, "at" => "2026-12-09T15:10:00Z"},
+             %{"seq" => 1, "at" => "2026-12-09T07:06:40Z"}
+           ] = (History.list(%{"role" => "user"}, ctx) |> Jason.decode!())["results"]
+  end
+
   defmodule Elsewhere do
     @moduledoc false
     alias SalixAgent.Placement.LocalFleet

@@ -200,6 +200,7 @@ export const salixReplyPreviewSchema = lazySchema(() =>
       actor_type: z.string().min(1),
       actor_role: z.enum(["router", "worker"]).optional(),
       user_id: z.string().min(1).optional(),
+      author_name: z.string().min(1).optional(),
       text: z.string(),
       attachment_name: z.string().min(1).optional(),
     })

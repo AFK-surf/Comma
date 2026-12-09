@@ -109,6 +109,7 @@ export class Recommendations {
   readonly #workspaces: Workspaces;
   readonly #live: Live;
   readonly #shown = new Map<string, Shown>();
+  readonly #mutationSeq = new Map<string, number>();
   readonly #proactive = new Map<string, ProactiveValue>();
   readonly #proactiveLive: Live;
   #accountKey: string | null = null;
@@ -181,6 +182,7 @@ export class Recommendations {
       const key = ctx.session.accountKey();
       if (key === this.#accountKey) return;
       this.#accountKey = key;
+      this.#mutationSeq.clear();
       for (const topic of kernel.store.liveTopics()) {
         if (topic.topic === "recommendations") {
           this.#live.stop(topic);
@@ -427,8 +429,13 @@ export class Recommendations {
     this.#live.run(topic, this.#keep(topic, readFirst));
   }
 
-  /** A settings answer: every showing of that workspace takes it. */
+  #seq(workspace: string): number {
+    return this.#mutationSeq.get(workspace) ?? 0;
+  }
+
+  /** A settings or dismissal answer: every showing of that workspace takes it. */
   #adopt(workspace: string, envelope: RecommendationEnvelope): void {
+    this.#mutationSeq.set(workspace, this.#seq(workspace) + 1);
     this.#ctx.session
       .current()
       ?.putDoc(`recommendations:${workspace}`, envelope, this.#ctx.now());
@@ -493,6 +500,7 @@ export class Recommendations {
           }
         }
         shown.lastLoadedAt = ctx.now();
+        const seqBefore = this.#seq(shown.workspace);
         const query = topic.timezone
           ? `?${new URLSearchParams({ timezone: String(topic.timezone) })}`
           : "";
@@ -505,6 +513,9 @@ export class Recommendations {
           )
           .pipe(Effect.option);
         if (this.#shown.get(key) !== shown) return;
+        // A newer mutation (dismiss or settings change) adopted a fresher server
+        // envelope while this read was in flight: do not overwrite it with stale data.
+        if (this.#seq(shown.workspace) !== seqBefore) return;
         if (Option.isSome(answer)) {
           const next = answer.value;
           account.value.putDoc(`recommendations:${shown.workspace}`, next, ctx.now());

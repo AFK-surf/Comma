@@ -48,13 +48,19 @@ test "New task core: the cloud models are the served ones, the Workspace's defau
 
 test "New task core: a Task on the chosen cloud model sends model {id}; the built-in one named sends {kind: platform}" {
   let h = nw_host()
-  h.cmd(CoreCmd::StartTaskAt("key_model_1", "", "Plan it", comma_protocol::TaskPlace::CloudModelPlace("claude-opus-5-5")))
+  h.cmd(CoreCmd::StartTaskAt("key_model_1", "", "Plan it", comma_protocol::TaskPlace::CloudModelPlace("claude-opus-5-5", "")))
   match h.find("POST", "/v1/comma/workspaces/ws_1/tasks") {
     Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"text\":\"Plan it\",\"model\":{\"id\":\"claude-opus-5-5\"}"), "model id: \{r.req.body.unwrap_or("")}")
     None => debug_assert(false, "no start")
   }
   debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/tasks", 201, "{\"task_id\":\"t1\",\"group_id\":\"g_1\"}"), "made")
-  h.cmd(CoreCmd::StartTaskAt("key_model_2", "", "Plan it", comma_protocol::TaskPlace::CloudModelPlace("")))
+  h.cmd(CoreCmd::StartTaskAt("key_model_eff", "", "Plan deep", comma_protocol::TaskPlace::CloudModelPlace("claude-opus-5-5", "high")))
+  match h.find("POST", "/v1/comma/workspaces/ws_1/tasks") {
+    Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"text\":\"Plan deep\",\"model\":{\"id\":\"claude-opus-5-5\",\"effort\":\"high\"}"), "model effort: \{r.req.body.unwrap_or("")}")
+    None => debug_assert(false, "no start")
+  }
+  debug_assert(h.respond("POST", "/v1/comma/workspaces/ws_1/tasks", 201, "{\"task_id\":\"t1b\",\"group_id\":\"g_1\"}"), "made")
+  h.cmd(CoreCmd::StartTaskAt("key_model_2", "", "Plan it", comma_protocol::TaskPlace::CloudModelPlace("", "")))
   match h.find("POST", "/v1/comma/workspaces/ws_1/tasks") {
     Some(r) => debug_assert(r.req.body.unwrap_or("").contains("\"model\":{\"kind\":\"platform\"}"), "platform: \{r.req.body.unwrap_or("")}")
     None => debug_assert(false, "no start")
@@ -106,4 +112,18 @@ test "New task core: the window's choice is kept per workspace on the device, th
     h.cmd(CoreCmd::KeepNewTaskChoice("ws_x" + i.to_string(), "salix", ""))
   }
   debug_assert(h.core.new_task_choice("ws_1") == None && h.core.new_task_choice("ws_x39") == Some(("salix", "")), "at most 32, the oldest dropped")
+
+  // Per-workspace still.fail runtime+model runs survive choice updates, stay isolated per workspace, and cap at 32 devices.
+  h.cmd(CoreCmd::KeepNewTaskChoice("ws_a", "stillfail:dev_1\tst_1", "model:claude-b\thigh"))
+  h.cmd(CoreCmd::KeepNewTaskStillfailRun("ws_a", "dev_1", "codex", "claude-b"))
+  h.cmd(CoreCmd::KeepNewTaskStillfailRun("ws_b", "dev_1", "codex", "gpt-a"))
+  debug_assert(h.core.new_task_stillfail_runs("ws_a") == [("dev_1", "codex", "claude-b")], "ws_a still.fail run persisted")
+  debug_assert(h.core.new_task_stillfail_runs("ws_b") == [("dev_1", "codex", "gpt-a")], "ws_b still.fail run isolated")
+  h.cmd(CoreCmd::KeepNewTaskChoice("ws_a", "salix", "model:claude-b\thigh"))
+  debug_assert(h.core.new_task_stillfail_runs("ws_a") == [("dev_1", "codex", "claude-b")], "updating place/model preserves still.fail runs")
+  for i in 0..<36 {
+    h.cmd(CoreCmd::KeepNewTaskStillfailRun("ws_a", "dev_cap_" + i.to_string(), "codex", "m_" + i.to_string()))
+  }
+  let capped = h.core.new_task_stillfail_runs("ws_a")
+  debug_assert(capped.length() == 32 && capped[31] == ("dev_cap_35", "codex", "m_35"), "at most 32 per-device still.fail runs per workspace")
 }

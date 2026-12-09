@@ -50,13 +50,13 @@ test "new task state: a long Chinese Task's preview is cut at 160 characters, ne
 test "new task state: Create on the chosen cloud model; a request's Send through its grant; a Task together's Start" {
   let m = nt_model()
   let _ = m.dispatch(AppAction::NewTaskModelsLoaded([
-    NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", explicit: false, default: true },
-    NewTaskModel::{ id: "claude-opus-5-5", name: "Opus 5.5", vendor: "anthropic", family: "Opus", explicit: false, default: false },
+    NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+    NewTaskModel::{ id: "claude-opus-5-5", name: "Opus 5.5", vendor: "anthropic", family: "Opus", efforts: [], explicit: false, default: false },
   ]))
   let _ = m.dispatch(AppAction::NewTaskType("Plan the offsite"))
   debug_assert(m.dispatch(AppAction::NewTaskModel("claude-opus-5-5")) == [Effect::KeepNewTaskChoice("salix", "model:claude-opus-5-5")], "the choice kept")
   let key = nt_key(m)
-  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartCloudTask(key, "Plan the offsite", "claude-opus-5-5")], "on the model chosen")
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [Effect::StartCloudTask(key, "Plan the offsite", "claude-opus-5-5", "")], "on the model chosen")
   let _ = m.dispatch(AppAction::CloseNewTask)
   let _ = m.dispatch(AppAction::OpenNewTask)
   let _ = m.dispatch(AppAction::NewTaskType("Review the deck"))
@@ -81,6 +81,9 @@ test "new task state: Create on the chosen cloud model; a request's Send through
 
 test "new task state: a Task made leaves the page and says so with Open; a sandbox's closes at once, its failure offers Retry (the same key) and Edit" {
   let m = nt_model()
+  let _ = m.dispatch(AppAction::NewTaskModelsLoaded([
+    NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let _ = m.dispatch(AppAction::NewTaskType("Summarize the week"))
   let key = nt_key(m)
   let _ = m.dispatch(AppAction::NewTaskSubmit)
@@ -126,7 +129,7 @@ test "new task state: the choice put back on opening; a station of a device no l
     Some(d) => debug_assert(d.target == NewTaskTarget::TargetRepo("acme", "site", "main") && d.model == Some(""), "put back")
     None => debug_assert(false, "open")
   }
-  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([NewTaskDevice::{ id: "dev_1", name: "Lab", own_station: "st_1", stations: [] }]))
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([NewTaskDevice::{ id: "dev_1", name: "Lab", own_station: "st_1", stations: [], task_models: [] }]))
   let _ = m.dispatch(AppAction::NewTaskRestore("stillfail:dev_gone\tst_1", ""))
   match m.new_task.get() {
     Some(d) => debug_assert(d.target == NewTaskTarget::TargetRepo("acme", "site", "main"), "a device not listed is not taken")
@@ -148,4 +151,28 @@ test "new task state: a Comma Station chosen asks nothing (it is reached only ov
     Some(d) => debug_assert(d.target == NewTaskTarget::TargetComputer("st_mini"), "put back by its code")
     None => debug_assert(false, "open")
   }
+}
+
+test "new task state: empty cloud models blocks TargetCloud submit; still.fail run_now resolves cold-start task_models and user selection" {
+  let m = nt_model()
+  let _ = m.dispatch(AppAction::NewTaskType("Run in cloud"))
+  debug_assert(m.dispatch(AppAction::NewTaskSubmit) == [], "empty cloud models: TargetCloud submit emits 0 effects")
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([
+    NewTaskDevice::{ id: "dev_sf", name: "Lab", own_station: "st_1", stations: [("st_1", "gt")], task_models: [("codex", ["gpt-a", "claude-b"])] },
+  ]))
+  let _ = m.dispatch(AppAction::NewTaskSetTarget(NewTaskTarget::TargetStation("dev_sf", "st_1")))
+  debug_assert(m.stillfail_run_now("dev_sf") == ("codex", "gpt-a"), "cold-start task_models selects first reported run")
+  let fx = m.dispatch(AppAction::NewTaskStillfailModel("codex", "claude-b"))
+  debug_assert(fx == [Effect::KeepNewTaskStillfailRun("dev_sf", "codex", "claude-b")], "selecting still.fail run emits KeepNewTaskStillfailRun effect")
+  debug_assert(m.stillfail_run_now("dev_sf") == ("codex", "claude-b"), "selected still.fail run persisted per device in AppModel")
+  let _ = m.dispatch(AppAction::CloseNewTask)
+  let _ = m.dispatch(AppAction::OpenNewTask)
+  debug_assert(m.stillfail_run_now("dev_sf") == ("codex", "claude-b"), "reopening New Task preserves per-device still.fail pick")
+  let _ = m.dispatch(AppAction::WorkspaceSwitched)
+  let _ = m.dispatch(AppAction::NewTaskDevicesLoaded([
+    NewTaskDevice::{ id: "dev_sf", name: "Lab", own_station: "st_1", stations: [("st_1", "gt")], task_models: [("codex", ["gpt-a", "claude-b"])] },
+  ]))
+  debug_assert(m.stillfail_run_now("dev_sf") == ("codex", "gpt-a"), "workspace switch clears active in-memory still.fail pick until restored for target workspace")
+  let _ = m.dispatch(AppAction::NewTaskStillfailRunsRestore([("dev_sf", "codex", "claude-b")]))
+  debug_assert(m.stillfail_run_now("dev_sf") == ("codex", "claude-b"), "NewTaskStillfailRunsRestore restores persisted per-device pick")
 }

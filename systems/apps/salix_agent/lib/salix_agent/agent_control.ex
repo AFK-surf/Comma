@@ -350,35 +350,41 @@ defmodule SalixAgent.AgentControl do
     end
   end
 
-  def create_preallocated(attrs, tenant_id, agent_id)
-      when is_map(attrs) and is_binary(tenant_id) and is_binary(agent_id) do
+  def create_preallocated(attrs, tenant_id, agent_id, opts \\ [])
+
+  def create_preallocated(attrs, tenant_id, agent_id, opts)
+      when is_map(attrs) and is_binary(tenant_id) and is_binary(agent_id) and is_list(opts) do
     attrs = attrs |> stringify_keys() |> Map.drop(["agent_id", "tenant_id"])
-    ensure_preallocated(attrs, tenant_id, agent_id)
+    ensure_preallocated(attrs, tenant_id, agent_id, opts)
   end
 
-  def create_preallocated(_attrs, _tenant_id, _agent_id),
+  def create_preallocated(_attrs, _tenant_id, _agent_id, _opts),
     do: {:error, {:bad_request, "invalid preallocated agent"}}
 
   @doc "Accept immutable product creation input; later retries never overwrite the record."
-  def create_owned_preallocated(attrs, tenant_id, agent_id) when is_map(attrs) do
+  def create_owned_preallocated(attrs, tenant_id, agent_id, opts \\ [])
+
+  def create_owned_preallocated(attrs, tenant_id, agent_id, opts)
+      when is_map(attrs) and is_list(opts) do
     create_preallocated(
       attrs |> stringify_keys() |> Map.put("configuration_authority", "salix"),
       tenant_id,
-      agent_id
+      agent_id,
+      opts
     )
   end
 
   defp create_generated(_attrs, _tenant_id, 0), do: {:error, :id_collision}
 
   defp create_generated(attrs, tenant_id, attempts) do
-    case create_once(attrs, tenant_id, nil, true) do
+    case create_once(attrs, tenant_id, nil, true, []) do
       {:error, :exists} -> create_generated(attrs, tenant_id, attempts - 1)
       result -> result
     end
   end
 
-  defp ensure_preallocated(attrs, tenant_id, agent_id) do
-    case create_once(attrs, tenant_id, agent_id, false) do
+  defp ensure_preallocated(attrs, tenant_id, agent_id, opts) do
+    case create_once(attrs, tenant_id, agent_id, false, opts) do
       {:ok, _agent} = result ->
         result
 
@@ -408,22 +414,23 @@ defmodule SalixAgent.AgentControl do
          %{"configuration_authority" => "salix"} = attrs,
          tenant_id,
          requested_id,
-         generated?
+         generated?,
+         opts
        ) do
     with :ok <- rollout().ensure_open(),
-         do: do_create_once(attrs, tenant_id, requested_id, generated?)
+         do: do_create_once(attrs, tenant_id, requested_id, generated?, opts)
   end
 
-  defp create_once(attrs, tenant_id, requested_id, generated?),
-    do: do_create_once(attrs, tenant_id, requested_id, generated?)
+  defp create_once(attrs, tenant_id, requested_id, generated?, opts),
+    do: do_create_once(attrs, tenant_id, requested_id, generated?, opts)
 
-  defp do_create_once(attrs, tenant_id, requested_id, generated?) do
+  defp do_create_once(attrs, tenant_id, requested_id, generated?, opts) do
     # An Agent without a model choice (`ModelChoice`) follows the platform
     # model of its role (`AgentModel`).
     with :ok <- reject_template_id(attrs),
          {:ok, role} <-
            validate_role(attrs["role"] || if(attrs["is_router"], do: "router", else: "worker")),
-         {:ok, model} <- creation_model(attrs["model"], tenant_id),
+         {:ok, model} <- creation_model(attrs["model"], tenant_id, opts),
          model = platform_router_model(model, tenant_id, role, attrs["purpose"]),
          attrs = Map.put(attrs, "model", model),
          {:ok, record} <- creation_record(model, role, tenant_id),
@@ -479,10 +486,10 @@ defmodule SalixAgent.AgentControl do
 
   # Only a map is a model choice; older callers send other `model` values that
   # were never Agent fields, and they keep being ignored.
-  defp creation_model(model, _tenant_id) when not is_map(model), do: {:ok, nil}
+  defp creation_model(model, _tenant_id, _opts) when not is_map(model), do: {:ok, nil}
 
-  defp creation_model(model, tenant_id) do
-    case ModelChoice.choose(model, tenant_id) do
+  defp creation_model(model, tenant_id, opts) do
+    case ModelChoice.choose(model, tenant_id, Keyword.take(opts, [:platform_models])) do
       {:ok, value} -> {:ok, value}
       {:error, _reason} -> {:error, {:bad_request, "invalid model"}}
     end
@@ -616,8 +623,9 @@ defmodule SalixAgent.AgentControl do
 
   def configure(agent_id, attrs), do: configure_record(agent_id, attrs, :salix)
 
-  def configure(agent_id, attrs, tenant_id) do
-    with {:ok, _} <- get(agent_id, tenant_id), do: configure(agent_id, attrs)
+  def configure(agent_id, attrs, tenant_id, opts \\ []) when is_list(opts) do
+    with {:ok, _} <- get(agent_id, tenant_id),
+         do: configure_record(agent_id, attrs, :salix, fn _record -> :ok end, opts)
   end
 
   @doc """
@@ -629,17 +637,23 @@ defmodule SalixAgent.AgentControl do
   def configure_if(agent_id, attrs, tenant_id, precondition)
       when is_function(precondition, 1) do
     with {:ok, _} <- get(agent_id, tenant_id),
-         do: configure_record(agent_id, attrs, :salix, precondition)
+         do: configure_record(agent_id, attrs, :salix, precondition, [])
   end
 
-  defp configure_record(agent_id, attrs, authority, precondition \\ fn _record -> :ok end)
+  defp configure_record(
+         agent_id,
+         attrs,
+         authority,
+         precondition \\ fn _record -> :ok end,
+         opts \\ []
+       )
 
-  defp configure_record(agent_id, attrs, authority, precondition) when is_map(attrs) do
+  defp configure_record(agent_id, attrs, authority, precondition, opts) when is_map(attrs) do
     attrs = stringify_keys(attrs)
 
     with {:ok, current} <- get(agent_id),
          :ok <- writable_authority(current, authority),
-         {:ok, updates} <- validate_updates(current, attrs),
+         {:ok, updates} <- validate_updates(current, attrs, opts),
          stored_updates <- configuration_updates(current, updates, authority),
          {:ok, updated} <-
            update_record(agent_id, fn record ->
@@ -654,7 +668,7 @@ defmodule SalixAgent.AgentControl do
     end
   end
 
-  defp configure_record(_agent_id, _attrs, _authority, _precondition),
+  defp configure_record(_agent_id, _attrs, _authority, _precondition, _opts),
     do: {:error, {:bad_request, "invalid request body"}}
 
   defp writable_authority(%{"configuration_authority" => "salix"}, :legacy),
@@ -743,9 +757,9 @@ defmodule SalixAgent.AgentControl do
 
   defp configuration_updates(_record, updates, _authority), do: updates
 
-  def update(agent_id, attrs, tenant_id) do
+  def update(agent_id, attrs, tenant_id, opts \\ []) when is_list(opts) do
     with {:ok, _agent} <- get(agent_id, tenant_id) do
-      update(agent_id, attrs)
+      configure_record(agent_id, attrs, :legacy, fn _record -> :ok end, opts)
     end
   end
 
@@ -1647,7 +1661,9 @@ defmodule SalixAgent.AgentControl do
     end
   end
 
-  defp validate_updates(current, attrs) when is_map(attrs) do
+  defp validate_updates(current, attrs, opts \\ [])
+
+  defp validate_updates(current, attrs, opts) when is_map(attrs) do
     with :ok <- reject_identity_updates(attrs),
          :ok <- reject_guest_router_escalation(current, attrs),
          {:ok, updates} <- validate_name(attrs, %{}),
@@ -1656,7 +1672,7 @@ defmodule SalixAgent.AgentControl do
          {:ok, updates} <- validate_router_system_prompt(attrs, updates),
          {:ok, updates} <- validate_reply_style(attrs, updates),
          :ok <- reject_template_id(attrs),
-         {:ok, updates} <- validate_model(attrs, updates, current),
+         {:ok, updates} <- validate_model(attrs, updates, current, opts),
          {:ok, updates} <- validate_tool_router(attrs, updates),
          {:ok, updates} <- validate_disabled_tools(attrs, updates),
          {:ok, updates} <- validate_runtime_config(attrs, updates),
@@ -1669,7 +1685,7 @@ defmodule SalixAgent.AgentControl do
     end
   end
 
-  defp validate_updates(_current, _attrs),
+  defp validate_updates(_current, _attrs, _opts),
     do: {:error, {:bad_request, "invalid request body"}}
 
   # `nil` removes the binding; a new binding takes the next revision.
@@ -1761,13 +1777,16 @@ defmodule SalixAgent.AgentControl do
 
   defp validate_router_system_prompt(_attrs, updates), do: {:ok, updates}
 
-  # How the Agent writes to people (`ToolPolicy.reply_style_prompt/2`).
+  # How the Router writes to people (`ToolPolicy`); legacy `"concise"` maps to `"chat"`.
+  defp validate_reply_style(%{"reply_style" => "concise"}, updates),
+    do: {:ok, Map.put(updates, "reply_style", "chat")}
+
   defp validate_reply_style(%{"reply_style" => style}, updates)
-       when style in ["default", "concise"],
+       when style in ["default", "chat"],
        do: {:ok, Map.put(updates, "reply_style", style)}
 
   defp validate_reply_style(%{"reply_style" => _}, _updates),
-    do: {:error, {:bad_request, "reply_style must be default or concise"}}
+    do: {:error, {:bad_request, "reply_style must be default or chat"}}
 
   defp validate_reply_style(_attrs, updates), do: {:ok, updates}
 
@@ -1776,23 +1795,23 @@ defmodule SalixAgent.AgentControl do
   # A tenant write never stores the platform Router mark (`ModelChoice.choose/2`
   # rejects it). Only the Agent's own marked choice, sent back unchanged with
   # an unrelated update, is kept as it is.
-  defp validate_model(%{"model" => nil}, updates, _current),
+  defp validate_model(%{"model" => nil}, updates, _current, _opts),
     do: {:ok, Map.put(updates, "model", nil)}
 
-  defp validate_model(%{"model" => model}, updates, %{"model" => model} = current)
+  defp validate_model(%{"model" => model}, updates, %{"model" => model} = current, opts)
        when is_map(model) do
     if ModelChoice.platform?(model),
       do: {:ok, Map.put(updates, "model", model)},
-      else: choose_model(model, updates, current["tenant_id"])
+      else: choose_model(model, updates, current["tenant_id"], opts)
   end
 
-  defp validate_model(%{"model" => model}, updates, current) when is_map(model),
-    do: choose_model(model, updates, current["tenant_id"])
+  defp validate_model(%{"model" => model}, updates, current, opts) when is_map(model),
+    do: choose_model(model, updates, current["tenant_id"], opts)
 
-  defp validate_model(_attrs, updates, _current), do: {:ok, updates}
+  defp validate_model(_attrs, updates, _current, _opts), do: {:ok, updates}
 
-  defp choose_model(model, updates, tenant_id) do
-    case ModelChoice.choose(model, tenant_id) do
+  defp choose_model(model, updates, tenant_id, opts) do
+    case ModelChoice.choose(model, tenant_id, Keyword.take(opts, [:platform_models])) do
       {:ok, value} -> {:ok, Map.put(updates, "model", value)}
       {:error, _reason} -> {:error, {:bad_request, "invalid model"}}
     end

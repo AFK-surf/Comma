@@ -2,6 +2,7 @@
 import { useCommaMessages } from "@comma/i18n/react";
 import {
   ArchiveIcon,
+  CircleCheckIcon,
   CircleXIcon,
   InboxDeleteIcon,
   InboxMarkUnreadIcon,
@@ -31,6 +32,9 @@ export type InboxItemMenuAction =
   | "mark-unread"
   | "mark-read"
   | "archive"
+  | "archive-request"
+  | "complete"
+  | "cancel"
   | "delete"
   | "withdraw"
   | "decline";
@@ -100,6 +104,18 @@ export function InboxItemMenuPopover({
       label: messages.inbox_mark_as_unread(),
     },
     archive: { icon: <ArchiveIcon />, label: messages.tasks_archive() },
+    "archive-request": {
+      icon: <ArchiveIcon />,
+      label: messages.task_requests_archive(),
+    },
+    complete: {
+      icon: <CircleCheckIcon />,
+      label: messages.task_requests_mark_done(),
+    },
+    cancel: {
+      icon: <CircleXIcon />,
+      label: messages.task_requests_cancel(),
+    },
     delete: { icon: <InboxDeleteIcon />, label: messages.inbox_delete_notification() },
     withdraw: { icon: <ResetIcon />, label: messages.task_requests_withdraw() },
     decline: { icon: <CircleXIcon />, label: messages.task_requests_decline() },

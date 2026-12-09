@@ -32,7 +32,14 @@ import {
   TasksRoute,
   type TaskViewModel,
 } from "../components/tasks/TasksRoute";
-import { NewTaskDialogProvider } from "../components/tasks/station/NewTaskDialogContext";
+import {
+  NewTaskDialogProvider,
+  useNewTaskDialog,
+} from "../components/tasks/station/NewTaskDialogContext";
+import {
+  RouterChatFloatingProvider,
+  useOptionalRouterChatFloating,
+} from "../components/router-floating/RouterChatFloatingContext";
 import { setFloatingLayoutEnabled } from "../components/home/floatingLayoutPreference";
 import { validateTasksSearch } from "../components/tasks/tasksSearch";
 import {
@@ -1999,6 +2006,132 @@ describe("TasksRoute", () => {
     expect(composerTextarea).not.toHaveFocus();
   });
 
+  it("focuses the inline New Task composer and closes floating Router on newTask.open() in Tasks Inbox view", async () => {
+    const projection = createProductInboxProjectionHarness({
+      initial: {
+        activeWorkspaceId: "w1",
+        items: [taskInboxItem("cnv_inbox_cmd_n", "Prepare Q4 board deck")],
+        source: "live-sync",
+      },
+    });
+    const workspaceSummary = {
+      groupId: "grp_test",
+      id: "w1",
+      kind: "personal",
+      name: "My Workspace",
+    };
+    delegateScriptedCore(
+      projection.controller,
+      createScriptedCore({
+        owns: (name) => name === "workspace" || name === "workspaces",
+        values: (topic) =>
+          topic.topic === "workspace"
+            ? { status: "ready", workspace: workspaceSummary }
+            : topic.topic === "workspaces"
+              ? {
+                  activeWorkspaceId: "w1",
+                  status: "ready",
+                  workspaces: [workspaceSummary],
+                }
+              : undefined,
+      }).client
+    );
+    const bridge: {
+      floatingRouter: ReturnType<typeof useOptionalRouterChatFloating>;
+      triggerNewTask:
+        | ((workspace?: string, options?: { requestTo?: string }) => void)
+        | undefined;
+    } = {
+      floatingRouter: null,
+      triggerNewTask: undefined,
+    };
+    function HarnessBridge() {
+      const dialog = useNewTaskDialog();
+      bridge.triggerNewTask = dialog.open;
+      bridge.floatingRouter = useOptionalRouterChatFloating();
+      return null;
+    }
+
+    const auth = createTestCommaAuthValue();
+    const rootRoute = createRootRoute({
+      component: () => (
+        <CommaAuthContext.Provider value={auth}>
+          <CoreProvider client={projection.controller}>
+            <ChatProvider productLease={auth.productLease}>
+              <RouterChatFloatingProvider enabled>
+                <NewTaskDialogProvider>
+                  <HarnessBridge />
+                  <Outlet />
+                </NewTaskDialogProvider>
+              </RouterChatFloatingProvider>
+            </ChatProvider>
+          </CoreProvider>
+        </CommaAuthContext.Provider>
+      ),
+    });
+    const tasksRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/tasks",
+      component: TasksRoute,
+      validateSearch: validateTasksSearch,
+    });
+    const router = createRouter({
+      history: createMemoryHistory({ initialEntries: ["/tasks?view=inbox"] }),
+      routeTree: rootRoute.addChildren([tasksRoute]),
+    });
+    render(
+      <CommaI18nProvider>
+        <RouterProvider router={router} />
+      </CommaI18nProvider>
+    );
+    await flush();
+
+    // Select a task and open the floating Comma Router over the right pane.
+    const rail = screen.getByTestId("tasks-inbox-rail");
+    await user().click(
+      within(rail).getByRole("button", { name: "Prepare Q4 board deck" })
+    );
+    await flush();
+    expect(
+      screen.getByTestId("tasks-inbox-detail-chat-cnv_inbox_cmd_n")
+    ).toBeInTheDocument();
+
+    act(() => bridge.floatingRouter?.open({ focus: false }));
+    await flush();
+    expect(bridge.floatingRouter?.isOpen).toBe(true);
+
+    // Plain newTask.open() (used by ⌘N, menu bar, and ⌘K) focuses the inline
+    // composer instead of popping a modal dialog, and closes the floating Router.
+    act(() => bridge.triggerNewTask?.());
+    await flush();
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(bridge.floatingRouter?.isOpen).toBe(false);
+    expect(screen.queryByTestId("tasks-inbox-detail-chat-cnv_inbox_cmd_n")).toBeNull();
+    const composerTextarea = within(
+      await screen.findByTestId("tasks-inbox-empty-new-task-composer")
+    ).getByRole("textbox");
+    expect(composerTextarea).toHaveFocus();
+
+    // Explicit requestTo still opens the modal dialog.
+    act(() => bridge.triggerNewTask?.(undefined, { requestTo: "grant-1" }));
+    await flush();
+    expect(screen.getByRole("dialog")).toBeVisible();
+    await user().keyboard("{Escape}");
+    await flush();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Switching out of Split/Inbox restores the modal dialog for newTask.open().
+    await user().click(screen.getByRole("button", { name: "Board view" }));
+    await user().click(screen.getByRole("menuitemradio", { name: "Board" }));
+    await flush();
+    expect(currentView()).toBe("board");
+
+    act(() => bridge.triggerNewTask?.());
+    await flush();
+    expect(screen.getByRole("dialog")).toBeVisible();
+  });
+
   it("defaults Tasks to Board when the floating layout feature flag is off", async () => {
     setFloatingLayoutEnabled(false);
     try {
@@ -2018,6 +2151,186 @@ describe("TasksRoute", () => {
     } finally {
       setFloatingLayoutEnabled(true);
     }
+  });
+
+  it("returns directly to the inline New Task panel when archiving an inline-created task in Split mode", async () => {
+    const projection = createProductInboxProjectionHarness({
+      initial: {
+        activeWorkspaceId: "w1",
+        items: [],
+        source: "live-sync",
+      },
+    });
+    const archiveCalls: unknown[] = [];
+    const splitCore = createScriptedCore({
+      owns: (name) =>
+        name === "chat.startTask" ||
+        name === "stations" ||
+        name === "models" ||
+        name === "workspaces" ||
+        name === "taskRequests.targets",
+      values: (topic) => {
+        if (topic.topic === "stations") return { loading: false, stations: [] };
+        if (topic.topic === "models")
+          return {
+            models: [],
+            cloudTaskModels: [{ id: null }],
+            profiles: [],
+            agents: {
+              task_model: { selection: { kind: "builtin" } },
+              task_place: { sandboxes: false },
+            },
+          };
+        if (topic.topic === "workspaces")
+          return {
+            workspaces: [{ id: "w1", group_id: "grp_test", name: "My Workspace" }],
+          };
+        if (topic.topic === "taskRequests.targets") return { targets: [] };
+        return undefined;
+      },
+      calls: async (name) => {
+        if (name === "chat.startTask") {
+          return {
+            conversationId: "cnv_inline_new",
+            groupId: "grp_test",
+          };
+        }
+        return undefined;
+      },
+    });
+    const labels = labelsCore();
+    delegateScriptedCore(splitCore.client, labels.client);
+    const originalCall = projection.controller.call.bind(projection.controller);
+    projection.controller.call = (async (name: string, params?: unknown) => {
+      if (name === "tasks.archive") {
+        archiveCalls.push(params);
+        projection.emit({
+          activeWorkspaceId: "w1",
+          items: [],
+          source: "live-sync",
+        });
+        return true;
+      }
+      return originalCall(name as never, params as never);
+    }) as CoreClient["call"];
+    installNativeBridgeMock({ platform: "electron" });
+
+    renderTasksRoute(projection.controller, "/tasks?view=inbox", {
+      ...labels,
+      client: splitCore.client,
+    });
+    await flush();
+
+    // Create a task from the inline Split New Task composer.
+    const composer = await screen.findByTestId("tasks-inbox-empty-new-task-composer");
+    await user().type(within(composer).getByRole("textbox"), "Ship archive fix");
+    await user().click(within(composer).getByRole("button", { name: "Create task" }));
+    await flush();
+
+    // Immediately shows the newly created task's detail via pendingCreated override.
+    expect(
+      screen.getByTestId("tasks-inbox-detail-chat-cnv_inline_new")
+    ).toBeInTheDocument();
+
+    // The created task lands in the workspace list and finishes so it can be archived.
+    act(() => {
+      projection.emit({
+        activeWorkspaceId: "w1",
+        items: [
+          {
+            ...taskInboxItem("cnv_inline_new", "Ship archive fix"),
+            archiveAvailability: { allowed: true, reason: null },
+            archiveVersion: 42,
+            status: "completed",
+          },
+        ],
+        source: "live-sync",
+      });
+    });
+    await flush();
+
+    // Archive it from the Split rail menu: returns directly to the inline New Task panel.
+    const rail = screen.getByTestId("tasks-inbox-rail");
+    await user().click(within(rail).getByRole("button", { name: "Archive task" }));
+    await user().click(screen.getByRole("menuitem", { name: "Archive task" }));
+    await flush();
+
+    expect(archiveCalls).toEqual([
+      {
+        action: "archive",
+        conversation: "cnv_inline_new",
+        group: "grp_test",
+        version: 42,
+      },
+    ]);
+    expect(screen.queryByTestId("tasks-inbox-detail-chat-cnv_inline_new")).toBeNull();
+    expect(screen.getByTestId("tasks-inbox-empty-header")).toHaveTextContent(
+      "Start a new task"
+    );
+    expect(
+      await screen.findByTestId("tasks-inbox-empty-new-task-composer")
+    ).toBeInTheDocument();
+  });
+
+  it("clears Split selection when archiving a selected task so unarchiving does not reopen it", async () => {
+    const item = {
+      ...taskInboxItem("cnv_sel_1", "Finish quarterly report"),
+      archiveAvailability: { allowed: true, reason: null },
+      archiveVersion: 7,
+      status: "completed",
+    };
+    const projection = createProductInboxProjectionHarness({
+      initial: {
+        activeWorkspaceId: "w1",
+        items: [item],
+        source: "live-sync",
+      },
+    });
+    const originalCall = projection.controller.call.bind(projection.controller);
+    projection.controller.call = (async (name: string, params?: unknown) => {
+      if (name === "tasks.archive") {
+        projection.emit({
+          activeWorkspaceId: "w1",
+          items: [],
+          source: "live-sync",
+        });
+        return true;
+      }
+      return originalCall(name as never, params as never);
+    }) as CoreClient["call"];
+
+    renderTasksRoute(projection.controller, "/tasks?view=inbox");
+    await flush();
+
+    const rail = screen.getByTestId("tasks-inbox-rail");
+    await user().click(
+      within(rail).getByRole("button", { name: "Finish quarterly report" })
+    );
+    await flush();
+    expect(screen.getByTestId("tasks-inbox-detail-chat-cnv_sel_1")).toBeInTheDocument();
+
+    await user().click(within(rail).getByRole("button", { name: "Archive task" }));
+    await user().click(screen.getByRole("menuitem", { name: "Archive task" }));
+    await flush();
+
+    expect(screen.queryByTestId("tasks-inbox-detail-chat-cnv_sel_1")).toBeNull();
+    expect(screen.getByTestId("tasks-inbox-empty-header")).toHaveTextContent(
+      "Start a new task"
+    );
+
+    // If the task later reappears (e.g. unarchived), it stays unselected instead of popping back open.
+    act(() => {
+      projection.emit({
+        activeWorkspaceId: "w1",
+        items: [item],
+        source: "live-sync",
+      });
+    });
+    await flush();
+    expect(screen.queryByTestId("tasks-inbox-detail-chat-cnv_sel_1")).toBeNull();
+    expect(screen.getByTestId("tasks-inbox-empty-header")).toHaveTextContent(
+      "Start a new task"
+    );
   });
 });
 

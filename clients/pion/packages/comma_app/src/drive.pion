@@ -56,14 +56,23 @@ pub fn set_file_asker(ask : Option[(String) -> Unit]) -> Unit {
 pub struct DriveWriter {
   delete : (Array[String]) -> Unit
   new_folder : (String, Array[String], String) -> Unit
+  delete_with_etag : Option[(Array[(String, String)]) -> Unit]
+  can_new_folder : Bool
 }
 
 let drive_writer : signals::Ref[Option[DriveWriter]] = signals::ref_new(None)
+let drive_etags : signals::Ref[Map[String, String]] = signals::ref_new(Map::new())
 
 ///|
 /// The host's Drive writer (None: none).
 pub fn set_drive_writer(w : Option[DriveWriter]) -> Unit {
   drive_writer.v = w
+}
+
+///|
+/// Updates the latest ETag map for hosted Drive files (file id -> etag) so delete confirmation freezes the version shown.
+pub fn set_drive_etags(m : Map[String, String]) -> Unit {
+  drive_etags.v = m
 }
 
 ///|
@@ -372,13 +381,22 @@ fn space_rail(parent : view::View, f : Frame, writable : () -> Bool, system : si
       let cm = comma_ui::ContextMenu::new()
       let _ = comma_ui::context_menu_on(rail, cm)
       comma_ui::context_menu_node(f.layer, rail, cm, fn() {
-        [
-          comma_ui::context_row(comma_ui::menu_item(msg("drive_rail_menu_new_folder"), fn() {
-            folder_name.set(msg("drive_new_folder_default_name"))
-            comma_ui::cause(fn() { naming.set(true) })
-          }, icon=ic("FolderAddRightIcon"), disabled=!writable() || drive_writer.v is None)),
-          comma_ui::context_row(comma_ui::menu_item(msg("drive_rail_menu_upload_folder"), fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickUploadFolder))) }, icon=ic("FolderUploadIcon"), disabled=!writable())),
-        ]
+        let can_mk = match drive_writer.v {
+          Some(w) => w.can_new_folder
+          None => false
+        }
+        let upload_row = comma_ui::context_row(comma_ui::menu_item(msg("drive_rail_menu_upload_folder"), fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(comma_app_state::PickFor::PickUploadFolder))) }, icon=ic("FolderUploadIcon"), disabled=!writable()))
+        if can_mk {
+          [
+            comma_ui::context_row(comma_ui::menu_item(msg("drive_rail_menu_new_folder"), fn() {
+              folder_name.set(msg("drive_new_folder_default_name"))
+              comma_ui::cause(fn() { naming.set(true) })
+            }, icon=ic("FolderAddRightIcon"), disabled=!writable())),
+            upload_row,
+          ]
+        } else {
+          [upload_row]
+        }
       }, label=msg("drive_spaces"), min_width=comma_ui::tw(52.0))
     })
     // (`border-r-[0.5px] border-primary`)
@@ -1168,9 +1186,14 @@ fn pane_note(v : view::View, m : comma_app_state::AppModel, src : PaneSource, st
 }
 
 ///|
-/// The note at the list's end where the server cut the listing short (`tree.truncated`).
-pub fn drive_truncated_words() -> String {
-  en_zh("Not every file is listed here: this folder holds more than Drive can show at once.", "此处未列出全部文件：该文件夹的文件超过 Drive 一次能显示的数量。")
+/// The status banner copy when a space listing is truncated (`DriveFileList.tsx`: `drive_listing_truncated_limit`
+/// when hitting the 50,000-file cap, `drive_listing_truncated` otherwise).
+pub fn drive_truncated_words(count~ : Int = 0) -> String {
+  if count >= 50000 {
+    msg("drive_listing_truncated_limit")
+  } else {
+    msg("drive_listing_truncated")
+  }
 }
 
 fn file_pane(parent : view::View, f : Frame, checked : signals::Signal[Array[String]], acts : RowActs, src : PaneSource, sort : signals::Signal[comma_app_state::DriveSort], list_width : () -> Double) -> Unit {
@@ -1181,6 +1204,17 @@ fn file_pane(parent : view::View, f : Frame, checked : signals::Signal[Array[Str
   let _ = parent.lays_anew(view::Live::By(fn() { list_width() }))
   parent.switch_by(fn() { (src.space(), src.path(), view_now(), filter_now(), pane_state(src, filter_now())) }, fn(v : view::View, key : (String, Array[String], comma_app_state::DriveView, comma_app_state::DriveFilter, Int)) -> Unit {
     let _ = v.fill()
+    // (`DriveFileList.tsx`: truncated status banner pinned at the top of the file list)
+    v.show(fn() { src.load().truncated }, fn(bar : view::View) -> Unit {
+      let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).padding(view::Live::Is((comma_tokens::space_lg, comma_tokens::space_xs, comma_tokens::space_lg, comma_tokens::space_xs))).ground(view::Live::By(fn() { comma_ui::colors().bg_secondary })).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::Status, label="drive-listing-truncated"))))
+      let _ = comma_ui::icon_node(bar, ic("ExclamationTriangleIcon"), comma_ui::tw(3.5), fn() { comma_ui::colors().fg_quaternary })
+      let _ = bar.box(fn(lbl : view::View) -> Unit {
+        let _ = lbl.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words(view::Live::By(fn() { drive_truncated_words(count=src.files().length()) }), look=comma_ui::words_in(comma_tokens::type_scale_text_xs, wrap=true)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary }))
+      })
+      let _ = bar.box(fn(rule : view::View) -> Unit {
+        let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(comma_tokens::border_width_default))).points(view::Live::Is(false)).ground(view::Live::By(fn() { comma_ui::colors().border_secondary }))
+      })
+    })
     let (space, path, view_mode, filter, state) = key
     if state != 0 {
       pane_note(v, m, src, state, filter)
@@ -1218,10 +1252,6 @@ fn file_pane(parent : view::View, f : Frame, checked : signals::Signal[Array[Str
             images.push(fl.id)
           }
         }
-      }
-      if src.load().truncated {
-        keys.push("~truncated")
-        at.set("~truncated", ListRow::RowTruncated)
       }
       (keys, at, rows.visible, images)
     })
@@ -1271,12 +1301,7 @@ fn file_pane(parent : view::View, f : Frame, checked : signals::Signal[Array[Str
             }
             Some(ListRow::RowFolder(fr)) => places.set(fr.file.id, folder_row(row, fr.file, fr.under, checked, fn() { set.get() }, fn() { ctx.cols_of(fr.file.id) }, fn() { open_folder(fr.file.name) }))
             Some(ListRow::RowFile(fl)) => places.set(fl.id, file_row(row, m, fl, ctx, acts, src.open))
-            Some(ListRow::RowTruncated) => {
-              let _ = row.box(fn(n : view::View) -> Unit {
-                let _ = n.padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md, comma_tokens::space_md))).lines_up(view::Live::Is(Some(view::Along::Middle))).says(view::Live::Is(Some(view::said(view::Role::Status, label="drive-truncated"))))
-                let _ = n.words(view::Live::By(drive_truncated_words), look=comma_ui::words_in(comma_tokens::type_small, wrap=true)).words_centered(view::Live::Is(true)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
-              })
-            }
+            Some(ListRow::RowTruncated) => ()
             None => ()
           }
         }, est=drive_row_height, gap=comma_tokens::space_xxs, at_once=true, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), end_room=fn() { comma_tokens::space_lg })
@@ -2143,6 +2168,7 @@ pub fn drive_page(parent : view::View, f : Frame) -> Unit {
   let writable = fn() { comma_app_state::drive_space_writable(m.drive_spaces.get(), m.drive.get().space) }
   // (the files asked to be deleted, waiting on the dialog; none: closed)
   let deleting : signals::Signal[Array[comma_app_state::DriveFile]] = signals::signal([])
+  let deleting_etags : signals::Signal[Array[(String, String)]] = signals::signal([])
   let delete_open = signals::signal(false)
   let sys_deleting : signals::Signal[Array[comma_app_state::DriveFile]] = signals::signal([])
   let sys_delete_open = signals::signal(false)
@@ -2172,8 +2198,13 @@ pub fn drive_page(parent : view::View, f : Frame) -> Unit {
       }
     },
     delete: fn(files : Array[comma_app_state::DriveFile]) {
+      let frozen : Array[(String, String)] = []
+      for fl in files {
+        frozen.push((fl.id, drive_etags.v.get(fl.id).unwrap_or("")))
+      }
       comma_ui::cause(fn() {
         deleting.set(files)
+        deleting_etags.set(frozen)
         delete_open.set(true)
       })
     },
@@ -2278,7 +2309,11 @@ pub fn drive_page(parent : view::View, f : Frame) -> Unit {
     open: fn(fl : comma_app_state::DriveFile) { m.act(comma_app_state::AppAction::PreviewFile(Some(fl.id))) },
     opened: fn() { m.drive.get().preview },
     writable,
-    load: fn() { m.ui.drive_load.get() },
+    load: fn() {
+      let dl = m.ui.drive_load.get()
+      let sp_id = m.drive.get().space
+      comma_app_state::DriveLoad::{ loading: dl.loading, error: dl.error, truncated: dl.truncated && sp_id != "comma-task-files" }
+    },
     retry: fn() { m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RefreshDrive)) },
   }
   let sys_src = PaneSource::{
@@ -2383,7 +2418,11 @@ pub fn drive_page(parent : view::View, f : Frame) -> Unit {
     let _ = comma_ui::dialog_action_node(a, fn() { msg("drive_delete_confirm") }, fn() {
       let xs = signals::untracked(fn() { deleting.get() })
       match drive_writer.v {
-        Some(w) => (w.delete)(ids_of(xs))
+        Some(w) =>
+          match w.delete_with_etag {
+            Some(del_etag) => del_etag(signals::untracked(fn() { deleting_etags.get() }))
+            None => (w.delete)(ids_of(xs))
+          }
         None => ()
       }
       comma_ui::cause(fn() {

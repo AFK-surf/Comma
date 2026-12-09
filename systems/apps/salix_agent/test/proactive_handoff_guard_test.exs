@@ -156,4 +156,11 @@ defmodule SalixAgent.ProactiveHandoffGuardTest do
     running = %{"a" => %{"status" => "running", "tool_call_id" => "a"}}
     refute refused?(done, session(@handoff, [], %{async_tool_calls: running}))
   end
+
+  test "does not refuse Router done on close_advice handoffs where proactive.act is forbidden" do
+    close_advice = Map.put(@handoff, "proactive_handoff_kind", "close_advice")
+    done = end_turn(%{"outcome" => "done"})
+
+    refute refused?(done, session(close_advice, []))
+  end
 end

@@ -215,7 +215,7 @@ test "plugins install: a scan ends after 3 failed checks in a row, at its end, r
   debug_assert(b.core.plugin_install().is_none() && pi_notices(b) == "scan_member_failed:lark::member_not_in_directory", "never in silence")
 }
 
-test "plugins catalog: no Mac apps anywhere; a Team Workspace's lists neither still.fail nor Blender" {
+test "plugins catalog: no Mac apps on any list; a Team Workspace's lists neither still.fail nor Blender" {
   let h = pi_host(["mac-apps", "stillfail", "blender", "github"])
   let ids = fn(h : FakeHost) -> String {
     let out : Array[String] = []
@@ -230,6 +230,33 @@ test "plugins catalog: no Mac apps anywhere; a Team Workspace's lists neither st
   t.cmd(CoreCmd::OpenPlugins)
   debug_assert(t.respond("GET", "/v1/comma/workspaces/ws_t/plugins", 200, "{\"data\":[" + pi_plugin("mac-apps", false) + "," + pi_plugin("stillfail", false) + "," + pi_plugin("blender", false) + "," + pi_plugin("github", false) + "]}"), "the team's catalog")
   debug_assert(ids(t) == "github", ids(t))
+  // (kept off every list, the row is still the Mac's own page's, in a Team Workspace too: PluginsRoute.tsx:127)
+  let mac_id = fn(x : FakeHost) -> String {
+    match x.core.mac_apps_row() {
+      Some(r) => r.plugin.id
+      None => ""
+    }
+  }
+  debug_assert(mac_id(h) == "mac-apps" && mac_id(t) == "mac-apps", "the Mac's row")
+  let none = pi_host(["github"])
+  debug_assert(none.core.mac_apps_row().is_none(), "none where the catalog has none")
+}
+
+test "plugins catalog: the Mac apps' row uninstalled from its own page: uninstalling while the server answers, then off" {
+  let h = lv_host()
+  h.cmd(CoreCmd::OpenPlugins)
+  debug_assert(h.respond("GET", "/v1/comma/workspaces/ws_1/plugins", 200, "{\"data\":[" + pi_plugin("mac-apps", true) + "]}"), "the catalog")
+  let row = fn() {
+    match h.core.mac_apps_row() {
+      Some(r) => r
+      None => abort("no row")
+    }
+  }
+  debug_assert(row().plugin.installed && row().activity == "idle", "installed")
+  h.cmd(CoreCmd::SetPluginEnabled("mac-apps", false))
+  debug_assert(row().activity == "uninstalling", "uninstalling: " + row().activity)
+  debug_assert(h.respond("DELETE", "/v1/comma/workspaces/ws_1/plugins/mac-apps", 200, pi_answer("mac-apps", false, "")), "taken out")
+  debug_assert(!row().plugin.installed && row().activity == "idle", "off")
 }
 
 test "plugins MCPs: being read, failed with nothing read, and read are told apart" {

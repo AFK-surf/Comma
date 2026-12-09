@@ -314,6 +314,7 @@ test "parity gate: a briefing card in To decide has its source, its quote, Ask C
   m.act(comma_app_state::AppAction::RecommendationsLoaded(comma_app_state::RoutinesFeed::{
     ..comma_app_state::routines_none,
     state: "fresh",
+    has_snapshot: true,
     cards: [
       comma_app_state::RoutineCard::{ id: "c-lin", title: "Linear", template: "text-list@1", fallback_text: "", items: [row("r1", "Review the next mock issue", "Review COMMA-NEXT", "https://linear.app/acme/issue/COMMA-2")] },
       comma_app_state::RoutineCard::{ id: "c-crm", title: "Custom CRM", template: "text-list@1", fallback_text: "", items: [row("r2", "Team follow-ups", "", "")] },

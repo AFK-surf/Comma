@@ -1,14 +1,234 @@
-// The client socket under a connection: opened here (the system resolver: DNS, IPv6 and IPv4, each address in the
-// order it answers) so this package holds its descriptor, and shut down from another thread to stop a blocked read at
-// once (the read under way returns, whatever the peer does). The descriptor stays open; its owner closes it.
+// Client sockets and full-duplex non-blocking TLS/TCP streams for Comma:
+// - `comma_sock_connect` / `comma_sock_connect_timeout`: system resolver (IPv6 + IPv4) with optional bounded connect
+//   timeout so a blackhole host cannot stall a voice call handshake past the 15 s deadline.
+// - `comma_sock_shutdown`: shuts down a descriptor from another thread to unblock any pending connect/read/write.
+// - `comma_duplex_*`: single-thread-owned non-blocking full-duplex stream with an independent thread-safe wakeup pipe
+//   (POSIX) or loopback TCP wake pair (Windows).
+//   * Plain TCP (`ws://127.0.0.1`): supported on all platforms.
+//   * Linux OpenSSL (`__linux__ && !__ANDROID__`): verified TLS 1.2+ handshake + O_NONBLOCK SSL_read/SSL_write.
+//     `comma_duplex_wait` checks `SSL_pending()` before `poll()` so consecutive TLS records buffered inside OpenSSL
+//     never stall; partial TLS records return 0 (WOULD_BLOCK) immediately so outbound voice frames never stall.
+//   * Windows Schannel (`_WIN32`): verified Schannel handshake + FIONBIO DecryptMessage/EncryptMessage with buffered
+//     plaintext (`dec_buf`), ciphertext (`enc_buf` preserving `SECBUFFER_EXTRA`), and outbound ciphertext (`out_buf`).
+//     `comma_duplex_wait` checks buffered TLS records before `select()` so consecutive records never stall.
+//   * macOS / iOS (`__APPLE__`): `comma_duplex_tls_supported()` returns 0; WSS uses `std/tls`'s `Network.framework`
+//     connection directly with dedicated reader + writer threads (thread-safe on `nw_connection_t`).
+
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include "tls_abi.h"
+
+int32_t comma_cstr_len(const char *s, int32_t cap) {
+    if (!s || cap <= 0) return 0;
+    int32_t n = 0;
+    while (n < cap && s[n] != '\0') n++;
+    return n;
+}
+
 #ifdef _WIN32
+#define SECURITY_WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <security.h>
+#include <schannel.h>
+#include <wincrypt.h>
+
+static uint64_t comma_now_ms(void) { return (uint64_t)GetTickCount64(); }
+
+int32_t comma_sock_shutdown(int32_t fd);
+
+typedef struct {
+    CRITICAL_SECTION cs;
+    HANDLE ev;
+    char *host;
+    char service[16];
+    struct addrinfo *res;
+    int rc;
+    int done;
+    LONG refs;
+} CommaGaiWin;
+
+static void comma_gai_win_release(CommaGaiWin *req) {
+    if (InterlockedDecrement(&req->refs) == 0) {
+        if (req->res) freeaddrinfo(req->res);
+        free(req->host);
+        if (req->ev) CloseHandle(req->ev);
+        DeleteCriticalSection(&req->cs);
+        free(req);
+    }
+}
+
+static DWORD WINAPI comma_gai_win_thread(LPVOID arg) {
+    CommaGaiWin *req = (CommaGaiWin *)arg;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_ADDRCONFIG;
+    struct addrinfo *res = NULL;
+    int rc = getaddrinfo(req->host, req->service, &hints, &res);
+    EnterCriticalSection(&req->cs);
+    req->res = res;
+    req->rc = rc;
+    req->done = 1;
+    SetEvent(req->ev);
+    LeaveCriticalSection(&req->cs);
+    comma_gai_win_release(req);
+    return 0;
+}
+
+static int comma_resolve_timeout(const char *host, const char *service, uint64_t deadline, struct addrinfo **out_res) {
+    *out_res = NULL;
+    struct addrinfo num_hints;
+    memset(&num_hints, 0, sizeof num_hints);
+    num_hints.ai_family = AF_UNSPEC;
+    num_hints.ai_socktype = SOCK_STREAM;
+    num_hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo(host, service, &num_hints, out_res) == 0 && *out_res) return 0;
+
+    uint64_t now = comma_now_ms();
+    if (now >= deadline) return -1;
+    CommaGaiWin *req = (CommaGaiWin *)calloc(1, sizeof *req);
+    if (!req) return -1;
+    size_t hlen = strlen(host) + 1;
+    req->host = (char *)malloc(hlen);
+    if (!req->host) { free(req); return -1; }
+    memcpy(req->host, host, hlen);
+    snprintf(req->service, sizeof req->service, "%s", service);
+    InitializeCriticalSection(&req->cs);
+    req->ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!req->ev) {
+        DeleteCriticalSection(&req->cs);
+        free(req->host);
+        free(req);
+        return -1;
+    }
+    req->refs = 2;
+    HANDLE th = CreateThread(NULL, 0, comma_gai_win_thread, req, 0, NULL);
+    if (!th) {
+        req->refs = 1;
+        comma_gai_win_release(req);
+        return -1;
+    }
+    CloseHandle(th);
+
+    now = comma_now_ms();
+    DWORD wait_ms = now < deadline ? (DWORD)(deadline - now) : 0;
+    WaitForSingleObject(req->ev, wait_ms);
+
+    int ok = -1;
+    EnterCriticalSection(&req->cs);
+    if (req->done && req->rc == 0 && req->res) {
+        *out_res = req->res;
+        req->res = NULL;
+        ok = 0;
+    }
+    LeaveCriticalSection(&req->cs);
+    comma_gai_win_release(req);
+    return ok;
+}
+
+typedef struct {
+    CRITICAL_SECTION cs;
+    HANDLE ev;
+    int32_t fd;
+    uint64_t deadline;
+    int cancelled;
+    int fired;
+    LONG refs;
+} CommaDeadlineWin;
+
+static void comma_deadline_win_release(CommaDeadlineWin *d) {
+    if (InterlockedDecrement(&d->refs) == 0) {
+        if (d->ev) CloseHandle(d->ev);
+        DeleteCriticalSection(&d->cs);
+        free(d);
+    }
+}
+
+static DWORD WINAPI comma_deadline_win_thread(LPVOID arg) {
+    CommaDeadlineWin *d = (CommaDeadlineWin *)arg;
+    for (;;) {
+        uint64_t now = comma_now_ms();
+        if (now >= d->deadline) break;
+        DWORD rem = (DWORD)(d->deadline - now);
+        if (WaitForSingleObject(d->ev, rem) == WAIT_OBJECT_0) break;
+    }
+    EnterCriticalSection(&d->cs);
+    if (!d->cancelled && d->fd >= 0) {
+        comma_sock_shutdown(d->fd);
+        d->fired = 1;
+    }
+    LeaveCriticalSection(&d->cs);
+    comma_deadline_win_release(d);
+    return 0;
+}
+
+int64_t comma_sock_deadline_arm(int32_t fd, int32_t timeout_ms) {
+    if (fd < 0 || timeout_ms <= 0) return 0;
+    CommaDeadlineWin *d = (CommaDeadlineWin *)calloc(1, sizeof *d);
+    if (!d) return 0;
+    d->fd = fd;
+    d->deadline = comma_now_ms() + (uint64_t)timeout_ms;
+    InitializeCriticalSection(&d->cs);
+    d->ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (!d->ev) {
+        DeleteCriticalSection(&d->cs);
+        free(d);
+        return 0;
+    }
+    d->refs = 2;
+    HANDLE th = CreateThread(NULL, 0, comma_deadline_win_thread, d, 0, NULL);
+    if (!th) {
+        d->refs = 1;
+        comma_deadline_win_release(d);
+        return 0;
+    }
+    CloseHandle(th);
+    return (int64_t)(uintptr_t)d;
+}
+
+int32_t comma_sock_deadline_disarm(int64_t handle) {
+    if (handle == 0) return 0;
+    CommaDeadlineWin *d = (CommaDeadlineWin *)(uintptr_t)handle;
+    EnterCriticalSection(&d->cs);
+    d->cancelled = 1;
+    int32_t did_fire = d->fired ? 1 : 0;
+    SetEvent(d->ev);
+    LeaveCriticalSection(&d->cs);
+    comma_deadline_win_release(d);
+    return did_fire;
+}
+
 int32_t comma_sock_shutdown(int32_t fd) { return shutdown((SOCKET)fd, SD_BOTH) == 0 ? 0 : -1; }
+
+int32_t comma_sock_readable(int32_t fd, int32_t timeout_ms) {
+    if (fd < 0) return 0;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET((SOCKET)fd, &rfds);
+    struct timeval tv;
+    int32_t ms = timeout_ms < 0 ? 0 : timeout_ms;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    int rc = select(0, &rfds, NULL, NULL, &tv);
+    return rc > 0 ? 1 : 0;
+}
+
+int32_t comma_sock_set_write_timeout(int32_t fd, int32_t timeout_ms) {
+    if (fd < 0) return -1;
+    DWORD ms = timeout_ms > 0 ? (DWORD)timeout_ms : 0;
+    return setsockopt((SOCKET)fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&ms, (int)sizeof ms) == 0 ? 0 : -1;
+}
+
+int32_t comma_sock_set_read_timeout(int32_t fd, int32_t timeout_ms) {
+    if (fd < 0) return -1;
+    DWORD ms = timeout_ms > 0 ? (DWORD)timeout_ms : 0;
+    return setsockopt((SOCKET)fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&ms, (int)sizeof ms) == 0 ? 0 : -1;
+}
 
 static INIT_ONCE comma_wsa_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK comma_wsa_start(PINIT_ONCE once, PVOID param, PVOID *ctx) {
@@ -17,60 +237,1574 @@ static BOOL CALLBACK comma_wsa_start(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     return WSAStartup(MAKEWORD(2, 2), &d) == 0;
 }
 
-// A connected TCP socket to host:port, or -1 (no address answered) / -2 (the name did not resolve).
-int32_t comma_sock_connect(const char *host, int32_t port) {
+static void comma_set_sock_timeouts(SOCKET s, int32_t timeout_ms) {
+    DWORD tv = timeout_ms > 0 ? (DWORD)timeout_ms : 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof tv);
+}
+
+int32_t comma_sock_set_timeout(int32_t fd, int32_t timeout_ms) {
+    if (fd < 0) return -1;
+    comma_set_sock_timeouts((SOCKET)fd, timeout_ms);
+    return 0;
+}
+
+static void comma_set_nonblock(SOCKET s, int nb) {
+    u_long mode = nb ? 1 : 0;
+    ioctlsocket(s, FIONBIO, &mode);
+}
+
+static void comma_set_nodelay(SOCKET s) {
+    int one = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+}
+
+int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeout_ms) {
     if (!InitOnceExecuteOnce(&comma_wsa_once, comma_wsa_start, NULL, NULL)) return -1;
     char service[16];
     snprintf(service, sizeof service, "%d", (int)port);
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_ADDRCONFIG;
     struct addrinfo *res = NULL;
-    if (getaddrinfo(host, service, &hints, &res) != 0 || !res) return -2;
+    uint64_t deadline = 0;
+    if (timeout_ms > 0) {
+        deadline = comma_now_ms() + (uint64_t)timeout_ms;
+        if (comma_resolve_timeout(host, service, deadline, &res) != 0 || !res) return -2;
+    } else {
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_ADDRCONFIG;
+        if (getaddrinfo(host, service, &hints, &res) != 0 || !res) return -2;
+    }
     int32_t out = -1;
     for (struct addrinfo *a = res; a; a = a->ai_next) {
+        if (timeout_ms > 0 && comma_now_ms() >= deadline) break;
         SOCKET s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (s == INVALID_SOCKET) continue;
-        if (connect(s, a->ai_addr, (int)a->ai_addrlen) == 0) { out = (int32_t)s; break; }
+        if (timeout_ms <= 0) {
+            if (connect(s, a->ai_addr, (int)a->ai_addrlen) == 0) { out = (int32_t)s; break; }
+            closesocket(s);
+            continue;
+        }
+        uint64_t now = comma_now_ms();
+        if (now >= deadline) { closesocket(s); break; }
+        int32_t rem = (int32_t)(deadline - now);
+        comma_set_nonblock(s, 1);
+        int rc = connect(s, a->ai_addr, (int)a->ai_addrlen);
+        if (rc == 0) {
+            comma_set_nonblock(s, 0);
+            out = (int32_t)s;
+            break;
+        }
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
+            fd_set wfds, efds;
+            FD_ZERO(&wfds);
+            FD_ZERO(&efds);
+            FD_SET(s, &wfds);
+            FD_SET(s, &efds);
+            struct timeval tv;
+            tv.tv_sec = rem / 1000;
+            tv.tv_usec = (rem % 1000) * 1000;
+            int sel = select(0, NULL, &wfds, &efds, &tv);
+            if (sel > 0 && FD_ISSET(s, &wfds) && !FD_ISSET(s, &efds)) {
+                int so_err = 0;
+                int slen = sizeof so_err;
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&so_err, &slen) == 0 && so_err == 0) {
+                    comma_set_nonblock(s, 0);
+                    out = (int32_t)s;
+                    break;
+                }
+            }
+        }
         closesocket(s);
     }
     freeaddrinfo(res);
     return out;
 }
-#else
-#include <errno.h>
-#include <netdb.h>
-#include <sys/socket.h>
-#include <unistd.h>
-int32_t comma_sock_shutdown(int32_t fd) { return fd >= 0 && shutdown(fd, SHUT_RDWR) == 0 ? 0 : -1; }
 
-// A connected TCP socket to host:port, or -1 (no address answered) / -2 (the name did not resolve).
 int32_t comma_sock_connect(const char *host, int32_t port) {
+    return comma_sock_connect_timeout(host, port, 0);
+}
+
+/* --- Windows full-duplex stream (Plain TCP + Schannel TLS, slot-table handle 1..64) --- */
+
+#define COMMA_DUPLEX_MAX 64
+
+typedef struct {
+    SOCKET sock;
+    SOCKET wake_r;
+    SOCKET wake_w;
+    CRITICAL_SECTION wake_cs;
+    int is_tls;
+    int verify_cert;
+    int renegotiating;
+    int reneg_init;
+    char host[256];
+    wchar_t *whost;
+    int eof;
+    int has_cred;
+    int has_ctxt;
+    CredHandle cred;
+    CtxtHandle ctxt;
+    SecPkgContext_StreamSizes sizes;
+    uint8_t *enc_buf;
+    size_t enc_cap;
+    size_t enc_len;
+    int enc_need_more;
+    uint8_t *dec_buf;
+    size_t dec_cap;
+    size_t dec_pos;
+    size_t dec_len;
+    uint8_t *out_buf;
+    size_t out_cap;
+    size_t out_pos;
+    size_t out_len;
+} comma_duplex_t;
+
+static INIT_ONCE comma_duplex_cs_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION comma_duplex_cs;
+static comma_duplex_t *comma_duplex_slots[COMMA_DUPLEX_MAX + 1];
+
+static BOOL CALLBACK comma_duplex_cs_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&comma_duplex_cs);
+    return TRUE;
+}
+
+static int32_t comma_duplex_alloc_slot(comma_duplex_t *d) {
+    InitOnceExecuteOnce(&comma_duplex_cs_once, comma_duplex_cs_init, NULL, NULL);
+    EnterCriticalSection(&comma_duplex_cs);
+    int32_t h = -1;
+    for (int32_t i = 1; i <= COMMA_DUPLEX_MAX; i++) {
+        if (!comma_duplex_slots[i]) {
+            comma_duplex_slots[i] = d;
+            h = i;
+            break;
+        }
+    }
+    LeaveCriticalSection(&comma_duplex_cs);
+    return h;
+}
+
+static comma_duplex_t *comma_duplex_get(int32_t h) {
+    if (h <= 0 || h > COMMA_DUPLEX_MAX) return NULL;
+    return comma_duplex_slots[h];
+}
+
+static void comma_set_err(char *buf, int32_t cap, const char *msg) {
+    if (!buf || cap <= 0) return;
+    snprintf(buf, (size_t)cap, "%s", msg ? msg : "error");
+}
+
+static int comma_make_wake_pair(SOCKET *out_r, SOCKET *out_w) {
+    *out_r = INVALID_SOCKET;
+    *out_w = INVALID_SOCKET;
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (l == INVALID_SOCKET) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(l, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(l, 1) != 0) {
+        closesocket(l);
+        return -1;
+    }
+    int alen = sizeof addr;
+    if (getsockname(l, (struct sockaddr *)&addr, &alen) != 0) {
+        closesocket(l);
+        return -1;
+    }
+    SOCKET w = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (w == INVALID_SOCKET) {
+        closesocket(l);
+        return -1;
+    }
+    if (connect(w, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        closesocket(w);
+        closesocket(l);
+        return -1;
+    }
+    SOCKET r = accept(l, NULL, NULL);
+    closesocket(l);
+    if (r == INVALID_SOCKET) {
+        closesocket(w);
+        return -1;
+    }
+    comma_set_nonblock(r, 1);
+    comma_set_nonblock(w, 1);
+    comma_set_nodelay(w);
+    *out_r = r;
+    *out_w = w;
+    return 0;
+}
+
+static int comma_grow_buf(uint8_t **buf, size_t *cap, size_t need) {
+    if (*cap >= need) return 1;
+    size_t ncap = *cap > 0 ? *cap : 16384;
+    while (ncap < need) ncap *= 2;
+    uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
+    if (!nb) return 0;
+    *buf = nb;
+    *cap = ncap;
+    return 1;
+}
+
+static int comma_win_send_all_blocking(SOCKET s, const uint8_t *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        int n = send(s, (const char *)(data + off), (int)(len - off), 0);
+        if (n <= 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int comma_win_verify_cert(CtxtHandle *ctxt, const char *host, char *err_buf, int32_t err_cap) {
+    PCCERT_CONTEXT cert = NULL;
+    SECURITY_STATUS ss = QueryContextAttributesW(ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert);
+    if (ss != SEC_E_OK || !cert) {
+        comma_set_err(err_buf, err_cap, "no peer certificate");
+        return 0;
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, host, -1, NULL, 0);
+    wchar_t *whost = (wlen > 0) ? (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t)) : NULL;
+    if (!whost) {
+        CertFreeCertificateContext(cert);
+        comma_set_err(err_buf, err_cap, "oom host");
+        return 0;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, host, -1, whost, wlen);
+
+    CERT_CHAIN_PARA cpara;
+    memset(&cpara, 0, sizeof cpara);
+    cpara.cbSize = sizeof cpara;
+    PCCERT_CHAIN_CONTEXT chain = NULL;
+    int ok = 0;
+    if (CertGetCertificateChain(NULL, cert, NULL, cert->hCertStore, &cpara, 0, NULL, &chain) && chain) {
+        SSL_EXTRA_CERT_CHAIN_POLICY_PARA spara;
+        memset(&spara, 0, sizeof spara);
+        spara.cbStruct = sizeof spara;
+        spara.dwAuthType = AUTHTYPE_SERVER;
+        spara.pwszServerName = whost;
+        CERT_CHAIN_POLICY_PARA ppara;
+        memset(&ppara, 0, sizeof ppara);
+        ppara.cbSize = sizeof ppara;
+        ppara.pvExtraPolicyPara = &spara;
+        CERT_CHAIN_POLICY_STATUS pstat;
+        memset(&pstat, 0, sizeof pstat);
+        pstat.cbSize = sizeof pstat;
+        if (CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &ppara, &pstat) && pstat.dwError == 0) {
+            ok = 1;
+        } else {
+            comma_set_err(err_buf, err_cap, "certificate verification failed");
+        }
+        CertFreeCertificateChain(chain);
+    } else {
+        comma_set_err(err_buf, err_cap, "certificate chain failed");
+    }
+    free(whost);
+    CertFreeCertificateContext(cert);
+    return ok;
+}
+
+static int comma_win_handshake_loop(comma_duplex_t *d, SECURITY_STATUS ss, wchar_t *whost, char *err_buf, int32_t err_cap) {
+    DWORD flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
+                  ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_MANUAL_CRED_VALIDATION;
+    DWORD out_flags = 0;
+    while (ss == SEC_I_CONTINUE_NEEDED || ss == SEC_E_INCOMPLETE_MESSAGE || ss == SEC_I_INCOMPLETE_CREDENTIALS) {
+        if (d->enc_len == 0 || ss == SEC_E_INCOMPLETE_MESSAGE) {
+            if (!comma_grow_buf(&d->enc_buf, &d->enc_cap, d->enc_len + 16384)) {
+                comma_set_err(err_buf, err_cap, "oom handshake");
+                return 0;
+            }
+            int n = recv(d->sock, (char *)(d->enc_buf + d->enc_len), (int)(d->enc_cap - d->enc_len), 0);
+            if (n <= 0) {
+                comma_set_err(err_buf, err_cap, "tls handshake eof");
+                return 0;
+            }
+            d->enc_len += (size_t)n;
+        }
+        SecBuffer in_bufs[2];
+        in_bufs[0].pvBuffer = d->enc_buf;
+        in_bufs[0].cbBuffer = (unsigned long)d->enc_len;
+        in_bufs[0].BufferType = SECBUFFER_TOKEN;
+        in_bufs[1].pvBuffer = NULL;
+        in_bufs[1].cbBuffer = 0;
+        in_bufs[1].BufferType = SECBUFFER_EMPTY;
+        SecBufferDesc in_desc = { SECBUFFER_VERSION, 2, in_bufs };
+
+        SecBuffer out_bufs[1];
+        out_bufs[0].pvBuffer = NULL;
+        out_bufs[0].cbBuffer = 0;
+        out_bufs[0].BufferType = SECBUFFER_TOKEN;
+        SecBufferDesc out_desc = { SECBUFFER_VERSION, 1, out_bufs };
+
+        ss = InitializeSecurityContextW(
+            &d->cred, &d->ctxt, whost, flags, 0, 0, &in_desc, 0, NULL, &out_desc, &out_flags, NULL);
+        if (out_bufs[0].cbBuffer > 0 && out_bufs[0].pvBuffer) {
+            int wr = comma_win_send_all_blocking(d->sock, (const uint8_t *)out_bufs[0].pvBuffer, out_bufs[0].cbBuffer);
+            FreeContextBuffer(out_bufs[0].pvBuffer);
+            if (wr != 0) {
+                comma_set_err(err_buf, err_cap, "tls handshake write failed");
+                return 0;
+            }
+        }
+        if (ss == SEC_E_INCOMPLETE_MESSAGE) continue;
+        if (ss == SEC_E_OK || ss == SEC_I_CONTINUE_NEEDED) {
+            if (in_bufs[1].BufferType == SECBUFFER_EXTRA && in_bufs[1].cbBuffer > 0) {
+                size_t ex = (size_t)in_bufs[1].cbBuffer;
+                memmove(d->enc_buf, d->enc_buf + (d->enc_len - ex), ex);
+                d->enc_len = ex;
+            } else {
+                d->enc_len = 0;
+            }
+            if (ss == SEC_E_OK) return 1;
+            continue;
+        }
+        comma_set_err(err_buf, err_cap, "tls handshake failed");
+        return 0;
+    }
+    return ss == SEC_E_OK;
+}
+
+int32_t comma_duplex_tls_supported(void) { return 1; }
+
+int32_t comma_duplex_plain(int32_t fd) {
+    if (fd < 0) return -1;
+    comma_duplex_t *d = (comma_duplex_t *)calloc(1, sizeof *d);
+    if (!d) return -1;
+    d->sock = (SOCKET)fd;
+    if (comma_make_wake_pair(&d->wake_r, &d->wake_w) != 0) {
+        free(d);
+        return -1;
+    }
+    InitializeCriticalSection(&d->wake_cs);
+    comma_set_sock_timeouts(d->sock, 0);
+    comma_set_nodelay(d->sock);
+    comma_set_nonblock(d->sock, 1);
+    int32_t h = comma_duplex_alloc_slot(d);
+    if (h < 0) {
+        closesocket(d->wake_r);
+        closesocket(d->wake_w);
+        DeleteCriticalSection(&d->wake_cs);
+        free(d);
+    }
+    return h;
+}
+
+int32_t comma_duplex_tls_wrap(
+    int32_t fd, const char *host, int32_t verify_cert, int32_t timeout_ms, char *err_buf, int32_t err_cap) {
+    if (fd < 0 || !host || !host[0]) {
+        comma_set_err(err_buf, err_cap, "invalid arguments");
+        return -1;
+    }
+    comma_duplex_t *d = (comma_duplex_t *)calloc(1, sizeof *d);
+    if (!d) {
+        comma_set_err(err_buf, err_cap, "oom");
+        return -1;
+    }
+    d->sock = (SOCKET)fd;
+    d->is_tls = 1;
+    d->verify_cert = verify_cert ? 1 : 0;
+    snprintf(d->host, sizeof d->host, "%s", host);
+    if (comma_make_wake_pair(&d->wake_r, &d->wake_w) != 0) {
+        free(d);
+        comma_set_err(err_buf, err_cap, "wake pair failed");
+        return -1;
+    }
+    InitializeCriticalSection(&d->wake_cs);
+    comma_set_sock_timeouts(d->sock, timeout_ms > 0 ? timeout_ms : 15000);
+    comma_set_nonblock(d->sock, 0);
+
+    SCHANNEL_CRED sc;
+    memset(&sc, 0, sizeof sc);
+    sc.dwVersion = SCHANNEL_CRED_VERSION;
+    sc.dwFlags = SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION |
+                 SCH_CRED_IGNORE_NO_REVOCATION_CHECK | SCH_CRED_IGNORE_REVOCATION_OFFLINE;
+    TimeStamp exp;
+    SECURITY_STATUS ss = AcquireCredentialsHandleW(
+        NULL, UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &sc, NULL, NULL, &d->cred, &exp);
+    if (ss != SEC_E_OK) {
+        comma_set_err(err_buf, err_cap, "AcquireCredentialsHandle failed");
+        goto fail;
+    }
+    d->has_cred = 1;
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, host, -1, NULL, 0);
+    d->whost = (wlen > 0) ? (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t)) : NULL;
+    if (!d->whost) {
+        comma_set_err(err_buf, err_cap, "oom host");
+        goto fail;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, host, -1, d->whost, wlen);
+
+    DWORD flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
+                  ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_MANUAL_CRED_VALIDATION;
+    DWORD out_flags = 0;
+    SecBuffer out_bufs[1];
+    out_bufs[0].pvBuffer = NULL;
+    out_bufs[0].cbBuffer = 0;
+    out_bufs[0].BufferType = SECBUFFER_TOKEN;
+    SecBufferDesc out_desc = { SECBUFFER_VERSION, 1, out_bufs };
+    ss = InitializeSecurityContextW(
+        &d->cred, NULL, d->whost, flags, 0, 0, NULL, 0, &d->ctxt, &out_desc, &out_flags, NULL);
+    if (ss != SEC_I_CONTINUE_NEEDED) {
+        comma_set_err(err_buf, err_cap, "tls client hello failed");
+        goto fail;
+    }
+    d->has_ctxt = 1;
+    if (out_bufs[0].cbBuffer > 0 && out_bufs[0].pvBuffer) {
+        int wr = comma_win_send_all_blocking(d->sock, (const uint8_t *)out_bufs[0].pvBuffer, out_bufs[0].cbBuffer);
+        FreeContextBuffer(out_bufs[0].pvBuffer);
+        if (wr != 0) {
+            comma_set_err(err_buf, err_cap, "tls client hello write failed");
+            goto fail;
+        }
+    }
+    int ok = comma_win_handshake_loop(d, SEC_I_CONTINUE_NEEDED, d->whost, err_buf, err_cap);
+    if (!ok) goto fail;
+    if (verify_cert && !comma_win_verify_cert(&d->ctxt, host, err_buf, err_cap)) goto fail;
+    if (QueryContextAttributesW(&d->ctxt, SECPKG_ATTR_STREAM_SIZES, &d->sizes) != SEC_E_OK) {
+        comma_set_err(err_buf, err_cap, "stream sizes failed");
+        goto fail;
+    }
+    comma_set_sock_timeouts(d->sock, 0);
+    comma_set_nodelay(d->sock);
+    comma_set_nonblock(d->sock, 1);
+    d->enc_need_more = 0;
+    int32_t h = comma_duplex_alloc_slot(d);
+    if (h < 0) {
+        comma_set_err(err_buf, err_cap, "too many duplex streams");
+        goto fail;
+    }
+    return h;
+
+fail:
+    if (d->has_ctxt) DeleteSecurityContext(&d->ctxt);
+    if (d->has_cred) FreeCredentialsHandle(&d->cred);
+    free(d->whost);
+    free(d->enc_buf);
+    free(d->dec_buf);
+    free(d->out_buf);
+    closesocket(d->wake_r);
+    closesocket(d->wake_w);
+    DeleteCriticalSection(&d->wake_cs);
+    free(d);
+    return -1;
+}
+
+int32_t comma_duplex_flush(int32_t h) {
+    comma_duplex_t *d = comma_duplex_get(h);
+    if (!d) return -1;
+    while (d->out_pos < d->out_len) {
+        int n = send(d->sock, (const char *)(d->out_buf + d->out_pos), (int)(d->out_len - d->out_pos), 0);
+        if (n > 0) {
+            d->out_pos += (size_t)n;
+            continue;
+        }
+        int err = WSAGetLastError();
+        if (n < 0 && err == WSAEWOULDBLOCK) return 1;
+        return -1;
+    }
+    d->out_pos = 0;
+    d->out_len = 0;
+    return 0;
+}
+
+int32_t comma_duplex_write(int32_t h, const uint8_t *buf, int32_t len) {
+    comma_duplex_t *d = comma_duplex_get(h);
+    if (!d) return -1;
+    if (!buf || len <= 0) return 0;
+    if (!d->is_tls) {
+        int n = send(d->sock, (const char *)buf, len, 0);
+        if (n > 0) return n;
+        if (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK) return 0;
+        return -1;
+    }
+    int fl = comma_duplex_flush(h);
+    if (fl < 0) return -1;
+    if (fl > 0 || d->renegotiating) return 0;
+    size_t max_msg = d->sizes.cbMaximumMessage > 0 ? (size_t)d->sizes.cbMaximumMessage : 16384;
+    size_t chunk = (size_t)len < max_msg ? (size_t)len : max_msg;
+    size_t need = (size_t)d->sizes.cbHeader + chunk + (size_t)d->sizes.cbTrailer;
+    if (!comma_grow_buf(&d->out_buf, &d->out_cap, need)) return -1;
+    memcpy(d->out_buf + d->sizes.cbHeader, buf, chunk);
+    SecBuffer bufs[4];
+    bufs[0].pvBuffer = d->out_buf;
+    bufs[0].cbBuffer = d->sizes.cbHeader;
+    bufs[0].BufferType = SECBUFFER_STREAM_HEADER;
+    bufs[1].pvBuffer = d->out_buf + d->sizes.cbHeader;
+    bufs[1].cbBuffer = (unsigned long)chunk;
+    bufs[1].BufferType = SECBUFFER_DATA;
+    bufs[2].pvBuffer = d->out_buf + d->sizes.cbHeader + chunk;
+    bufs[2].cbBuffer = d->sizes.cbTrailer;
+    bufs[2].BufferType = SECBUFFER_STREAM_TRAILER;
+    bufs[3].pvBuffer = NULL;
+    bufs[3].cbBuffer = 0;
+    bufs[3].BufferType = SECBUFFER_EMPTY;
+    SecBufferDesc desc = { SECBUFFER_VERSION, 4, bufs };
+    if (EncryptMessage(&d->ctxt, 0, &desc, 0) != SEC_E_OK) return -1;
+    d->out_pos = 0;
+    d->out_len = (size_t)bufs[0].cbBuffer + (size_t)bufs[1].cbBuffer + (size_t)bufs[2].cbBuffer;
+    if (comma_duplex_flush(h) < 0) return -1;
+    return (int32_t)chunk;
+}
+
+int32_t comma_duplex_read(int32_t h, uint8_t *buf, int32_t cap) {
+    comma_duplex_t *d = comma_duplex_get(h);
+    if (!d || !buf || cap <= 0) return -1;
+    if (!d->is_tls) {
+        int n = recv(d->sock, (char *)buf, cap, 0);
+        if (n > 0) return n;
+        if (n == 0) return -1;
+        if (WSAGetLastError() == WSAEWOULDBLOCK) return 0;
+        return -1;
+    }
+    if (d->dec_pos < d->dec_len) {
+        size_t avail = d->dec_len - d->dec_pos;
+        size_t take = avail < (size_t)cap ? avail : (size_t)cap;
+        memcpy(buf, d->dec_buf + d->dec_pos, take);
+        d->dec_pos += take;
+        if (d->dec_pos >= d->dec_len) { d->dec_pos = 0; d->dec_len = 0; }
+        return (int32_t)take;
+    }
+    for (;;) {
+        /* Non-blocking Schannel renegotiation / TLS 1.3 post-handshake step: preserves target hostname (`d->whost`),
+         * keeps socket non-blocking, and re-runs manual certificate chain + hostname verification on completion. */
+        if (d->renegotiating) {
+            int fl = comma_duplex_flush(h);
+            if (fl < 0) { d->eof = 1; return -1; }
+            if (fl > 0) return 0;
+            if (d->reneg_init || (d->enc_len > 0 && !d->enc_need_more)) {
+                DWORD flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY |
+                              ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_MANUAL_CRED_VALIDATION;
+                DWORD out_flags = 0;
+                SecBuffer in_bufs[2];
+                in_bufs[0].pvBuffer = d->enc_len > 0 ? d->enc_buf : NULL;
+                in_bufs[0].cbBuffer = (unsigned long)d->enc_len;
+                in_bufs[0].BufferType = SECBUFFER_TOKEN;
+                in_bufs[1].pvBuffer = NULL;
+                in_bufs[1].cbBuffer = 0;
+                in_bufs[1].BufferType = SECBUFFER_EMPTY;
+                SecBufferDesc in_desc = { SECBUFFER_VERSION, 2, in_bufs };
+                SecBufferDesc *in_ptr = (d->reneg_init && d->enc_len == 0) ? NULL : &in_desc;
+                d->reneg_init = 0;
+                SecBuffer out_bufs[1];
+                out_bufs[0].pvBuffer = NULL;
+                out_bufs[0].cbBuffer = 0;
+                out_bufs[0].BufferType = SECBUFFER_TOKEN;
+                SecBufferDesc out_desc = { SECBUFFER_VERSION, 1, out_bufs };
+                SECURITY_STATUS rss = InitializeSecurityContextW(
+                    &d->cred, &d->ctxt, d->whost, flags, 0, 0, in_ptr, 0, NULL, &out_desc, &out_flags, NULL);
+                if (out_bufs[0].cbBuffer > 0 && out_bufs[0].pvBuffer) {
+                    if (!comma_grow_buf(&d->out_buf, &d->out_cap, (size_t)out_bufs[0].cbBuffer)) {
+                        FreeContextBuffer(out_bufs[0].pvBuffer);
+                        d->eof = 1;
+                        return -1;
+                    }
+                    memcpy(d->out_buf, out_bufs[0].pvBuffer, (size_t)out_bufs[0].cbBuffer);
+                    d->out_pos = 0;
+                    d->out_len = (size_t)out_bufs[0].cbBuffer;
+                    FreeContextBuffer(out_bufs[0].pvBuffer);
+                    if (comma_duplex_flush(h) < 0) { d->eof = 1; return -1; }
+                }
+                if (rss == SEC_E_INCOMPLETE_MESSAGE) {
+                    d->enc_need_more = 1;
+                } else if (rss == SEC_E_OK || rss == SEC_I_CONTINUE_NEEDED) {
+                    if (in_bufs[1].BufferType == SECBUFFER_EXTRA && in_bufs[1].cbBuffer > 0) {
+                        size_t extra = (size_t)in_bufs[1].cbBuffer;
+                        memmove(d->enc_buf, d->enc_buf + (d->enc_len - extra), extra);
+                        d->enc_len = extra;
+                    } else {
+                        d->enc_len = 0;
+                    }
+                    d->enc_need_more = 0;
+                    if (rss == SEC_E_OK) {
+                        /* Always re-validate peer cert chain & target hostname before delivering any application data. */
+                        if (d->verify_cert && !comma_win_verify_cert(&d->ctxt, d->host, NULL, 0)) {
+                            d->eof = 1;
+                            return -1;
+                        }
+                        if (QueryContextAttributesW(&d->ctxt, SECPKG_ATTR_STREAM_SIZES, &d->sizes) != SEC_E_OK) {
+                            d->eof = 1;
+                            return -1;
+                        }
+                        d->renegotiating = 0;
+                        continue;
+                    }
+                    if (d->out_pos < d->out_len) return 0;
+                    if (d->enc_len > 0) continue;
+                } else {
+                    /* Fail-closed on unsupported renegotiation, client-cert demand, or handshake error. */
+                    d->eof = 1;
+                    return -1;
+                }
+            }
+        } else if (d->enc_len > 0 && !d->enc_need_more) {
+            SecBuffer bufs[4];
+            bufs[0].pvBuffer = d->enc_buf;
+            bufs[0].cbBuffer = (unsigned long)d->enc_len;
+            bufs[0].BufferType = SECBUFFER_DATA;
+            for (int i = 1; i < 4; i++) {
+                bufs[i].pvBuffer = NULL;
+                bufs[i].cbBuffer = 0;
+                bufs[i].BufferType = SECBUFFER_EMPTY;
+            }
+            SecBufferDesc desc = { SECBUFFER_VERSION, 4, bufs };
+            SECURITY_STATUS ss = DecryptMessage(&d->ctxt, &desc, 0, NULL);
+            if (ss == SEC_E_OK || ss == SEC_I_CONTEXT_EXPIRED) {
+                SecBuffer *data_b = NULL, *extra_b = NULL;
+                for (int i = 0; i < 4; i++) {
+                    if (bufs[i].BufferType == SECBUFFER_DATA) data_b = &bufs[i];
+                    else if (bufs[i].BufferType == SECBUFFER_EXTRA) extra_b = &bufs[i];
+                }
+                if (data_b && data_b->cbBuffer > 0) {
+                    if (!comma_grow_buf(&d->dec_buf, &d->dec_cap, (size_t)data_b->cbBuffer)) return -1;
+                    memcpy(d->dec_buf, data_b->pvBuffer, (size_t)data_b->cbBuffer);
+                    d->dec_pos = 0;
+                    d->dec_len = (size_t)data_b->cbBuffer;
+                }
+                if (extra_b && extra_b->cbBuffer > 0) {
+                    memmove(d->enc_buf, extra_b->pvBuffer, (size_t)extra_b->cbBuffer);
+                    d->enc_len = (size_t)extra_b->cbBuffer;
+                } else {
+                    d->enc_len = 0;
+                }
+                d->enc_need_more = 0;
+                if (ss == SEC_I_CONTEXT_EXPIRED) d->eof = 1;
+                if (d->dec_len > 0) {
+                    size_t take = d->dec_len < (size_t)cap ? d->dec_len : (size_t)cap;
+                    memcpy(buf, d->dec_buf, take);
+                    d->dec_pos = take;
+                    if (d->dec_pos >= d->dec_len) { d->dec_pos = 0; d->dec_len = 0; }
+                    return (int32_t)take;
+                }
+                if (d->eof) return -1;
+                continue;
+            }
+            if (ss == SEC_I_RENEGOTIATE) {
+                SecBuffer *extra_b = NULL;
+                for (int i = 0; i < 4; i++) {
+                    if (bufs[i].BufferType == SECBUFFER_EXTRA) { extra_b = &bufs[i]; break; }
+                }
+                if (extra_b && extra_b->cbBuffer > 0) {
+                    memmove(d->enc_buf, extra_b->pvBuffer, (size_t)extra_b->cbBuffer);
+                    d->enc_len = (size_t)extra_b->cbBuffer;
+                } else {
+                    d->enc_len = 0;
+                }
+                d->renegotiating = 1;
+                d->reneg_init = 1;
+                d->enc_need_more = 0;
+                continue;
+            }
+            if (ss == SEC_E_INCOMPLETE_MESSAGE) {
+                d->enc_need_more = 1;
+            } else {
+                d->eof = 1;
+                return -1;
+            }
+        }
+        if (d->eof) return -1;
+        if (!comma_grow_buf(&d->enc_buf, &d->enc_cap, d->enc_len + 16384)) return -1;
+        int n = recv(d->sock, (char *)(d->enc_buf + d->enc_len), (int)(d->enc_cap - d->enc_len), 0);
+        if (n > 0) {
+            d->enc_len += (size_t)n;
+            d->enc_need_more = 0;
+            continue;
+        }
+        if (n == 0) { d->eof = 1; return -1; }
+        if (WSAGetLastError() == WSAEWOULDBLOCK) return 0;
+        d->eof = 1;
+        return -1;
+    }
+}
+
+int32_t comma_duplex_wait(int32_t h, int32_t want_write, int32_t timeout_ms) {
+    comma_duplex_t *d = comma_duplex_get(h);
+    if (!d) return -1;
+    if (d->is_tls && (d->dec_pos < d->dec_len || d->reneg_init || (d->enc_len > 0 && !d->enc_need_more))) {
+        return 1;
+    }
+    fd_set rfds, wfds;
+    FD_ZERO(&rfds);
+    FD_ZERO(&wfds);
+    FD_SET(d->sock, &rfds);
+    FD_SET(d->wake_r, &rfds);
+    int need_w = d->renegotiating ? (d->out_pos < d->out_len) : (want_write || (d->out_pos < d->out_len));
+    if (need_w) FD_SET(d->sock, &wfds);
+    struct timeval tv;
+    int ms = timeout_ms < 0 ? 0 : timeout_ms;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    int rc = select(0, &rfds, need_w ? &wfds : NULL, NULL, &tv);
+    if (rc > 0 && FD_ISSET(d->wake_r, &rfds)) {
+        char drain[64];
+        while (recv(d->wake_r, drain, sizeof drain, 0) > 0) {}
+    }
+    return rc < 0 ? -1 : rc;
+}
+
+void comma_duplex_wake(int32_t h) {
+    if (h <= 0 || h > COMMA_DUPLEX_MAX) return;
+    InitOnceExecuteOnce(&comma_duplex_cs_once, comma_duplex_cs_init, NULL, NULL);
+    EnterCriticalSection(&comma_duplex_cs);
+    comma_duplex_t *d = comma_duplex_slots[h];
+    if (d && d->wake_w != INVALID_SOCKET) {
+        char b = 1;
+        send(d->wake_w, &b, 1, 0);
+    }
+    LeaveCriticalSection(&comma_duplex_cs);
+}
+
+void comma_duplex_close(int32_t h) {
+    if (h <= 0 || h > COMMA_DUPLEX_MAX) return;
+    InitOnceExecuteOnce(&comma_duplex_cs_once, comma_duplex_cs_init, NULL, NULL);
+    EnterCriticalSection(&comma_duplex_cs);
+    comma_duplex_t *d = comma_duplex_slots[h];
+    comma_duplex_slots[h] = NULL;
+    if (d && d->wake_w != INVALID_SOCKET) {
+        closesocket(d->wake_w);
+        d->wake_w = INVALID_SOCKET;
+    }
+    LeaveCriticalSection(&comma_duplex_cs);
+    if (!d) return;
+    if (d->wake_r != INVALID_SOCKET) closesocket(d->wake_r);
+    if (d->has_ctxt) DeleteSecurityContext(&d->ctxt);
+    if (d->has_cred) FreeCredentialsHandle(&d->cred);
+    if (d->sock != INVALID_SOCKET) closesocket(d->sock);
+    free(d->whost);
+    free(d->enc_buf);
+    free(d->dec_buf);
+    free(d->out_buf);
+    DeleteCriticalSection(&d->wake_cs);
+    free(d);
+}
+
+#else
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__linux__) && !defined(__ANDROID__)
+#define COMMA_DUPLEX_OPENSSL 1
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+#else
+#define COMMA_DUPLEX_OPENSSL 0
+#endif
+
+static uint64_t comma_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+int32_t comma_sock_shutdown(int32_t fd);
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    char *host;
     char service[16];
-    snprintf(service, sizeof service, "%d", (int)port);
+    struct addrinfo *res;
+    int rc;
+    int done;
+    int refs;
+} CommaGaiPosix;
+
+static void comma_gai_posix_release(CommaGaiPosix *req) {
+    if (__atomic_sub_fetch(&req->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (req->res) freeaddrinfo(req->res);
+        free(req->host);
+        pthread_cond_destroy(&req->cv);
+        pthread_mutex_destroy(&req->mu);
+        free(req);
+    }
+}
+
+static void *comma_gai_posix_thread(void *arg) {
+    CommaGaiPosix *req = (CommaGaiPosix *)arg;
     struct addrinfo hints;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_ADDRCONFIG;
     struct addrinfo *res = NULL;
-    if (getaddrinfo(host, service, &hints, &res) != 0 || !res) return -2;
+    int rc = getaddrinfo(req->host, req->service, &hints, &res);
+    pthread_mutex_lock(&req->mu);
+    req->res = res;
+    req->rc = rc;
+    req->done = 1;
+    pthread_cond_signal(&req->cv);
+    pthread_mutex_unlock(&req->mu);
+    comma_gai_posix_release(req);
+    return NULL;
+}
+
+static int comma_resolve_timeout(const char *host, const char *service, uint64_t deadline, struct addrinfo **out_res) {
+    *out_res = NULL;
+    struct addrinfo num_hints;
+    memset(&num_hints, 0, sizeof num_hints);
+    num_hints.ai_family = AF_UNSPEC;
+    num_hints.ai_socktype = SOCK_STREAM;
+    num_hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo(host, service, &num_hints, out_res) == 0 && *out_res) return 0;
+
+    uint64_t now = comma_now_ms();
+    if (now >= deadline) return -1;
+    CommaGaiPosix *req = (CommaGaiPosix *)calloc(1, sizeof *req);
+    if (!req) return -1;
+    size_t hlen = strlen(host) + 1;
+    req->host = (char *)malloc(hlen);
+    if (!req->host) { free(req); return -1; }
+    memcpy(req->host, host, hlen);
+    snprintf(req->service, sizeof req->service, "%s", service);
+    if (pthread_mutex_init(&req->mu, NULL) != 0) {
+        free(req->host);
+        free(req);
+        return -1;
+    }
+    if (pthread_cond_init(&req->cv, NULL) != 0) {
+        pthread_mutex_destroy(&req->mu);
+        free(req->host);
+        free(req);
+        return -1;
+    }
+    req->refs = 2;
+    pthread_t th;
+    if (pthread_create(&th, NULL, comma_gai_posix_thread, req) != 0) {
+        req->refs = 1;
+        comma_gai_posix_release(req);
+        return -1;
+    }
+    pthread_detach(th);
+
+    int ok = -1;
+    pthread_mutex_lock(&req->mu);
+    while (!req->done) {
+        now = comma_now_ms();
+        if (now >= deadline) break;
+        uint64_t rem = deadline - now;
+        uint64_t step = rem > 50 ? 50 : rem;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += (time_t)(step / 1000);
+        ts.tv_nsec += (long)((step % 1000) * 1000000ULL);
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&req->cv, &req->mu, &ts);
+    }
+    if (req->done && req->rc == 0 && req->res) {
+        *out_res = req->res;
+        req->res = NULL;
+        ok = 0;
+    }
+    pthread_mutex_unlock(&req->mu);
+    comma_gai_posix_release(req);
+    return ok;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int32_t fd;
+    uint64_t deadline;
+    int cancelled;
+    int fired;
+    int refs;
+} CommaDeadlinePosix;
+
+static void comma_deadline_posix_release(CommaDeadlinePosix *d) {
+    if (__atomic_sub_fetch(&d->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        pthread_cond_destroy(&d->cv);
+        pthread_mutex_destroy(&d->mu);
+        free(d);
+    }
+}
+
+static void *comma_deadline_posix_thread(void *arg) {
+    CommaDeadlinePosix *d = (CommaDeadlinePosix *)arg;
+    pthread_mutex_lock(&d->mu);
+    while (!d->cancelled) {
+        uint64_t now = comma_now_ms();
+        if (now >= d->deadline) break;
+        uint64_t rem = d->deadline - now;
+        uint64_t step = rem > 50 ? 50 : rem;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += (time_t)(step / 1000);
+        ts.tv_nsec += (long)((step % 1000) * 1000000ULL);
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        pthread_cond_timedwait(&d->cv, &d->mu, &ts);
+    }
+    if (!d->cancelled && d->fd >= 0) {
+        comma_sock_shutdown(d->fd);
+        d->fired = 1;
+    }
+    pthread_mutex_unlock(&d->mu);
+    comma_deadline_posix_release(d);
+    return NULL;
+}
+
+int64_t comma_sock_deadline_arm(int32_t fd, int32_t timeout_ms) {
+    if (fd < 0 || timeout_ms <= 0) return 0;
+    CommaDeadlinePosix *d = (CommaDeadlinePosix *)calloc(1, sizeof *d);
+    if (!d) return 0;
+    d->fd = fd;
+    d->deadline = comma_now_ms() + (uint64_t)timeout_ms;
+    if (pthread_mutex_init(&d->mu, NULL) != 0) {
+        free(d);
+        return 0;
+    }
+    if (pthread_cond_init(&d->cv, NULL) != 0) {
+        pthread_mutex_destroy(&d->mu);
+        free(d);
+        return 0;
+    }
+    d->refs = 2;
+    pthread_t th;
+    if (pthread_create(&th, NULL, comma_deadline_posix_thread, d) != 0) {
+        d->refs = 1;
+        comma_deadline_posix_release(d);
+        return 0;
+    }
+    pthread_detach(th);
+    return (int64_t)(uintptr_t)d;
+}
+
+int32_t comma_sock_deadline_disarm(int64_t handle) {
+    if (handle == 0) return 0;
+    CommaDeadlinePosix *d = (CommaDeadlinePosix *)(uintptr_t)handle;
+    pthread_mutex_lock(&d->mu);
+    d->cancelled = 1;
+    int32_t did_fire = d->fired ? 1 : 0;
+    pthread_cond_signal(&d->cv);
+    pthread_mutex_unlock(&d->mu);
+    comma_deadline_posix_release(d);
+    return did_fire;
+}
+
+int32_t comma_sock_shutdown(int32_t fd) {
+    return fd >= 0 && shutdown(fd, SHUT_RDWR) == 0 ? 0 : -1;
+}
+
+int32_t comma_sock_readable(int32_t fd, int32_t timeout_ms) {
+    if (fd < 0) return 0;
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int rc = poll(&pfd, 1, timeout_ms < 0 ? 0 : timeout_ms);
+    return (rc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) ? 1 : 0;
+}
+
+int32_t comma_sock_set_write_timeout(int32_t fd, int32_t timeout_ms) {
+    if (fd < 0) return -1;
+    struct timeval tv;
+    int32_t ms = timeout_ms > 0 ? timeout_ms : 0;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) == 0 ? 0 : -1;
+}
+
+int32_t comma_sock_set_read_timeout(int32_t fd, int32_t timeout_ms) {
+    if (fd < 0) return -1;
+    struct timeval tv;
+    int32_t ms = timeout_ms > 0 ? timeout_ms : 0;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0 ? 0 : -1;
+}
+
+int32_t comma_sock_set_timeout(int32_t fd, int32_t timeout_ms) {
+    if (fd < 0) return -1;
+    struct timeval tv;
+    tv.tv_sec = timeout_ms > 0 ? timeout_ms / 1000 : 0;
+    tv.tv_usec = timeout_ms > 0 ? (timeout_ms % 1000) * 1000 : 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    return 0;
+}
+
+static void comma_set_nonblock_fd(int fd, int nb) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return;
+    if (nb) fl |= O_NONBLOCK;
+    else fl &= ~O_NONBLOCK;
+    (void)fcntl(fd, F_SETFL, fl);
+}
+
+static void comma_set_nodelay_fd(int fd) {
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+}
+
+static void comma_set_timeouts_fd(int fd, int32_t timeout_ms) {
+    struct timeval tv;
+    if (timeout_ms > 0) {
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+    } else {
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+    }
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+}
+
+int32_t comma_sock_connect_timeout(const char *host, int32_t port, int32_t timeout_ms) {
+    char service[16];
+    snprintf(service, sizeof service, "%d", (int)port);
+    struct addrinfo *res = NULL;
+    uint64_t deadline = 0;
+    if (timeout_ms > 0) {
+        deadline = comma_now_ms() + (uint64_t)timeout_ms;
+        if (comma_resolve_timeout(host, service, deadline, &res) != 0 || !res) return -2;
+    } else {
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof hints);
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_ADDRCONFIG;
+        if (getaddrinfo(host, service, &hints, &res) != 0 || !res) return -2;
+    }
     int32_t out = -1;
     for (struct addrinfo *a = res; a; a = a->ai_next) {
+        if (timeout_ms > 0 && comma_now_ms() >= deadline) break;
         int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (fd < 0) continue;
 #ifdef SO_NOSIGPIPE
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-        int rc;
-        do { rc = connect(fd, a->ai_addr, a->ai_addrlen); } while (rc < 0 && errno == EINTR);
-        if (rc == 0) { out = fd; break; }
+        if (timeout_ms <= 0) {
+            int rc;
+            do { rc = connect(fd, a->ai_addr, a->ai_addrlen); } while (rc < 0 && errno == EINTR);
+            if (rc == 0) { out = fd; break; }
+            close(fd);
+            continue;
+        }
+        uint64_t now = comma_now_ms();
+        if (now >= deadline) { close(fd); break; }
+        int32_t rem = (int32_t)(deadline - now);
+        comma_set_nonblock_fd(fd, 1);
+        int rc = connect(fd, a->ai_addr, a->ai_addrlen);
+        if (rc == 0) {
+            comma_set_nonblock_fd(fd, 0);
+            out = fd;
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            struct pollfd pfd;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int pr;
+            do { pr = poll(&pfd, 1, rem); } while (pr < 0 && errno == EINTR);
+            if (pr > 0) {
+                int so_err = 0;
+                socklen_t slen = sizeof so_err;
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                    comma_set_nonblock_fd(fd, 0);
+                    out = fd;
+                    break;
+                }
+            }
+        }
         close(fd);
     }
     freeaddrinfo(res);
     return out;
 }
+
+int32_t comma_sock_connect(const char *host, int32_t port) {
+    return comma_sock_connect_timeout(host, port, 0);
+}
+
+/* --- POSIX full-duplex stream (Plain TCP everywhere + OpenSSL TLS on Linux, slot-table handle 1..64) --- */
+
+#define COMMA_DUPLEX_MAX 64
+
+typedef struct {
+    int fd;
+    int wake_r;
+    int wake_w;
+    int is_tls;
+    int read_wants_write;
+    int write_wants_read;
+#if COMMA_DUPLEX_OPENSSL
+    SSL_CTX *ctx;
+    SSL *ssl;
 #endif
+} comma_duplex_t;
+
+static pthread_mutex_t comma_duplex_mu = PTHREAD_MUTEX_INITIALIZER;
+static comma_duplex_t *comma_duplex_slots[COMMA_DUPLEX_MAX + 1];
+
+static int32_t comma_duplex_alloc_slot(comma_duplex_t *d) {
+    pthread_mutex_lock(&comma_duplex_mu);
+    int32_t h = -1;
+    for (int32_t i = 1; i <= COMMA_DUPLEX_MAX; i++) {
+        if (!comma_duplex_slots[i]) {
+            comma_duplex_slots[i] = d;
+            h = i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&comma_duplex_mu);
+    return h;
+}
+
+static comma_duplex_t *comma_duplex_get(int32_t h) {
+    if (h <= 0 || h > COMMA_DUPLEX_MAX) return NULL;
+    return comma_duplex_slots[h];
+}
+
+static void comma_set_err(char *buf, int32_t cap, const char *msg) {
+    if (!buf || cap <= 0) return;
+    snprintf(buf, (size_t)cap, "%s", msg ? msg : "error");
+}
+
+static int comma_init_wake_pipe(comma_duplex_t *d) {
+    int fds[2] = { -1, -1 };
+    if (pipe(fds) != 0) return -1;
+    comma_set_nonblock_fd(fds[0], 1);
+    comma_set_nonblock_fd(fds[1], 1);
+    d->wake_r = fds[0];
+    d->wake_w = fds[1];
+    return 0;
+}
+
+int32_t comma_duplex_tls_supported(void) {
+#if COMMA_DUPLEX_OPENSSL
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int32_t comma_duplex_plain(int32_t fd) {
+    if (fd < 0) return -1;
+    comma_duplex_t *d = (comma_duplex_t *)calloc(1, sizeof *d);
+    if (!d) return -1;
+    d->fd = fd;
+    d->wake_r = -1;
+    d->wake_w = -1;
+    if (comma_init_wake_pipe(d) != 0) {
+        free(d);
+        return -1;
+    }
+    comma_set_timeouts_fd(fd, 0);
+    comma_set_nodelay_fd(fd);
+    comma_set_nonblock_fd(fd, 1);
+    int32_t h = comma_duplex_alloc_slot(d);
+    if (h < 0) {
+        close(d->wake_r);
+        close(d->wake_w);
+        free(d);
+    }
+    return h;
+}
+
+#if COMMA_DUPLEX_OPENSSL
+static pthread_once_t comma_sigpipe_once = PTHREAD_ONCE_INIT;
+static void comma_ignore_sigpipe(void) { (void)signal(SIGPIPE, SIG_IGN); }
+
+static int comma_is_ip_literal(const char *host) {
+    struct in_addr a4;
+    struct in6_addr a6;
+    return inet_pton(AF_INET, host, &a4) == 1 || inet_pton(AF_INET6, host, &a6) == 1;
+}
+#endif
+
+int32_t comma_duplex_tls_wrap(
+    int32_t fd, const char *host, int32_t verify_cert, int32_t timeout_ms, char *err_buf, int32_t err_cap) {
+#if COMMA_DUPLEX_OPENSSL
+    pthread_once(&comma_sigpipe_once, comma_ignore_sigpipe);
+    if (fd < 0 || !host || !host[0]) {
+        comma_set_err(err_buf, err_cap, "invalid arguments");
+        return -1;
+    }
+    comma_duplex_t *d = (comma_duplex_t *)calloc(1, sizeof *d);
+    if (!d) {
+        comma_set_err(err_buf, err_cap, "oom");
+        return -1;
+    }
+    d->fd = fd;
+    d->is_tls = 1;
+    if (comma_init_wake_pipe(d) != 0) {
+        free(d);
+        comma_set_err(err_buf, err_cap, "wake pipe failed");
+        return -1;
+    }
+    comma_set_nonblock_fd(fd, 0);
+    comma_set_timeouts_fd(fd, timeout_ms > 0 ? timeout_ms : 15000);
+
+    d->ctx = SSL_CTX_new(TLS_client_method());
+    if (!d->ctx) {
+        comma_set_err(err_buf, err_cap, "SSL_CTX_new failed");
+        goto fail;
+    }
+    SSL_CTX_set_min_proto_version(d->ctx, TLS1_2_VERSION);
+    if (verify_cert) {
+        if (SSL_CTX_set_default_verify_paths(d->ctx) != 1) {
+            comma_set_err(err_buf, err_cap, "default CA paths failed");
+            goto fail;
+        }
+        SSL_CTX_set_verify(d->ctx, SSL_VERIFY_PEER, NULL);
+    } else {
+        SSL_CTX_set_verify(d->ctx, SSL_VERIFY_NONE, NULL);
+    }
+    d->ssl = SSL_new(d->ctx);
+    if (!d->ssl) {
+        comma_set_err(err_buf, err_cap, "SSL_new failed");
+        goto fail;
+    }
+    if (!comma_is_ip_literal(host)) {
+        SSL_set_tlsext_host_name(d->ssl, host);
+    }
+    if (verify_cert) {
+        if (comma_is_ip_literal(host)) {
+            X509_VERIFY_PARAM *param = SSL_get0_param(d->ssl);
+            if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, host) != 1) {
+                comma_set_err(err_buf, err_cap, "ip verify param failed");
+                goto fail;
+            }
+        } else {
+            if (SSL_set1_host(d->ssl, host) != 1) {
+                comma_set_err(err_buf, err_cap, "host verify param failed");
+                goto fail;
+            }
+        }
+    }
+    SSL_set_mode(d->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_AUTO_RETRY);
+    if (SSL_set_fd(d->ssl, fd) != 1) {
+        comma_set_err(err_buf, err_cap, "SSL_set_fd failed");
+        goto fail;
+    }
+    if (SSL_connect(d->ssl) != 1) {
+        unsigned long e = ERR_get_error();
+        char eb[256];
+        if (e != 0) {
+            ERR_error_string_n(e, eb, sizeof eb);
+            comma_set_err(err_buf, err_cap, eb);
+        } else {
+            comma_set_err(err_buf, err_cap, "SSL_connect failed");
+        }
+        goto fail;
+    }
+    SSL_clear_mode(d->ssl, SSL_MODE_AUTO_RETRY);
+    comma_set_timeouts_fd(fd, 0);
+    comma_set_nodelay_fd(fd);
+    comma_set_nonblock_fd(fd, 1);
+    int32_t h = comma_duplex_alloc_slot(d);
+    if (h < 0) {
+        comma_set_err(err_buf, err_cap, "too many duplex streams");
+        goto fail;
+    }
+    return h;
+
+fail:
+    if (d->ssl) SSL_free(d->ssl);
+    if (d->ctx) SSL_CTX_free(d->ctx);
+    close(d->wake_r);
+    close(d->wake_w);
+    free(d);
+    return -1;
+#else
+    (void)fd; (void)host; (void)verify_cert; (void)timeout_ms;
+    comma_set_err(err_buf, err_cap, "duplex tls not compiled on this platform");
+    return -1;
+#endif
+}
+
+int32_t comma_duplex_flush(int32_t h) {
+    (void)h;
+    return 0;
+}
+
+int32_t comma_duplex_write(int32_t h, const uint8_t *buf, int32_t len) {
+    comma_duplex_t *d = comma_duplex_get(h);
+    if (!d) return -1;
+    if (!buf || len <= 0) return 0;
+#if COMMA_DUPLEX_OPENSSL
+    if (d->is_tls) {
+        int rc = SSL_write(d->ssl, buf, len);
+        if (rc > 0) {
+            d->write_wants_read = 0;
+            return rc;
+        }
+        int err = SSL_get_error(d->ssl, rc);
+        if (err == SSL_ERROR_WANT_WRITE) return 0;
+        if (err == SSL_ERROR_WANT_READ) {
+            d->write_wants_read = 1;
+            return 0;
+        }
+        return -1;
+    }
+#endif
+    ssize_t n;
+#ifdef MSG_NOSIGNAL
+    do { n = send(d->fd, buf, (size_t)len, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+#else
+    do { n = write(d->fd, buf, (size_t)len); } while (n < 0 && errno == EINTR);
+#endif
+    if (n > 0) return (int32_t)n;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return -1;
+}
+
+int32_t comma_duplex_read(int32_t h, uint8_t *buf, int32_t cap) {
+    comma_duplex_t *d = comma_duplex_get(h);
+    if (!d || !buf || cap <= 0) return -1;
+#if COMMA_DUPLEX_OPENSSL
+    if (d->is_tls) {
+        int rc = SSL_read(d->ssl, buf, cap);
+        if (rc > 0) {
+            d->read_wants_write = 0;
+            return rc;
+        }
+        int err = SSL_get_error(d->ssl, rc);
+        if (err == SSL_ERROR_WANT_READ) {
+            d->read_wants_write = 0;
+            return 0;
+        }
+        if (err == SSL_ERROR_WANT_WRITE) {
+            d->read_wants_write = 1;
+            return 0;
+        }
+        return -1;
+    }
+#endif
+    ssize_t n;
+    do { n = read(d->fd, buf, (size_t)cap); } while (n < 0 && errno == EINTR);
+    if (n > 0) return (int32_t)n;
+    if (n == 0) return -1;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    return -1;
+}
+
+int32_t comma_duplex_wait(int32_t h, int32_t want_write, int32_t timeout_ms) {
+    comma_duplex_t *d = comma_duplex_get(h);
+    if (!d) return -1;
+#if COMMA_DUPLEX_OPENSSL
+    if (d->is_tls && SSL_pending(d->ssl) > 0) {
+        return 1;
+    }
+#endif
+    struct pollfd pfds[2];
+    pfds[0].fd = d->fd;
+    pfds[0].events = POLLIN | ((want_write || d->read_wants_write) ? POLLOUT : 0);
+    pfds[0].revents = 0;
+    pfds[1].fd = d->wake_r;
+    pfds[1].events = POLLIN;
+    pfds[1].revents = 0;
+    int rc;
+    do { rc = poll(pfds, 2, timeout_ms < 0 ? 0 : timeout_ms); } while (rc < 0 && errno == EINTR);
+    if (rc > 0 && (pfds[1].revents & POLLIN)) {
+        char drain[64];
+        while (read(d->wake_r, drain, sizeof drain) > 0) {}
+    }
+    return rc < 0 ? -1 : rc;
+}
+
+void comma_duplex_wake(int32_t h) {
+    if (h <= 0 || h > COMMA_DUPLEX_MAX) return;
+    pthread_mutex_lock(&comma_duplex_mu);
+    comma_duplex_t *d = comma_duplex_slots[h];
+    if (d && d->wake_w >= 0) {
+        char b = 1;
+        ssize_t r = write(d->wake_w, &b, 1);
+        (void)r;
+    }
+    pthread_mutex_unlock(&comma_duplex_mu);
+}
+
+void comma_duplex_close(int32_t h) {
+    if (h <= 0 || h > COMMA_DUPLEX_MAX) return;
+    pthread_mutex_lock(&comma_duplex_mu);
+    comma_duplex_t *d = comma_duplex_slots[h];
+    comma_duplex_slots[h] = NULL;
+    if (d && d->wake_w >= 0) {
+        close(d->wake_w);
+        d->wake_w = -1;
+    }
+    pthread_mutex_unlock(&comma_duplex_mu);
+    if (!d) return;
+    if (d->wake_r >= 0) close(d->wake_r);
+#if COMMA_DUPLEX_OPENSSL
+    if (d->ssl) {
+        SSL_shutdown(d->ssl);
+        SSL_free(d->ssl);
+    }
+    if (d->ctx) SSL_CTX_free(d->ctx);
+#endif
+    if (d->fd >= 0) close(d->fd);
+    free(d);
+}
+
+#endif
+
+/* --- Send-safe integer handle tables wrapping std/tls (`pion_tls_*`) for macOS concurrent TLS & test TLS server --- */
+
+#define COMMA_TLS_SLOT_MAX 32
+static void *comma_tls_conn_slots[COMMA_TLS_SLOT_MAX + 1];
+static void *comma_tls_list_slots[COMMA_TLS_SLOT_MAX + 1];
+
+#ifdef _WIN32
+static INIT_ONCE comma_tls_slot_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION comma_tls_slot_cs;
+static BOOL CALLBACK comma_tls_slot_init(PINIT_ONCE once, PVOID p, PVOID *c) {
+    (void)once; (void)p; (void)c;
+    InitializeCriticalSection(&comma_tls_slot_cs);
+    return TRUE;
+}
+static void comma_tls_slot_lock(void) {
+    InitOnceExecuteOnce(&comma_tls_slot_once, comma_tls_slot_init, NULL, NULL);
+    EnterCriticalSection(&comma_tls_slot_cs);
+}
+static void comma_tls_slot_unlock(void) { LeaveCriticalSection(&comma_tls_slot_cs); }
+#else
+static pthread_mutex_t comma_tls_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+static void comma_tls_slot_lock(void) { pthread_mutex_lock(&comma_tls_slot_mu); }
+static void comma_tls_slot_unlock(void) { pthread_mutex_unlock(&comma_tls_slot_mu); }
+#endif
+
+#define COMMA_TLS_SLOT_RESERVED ((void *)(uintptr_t)1)
+
+static int32_t comma_tls_conn_reserve(void) {
+    comma_tls_slot_lock();
+    int32_t h = -1;
+    for (int32_t i = 1; i <= COMMA_TLS_SLOT_MAX; i++) {
+        if (!comma_tls_conn_slots[i]) {
+            comma_tls_conn_slots[i] = COMMA_TLS_SLOT_RESERVED;
+            h = i;
+            break;
+        }
+    }
+    comma_tls_slot_unlock();
+    return h;
+}
+
+static void comma_tls_conn_commit(int32_t h, void *p) {
+    comma_tls_slot_lock();
+    if (h > 0 && h <= COMMA_TLS_SLOT_MAX) {
+        comma_tls_conn_slots[h] = p;
+    }
+    comma_tls_slot_unlock();
+}
+
+static void *comma_tls_conn_get(int32_t h) {
+    if (h <= 0 || h > COMMA_TLS_SLOT_MAX) return NULL;
+    comma_tls_slot_lock();
+    void *p = comma_tls_conn_slots[h];
+    comma_tls_slot_unlock();
+    return (p == COMMA_TLS_SLOT_RESERVED) ? NULL : p;
+}
+
+int32_t comma_mactls_wrap(int32_t fd, const char *host, int32_t verify_cert, char *err_buf, int32_t err_cap) {
+    /* Reserve the handle slot BEFORE handing `fd` to `pion_tls_wrap_fd` so slot exhaustion NEVER double-closes `fd`. */
+    int32_t h = comma_tls_conn_reserve();
+    if (h < 0) {
+        comma_set_err(err_buf, err_cap, "too many tls connections");
+        return -1;
+    }
+    void *c = pion_tls_wrap_fd(fd, host, verify_cert, err_buf, err_cap);
+    if (!c) {
+        comma_tls_conn_commit(h, NULL);
+        return -1;
+    }
+    comma_tls_conn_commit(h, c);
+    return h;
+}
+
+int32_t comma_mactls_read(int32_t h, uint8_t *buf, int32_t cap) {
+    void *c = comma_tls_conn_get(h);
+    if (!c || !buf || cap <= 0) return -1;
+    return pion_tls_read(c, buf, cap);
+}
+
+int32_t comma_mactls_write(int32_t h, const uint8_t *buf, int32_t len, char *err_buf, int32_t err_cap) {
+    void *c = comma_tls_conn_get(h);
+    if (!c) return -1;
+    return pion_tls_write(c, buf, len, err_buf, err_cap);
+}
+
+void comma_mactls_close(int32_t h) {
+    if (h <= 0 || h > COMMA_TLS_SLOT_MAX) return;
+    comma_tls_slot_lock();
+    void *c = comma_tls_conn_slots[h];
+    if (c == COMMA_TLS_SLOT_RESERVED) c = NULL;
+    else comma_tls_conn_slots[h] = NULL;
+    comma_tls_slot_unlock();
+    if (c) pion_tls_close(c);
+}
+
+int32_t comma_test_tls_listen(const char *host, int32_t port, const char *cert, const char *key, int32_t *out_port, char *err_buf, int32_t err_cap) {
+    int32_t fd = -1;
+    void *lh = pion_tls_listen(host, port, cert, key, &fd, out_port, err_buf, err_cap);
+    if (!lh) return -1;
+    comma_tls_slot_lock();
+    int32_t h = -1;
+    for (int32_t i = 1; i <= COMMA_TLS_SLOT_MAX; i++) {
+        if (!comma_tls_list_slots[i]) {
+            comma_tls_list_slots[i] = lh;
+            h = i;
+            break;
+        }
+    }
+    comma_tls_slot_unlock();
+    if (h < 0) pion_tls_listener_close(lh);
+    return h;
+}
+
+int32_t comma_test_tls_accept(int32_t lh_id, char *err_buf, int32_t err_cap) {
+    if (lh_id <= 0 || lh_id > COMMA_TLS_SLOT_MAX) return -1;
+    comma_tls_slot_lock();
+    void *lh = comma_tls_list_slots[lh_id];
+    comma_tls_slot_unlock();
+    if (!lh) return -1;
+    int32_t h = comma_tls_conn_reserve();
+    if (h < 0) {
+        comma_set_err(err_buf, err_cap, "too many tls connections");
+        return -1;
+    }
+    int32_t fd = -1;
+    char sni[256];
+    sni[0] = '\0';
+    void *c = pion_tls_accept(lh, &fd, sni, (int32_t)sizeof sni, err_buf, err_cap);
+    if (!c) {
+        comma_tls_conn_commit(h, NULL);
+        return -1;
+    }
+    comma_tls_conn_commit(h, c);
+    return h;
+}
+
+void comma_test_tls_listener_close(int32_t lh_id) {
+    if (lh_id <= 0 || lh_id > COMMA_TLS_SLOT_MAX) return;
+    comma_tls_slot_lock();
+    void *lh = comma_tls_list_slots[lh_id];
+    comma_tls_list_slots[lh_id] = NULL;
+    comma_tls_slot_unlock();
+    if (lh) pion_tls_listener_close(lh);
+}

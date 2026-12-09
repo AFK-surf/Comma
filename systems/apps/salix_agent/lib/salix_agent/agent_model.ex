@@ -36,6 +36,17 @@ defmodule SalixAgent.AgentModel do
     governed_choice(rec, :selection)
   end
 
+  @doc """
+  The execution-time model choice of an Agent record under the product's model
+  policy (`SalixAgent.AgentManagement.Ports.govern_model/3` with
+  `purpose: :execution`), applying credential routing such as Team Workspace
+  platform credentials.
+  """
+  @spec execution_choice(map()) :: {:ok, map(), source()} | {:error, term()}
+  def execution_choice(rec) when is_map(rec) do
+    governed_choice(rec, :execution)
+  end
+
   defp governed_choice(rec, purpose) do
     with {:ok, choice, source} <- own_choice(rec),
          do: govern(rec, choice, source, purpose)

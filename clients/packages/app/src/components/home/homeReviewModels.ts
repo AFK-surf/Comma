@@ -98,6 +98,11 @@ export interface HomeReviewItem {
   title: string;
   /** Causal explanation ("为什么给你看") shown under or beside the header. */
   reason?: string | undefined;
+  /**
+   * When the item last changed, shown in its header: its Task's `updatedAt`.
+   * A Routine row carries no time of its own.
+   */
+  at?: number | undefined;
   source?: RecommendationSource | undefined;
   sourceLabel: string;
   sourceUrl?: string | undefined;
@@ -645,6 +650,7 @@ export function buildHomeReviewItems({
       snoozeKey: task.id,
       title: task.title,
       reason: copy.taskNeedsReviewReason,
+      at: task.updatedAt || undefined,
       sourceLabel: copy.taskSourceLabel,
       task,
       body,

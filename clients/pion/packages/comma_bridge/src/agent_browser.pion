@@ -1,0 +1,158 @@
+// Remote Agent Browser bridge (`comma_core::agent_browser` <-> `comma_app_state::AgentBrowserState`).
+
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+fn ab_status_of(s : String) -> comma_app_state::AgentBrowserStatus {
+  match s {
+    "connecting" => comma_app_state::AgentBrowserStatus::Connecting
+    "agent" => comma_app_state::AgentBrowserStatus::Agent
+    "waiting" => comma_app_state::AgentBrowserStatus::Waiting
+    "human" => comma_app_state::AgentBrowserStatus::Human
+    "disconnected" => comma_app_state::AgentBrowserStatus::Disconnected
+    _ => comma_app_state::AgentBrowserStatus::Loading
+  }
+}
+
+fn ab_error_of(e : Option[String]) -> Option[comma_app_state::AgentBrowserError] {
+  match e {
+    Some("tabs") => Some(comma_app_state::AgentBrowserError::Tabs)
+    Some("stream") => Some(comma_app_state::AgentBrowserError::Stream)
+    Some("control") => Some(comma_app_state::AgentBrowserError::Control)
+    Some("busy") => Some(comma_app_state::AgentBrowserError::Busy)
+    Some("queueFull") => Some(comma_app_state::AgentBrowserError::QueueFull)
+    Some("input") => Some(comma_app_state::AgentBrowserError::Input)
+    _ => None
+  }
+}
+
+fn Bridge::agent_browser_fx(self : Bridge, fx : comma_app_state::AgentBrowserFx) -> Unit {
+  let send = self.ports.dispatch
+  match fx {
+    comma_app_state::AgentBrowserFx::OpenView(ws, agent, session) =>
+      // Empty viewer delegates UUID v4 generation to `Core::uuid_v4()` (seeded from OS CSPRNG `HostInfo.seed`).
+      send(comma_core::CoreCmd::OpenBrowserView(ws, agent, session, ""))
+    comma_app_state::AgentBrowserFx::CloseView => send(comma_core::CoreCmd::CloseBrowserView)
+    comma_app_state::AgentBrowserFx::SelectTab(tab) => send(comma_core::CoreCmd::BrowserViewSelectTab(tab))
+    comma_app_state::AgentBrowserFx::Reconnect => send(comma_core::CoreCmd::BrowserViewReconnect)
+    comma_app_state::AgentBrowserFx::Command(op) => send(comma_core::CoreCmd::BrowserViewCommand(op))
+    comma_app_state::AgentBrowserFx::Navigate(url) => send(comma_core::CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Navigate(url)))
+    comma_app_state::AgentBrowserFx::SendText(text) => send(comma_core::CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::Text(text)))
+    comma_app_state::AgentBrowserFx::Mouse(kind, x, y, button) => {
+      let inp = if kind == "down" {
+        comma_protocol::BrowserViewInput::MousePressed(x, y, button, 1, 1, 0)
+      } else if kind == "up" {
+        comma_protocol::BrowserViewInput::MouseReleased(x, y, button, 0, 1, 0)
+      } else {
+        comma_protocol::BrowserViewInput::MouseMoved(x, y, button, 0, 0, 0)
+      }
+      send(comma_core::CoreCmd::BrowserViewInput(inp))
+    }
+    comma_app_state::AgentBrowserFx::Wheel(x, y, dx, dy) =>
+      send(comma_core::CoreCmd::BrowserViewInput(comma_protocol::BrowserViewInput::MouseWheel(x, y, dx, dy, 0)))
+    comma_app_state::AgentBrowserFx::Key(kind, key, mods) => {
+      let inp = if kind == "up" {
+        comma_protocol::BrowserViewInput::KeyUp(key, key, 0, mods)
+      } else {
+        comma_protocol::BrowserViewInput::KeyDown(key, key, 0, mods)
+      }
+      send(comma_core::CoreCmd::BrowserViewInput(inp))
+    }
+    comma_app_state::AgentBrowserFx::Refresh => send(comma_core::CoreCmd::RefreshSessionBrowser)
+  }
+}
+
+fn Bridge::watch_agent_browser(self : Bridge) -> Unit {
+  let send = self.ports.dispatch
+  let ws = self.ports.core.current_workspace().unwrap_or("")
+  let conv = self.open_conv
+  let part = if self.signed_in && ws != "" && conv != "" {
+    self.ports.core.task_browser_participant(conv).unwrap_or("")
+  } else {
+    ""
+  }
+  let target = if self.signed_in && ws != "" && conv != "" && part != "" {
+    (ws, conv, part)
+  } else {
+    ("", "", "")
+  }
+  if target == self.agent_browser_watch {
+    return
+  }
+  self.agent_browser_watch = target
+  if target.0 != "" {
+    send(comma_core::CoreCmd::WatchSessionBrowser(target.0, target.1, target.2))
+  } else {
+    send(comma_core::CoreCmd::UnwatchSessionBrowser)
+  }
+}
+
+fn Bridge::agent_browser_from_core(self : Bridge) -> Unit {
+  let core = self.ports.core
+  if core.version_agent_browser() == self.agent_browser_ver {
+    return
+  }
+  self.agent_browser_ver = core.version_agent_browser()
+  let cur = signals::untracked(fn() { self.model.agent_browser.get() })
+  let ws_now = if self.agent_browser_watch.0 != "" { self.agent_browser_watch.0 } else { core.current_workspace().unwrap_or("") }
+  let conv_now = if self.agent_browser_watch.1 != "" { self.agent_browser_watch.1 } else { self.open_conv }
+  let part_now = self.agent_browser_watch.2
+  match core.session_browser() {
+    Some(b) => {
+      let next_binding = Some(comma_app_state::AgentBrowserBinding::{
+        workspace_id: ws_now,
+        agent_id: b.agent_id,
+        session_id: b.session_id,
+        conversation_id: conv_now,
+        participant_id: part_now,
+        shared_storage: b.shared_storage,
+      })
+      if next_binding != cur.header_binding {
+        self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::SetHeaderBinding(next_binding)))
+      }
+    }
+    None =>
+      if core.session_browser_server_empty() {
+        self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::CloseOwnedBrowser(conv_now, part_now)))
+      } else {
+        self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::LeaveConversation))
+      }
+  }
+  let cur2 = signals::untracked(fn() { self.model.agent_browser.get() })
+  match core.browser_view() {
+    Some(v) => {
+      let tabs : Array[comma_app_state::AgentBrowserTab] = []
+      for t in v.tabs {
+        tabs.push(comma_app_state::AgentBrowserTab::{ tab_id: t.tab_id, title: t.title, url: t.url })
+      }
+      let (has_frame, frame_width, frame_height, frame_seq, frame_data) = match v.frame {
+        Some(f) => (true, f.width, f.height, f.seq, f.data)
+        None => (false, 1280.0, 720.0, 0, "")
+      }
+      self.model_do(comma_app_state::AppAction::AgentBrowser(comma_app_state::AgentBrowserAct::ViewUpdated(
+        comma_app_state::AgentBrowserState::{
+          header_binding: cur2.header_binding,
+          binding: cur2.binding,
+          docked_bindings: cur2.docked_bindings,
+          place: cur2.place,
+          spot: cur2.spot,
+          tabs,
+          tab: v.tab,
+          status: ab_status_of(v.status),
+          controlling: v.controlling,
+          error: ab_error_of(v.error),
+          storage_error: v.storage_error,
+          pending: v.pending,
+          has_frame,
+          frame_width,
+          frame_height,
+          frame_seq,
+          frame_data,
+        }
+      )))
+    }
+    None => ()
+  }
+}

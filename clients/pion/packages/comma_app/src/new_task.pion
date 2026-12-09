@@ -163,7 +163,7 @@ pub fn new_task_dialog(f : Frame) -> Unit {
         })
         // (files held over the window: its drop's overlay; dropped, they go with the Task's first message)
         let held = signals::signal(false)
-        let _ = comma_ui::file_drop(p, held, fn(pick : ui::Pick) { take_drop(p, m, comma_app_state::new_task_thread, pick) }, takes=fn() { tasking() && !starting() })
+        let _ = drop_on_surface(p, m, comma_app_state::new_task_thread, held, takes=fn() { tasking() && !starting() })
         // (the breadcrumb row, `pr-4xl` beside Close)
         let _ = p.box(fn(head : view::View) -> Unit {
           let _ = head.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
@@ -201,10 +201,11 @@ pub fn new_task_dialog(f : Frame) -> Unit {
         // ↵ a new line, ⌘↵ makes it; a picture pasted goes with it)
         let _ = p.box(fn(body : view::View) -> Unit {
           let _ = body.alpha(view::Live::By(fn() { comma_ui::words_share(e.shown(p)) }))
-          let _ = ui::field(body, field, placeholder=msg("station_task_first_message"), min_lines=2, max_lines=12, enter_sends=false, command_sends=true, submitted=fn(_s : String) { create() }, files=take_files, edited=fn(s : String) {
+          let nf = ui::field(body, field, placeholder=msg("station_task_first_message"), min_lines=2, max_lines=12, enter_sends=false, command_sends=true, submitted=fn(_s : String) { create() }, files=take_files, edited=fn(s : String) {
             typed.set(s)
             m.act(comma_app_state::AppAction::NewTaskType(s))
           }, size_by=fn() { comma_tokens::type_small.size }, line=comma_tokens::type_small.line, colors_by=fn() { let c = comma_ui::colors(); (c.text_primary, c.text_placeholder, c.fg_brand_primary) })
+          register_composer_field(nf, comma_app_state::new_task_thread, field)
         })
         // (its files (AiInputAttachmentRow): a Task's own; a request and a Task together take none)
         let _ = p.box(fn(row : view::View) -> Unit {
@@ -231,13 +232,12 @@ pub fn new_task_dialog(f : Frame) -> Unit {
             let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).grow(view::Live::Is(1.0))
             if kind == 0 {
               attach_button(row, m, starting)
-              // (a coding session picks its repository and its base branch)
-              row.switch_by(fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }, fn(code : view::View, on : Bool) -> Unit {
-                if on {
-                  let _ = code.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
-                  repo_chip(code, mf, starting)
-                  branch_chip(code, mf, starting)
-                }
+              // (a coding session picks its repository and its base branch; only mounted when TargetRepo so cloud/station
+              // footers have a single 8px `space_md` gap between attach and model, matching NewStationTaskDialog.tsx:2263)
+              row.show(fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }, fn(code : view::View) -> Unit {
+                let _ = code.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).shrink(view::Live::Is(0.0))
+                repo_chip(code, mf, starting)
+                branch_chip(code, mf, starting)
               })
               model_chip(row, mf)
             }
@@ -281,42 +281,287 @@ fn mod_enter_keys(parent : view::View, mac : Bool, disabled : () -> Bool) -> Uni
   })
 }
 
-// (the paperclip: the Inbox toolbar's icon button as tall as the chips (`size-[3xl+xs]`, its glyph `size-4`); its files
-// go with the Task's first message)
+// (the paperclip: the Inbox toolbar's bordered circular icon button (`taskToolbarIconButtonClassName`), as tall as the
+// chips beside it (`size-[3xl+xs]`, glyph `size-4`); its files go with the Task's first message)
 fn attach_button(parent : view::View, m : comma_app_state::AppModel, starting : () -> Bool, pick_for~ : comma_app_state::PickFor = comma_app_state::PickFor::PickNewTask) -> Unit {
   let _ = plain_button(parent, fn() { msg("chat_add_attachment") }, fn() {
     if !starting() {
       m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AskPick(pick_for)))
     }
   }, fn(b : view::View) {
-    let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !starting() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let side = comma_tokens::space_3xl + comma_tokens::space_xs
-    let _ = b.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).radius(view::Live::Is(comma_tokens::radius_full))
-    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
-    let _ = comma_ui::icon_node(b, ic("PaperclipIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().button_secondary_fg })
+    let _ = b.width(view::Live::Is(Some(side))).height(view::Live::Is(Some(side))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+    comma_ui::face(
+      b,
+      fn() { comma_tokens::radius_full },
+      fn() { comma_ui::colors().fg_button },
+      edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
+      shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+    )
+    comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
+    let _ = comma_ui::icon_node(b, ic("PaperclipIcon"), comma_tokens::space_xl, fn() { comma_ui::colors().markdown_icon_primary })
   }, disabled=starting)
 }
 
+// (resolve display name for a model id from loaded cloud/catalog models, falling back to `model_id`)
+fn catalog_model_display_name(m : comma_app_state::AppModel, model_id : String) -> String {
+  for x in m.new_task_models.get() {
+    if x.id == model_id && x.name != "" {
+      return x.name
+    }
+  }
+  match m.settings_feed.get().models {
+    Some(mv) => {
+      for pm in mv.models {
+        if pm.id == model_id && pm.name != "" {
+          return pm.name
+        }
+      }
+    }
+    None => ()
+  }
+  model_id
+}
+
+fn stillfail_runtime_label(provider : String) -> String {
+  match provider {
+    "codex" => msg("coding_runtime_codex")
+    "claude" => msg("coding_runtime_claude")
+    _ => {
+      let named = comma_icons::model_vendor_display_name(provider)
+      if named != provider { named } else { model_words(provider) }
+    }
+  }
+}
+
+fn sf_boundary_num(s : String, pos : Int) -> Bool {
+  if pos >= s.length() {
+    return true
+  }
+  let c = s.code_unit_at(pos)
+  c == 0x2D || c == 0x2E || c == 0x5F || (c >= 0x30 && c <= 0x39)
+}
+
+fn sf_boundary_sep(s : String, pos : Int) -> Bool {
+  if pos >= s.length() {
+    return true
+  }
+  let c = s.code_unit_at(pos)
+  c == 0x2D || c == 0x2E || c == 0x5F
+}
+
+fn sf_strip_prefix(s : String, prefixes : Array[String]) -> String {
+  for p in prefixes {
+    if s.starts_with(p) {
+      return s.slice(p.length(), s.length())
+    }
+  }
+  s
+}
+
+// (`STILLFAIL_MODEL_BRANDS` / `stillfailModelBrand`, NewStationTaskDialog.tsx:234-285: classifies a still.fail model
+// by model brand first, falling back to the runtime provider's vendor only when no brand prefix matches. Returns
+// `(brand_label, vendor)` where `brand_label == ""` means unclassified.)
+fn stillfail_model_brand(model : String, provider : String) -> (String, String) {
+  let s = folded(model.trim(" ").to_string())
+  let r_claude = sf_strip_prefix(s, ["anthropic/"])
+  if r_claude.starts_with("claude") && sf_boundary_num(r_claude, 6) {
+    return ("Claude", "anthropic")
+  }
+  let r_google = sf_strip_prefix(s, ["google/"])
+  if (r_google.starts_with("gemini") && sf_boundary_num(r_google, 6)) || (r_google.starts_with("gemma") && sf_boundary_num(r_google, 5)) {
+    return ("Gemini", "google")
+  }
+  let r_openai = sf_strip_prefix(s, ["openai/"])
+  if r_openai.starts_with("gpt") || r_openai.starts_with("codex") || r_openai.starts_with("chatgpt") ||
+     ((r_openai.starts_with("o1") || r_openai.starts_with("o3") || r_openai.starts_with("o4")) && sf_boundary_sep(r_openai, 2)) {
+    return ("OpenAI", "openai")
+  }
+  let r_ds = sf_strip_prefix(s, ["deepseek/"])
+  if r_ds.starts_with("deepseek") && sf_boundary_num(r_ds, 8) {
+    return ("DeepSeek", "deepseek")
+  }
+  let r_xai = sf_strip_prefix(s, ["x-ai/", "xai/"])
+  if r_xai.starts_with("grok") && sf_boundary_num(r_xai, 4) {
+    return ("Grok", "xai")
+  }
+  let r_qwen = sf_strip_prefix(s, ["qwen/"])
+  if r_qwen.starts_with("qwen") && sf_boundary_num(r_qwen, 4) {
+    return ("Qwen", "qwen")
+  }
+  let r_kimi = sf_strip_prefix(s, ["moonshotai/", "moonshot/"])
+  if (r_kimi.starts_with("kimi") && sf_boundary_num(r_kimi, 4)) || (r_kimi.starts_with("moonshot") && sf_boundary_num(r_kimi, 8)) {
+    return ("Kimi", "kimi")
+  }
+  let r_glm = sf_strip_prefix(s, ["z-ai/", "zai/", "zhipu/"])
+  if r_glm.starts_with("glm") && sf_boundary_num(r_glm, 3) {
+    return ("GLM", "glm")
+  }
+  let r_mm = sf_strip_prefix(s, ["minimax/"])
+  if r_mm.starts_with("minimax") && sf_boundary_num(r_mm, 7) {
+    return ("MiniMax", "minimax")
+  }
+  let r_mis = sf_strip_prefix(s, ["mistralai/"])
+  if (r_mis.starts_with("mistral") && sf_boundary_num(r_mis, 7)) ||
+     (r_mis.starts_with("mixtral") && sf_boundary_num(r_mis, 7)) ||
+     (r_mis.starts_with("codestral") && sf_boundary_num(r_mis, 9)) ||
+     (r_mis.starts_with("devstral") && sf_boundary_num(r_mis, 8)) ||
+     (r_mis.starts_with("pixtral") && sf_boundary_num(r_mis, 7)) {
+    return ("Mistral", "mistral")
+  }
+  let r_llama = sf_strip_prefix(s, ["meta-llama/", "meta/"])
+  if r_llama.starts_with("llama") && sf_boundary_num(r_llama, 5) {
+    return ("Llama", "meta")
+  }
+  let rv = comma_icons::runtime_vendor(provider)
+  ("", if rv != "" { rv } else { provider })
+}
+
+// (the disabled "Model" chip with 0 icons when no models/runs are available: NewStationTaskDialog.tsx:2347, shared
+// with Inbox request acceptance in `inbox.pion`)
+fn disabled_model_chip(slot : view::View) -> Unit {
+  let _ = plain_button(slot, fn() { msg("station_task_model") }, fn() { () }, fn(b : view::View) {
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).shrink(view::Live::Is(0.0))
+    comma_ui::face(
+      b,
+      fn() { comma_tokens::radius_full },
+      fn() { comma_ui::colors().bg_disabled },
+      edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_disabled) },
+    )
+    let _ = words_node(b, fn() { msg("station_task_model") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_disabled }, weight=comma_tokens::weight_medium, max_lines=1)
+  }, disabled=fn() { true })
+}
+
+// (cloud model menu rows with `groupModelFamilyItems` + `wrapWithEffortSubmenu` (NewStationTaskDialog.tsx:435-494,
+// 1606-1631): built-in and single-model families stay flat; multi-model families of the same vendor+family collapse
+// into a submenu with any pinned workspace default first and the rest newest-first; models declaring `efforts` open
+// an effort submenu (`Default` + each effort level); shared with Inbox request acceptance in `inbox.pion`)
+fn cloud_model_menu_rows(models : Array[comma_app_state::NewTaskModel], now_id : String, now_effort : String, pick : (String, String) -> Unit) -> Array[comma_ui::MenuRow] {
+  let group_keys : Array[String] = []
+  let group_labels : Array[String] = []
+  let group_vendors : Array[String] = []
+  let group_pinned : Array[Array[comma_ui::MenuRow]] = []
+  let group_rest : Array[Array[comma_ui::MenuRow]] = []
+  // slots: (is_group, flat_idx_or_group_idx)
+  let flat_items : Array[comma_ui::MenuRow] = []
+  let slots : Array[(Bool, Int)] = []
+  let def_effort_label = msg("settings_providers_picker_default_effort")
+
+  for x in models {
+    let id = x.id
+    let vend_raw = if id == "" { "comma" } else if x.vendor != "" { x.vendor } else { comma_icons::worker_vendor("", id) }
+    let vend = if vend_raw == "" { "comma" } else { vend_raw }
+    let label = if id == "" { msg("station_task_builtin_model") } else { x.name }
+    let note = if x.default { msg("station_task_workspace_default") } else { "" }
+    let item = if id != "" && x.efforts.length() > 0 {
+      let effort_rows : Array[comma_ui::MenuRow] = [
+        comma_ui::menu_item(def_effort_label, fn() { pick(id, "") }, checked=id == now_id && now_effort == ""),
+      ]
+      for level0 in x.efforts {
+        let level = level0
+        effort_rows.push(comma_ui::menu_item(level, fn() { pick(id, level) }, checked=id == now_id && now_effort == level))
+      }
+      comma_ui::menu_submenu(
+        label,
+        effort_rows,
+        leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, vend, side=comma_tokens::space_xl) },
+        note=note,
+      )
+    } else {
+      comma_ui::menu_item(
+        label,
+        fn() { pick(id, "") },
+        checked=id == now_id,
+        leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, vend, side=comma_tokens::space_xl) },
+        note=note,
+      )
+    }
+    if id != "" && x.family != "" {
+      let gkey = vend + " " + x.family
+      let mut gidx = -1
+      for i, k in group_keys {
+        if k == gkey {
+          gidx = i
+        }
+      }
+      if gidx < 0 {
+        gidx = group_keys.length()
+        group_keys.push(gkey)
+        group_labels.push(x.family)
+        group_vendors.push(vend)
+        group_pinned.push([])
+        group_rest.push([])
+        slots.push((true, gidx))
+      }
+      if x.default {
+        group_pinned[gidx].push(item)
+      } else {
+        group_rest[gidx].push(item)
+      }
+    } else {
+      let fidx = flat_items.length()
+      flat_items.push(item)
+      slots.push((false, fidx))
+    }
+  }
+
+  let rows : Array[comma_ui::MenuRow] = []
+  for slot in slots {
+    let (is_group, idx) = slot
+    if !is_group {
+      rows.push(flat_items[idx])
+    } else {
+      let children : Array[comma_ui::MenuRow] = []
+      for p in group_pinned[idx] {
+        children.push(p)
+      }
+      let rest = group_rest[idx]
+      let mut j = rest.length() - 1
+      while j >= 0 {
+        children.push(rest[j])
+        j -= 1
+      }
+      if children.length() == 1 {
+        rows.push(children[0])
+      } else if children.length() > 1 {
+        let gv = group_vendors[idx]
+        rows.push(comma_ui::menu_submenu(
+          group_labels[idx],
+          children,
+          leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, gv, side=comma_tokens::space_xl) },
+        ))
+      }
+    }
+  }
+  rows
+}
+
 // (the Task model's name, as the model chip says it: the cloud model chosen (the Workspace's default first); a coding
-// session's run chosen (its model's name, else its runtime's); else the one Settings › Model & API chose, else Comma's
-// built-in)
+// session's run chosen (its model's name, else its runtime's); a `still.fail` workspace's model (`Monoid default` when
+// no explicit models); reads the same single source of truth as submission)
 fn task_model_words(m : comma_app_state::AppModel) -> String {
   match target_now(m) {
     comma_app_state::NewTaskTarget::TargetCloud =>
       match m.new_task_model_now() {
-        Some(x) => return if x.id == "" { msg("station_task_builtin_model") } else { x.name }
-        None => ()
+        Some(x) => if x.id == "" { msg("station_task_builtin_model") } else { x.name }
+        None => msg("station_task_model")
       }
     comma_app_state::NewTaskTarget::TargetRepo(_, _, _) =>
-      return match run_now() {
+      match run_now() {
         Some(r) => run_words(r)
         None => msg("station_task_model")
       }
-    _ => ()
-  }
-  match m.settings_feed.get().models {
-    Some(mv) => if mv.task.0 == "" { msg("station_task_builtin_model") } else { mv.task.0 }
-    None => msg("station_task_builtin_model")
+    comma_app_state::NewTaskTarget::TargetStation(dev_id, _) => {
+      let (provider, mid) = m.stillfail_run_now(dev_id)
+      if provider == "" {
+        msg("station_task_monoid_default_model")
+      } else if mid == "" {
+        stillfail_runtime_label(provider)
+      } else {
+        catalog_model_display_name(m, mid)
+      }
+    }
+    comma_app_state::NewTaskTarget::TargetComputer(_) => msg("station_task_model")
   }
 }
 
@@ -333,51 +578,200 @@ fn run_words(r : NewTaskRun) -> String {
   }
 }
 
-// (the model chip (raised), its leading mark: in the cloud its menu of `cloudTaskModels`, the Workspace's default
-// first, the one chosen ticked; a coding session's menu of what can run it (each run's subscription named where the
-// workspace has more than one); elsewhere it opens Settings › Model & API)
+// (the Task model's vendor key for `model_vendor_icon_node` (or `"stillfail"` for `StillfailProviderLogo`): follows the
+// active cloud model, coding runtime, or still.fail workspace model from the same single source of truth as submission)
+fn task_model_vendor(m : comma_app_state::AppModel) -> String {
+  match target_now(m) {
+    comma_app_state::NewTaskTarget::TargetCloud =>
+      match m.new_task_model_now() {
+        Some(x) => if x.id == "" { "comma" } else if x.vendor != "" { x.vendor } else { comma_icons::worker_vendor("", x.id) }
+        None => "comma"
+      }
+    comma_app_state::NewTaskTarget::TargetRepo(_, _, _) =>
+      match run_now() {
+        Some(r) => comma_icons::runtime_vendor(r.runtime)
+        None => "comma"
+      }
+    comma_app_state::NewTaskTarget::TargetStation(dev_id, _) => {
+      let (provider, mid) = m.stillfail_run_now(dev_id)
+      if provider == "" {
+        "stillfail"
+      } else if mid == "" {
+        let rv = comma_icons::runtime_vendor(provider)
+        if rv != "" { rv } else { provider }
+      } else {
+        stillfail_model_brand(mid, provider).1
+      }
+    }
+    comma_app_state::NewTaskTarget::TargetComputer(_) => "comma"
+  }
+}
+
+fn model_chip_glyph(g : view::View, vendor : String, ink~ : () -> Int64 = fn() { comma_ui::colors().button_secondary_fg }) -> Unit {
+  if vendor == "stillfail" {
+    let _ = comma_ui::brand_logo_node(g, "StillfailProviderLogo", comma_tokens::space_xl)
+  } else {
+    let _ = comma_ui::model_vendor_icon_node(g, if vendor == "" { "comma" } else { vendor }, side=comma_tokens::space_xl, ink~)
+  }
+}
+
+// (the model chip (raised), its leading mark: in the cloud its family-grouped menu of `cloudTaskModels`, the
+// Workspace's default first, the one chosen ticked; a coding session's menu of what can run it; a `still.fail`
+// workspace's `Monoid default` or reported runtime models grouped by model brand; when no models/runs are
+// available — including `TargetComputer` until Comma Station mesh lands — disabled "Model" with 0 icons,
+// matching NewStationTaskDialog.tsx:2347)
 fn model_chip(parent : view::View, f : Frame) -> Unit {
   let m = f.model
   let open = signals::signal(false)
-  let sandbox = fn() { match target_now(m) { comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => true; _ => false } }
-  let menus = fn() { if sandbox() { nt_runs().0.length() > 0 } else { target_now(m) == comma_app_state::NewTaskTarget::TargetCloud && m.new_task_models.get().length() > 0 } }
-  let chip = property_chip(parent, fn() { task_model_words(m) }, msg("station_task_model"), fn() {
-    if signals::untracked(menus) {
-      comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
-    } else if !signals::untracked(sandbox) {
-      m.act(comma_app_state::AppAction::OpenSettings(comma_app_state::SettingsTab::Models))
+  let menus = fn() {
+    match target_now(m) {
+      comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => run_now() is Some(_)
+      comma_app_state::NewTaskTarget::TargetCloud => m.new_task_model_now() is Some(_)
+      comma_app_state::NewTaskTarget::TargetStation(_, _) => true
+      comma_app_state::NewTaskTarget::TargetComputer(_) => false
     }
-  }, raised=true, lead=fn(l : view::View) {
-    let _ = l.box(fn(d : view::View) -> Unit {
-      let _ = d.width(view::Live::Is(Some(comma_tokens::space_xl))).height(view::Live::Is(Some(comma_tokens::space_xl))).radius(view::Live::Is(comma_tokens::space_md)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).ground(view::Live::By(fn() { comma_ui::colors().text_primary }))
-      let _ = comma_ui::product_mark_node(d, side=comma_tokens::space_md + comma_tokens::space_xxs, ink=fn() { comma_ui::colors().bg_primary })
-    })
-  })
-  chip_menu(f.layer, chip, open, fn() {
-    let rows : Array[comma_ui::MenuRow] = []
-    if sandbox() {
-      let (runs, _) = nt_runs()
-      let now = match run_now() { Some(r) => r.key; None => "" }
-      let accounts : Array[String] = []
-      for r in runs {
-        if r.account != "" && !accounts.contains(r.account) {
-          accounts.push(r.account)
+  }
+  let _ = parent.box(fn(holder : view::View) -> Unit {
+    let _ = holder.shrink(view::Live::Is(0.0))
+    holder.switch_by(menus, fn(slot : view::View, has_models : Bool) -> Unit {
+      if !has_models {
+        disabled_model_chip(slot)
+        return
+      }
+      let chip_note = fn() {
+        match target_now(m) {
+          comma_app_state::NewTaskTarget::TargetCloud => m.new_task_effort_now()
+          _ => ""
         }
       }
-      for r in runs {
-        let key = r.key
-        let note = if accounts.length() > 1 { r.account_name } else { "" }
-        rows.push(comma_ui::menu_item(run_words(r), fn() { choose_run(key) }, checked=key == now, icon=ic(if r.runtime == "codex" { "OpenAiIcon" } else { "AnthropicBrandIcon" }), shortcut=note))
-      }
-      return rows
-    }
-    let now = match m.new_task_model_now() { Some(x) => x.id; None => "-" }
-    for x in m.new_task_models.get() {
-      let id = x.id
-      rows.push(comma_ui::menu_item(if id == "" { msg("station_task_builtin_model") } else { x.name }, fn() { m.act(comma_app_state::AppAction::NewTaskModel(id)) }, checked=id == now))
-    }
-    rows
-  }, label=msg("station_task_model"), width=comma_ui::tw(60.0), ground_first=true)
+      let chip = property_chip(slot, fn() { task_model_words(m) }, msg("station_task_model"), fn() {
+        comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) })
+      }, raised=true, note=chip_note, lead=fn(l : view::View) {
+        let _ = l.box(fn(icon_slot : view::View) -> Unit {
+          let _ = icon_slot.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          icon_slot.switch_by(fn() { task_model_vendor(m) }, fn(g : view::View, v : String) -> Unit {
+            model_chip_glyph(g, v)
+          })
+        })
+      })
+      chip_menu(f.layer, chip, open, fn() {
+        let rows : Array[comma_ui::MenuRow] = []
+        match target_now(m) {
+          comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => {
+            let (runs, _) = nt_runs()
+            let now = match run_now() { Some(r) => r.key; None => "" }
+            let accounts : Array[String] = []
+            for r in runs {
+              if r.account != "" && !accounts.contains(r.account) {
+                accounts.push(r.account)
+              }
+            }
+            for r in runs {
+              let key = r.key
+              let rt = r.runtime
+              let note = if accounts.length() > 1 { r.account_name } else { "" }
+              rows.push(comma_ui::menu_item(run_words(r), fn() { choose_run(key) }, checked=key == now, leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, comma_icons::runtime_vendor(rt), side=comma_tokens::space_xl) }, shortcut=note))
+            }
+            return rows
+          }
+          comma_app_state::NewTaskTarget::TargetStation(dev_id, _) => {
+            let reported = m.stillfail_task_models(dev_id)
+            let (now_p, now_m) = m.stillfail_run_now(dev_id)
+            if reported.length() == 0 {
+              rows.push(comma_ui::menu_item(
+                msg("station_task_monoid_default_model"),
+                fn() { m.act(comma_app_state::AppAction::NewTaskStillfailModel("", "")) },
+                checked=now_p == "",
+                leading=fn(v : view::View) { let _ = comma_ui::brand_logo_node(v, "StillfailProviderLogo", comma_tokens::space_xl) },
+              ))
+              return rows
+            }
+            let runtime_group = msg("session_timeline_runtime")
+            let other_group = msg("settings_providers_group_other")
+            for pair in reported {
+              let (provider, models) = pair
+              let rv = comma_icons::runtime_vendor(provider)
+              let rt_vend = if rv != "" { rv } else { provider }
+              let rt_label = stillfail_runtime_label(provider)
+              if models.length() == 0 {
+                rows.push(comma_ui::menu_item(
+                  rt_label,
+                  fn() { m.act(comma_app_state::AppAction::NewTaskStillfailModel(provider, "")) },
+                  checked=provider == now_p && now_m == "",
+                  leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, rt_vend, side=comma_tokens::space_xl) },
+                  note=msg("station_task_default_model"),
+                  section=runtime_group,
+                ))
+              } else {
+                // Classify each model by model brand first (`stillfailModelBrand`, NewStationTaskDialog.tsx:320).
+                let entries : Array[(String, String, String)] = []
+                let brand_order : Array[String] = []
+                let mut has_other = false
+                for mid in models {
+                  let (blabel, bvend) = stillfail_model_brand(mid, provider)
+                  entries.push((mid, blabel, bvend))
+                  if blabel != "" {
+                    if !brand_order.contains(blabel) {
+                      brand_order.push(blabel)
+                    }
+                  } else {
+                    has_other = true
+                  }
+                }
+                if has_other {
+                  brand_order.push(other_group)
+                }
+                let show_brand_groups = brand_order.length() > 1
+                let children : Array[comma_ui::MenuRow] = []
+                if show_brand_groups {
+                  for grp in brand_order {
+                    for entry in entries {
+                      let (mid, blabel, bvend) = entry
+                      let g = if blabel != "" { blabel } else { other_group }
+                      if g == grp {
+                        children.push(comma_ui::menu_item(
+                          catalog_model_display_name(m, mid),
+                          fn() { m.act(comma_app_state::AppAction::NewTaskStillfailModel(provider, mid)) },
+                          checked=provider == now_p && mid == now_m,
+                          leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, bvend, side=comma_tokens::space_xl) },
+                          section=grp,
+                        ))
+                      }
+                    }
+                  }
+                } else {
+                  for entry in entries {
+                    let (mid, _, bvend) = entry
+                    children.push(comma_ui::menu_item(
+                      catalog_model_display_name(m, mid),
+                      fn() { m.act(comma_app_state::AppAction::NewTaskStillfailModel(provider, mid)) },
+                      checked=provider == now_p && mid == now_m,
+                      leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, bvend, side=comma_tokens::space_xl) },
+                    ))
+                  }
+                }
+                rows.push(comma_ui::menu_submenu(
+                  rt_label,
+                  children,
+                  leading=fn(v : view::View) { let _ = comma_ui::model_vendor_icon_node(v, rt_vend, side=comma_tokens::space_xl) },
+                  section=runtime_group,
+                ))
+              }
+            }
+            return rows
+          }
+          comma_app_state::NewTaskTarget::TargetComputer(_) => return rows
+          comma_app_state::NewTaskTarget::TargetCloud => {
+            let now_id = match m.new_task_model_now() { Some(x) => x.id; None => "-" }
+            let now_eff = m.new_task_effort_now()
+            return cloud_model_menu_rows(m.new_task_models.get(), now_id, now_eff, fn(id : String, effort : String) {
+              m.act(comma_app_state::AppAction::NewTaskModelEffort(id, effort))
+            })
+          }
+        }
+      }, label=msg("station_task_model"), width=comma_ui::tw(80.0), ground_first=true)
+    })
+  })
 }
 
 // (the title's chip: what the window makes, Task, Request or (where People is on) Together; a Task together from a
@@ -516,16 +910,23 @@ fn chip_menu(layer : comma_ui::Layer, chip : view::View, open : signals::Signal[
 }
 
 // (PropertyChip's trigger: a secondary-gray xs Button `h-[3xl+xs] gap-xs rounded-full px-md py-0 text-xs`; raised
-// `border-primary bg-fg-button`, else a 0.5px border and no shadow; its leading glyph and words)
-fn property_chip(parent : view::View, words : () -> String, label : String, press : () -> Unit, raised~ : Bool = false, disabled~ : () -> Bool = fn() { false }, lead~ : (view::View) -> Unit = fn(_l : view::View) { () }) -> view::View {
+// `border-primary bg-fg-button`, else a 0.5px border and no shadow; its leading glyph, words, and optional grey note)
+fn property_chip(parent : view::View, words : () -> String, label : String, press : () -> Unit, raised~ : Bool = false, disabled~ : () -> Bool = fn() { false }, note~ : () -> String = fn() { "" }, lead~ : (view::View) -> Unit = fn(_l : view::View) { () }) -> view::View {
   let _ = label
-  plain_button(parent, words, press, fn(b : view::View) {
+  let a11y_words = fn() {
+    let n = note()
+    if n != "" { words() + " " + n } else { words() }
+  }
+  plain_button(parent, a11y_words, press, fn(b : view::View) {
     let hand = comma_ui::eased_by(b, fn() { comma_ui::lit(b, fn() { !disabled() }) }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing)
     let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).height(view::Live::Is(Some(comma_tokens::space_3xl + comma_tokens::space_xs))).padding(view::Live::Is((comma_tokens::space_md, 0.0, comma_tokens::space_md, 0.0))).shrink(view::Live::Is(0.0))
     comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); comma_ui::mix(c.bg_secondary, hand.shown(b), if raised { c.fg_button } else { c.button_secondary_bg }) }, edge=fn() { (if raised { comma_tokens::border_width_default } else { comma_tokens::border_width_0_5 }, comma_ui::colors().border_primary) }, shadow=fn() { if raised { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) } else { [] } })
     lead(b)
     // (disabled: Button's `text-disabled`)
     let _ = words_node(b, words, comma_tokens::type_mini, fn() { let c = comma_ui::colors(); if disabled() { c.text_disabled } else { c.button_secondary_fg } }, weight=comma_tokens::weight_medium, max_lines=1)
+    b.show(fn() { note() != "" }, fn(nt : view::View) -> Unit {
+      let _ = words_node(nt, note, comma_tokens::type_mini, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium, max_lines=1)
+    })
   }, disabled=disabled)
 }
 
@@ -545,7 +946,9 @@ fn machine_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
   }
   let icon = fn() { place_icon(target_now(m)) }
   let chip = property_chip(parent, now_words, msg("station_task_machine"), fn() { if !starting() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) } }, lead=fn(l : view::View) {
-    l.switch_by(icon, fn(g : view::View, name : String) -> Unit { let _ = comma_ui::icon_node(g, ic(name), comma_tokens::space_xl, fn() { comma_ui::colors().button_secondary_fg }) })
+    l.switch_by(icon, fn(g : view::View, name : String) -> Unit {
+      place_glyph(g, name, fn() { comma_ui::colors().button_secondary_fg })
+    })
   })
   let made = signals::ref_new(false)
   let _ = chip.reacts(fn() { open.get() }, fn(on : Bool) {
@@ -566,12 +969,21 @@ fn machine_chip(parent : view::View, f : Frame, starting : () -> Bool) -> Unit {
   })
 }
 
-// (a place's glyph: the cloud, Code, a computer)
+// (a place's glyph: the cloud, Code, a still.fail/Monoid workspace (`StillfailProviderLogo`), or a computer)
 fn place_icon(t : comma_app_state::NewTaskTarget) -> String {
   match t {
     comma_app_state::NewTaskTarget::TargetCloud => "CloudIcon"
     comma_app_state::NewTaskTarget::TargetRepo(_, _, _) => "CodeIcon"
+    comma_app_state::NewTaskTarget::TargetStation(_, _) => "StillfailProviderLogo"
     _ => "MacbookIcon"
+  }
+}
+
+fn place_glyph(g : view::View, name : String, ink : () -> Int64) -> Unit {
+  if name == "StillfailProviderLogo" {
+    let _ = comma_ui::brand_logo_node(g, "StillfailProviderLogo", comma_tokens::space_xl)
+  } else {
+    let _ = comma_ui::icon_node(g, ic(name), comma_tokens::space_xl, ink)
   }
 }
 
@@ -642,11 +1054,11 @@ fn place_rows(m : comma_app_state::AppModel) -> Array[PlaceItem] {
     if dv.stations.length() > 1 {
       for st in dv.stations {
         let words = dv.name + " · " + st.1
-        out.push(PlaceItem::{ key: "stillfail:" + dv.id + "\t" + st.0, section: mine, label: words, chip: words, note: "", icon: "MacbookIcon", disabled: false, checked: false, target: Some(comma_app_state::NewTaskTarget::TargetStation(dv.id, st.0)) })
+        out.push(PlaceItem::{ key: "stillfail:" + dv.id + "\t" + st.0, section: mine, label: words, chip: words, note: "", icon: "StillfailProviderLogo", disabled: false, checked: false, target: Some(comma_app_state::NewTaskTarget::TargetStation(dv.id, st.0)) })
       }
     } else {
       let st = signals::untracked(fn() { m.station_for(dv) })
-      out.push(PlaceItem::{ key: "stillfail:" + dv.id, section: mine, label: dv.name, chip: dv.name, note: "", icon: "MacbookIcon", disabled: false, checked: false, target: Some(comma_app_state::NewTaskTarget::TargetStation(dv.id, st)) })
+      out.push(PlaceItem::{ key: "stillfail:" + dv.id, section: mine, label: dv.name, chip: dv.name, note: "", icon: "StillfailProviderLogo", disabled: false, checked: false, target: Some(comma_app_state::NewTaskTarget::TargetStation(dv.id, st)) })
     }
   }
   out
@@ -749,7 +1161,11 @@ fn place_menu(layer : comma_ui::Layer, anchor : view::View, open : signals::Sign
               }
             }
           }
-          let row = comma_ui::menu_item(item.label, fn() { () }, checked=item.checked, disabled=item.disabled, icon=ic(item.icon), shortcut=item.note)
+          let row = if item.icon == "StillfailProviderLogo" {
+            comma_ui::menu_item(item.label, fn() { () }, checked=item.checked, disabled=item.disabled, leading=fn(v : view::View) { let _ = comma_ui::brand_logo_node(v, "StillfailProviderLogo", comma_tokens::space_xl) }, shortcut=item.note)
+          } else {
+            comma_ui::menu_item(item.label, fn() { () }, checked=item.checked, disabled=item.disabled, icon=ic(item.icon), shortcut=item.note)
+          }
           let look = fn(r : view::View, it : headless::MenuItem) -> Unit { comma_ui::menu_row_look(r, it, row) }
           let _ = if item.checked {
             menu.check_item(g, fn() { item.label }, fn() { true }, act, look, disabled=fn() { item.disabled })
@@ -771,13 +1187,15 @@ fn target_now(m : comma_app_state::AppModel) -> comma_app_state::NewTaskTarget {
   }
 }
 
-// (whether the draft's place can take a Task: a coding session once its repository is named and something can run it
-// (`ready`); a Comma Station never from this app; any other place)
+// (whether the draft's place can take a Task: Comma's cloud once a cloud model is available (`chosenCloudModel`);
+// a coding session once its repository is named and something can run it (`ready`); a Comma Station never from this
+// app; a connected still.fail workspace always)
 fn place_ready(m : comma_app_state::AppModel) -> Bool {
   match target_now(m) {
+    comma_app_state::NewTaskTarget::TargetCloud => m.new_task_model_now() is Some(_)
     comma_app_state::NewTaskTarget::TargetRepo(o, n, _) => o != "" && n != "" && run_now() is Some(_)
     comma_app_state::NewTaskTarget::TargetComputer(_) => false
-    _ => true
+    comma_app_state::NewTaskTarget::TargetStation(_, _) => true
   }
 }
 

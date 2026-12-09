@@ -29,6 +29,7 @@ pub struct NewTaskModel {
   pub name : String
   pub vendor : String
   pub family : String
+  pub efforts : Array[String]
   pub explicit : Bool
   pub default : Bool
 }
@@ -119,13 +120,33 @@ pub fn new_task_model_code(m : Option[String]) -> String {
   }
 }
 
+fn new_task_model_code_with_effort(m : Option[String], effort : String) -> String {
+  let base = new_task_model_code(m)
+  if effort != "" && base.starts_with("model:") {
+    base + "\t" + effort
+  } else {
+    base
+  }
+}
+
 fn new_task_model_of(code : String) -> Option[String] {
-  if code == "builtin" {
+  let tab = code.index_of("\t")
+  let base = if tab < 0 { code } else { code.slice(0, tab) }
+  if base == "builtin" {
     Some("")
-  } else if code.starts_with("model:") && code.length() > 6 {
-    Some(code.slice(6, code.length()))
+  } else if base.starts_with("model:") && base.length() > 6 {
+    Some(base.slice(6, base.length()))
   } else {
     None
+  }
+}
+
+fn new_task_effort_of(code : String) -> String {
+  let tab = code.index_of("\t")
+  if tab < 0 || !code.starts_with("model:") {
+    ""
+  } else {
+    code.slice(tab + 1, code.length())
   }
 }
 
@@ -152,6 +173,88 @@ pub fn AppModel::new_task_model_now(self : AppModel) -> Option[NewTaskModel] {
     None => ()
   }
   Some(models[0])
+}
+
+///|
+/// Active reasoning effort for the chosen cloud model ("" = model default). Only returns an effort listed by the
+/// active catalog model (`chosenEffort`, NewStationTaskDialog.tsx:1569).
+pub fn AppModel::new_task_effort_now(self : AppModel) -> String {
+  let eff = self.new_task_cloud_effort.get()
+  if eff == "" {
+    return ""
+  }
+  match self.new_task_model_now() {
+    Some(x) => if x.id != "" && x.efforts.contains(eff) { eff } else { "" }
+    None => ""
+  }
+}
+
+///|
+/// Reported `still.fail` runtime/model map for `dev_id`: strictly reads `/stillfail-stations` (`new_task_devices`)
+/// as the single source of truth; an explicit empty `task_models: {}` never falls back to stale Settings device cache.
+pub fn AppModel::stillfail_task_models(self : AppModel, dev_id : String) -> Array[(String, Array[String])] {
+  for dv in self.new_task_devices.get() {
+    if dv.id == dev_id {
+      return dv.task_models
+    }
+  }
+  []
+}
+
+///|
+/// Single source of truth for the active `(provider, model)` on `still.fail` device `dev_id`: returns `("", "")`
+/// (`Monoid default`) when the station reports no explicit `task_models`; otherwise returns the user's chosen pair
+/// while still offered by `stillfail_task_models`, else the first offered run.
+pub fn AppModel::stillfail_run_now(self : AppModel, dev_id : String) -> (String, String) {
+  let reported = self.stillfail_task_models(dev_id)
+  if reported.length() == 0 {
+    return ("", "")
+  }
+  let valid : Array[(String, String)] = []
+  for pair in reported {
+    let (provider, models) = pair
+    if models.length() == 0 {
+      valid.push((provider, ""))
+    } else {
+      for mid in models {
+        valid.push((provider, mid))
+      }
+    }
+  }
+  if valid.length() == 0 {
+    return ("", "")
+  }
+  for saved in self.new_task_stillfail_models.get() {
+    if saved.0 == dev_id {
+      for v in valid {
+        if v.0 == saved.1 && v.1 == saved.2 {
+          return v
+        }
+      }
+    }
+  }
+  valid[0]
+}
+
+fn AppModel::remember_stillfail_model(self : AppModel, dev_id : String, provider : String, model : String) -> Unit {
+  if dev_id == "" {
+    return
+  }
+  let next : Array[(String, String, String)] = []
+  for c in signals::untracked(fn() { self.new_task_stillfail_models.get() }) {
+    if c.0 != dev_id {
+      next.push(c)
+    }
+  }
+  next.push((dev_id, provider, model))
+  let drop = if next.length() > station_choices_kept { next.length() - station_choices_kept } else { 0 }
+  let kept : Array[(String, String, String)] = []
+  for i, c in next {
+    if i >= drop {
+      kept.push(c)
+    }
+  }
+  self.new_task_stillfail_models.set(kept)
 }
 
 ///|
@@ -208,7 +311,7 @@ fn AppModel::let_go_new_task_files(self : AppModel) -> Array[Effect] {
 
 // (what keeps the window's choice for the workspace)
 fn AppModel::keep_new_task_choice(self : AppModel, d : NewTaskDraft) -> Array[Effect] {
-  [Effect::KeepNewTaskChoice(new_task_place_code(d.target), new_task_model_code(d.model))]
+  [Effect::KeepNewTaskChoice(new_task_place_code(d.target), new_task_model_code_with_effort(d.model, signals::untracked(fn() { self.new_task_cloud_effort.get() })))]
 }
 
 // (the toast that stands for a Task being made, or says it failed, takes the place of the one before for its key)
@@ -267,13 +370,15 @@ fn AppModel::submit_new_task(self : AppModel) -> Array[Effect] {
       }
       out
     }
-    NewTaskTarget::TargetCloud => {
-      self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
+    NewTaskTarget::TargetCloud =>
       match signals::untracked(fn() { self.new_task_model_now() }) {
-        Some(x) => if x.id != "" || x.explicit { [Effect::StartCloudTask(d.key, sent, x.id)] } else { [Effect::StartTask(d.key, sent)] }
-        None => [Effect::StartTask(d.key, sent)]
+        Some(x) => {
+          let eff = signals::untracked(fn() { self.new_task_effort_now() })
+          self.new_task.set(Some(NewTaskDraft::{ ..d, stage: NewTaskStage::NewTaskStarting }))
+          if x.id != "" || x.explicit { [Effect::StartCloudTask(d.key, sent, x.id, eff)] } else { [Effect::StartTask(d.key, sent)] }
+        }
+        None => none
       }
-    }
     // (a Comma Station is reached over the device mesh, which this app has not: nothing is asked, Create waits)
     NewTaskTarget::TargetComputer(_) => none
     t => {
@@ -420,6 +525,7 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
       match draft {
         Some(d) =>
           if editing {
+            self.new_task_cloud_effort.set("")
             let next = NewTaskDraft::{ ..d, model: Some(id), stage: NewTaskStage::NewTaskEditing }
             self.new_task.set(Some(next))
             self.keep_new_task_choice(next)
@@ -428,6 +534,7 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
           }
         None =>
           if signals::untracked(fn() { self.split.inline_stage.get() }) != NewTaskStage::NewTaskStarting {
+            self.new_task_cloud_effort.set("")
             self.split.inline_model.set(Some(id))
             self.split.inline_stage.set(NewTaskStage::NewTaskEditing)
             [Effect::KeepNewTaskChoice(new_task_place_code(signals::untracked(fn() { self.split.inline_target.get() })), new_task_model_code(Some(id)))]
@@ -435,6 +542,46 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
             none
           }
       }
+    AppAction::NewTaskModelEffort(id, effort) =>
+      match draft {
+        Some(d) =>
+          if editing {
+            self.new_task_cloud_effort.set(if id == "" { "" } else { effort })
+            let next = NewTaskDraft::{ ..d, model: Some(id), stage: NewTaskStage::NewTaskEditing }
+            self.new_task.set(Some(next))
+            self.keep_new_task_choice(next)
+          } else {
+            none
+          }
+        None =>
+          if signals::untracked(fn() { self.split.inline_stage.get() }) != NewTaskStage::NewTaskStarting {
+            let eff = if id == "" { "" } else { effort }
+            self.new_task_cloud_effort.set(eff)
+            self.split.inline_model.set(Some(id))
+            self.split.inline_stage.set(NewTaskStage::NewTaskEditing)
+            [Effect::KeepNewTaskChoice(new_task_place_code(signals::untracked(fn() { self.split.inline_target.get() })), new_task_model_code_with_effort(Some(id), eff))]
+          } else {
+            none
+          }
+      }
+    AppAction::NewTaskStillfailModel(provider, model) => {
+      let target = match draft {
+        Some(d) => if editing { Some(d.target) } else { None }
+        None =>
+          if signals::untracked(fn() { self.split.inline_stage.get() }) != NewTaskStage::NewTaskStarting {
+            Some(signals::untracked(fn() { self.split.inline_target.get() }))
+          } else {
+            None
+          }
+      }
+      match target {
+        Some(NewTaskTarget::TargetStation(dev_id, _)) => {
+          self.remember_stillfail_model(dev_id, provider, model)
+          if dev_id != "" { [Effect::KeepNewTaskStillfailRun(dev_id, provider, model)] } else { none }
+        }
+        _ => none
+      }
+    }
     AppAction::NewTaskModelsLoaded(xs) => {
       if signals::untracked(fn() { self.new_task_models.get() }) != xs {
         self.new_task_models.set(xs)
@@ -459,7 +606,12 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
               }
               t => t
             }
-            self.new_task.set(Some(NewTaskDraft::{ ..d, target: target.unwrap_or(d.target), model: new_task_model_of(model) }))
+            let restored_model = new_task_model_of(model)
+            let restored_effort = new_task_effort_of(model)
+            if restored_effort != "" || model == "" || model == "builtin" {
+              self.new_task_cloud_effort.set(restored_effort)
+            }
+            self.new_task.set(Some(NewTaskDraft::{ ..d, target: target.unwrap_or(d.target), model: restored_model }))
             none
           } else {
             none
@@ -483,12 +635,28 @@ fn AppModel::new_task_act(self : AppModel, a : AppAction) -> Array[Effect] {
               Some(t) => self.split.inline_target.set(t)
               None => ()
             }
-            self.split.inline_model.set(new_task_model_of(model))
+            let restored_model = new_task_model_of(model)
+            let restored_effort = new_task_effort_of(model)
+            if restored_effort != "" || model == "" || model == "builtin" {
+              self.new_task_cloud_effort.set(restored_effort)
+            }
+            self.split.inline_model.set(restored_model)
             none
           } else {
             none
           }
       }
+    AppAction::NewTaskStillfailRunsRestore(runs) => {
+      let drop = if runs.length() > station_choices_kept { runs.length() - station_choices_kept } else { 0 }
+      let kept : Array[(String, String, String)] = []
+      for i, r in runs {
+        if i >= drop && r.0 != "" {
+          kept.push(r)
+        }
+      }
+      self.new_task_stillfail_models.set(kept)
+      none
+    }
     AppAction::NewTaskRetry(key) => {
       let next : Array[NewTaskPending] = []
       let mut again : Option[NewTaskPending] = None

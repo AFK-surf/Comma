@@ -1295,10 +1295,13 @@ fn team_role_words(role : String) -> String {
 // only once the person has confirmed it in the row, "cleared" said only once the host has let go of them; each Task's
 // own sign-ins a switch the browser's partitions follow (comma_app_state `browser_partition_of`). Another browser's
 // sign-ins are offered only where the host can bring them in)
-fn browser_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
+fn browser_category(c : view::View, f : Frame) -> Unit {
+  let m = f.model
   // (what the clear came to: 0 nothing asked, 1 cleared, 2 the host could not)
   let asking = signals::signal(false)
   let came = signals::signal(0)
+  let import_open = signals::signal(false)
+  browser_import_dialog_node(f.layer, m, import_open)
   section(c, msg("settings_browser"), fn(card : view::View) {
     row_by(card, msg("settings_browser_storage_title"), fn() {
       if asking.get() {
@@ -1328,6 +1331,13 @@ fn browser_category(c : view::View, m : comma_app_state::AppModel) -> Unit {
       })
     })
     row(card, en_zh("Separate sign-ins per Task", "每个任务单独登录"), en_zh("A browser tab opened in a Task keeps that Task's own cookies and storage. Tabs already open keep the ones they have.", "在任务中打开的浏览器标签页使用该任务自己的 Cookie 与存储；已打开的标签页保持原样。"), fn(x : view::View) { pref_toggle(x, m, "browserIsolated", false, en_zh("Separate sign-ins per Task", "每个任务单独登录")) }, last=true)
+  })
+  c.show(browser_imports, at_once=true, fn(slot : view::View) -> Unit {
+    section(slot, msg("settings_browser_import_title"), fn(card : view::View) {
+      row(card, msg("settings_browser_import_action"), msg("settings_browser_import_action_description"), fn(x : view::View) {
+        row_button(x, fn() { msg("settings_browser_import_button") }, fn() { comma_ui::cause(fn() { import_open.set(true) }) })
+      }, last=true)
+    })
   })
 }
 
@@ -1908,7 +1918,7 @@ pub fn category_body(c : view::View, f : Frame, t : comma_app_state::SettingsTab
     comma_app_state::SettingsTab::Meeting => meeting_category(c, f)
     comma_app_state::SettingsTab::Briefing => briefing_category(c, f)
     comma_app_state::SettingsTab::Channels => channels_category(c, f)
-    comma_app_state::SettingsTab::Browser => browser_category(c, m)
+    comma_app_state::SettingsTab::Browser => browser_category(c, f)
     comma_app_state::SettingsTab::Labels => labels_category(c, f)
     comma_app_state::SettingsTab::CondensedWorkspace => condensed_workspace_category(c, f)
     comma_app_state::SettingsTab::Models => models_category(c, f)
@@ -1920,7 +1930,7 @@ pub fn category_body(c : view::View, f : Frame, t : comma_app_state::SettingsTab
     comma_app_state::SettingsTab::TaskRequests => task_requests_category(c, f)
     comma_app_state::SettingsTab::MiniApps => mini_apps_category(c, m)
     comma_app_state::SettingsTab::InboundApi => inbound_api_category(c, f)
-    comma_app_state::SettingsTab::Devices => devices_category(c)
+    comma_app_state::SettingsTab::Devices => devices_category(c, f)
     comma_app_state::SettingsTab::Tailscale => tailscale_category(c, f)
     comma_app_state::SettingsTab::Debug => debug_category(c, m)
     comma_app_state::SettingsTab::TeamGeneral => org_general_category(c, f)
@@ -2256,7 +2266,8 @@ pub fn settings_dialogs(f : Frame) -> Unit {
   let managed = fn() -> String { match m.settings_dialog.get() { comma_app_state::SettingsDialog::ManageProfile(id) => id; _ => "" } }
   // (the profile shown and its change's state, kept apart from the whole feed: the page reads these, the feed one effect)
   let shown_at : signals::Signal[Option[comma_app_state::ProfileRow]] = signals::signal(None)
-  let state_at : signals::Signal[(Bool, String)] = signals::signal((false, ""))
+  // (busy, edit_failed from `fd.failed`, quota_failed from `fd.quota_results` — strictly separate error slots)
+  let state_at : signals::Signal[(Bool, String, String)] = signals::signal((false, "", ""))
   let shown = fn() { shown_at.get() }
   let pname = ui::Field::new()
   let pkey = ui::Field::new()
@@ -2269,13 +2280,25 @@ pub fn settings_dialogs(f : Frame) -> Unit {
   let _ = f.layer.node().reacts(fn() {
     let id = managed()
     if id == "" {
-      (None, (false, ""), false)
+      (None, (false, "", ""), false)
     } else {
       let fd = m.settings_feed.get()
-      let failed = match fd.failed { Some((k, code)) => if k == "account:" + id { code } else { "" }; None => "" }
-      (profile_named(m, id), (fd.busy.contains("account:" + id), failed), fd.models is Some(_))
+      let quota_in_flight = fd.quota_busy.contains(id)
+      let mut quota_err = ""
+      if !quota_in_flight {
+        for r in fd.quota_results {
+          if r.id == id && !r.ok {
+            quota_err = r.err
+          }
+        }
+      }
+      let edit_err = match fd.failed {
+        Some((k, code)) if k == "account:" + id => code
+        _ => ""
+      }
+      (profile_named(m, id), (fd.busy.contains("account:" + id) || quota_in_flight, edit_err, quota_err), fd.models is Some(_))
     }
-  }, fn(now : (Option[comma_app_state::ProfileRow], (Bool, String), Bool)) -> Unit {
+  }, fn(now : (Option[comma_app_state::ProfileRow], (Bool, String, String), Bool)) -> Unit {
     let (p, st, read) = now
     shown_at.set(p)
     state_at.set(st)
@@ -2371,11 +2394,22 @@ pub fn settings_dialogs(f : Frame) -> Unit {
         })
       })
     })
-    b.show(fn() { state_at.get().1 != "" || m.settings_feed.get().sign_in_error != "" }, fn(e : view::View) -> Unit {
+    b.show(fn() { state_at.get().1 != "" }, fn(e : view::View) -> Unit {
       let _ = words_node(e, fn() {
         let prov = match shown() { Some(p) => p.provider; None => "" }
-        let code = if state_at.get().1 != "" { state_at.get().1 } else { m.settings_feed.get().sign_in_error }
-        provider_error_words(code, prov)
+        provider_error_words(state_at.get().1, prov)
+      }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+    b.show(fn() { state_at.get().2 != "" && state_at.get().2 != state_at.get().1 }, fn(e : view::View) -> Unit {
+      let _ = words_node(e, fn() {
+        let prov = match shown() { Some(p) => p.provider; None => "" }
+        provider_error_words(state_at.get().2, prov)
+      }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
+    })
+    b.show(fn() { m.settings_feed.get().sign_in_error != "" }, fn(e : view::View) -> Unit {
+      let _ = words_node(e, fn() {
+        let prov = match shown() { Some(p) => p.provider; None => "" }
+        provider_error_words(m.settings_feed.get().sign_in_error, prov)
       }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
     })
   }, actions=fn(a : view::View) {
@@ -2461,6 +2495,8 @@ pub fn settings_dialogs(f : Frame) -> Unit {
     lname.set(n)
     ldesc.set(d)
   })
+  // Settings › Devices' rename and removal (settings_devices.pion).
+  devices_dialogs(f)
   // Add device enrollment dialog (Settings › Devices › Add device, AddComputerCommand.tsx).
   let add_dev_open = signals::signal(false)
   let add_dev_copied = signals::signal(false)
@@ -3388,7 +3424,7 @@ fn task_requests_category(c : view::View, f : Frame) -> Unit {
   })
   invite_made(c, m)
   invite_entry(c, m, entering)
-  sent_requests_section(c, m)
+  sent_requests_section(c, f)
   cft_links_section(c, m)
   linked_accounts_section(c, m)
 }
@@ -3485,26 +3521,32 @@ fn invite_entry(c : view::View, m : comma_app_state::AppModel, entering : signal
 
 // (Sent by you (useTaskRequestsCategory.tsx `sentRows`): each request's title, to whom, where it stands, why it was
 // declined and its reply; Withdraw while it waits, Delete once decided)
-fn sent_requests_section(c : view::View, m : comma_app_state::AppModel) -> Unit {
-  c.switch_by(fn() { let f = m.settings_feed.get(); (f.sent_requests, f.busy, locale()) }, fn(s : view::View, k : (Option[Array[comma_app_state::SentRequestRow]], Array[String], comma_i18n::Locale)) -> Unit {
+fn sent_requests_section(c : view::View, f : Frame) -> Unit {
+  let m = f.model
+  c.switch_by(fn() { let sf = m.settings_feed.get(); (sf.sent_requests, sf.busy, locale()) }, fn(s : view::View, k : (Option[Array[comma_app_state::SentRequestRow]], Array[String], comma_i18n::Locale)) -> Unit {
     section(s, msg("task_requests_sent"), fn(card : view::View) {
       match k.0 {
         None => note_row(card, msg("common_loading"))
-        Some(rows) =>
+        Some(all_rows) => {
+          let rows : Array[comma_app_state::SentRequestRow] = []
+          for r in all_rows {
+            if comma_app_state::sent_sender_status(r) != "archived" {
+              rows.push(r)
+            }
+          }
           if rows.length() == 0 {
             note_row(card, msg("task_requests_sent_empty"))
           } else {
             for i, r in rows {
               let rid = r.id
-              let status_key = match r.status {
-                "pending" => "task_requests_status_pending"
-                "accepted" => "task_requests_status_accepted"
-                "declined" => "task_requests_status_declined"
-                "withdrawn" => "task_requests_status_withdrawn"
-                _ => "task_requests_status_expired"
+              let ss = comma_app_state::sent_sender_status(r)
+              let status_label = if ss == "cancelled" && r.status == "withdrawn" {
+                msg("task_requests_status_withdrawn")
+              } else {
+                request_status_words(ss)
               }
               let parts : Array[String] = []
-              for w in [r.to, msg(status_key), r.decline_reason, r.reply] {
+              for w in [r.to, status_label, r.decline_reason, r.reply] {
                 if w != "" {
                   parts.push(w)
                 }
@@ -3513,12 +3555,28 @@ fn sent_requests_section(c : view::View, m : comma_app_state::AppModel) -> Unit 
               row(card, if r.title != "" { r.title } else { msg("task_requests_sent_to", args=[("name", r.to)]) }, parts.join(" · "), fn(x : view::View) {
                 if r.status == "pending" {
                   row_button(x, fn() { msg("task_requests_withdraw") }, fn() { act_do(m, comma_app_state::SettingsCmd::WithdrawSentRequest(rid)) }, busy=fn() { busy })
-                } else if r.status != "withdrawn" {
-                  row_button(x, fn() { msg("task_requests_delete") }, fn() { act_do(m, comma_app_state::SettingsCmd::HideSentRequest(rid)) }, busy=fn() { busy })
+                } else {
+                  let mopen = signals::signal(false)
+                  let more = comma_ui::icon_button_node(x, ic("MoreHorizontalIcon"), fn() { msg("task_requests_manage") }, fn() { comma_ui::cause(fn() { mopen.set(!signals::untracked(fn() { mopen.get() })) }) }, size=comma_ui::Size::Xs, disabled=fn() { busy })
+                  comma_ui::menu_node(f.layer, more, mopen, fn() {
+                    let items : Array[comma_ui::MenuRow] = []
+                    if r.status == "accepted" && (ss == "accepted" || ss == "replied" || ss == "cancelled") {
+                      items.push(comma_ui::menu_item(msg("task_requests_mark_done"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "complete")) }, icon=ic("CircleCheckIcon")))
+                    }
+                    if r.status == "accepted" && (ss == "accepted" || ss == "replied" || ss == "completed") {
+                      items.push(comma_ui::menu_item(msg("task_requests_cancel"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "cancel")) }, icon=ic("CircleXIcon")))
+                    }
+                    items.push(comma_ui::menu_item(msg("task_requests_archive"), fn() { act_do(m, comma_app_state::SettingsCmd::UpdateSentRequest(rid, "archive")) }, icon=ic("ArchiveIcon")))
+                    if r.status != "withdrawn" {
+                      items.push(comma_ui::menu_item(msg("task_requests_delete"), fn() { act_do(m, comma_app_state::SettingsCmd::HideSentRequest(rid)) }, icon=ic("TrashCanIcon"), danger=true))
+                    }
+                    items
+                  }, label=msg("task_requests_manage"), width=comma_ui::tw(44.0), along=view::Along::End, ground_first=true)
                 }
               }, last=i == rows.length() - 1)
             }
           }
+        }
       }
     })
   })
@@ -3587,14 +3645,7 @@ fn linked_accounts_section(c : view::View, m : comma_app_state::AppModel) -> Uni
 
 // --- Advanced: Inbound API, Devices, Tailscale, Debug -----------------------------------------------------------------
 
-// (Devices (devices/useDeviceSettingsCategory.tsx): the computers connected to this workspace; this client has no read
-// of them, so it says it could not load them)
-fn devices_category(c : view::View) -> Unit {
-  let _ = c.box(fn(e : view::View) -> Unit {
-    let _ = e.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0)))
-    let _ = words_node(e, fn() { msg("settings_devices_unavailable") }, comma_tokens::type_mini, fn() { comma_ui::colors().text_error_primary }, wrap=true)
-  })
-}
+// (Devices: settings_devices.pion)
 
 ///|
 /// What a category's button beside its page title does, and while it is disabled (Keyboard shortcuts' Reset all).

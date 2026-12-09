@@ -1,4 +1,8 @@
-import { STATION_RUNTIME_NAMES, STATION_RUNTIME_VENDORS } from "@comma/core/chat";
+import {
+  STATION_RUNTIME_NAMES,
+  STATION_RUNTIME_VENDORS,
+  stationRunEfforts,
+} from "@comma/core/chat";
 import type {
   CloudTaskModel,
   CodingRepo,
@@ -132,6 +136,18 @@ const defaultSandboxRuns: SandboxTaskRun[] = SANDBOX_TASK_RUNTIMES.map((runtime)
 }));
 /** A cloud model's key in the model menu: Comma's built-in one, or a catalog model by its id. */
 const BUILTIN_MODEL_KEY = "builtin";
+/** Encodes an optional reasoning effort onto a model menu item's key (`<base>\n<effort>`). */
+const EFFORT_ID_SEPARATOR = "\n";
+const withEffortId = (baseId: string, effort?: string) =>
+  effort ? `${baseId}${EFFORT_ID_SEPARATOR}${effort}` : baseId;
+function splitEffortId(id: string): { baseId: string; effort: string | undefined } {
+  const at = id.lastIndexOf(EFFORT_ID_SEPARATOR);
+  if (at < 0) return { baseId: id, effort: undefined };
+  return {
+    baseId: id.slice(0, at),
+    effort: id.slice(at + 1) || undefined,
+  };
+}
 const cloudModelKey = (model: { id: string | null }) =>
   model.id === null ? BUILTIN_MODEL_KEY : `model:${model.id}`;
 /** Whether `model` is the workspace's own choice for cloud Tasks (not merely the first in the list). */
@@ -427,6 +443,55 @@ function shortSubmenuChoiceLabel(family: string, label: string): string {
   return rest || label;
 }
 
+/** Wraps a model row in a reasoning-effort submenu when the model offers choices beyond its default. */
+function wrapWithEffortSubmenu(
+  item: PropertyChipItem,
+  efforts: readonly string[],
+  defaultLabel: string
+): PropertyChipItem {
+  if (efforts.length === 0) return item;
+  return {
+    id: `effort-parent:${item.id}`,
+    label: item.label,
+    leading: item.leading,
+    ...(item.subtitle ? { subtitle: item.subtitle } : {}),
+    ...(item.group ? { group: item.group } : {}),
+    keepSelectedLabel: true,
+    children: [
+      {
+        id: withEffortId(item.id),
+        label: defaultLabel,
+        chipLabel: item.chipLabel ?? item.label,
+        chipLeading: item.chipLeading ?? item.leading,
+      },
+      ...efforts.map((level) => ({
+        id: withEffortId(item.id, level),
+        label: level,
+        chipLabel: item.chipLabel ?? item.label,
+        chipLeading: item.chipLeading ?? item.leading,
+        chipNote: level,
+      })),
+    ],
+  };
+}
+
+/** Finds the selected leaf item at any nesting depth in a `PropertyChip` menu tree. */
+function findLeafItem(
+  items: readonly PropertyChipItem[],
+  value: string | undefined
+): PropertyChipItem | undefined {
+  if (value === undefined) return undefined;
+  for (const item of items) {
+    if (item.children && item.children.length > 0) {
+      const found = findLeafItem(item.children, value);
+      if (found) return found;
+    } else if (item.id === value) {
+      return item;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Groups multi-version model families into submenu items while keeping single-version models and ungrouped items flat.
  * Within a collapsed family, any pinned item (such as the workspace default) stays first and the rest appear newest-first
@@ -434,7 +499,7 @@ function shortSubmenuChoiceLabel(family: string, label: string): string {
  */
 function groupModelFamilyItems(
   entries: ReadonlyArray<{
-    item: DropdownItem;
+    item: PropertyChipItem;
     family?: string | undefined;
     groupKey?: string | undefined;
     groupSubtitle?: string | undefined;
@@ -448,12 +513,12 @@ function groupModelFamilyItems(
       label: string;
       leading: ReactNode;
       subtitle?: string | undefined;
-      pinned: DropdownItem[];
-      rest: DropdownItem[];
+      pinned: PropertyChipItem[];
+      rest: PropertyChipItem[];
     }
   >();
   const slots: Array<
-    { kind: "item"; item: DropdownItem } | { kind: "group"; key: string }
+    { kind: "item"; item: PropertyChipItem } | { kind: "group"; key: string }
   > = [];
 
   for (const entry of entries) {
@@ -493,22 +558,6 @@ function groupModelFamilyItems(
   });
 }
 
-function renderPropertySubmenuChild(child: DropdownItem) {
-  return (
-    <MenuItem
-      icon={child.leading}
-      id={child.id}
-      isDisabled={child.disabled ?? false}
-      key={child.id}
-      note={child.subtitle}
-      selectionIndicator="check"
-      textValue={child.label}
-    >
-      <span className="text-primary">{child.label}</span>
-    </MenuItem>
-  );
-}
-
 /**
  * One property of the new Task as a chip, as Linear's New issue sets its own: the chip shows the choice, marks itself
  * while its menu is open, and opens that single-selection menu under it, so the menu never covers the window's title
@@ -538,9 +587,7 @@ function PropertyChip({
   truncate?: boolean;
   value: string | undefined;
 }) {
-  const shown =
-    items.find((item) => !item.children && item.id === value) ??
-    items.flatMap((item) => item.children ?? []).find((child) => child.id === value);
+  const shown = findLeafItem(items, value);
   const chipText = (
     <>
       {shown?.chipLabel ?? shown?.label ?? label}
@@ -576,17 +623,39 @@ function PropertyChip({
             setHinted((current) => (current?.id === item.id ? null : current)),
         }
       : {};
-  const renderItem = (item: PropertyChipItem) => {
+  const renderItem = (item: PropertyChipItem): ReactNode => {
     if (item.children && item.children.length > 0) {
-      const selectedChild = item.children.find((child) => child.id === value);
+      const selectedChild = findLeafItem(item.children, value);
+      const directLeafSelected =
+        value !== undefined &&
+        item.children.some((child) => !child.children && child.id === value);
+      const submenuHasSubmenus = item.children.some(
+        (child) => (child.children?.length ?? 0) > 0
+      );
       const submenuGroups = item.children.some((child) => child.group !== undefined)
         ? Array.from(new Set(item.children.map((child) => child.group)))
         : null;
       const handleSubmenuSelection = (keys: "all" | Set<Key>) => {
         if (keys === "all") return;
         const [key] = Array.from(keys);
-        if (key !== undefined) onChange(String(key));
+        if (key === undefined) return;
+        const next = String(key);
+        if (item.children!.some((child) => !child.children && child.id === next))
+          onChange(next);
       };
+      const selectedSummary = selectedChild
+        ? item.keepSelectedLabel
+          ? selectedChild.label
+          : (() => {
+              const short = shortSubmenuChoiceLabel(
+                item.label,
+                selectedChild.chipLabel ?? selectedChild.label
+              );
+              return selectedChild.chipNote
+                ? `${short} · ${selectedChild.chipNote}`
+                : short;
+            })()
+        : null;
       return (
         <SubmenuTrigger delay={motionDuration.submenuOpenDelay} key={item.id}>
           <MenuItem
@@ -598,11 +667,9 @@ function PropertyChip({
             selectionIndicator="check"
             shortcut={
               <span className="flex items-center gap-xs">
-                {selectedChild ? (
+                {selectedSummary ? (
                   <span className="max-w-36 truncate text-xs text-quaternary">
-                    {item.keepSelectedLabel
-                      ? selectedChild.label
-                      : shortSubmenuChoiceLabel(item.label, selectedChild.label)}
+                    {selectedSummary}
                   </span>
                 ) : null}
                 <ChevronRightSmallIcon className="size-4 shrink-0" />
@@ -613,12 +680,14 @@ function PropertyChip({
             <span className="text-primary">{item.label}</span>
           </MenuItem>
           <MenuPopover
+            closeSubmenusOnPointerLeave={submenuHasSubmenus}
             crossOffset={-spacing.sm}
             offset={spacing.xs}
             placement="right top"
           >
             {(() => {
               const virtualizeSubmenu =
+                !submenuHasSubmenus &&
                 item.children.length > VIRTUALIZE_PROPERTY_MENU_THRESHOLD;
               const submenuWidthClass = virtualizeSubmenu
                 ? item.children.some((child) => !!child.subtitle)
@@ -631,14 +700,14 @@ function PropertyChip({
                   className={submenuWidthClass}
                   disallowEmptySelection
                   onSelectionChange={handleSubmenuSelection}
-                  selectedKeys={selectedChild ? [selectedChild.id] : []}
+                  selectedKeys={directLeafSelected ? [value] : []}
                   selectionMode="single"
                 >
                   {submenuGroups
                     ? submenuGroups.map((group) => {
                         const rows = item
                           .children!.filter((child) => child.group === group)
-                          .map(renderPropertySubmenuChild);
+                          .map(renderItem);
                         return group === undefined ? (
                           rows
                         ) : (
@@ -650,7 +719,7 @@ function PropertyChip({
                           </MenuSection>
                         );
                       })
-                    : item.children.map(renderPropertySubmenuChild)}
+                    : item.children.map(renderItem)}
                 </Menu>
               );
               return virtualizeSubmenu ? (
@@ -1270,13 +1339,18 @@ export function NewStationTaskDialog({
   const cloudModels = shownModels?.cloudTaskModels ?? [];
   const cloudSelection = shownModels?.agents?.task_model.selection;
   const [cloudModel, setCloudModel] = useState<string>();
+  const [cloudEffort, setCloudEffort] = useState<string>();
+  const [sandboxEffort, setSandboxEffort] = useState<string>();
+  const [stationEffort, setStationEffort] = useState<string>();
   const chosenCloudModel =
     cloudModels.find((m) => cloudModelKey(m) === cloudModel) ?? cloudModels[0];
   const restoreSelections = useCallback((machine: string, saved: NewTaskChoice) => {
     if (machine === SALIX) {
       setCloudModel(saved.cloudModel);
+      setCloudEffort(saved.cloudEffort);
     } else if (machine === SANDBOX) {
       setSandboxRun(saved.sandboxRun);
+      setSandboxEffort(saved.sandboxEffort);
       setRepo(saved.repo);
       setBase(saved.repo ? saved.base : undefined);
     } else if (machine.startsWith(STILLFAIL_PREFIX)) {
@@ -1285,6 +1359,7 @@ export function NewStationTaskDialog({
       setStillfailRun(deviceId ? saved.stillfailRuns?.[deviceId] : undefined);
     } else {
       setRun(saved.stationRuns?.[machine]);
+      setStationEffort(saved.stationEfforts?.[machine]);
     }
   }, []);
   useEffect(() => {
@@ -1360,6 +1435,9 @@ export function NewStationTaskDialog({
       if (request) {
         setRun(undefined);
         setStillfailRun(undefined);
+        setCloudEffort(undefined);
+        setSandboxEffort(undefined);
+        setStationEffort(undefined);
         return;
       }
       const saved = updateNewTaskChoice(workspace, { machine: next });
@@ -1370,20 +1448,29 @@ export function NewStationTaskDialog({
 
   const selectCloudModel = useCallback(
     (next: string) => {
-      setCloudModel(next);
+      const { baseId, effort } = splitEffortId(next);
+      setCloudModel(baseId);
+      setCloudEffort(effort);
       if (!request)
-        updateNewTaskChoice(workspace, { machine: SALIX, cloudModel: next });
+        updateNewTaskChoice(workspace, {
+          machine: SALIX,
+          cloudModel: baseId,
+          cloudEffort: effort ?? null,
+        });
     },
     [request, workspace]
   );
 
   const selectSandboxRun = useCallback(
     (next: string) => {
-      setSandboxRun(next);
+      const { baseId, effort } = splitEffortId(next);
+      setSandboxRun(baseId);
+      setSandboxEffort(effort);
       if (!request)
         updateNewTaskChoice(workspace, {
           ...(chosen ? { machine: chosen } : {}),
-          sandboxRun: next,
+          sandboxRun: baseId,
+          sandboxEffort: effort ?? null,
         });
     },
     [chosen, request, workspace]
@@ -1433,11 +1520,14 @@ export function NewStationTaskDialog({
 
   const selectRun = useCallback(
     (next: string) => {
-      setRun(next);
+      const { baseId, effort } = splitEffortId(next);
+      setRun(baseId);
+      setStationEffort(effort);
       if (!request && chosen)
         updateNewTaskChoice(workspace, {
           machine: chosen,
-          stationRuns: { [chosen]: next },
+          stationRuns: { [chosen]: baseId },
+          stationEfforts: { [chosen]: effort ?? null },
         });
     },
     [chosen, request, workspace]
@@ -1446,6 +1536,38 @@ export function NewStationTaskDialog({
   const runs = useMemo(() => runsOf(profiles ?? []), [profiles]);
   const profileCount = new Set(runs.map((r) => r.profile.id)).size;
   const chosenRun = runs.find((r) => runKey(r) === run) ?? runs[0];
+  const availableEfforts: readonly string[] = inSandbox
+    ? !chosenSandboxRun
+      ? []
+      : chosenSandboxRun.model
+        ? (chosenSandboxRun.efforts ??
+          shownModels?.models.find((m) => m.id === chosenSandboxRun.model)?.efforts ??
+          [])
+        : stationRunEfforts(chosenSandboxRun.runtime, null)
+    : inCloud
+      ? !chosenCloudModel || chosenCloudModel.id === null
+        ? []
+        : (chosenCloudModel.efforts ??
+          shownModels?.models.find((m) => m.id === chosenCloudModel.id)?.efforts ??
+          [])
+      : inStillfail
+        ? []
+        : !chosenRun
+          ? []
+          : stationRunEfforts(
+              chosenRun.profile.runtimes[0],
+              chosenRun.model ?? chosenRun.profile.model,
+              chosenRun.profile.modelEfforts
+            );
+  const rawEffort = inSandbox
+    ? sandboxEffort
+    : inCloud
+      ? cloudEffort
+      : inStillfail
+        ? undefined
+        : stationEffort;
+  const chosenEffort =
+    rawEffort && availableEfforts.includes(rawEffort) ? rawEffort : undefined;
   const machineItems: PropertyChipItem[] = [
     {
       id: SALIX,
@@ -1574,25 +1696,35 @@ export function NewStationTaskDialog({
     ...cloudModels.flatMap((m) => (m.id !== null ? [[m.id, m.name] as const] : [])),
     ...(shownModels?.models ?? []).map((m) => [m.id, m.name] as const),
   ]);
+  const defaultEffortLabel = messages.settings_providers_picker_default_effort();
   const runItems: PropertyChipItem[] = inSandbox
     ? groupModelFamilyItems(
         sandboxRuns.map((r) => {
           const accountSubtitle =
             sandboxProfileCount > 1 && r.accountId ? r.accountName : undefined;
+          const runEfforts = r.model
+            ? (r.efforts ??
+              shownModels?.models.find((m) => m.id === r.model)?.efforts ??
+              [])
+            : stationRunEfforts(r.runtime, null);
           return {
-            item: {
-              id: sandboxRunKey(r),
-              // Its default model goes by the runtime's name.
-              label:
-                r.modelName ??
-                r.model ??
-                (r.runtime === "codex"
-                  ? messages.coding_runtime_codex()
-                  : messages.coding_runtime_claude()),
-              leading: <ModelVendorIcon vendor={VENDORS[r.runtime]!} />,
-              // The subscription it runs on, where the workspace has more than one.
-              ...(accountSubtitle ? { subtitle: accountSubtitle } : {}),
-            },
+            item: wrapWithEffortSubmenu(
+              {
+                id: sandboxRunKey(r),
+                // Its default model goes by the runtime's name.
+                label:
+                  r.modelName ??
+                  r.model ??
+                  (r.runtime === "codex"
+                    ? messages.coding_runtime_codex()
+                    : messages.coding_runtime_claude()),
+                leading: <ModelVendorIcon vendor={VENDORS[r.runtime]!} />,
+                // The subscription it runs on, where the workspace has more than one.
+                ...(accountSubtitle ? { subtitle: accountSubtitle } : {}),
+              },
+              runEfforts,
+              defaultEffortLabel
+            ),
             ...(r.model && r.modelFamily
               ? {
                   family: r.modelFamily,
@@ -1607,18 +1739,28 @@ export function NewStationTaskDialog({
       ? groupModelFamilyItems(
           cloudModels.map((m) => {
             const isDefault = isCloudWorkspaceDefault(m, cloudSelection);
+            const modelEfforts =
+              m.id === null
+                ? []
+                : (m.efforts ??
+                  shownModels?.models.find((model) => model.id === m.id)?.efforts ??
+                  []);
             return {
-              item: {
-                id: cloudModelKey(m),
-                label: m.id === null ? messages.station_task_builtin_model() : m.name,
-                leading: (
-                  <ModelVendorIcon vendor={m.id === null ? "comma" : m.vendor} />
-                ),
-                // The workspace's own choice is marked, as the station and sandbox lists mark theirs.
-                ...(isDefault
-                  ? { subtitle: messages.station_task_workspace_default() }
-                  : {}),
-              },
+              item: wrapWithEffortSubmenu(
+                {
+                  id: cloudModelKey(m),
+                  label: m.id === null ? messages.station_task_builtin_model() : m.name,
+                  leading: (
+                    <ModelVendorIcon vendor={m.id === null ? "comma" : m.vendor} />
+                  ),
+                  // The workspace's own choice is marked, as the station and sandbox lists mark theirs.
+                  ...(isDefault
+                    ? { subtitle: messages.station_task_workspace_default() }
+                    : {}),
+                },
+                modelEfforts,
+                defaultEffortLabel
+              ),
               ...(m.id !== null && m.family
                 ? {
                     family: m.family,
@@ -1631,17 +1773,27 @@ export function NewStationTaskDialog({
         )
       : inStillfail
         ? buildStillfailModelItems(chosenStillfail, modelNames, messages)
-        : runs.map((r) => ({
-            id: runKey(r),
-            label: r.model ?? messages.station_task_default_model(),
-            leading: (
-              <ModelVendorIcon
-                vendor={VENDORS[r.profile.runtimes[0] ?? ""] ?? "openai"}
-              />
-            ),
-            // The profile names whose account runs it, where the machine has more than one.
-            ...(profileCount > 1 ? { subtitle: r.profile.name } : {}),
-          }));
+        : runs.map((r) =>
+            wrapWithEffortSubmenu(
+              {
+                id: runKey(r),
+                label: r.model ?? messages.station_task_default_model(),
+                leading: (
+                  <ModelVendorIcon
+                    vendor={VENDORS[r.profile.runtimes[0] ?? ""] ?? "openai"}
+                  />
+                ),
+                // The profile names whose account runs it, where the machine has more than one.
+                ...(profileCount > 1 ? { subtitle: r.profile.name } : {}),
+              },
+              stationRunEfforts(
+                r.profile.runtimes[0],
+                r.model ?? r.profile.model,
+                r.profile.modelEfforts
+              ),
+              defaultEffortLabel
+            )
+          );
   // The files go where the Task runs, each as it is added, as the composer's go up. A sandbox Task's (a coding
   // session's or a plain one's) or a Monoid workspace Task's go up as the cloud's do, to the Router chat: its
   // station fetches those its first message names.
@@ -1864,6 +2016,7 @@ export function NewStationTaskDialog({
               },
               provider: chosenSandboxRun.runtime,
               ...(chosenSandboxRun.model ? { model: chosenSandboxRun.model } : {}),
+              ...(chosenEffort ? { effort: chosenEffort } : {}),
               ...(chosenSandboxRun.accountId
                 ? { accountId: chosenSandboxRun.accountId }
                 : {}),
@@ -1875,6 +2028,9 @@ export function NewStationTaskDialog({
                   ...(chosenCloudModel.id !== null || chosenCloudModel.explicit
                     ? { model: chosenCloudModel.id }
                     : {}),
+                  ...(chosenCloudModel.id !== null && chosenEffort
+                    ? { effort: chosenEffort }
+                    : {}),
                 }
               : undefined
             : chosenRun && chosen !== undefined
@@ -1883,6 +2039,7 @@ export function NewStationTaskDialog({
                   station: chosen,
                   provider: chosenRun.profile.runtimes[0]!,
                   ...(chosenRun.model ? { model: chosenRun.model } : {}),
+                  ...(chosenEffort ? { effort: chosenEffort } : {}),
                 }
               : undefined;
         if (!requestRun) return;
@@ -1925,6 +2082,7 @@ export function NewStationTaskDialog({
           model: {
             provider: chosenSandboxRun.runtime,
             ...(chosenSandboxRun.model ? { model: chosenSandboxRun.model } : {}),
+            ...(chosenEffort ? { effort: chosenEffort } : {}),
           },
           ...(chosenSandboxRun.accountId
             ? { accountId: chosenSandboxRun.accountId }
@@ -1944,6 +2102,7 @@ export function NewStationTaskDialog({
           updateNewTaskChoice(workspace, {
             machine: SANDBOX,
             ...(sandboxRun ? { sandboxRun } : {}),
+            ...(chosenEffort ? { sandboxEffort: chosenEffort } : {}),
             repo: repoKey(chosenRepo),
             base: chosenBase ?? null,
           });
@@ -2024,7 +2183,13 @@ export function NewStationTaskDialog({
             ? model.explicit
               ? { model: null }
               : {}
-            : { model: { id: model.id, name: model.name } }),
+            : {
+                model: {
+                  id: model.id,
+                  name: model.name,
+                  ...(chosenEffort ? { effort: chosenEffort } : {}),
+                },
+              }),
           text: body,
           ...(uploads.length > 0
             ? { uploads: uploads.map(({ name, path }) => ({ name, path })) }
@@ -2067,6 +2232,7 @@ export function NewStationTaskDialog({
         text: body,
         workspace,
         ...(chosenRun.model ? { model: chosenRun.model } : {}),
+        ...(chosenEffort ? { effort: chosenEffort } : {}),
         ...(uploads.length > 0 ? { attachments: uploads } : {}),
       });
       created({ conversationId: made.conversationId, groupId: made.groupId });
@@ -2367,16 +2533,18 @@ export function NewStationTaskDialog({
                 value={
                   inSandbox
                     ? chosenSandboxRun
-                      ? sandboxRunKey(chosenSandboxRun)
+                      ? withEffortId(sandboxRunKey(chosenSandboxRun), chosenEffort)
                       : undefined
                     : inCloud
-                      ? chosenCloudModel && cloudModelKey(chosenCloudModel)
+                      ? chosenCloudModel
+                        ? withEffortId(cloudModelKey(chosenCloudModel), chosenEffort)
+                        : undefined
                       : inStillfail
                         ? chosenStillfailRun
                           ? stillfailRunKey(chosenStillfailRun)
                           : undefined
                         : chosenRun
-                          ? runKey(chosenRun)
+                          ? withEffortId(runKey(chosenRun), chosenEffort)
                           : undefined
                 }
               />

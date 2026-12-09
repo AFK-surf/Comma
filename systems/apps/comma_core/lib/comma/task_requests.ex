@@ -17,8 +17,9 @@ defmodule Comma.TaskRequests do
   Workspace would run it inside Comma or on its Cloud VM; one that would run on
   the owner's own station waits for the owner like a `review` one. A pending
   request expires after seven days (`expired`, a projection, not a stored
-  status). The sender sees each request's status and, once accepted, its
-  Task's status and latest reply; never the rest of the Task.
+  status). The sender sees each request's sender-owned lifecycle status
+  (`sender_status`) and any published reply, never the recipient's internal
+  Task status or the rest of the Task.
 
   A person also sends requests to their own Workspace, from a chat app linked
   to their account (a Comma for Teams Router): owning it is the authority, so
@@ -202,11 +203,21 @@ defmodule Comma.TaskRequests do
 
     with {:ok, workspace} <- authorize_owner(user, session, workspace_id),
          {:ok, filter} <- incoming_filter(Keyword.get(opts, :status)),
-         scope = [workspace["id"], Atom.to_string(filter)],
+         {:ok, archive_mode} <- incoming_archive_filter(Keyword.get(opts, :archive)),
+         scope =
+           if(archive_mode == :include,
+             do: [workspace["id"], Atom.to_string(filter), "include"],
+             else: [workspace["id"], Atom.to_string(filter)]
+           ),
          {:ok, as_of, cursor} <- incoming_cursor(Keyword.get(opts, :cursor), scope, now) do
       ranked =
         TaskRequest
         |> where([r], r.workspace_id == ^workspace["id"])
+        |> then(fn q ->
+          if archive_mode == :include,
+            do: q,
+            else: where(q, [r], is_nil(r.recipient_archived_at))
+        end)
         |> rank_incoming(filter, as_of)
 
       page =
@@ -429,6 +440,90 @@ defmodule Comma.TaskRequests do
     else
       nil -> {:error, :not_found}
       {:error, _reason} = error -> error
+    end
+  end
+
+  @active_cft_reply_statuses ~w(pending_review publishing publish_uncertain)
+
+  @doc """
+  Archives an ended incoming request (`declined`, `withdrawn`, or `expired`,
+  with no in-progress CFT reply) from the recipient's lists
+  (`recipient_archived_at`). A pending request must be declined first; an
+  accepted request is managed through its Task or Router conversation, not
+  tombstoned via `recipient_archived_at`.
+  """
+  def archive_incoming(user, session, workspace_id, request_id) do
+    with {:ok, workspace} <- authorize_owner(user, session, workspace_id),
+         %TaskRequest{} = request <- get_incoming(workspace["id"], request_id) do
+      now = now()
+
+      case incoming_archive_refusal(request, now) do
+        {:error, _reason} = error ->
+          error
+
+        :ok when not is_nil(request.recipient_archived_at) ->
+          {:ok, incoming_view(request, users([request.sender_user_id]), now)}
+
+        :ok ->
+          {updated, rows} =
+            from(r in TaskRequest,
+              where:
+                r.id == ^request.id and is_nil(r.recipient_archived_at) and
+                  (r.status in ["declined", "withdrawn"] or
+                     (r.status == "pending" and not is_nil(r.expires_at) and
+                        r.expires_at <= ^now)) and
+                  (is_nil(r.cft_reply_status) or
+                     r.cft_reply_status not in ^@active_cft_reply_statuses),
+              select: r
+            )
+            |> Repo.update_all(set: [recipient_archived_at: now, updated_at: now])
+
+          case rows do
+            [archived] ->
+              if updated == 1, do: incoming_changed(workspace["id"])
+              {:ok, incoming_view(archived, users([archived.sender_user_id]), now)}
+
+            [] ->
+              case Repo.get(TaskRequest, request.id) do
+                %TaskRequest{recipient_archived_at: archived_at} = fresh
+                when not is_nil(archived_at) ->
+                  {:ok, incoming_view(fresh, users([fresh.sender_user_id]), now)}
+
+                %TaskRequest{} = fresh ->
+                  case incoming_archive_refusal(fresh, now) do
+                    {:error, _reason} = error -> error
+                    :ok -> {:error, :task_request_closed}
+                  end
+
+                nil ->
+                  {:error, :not_found}
+              end
+          end
+      end
+    else
+      nil -> {:error, :not_found}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp incoming_archive_refusal(%TaskRequest{} = request, now) do
+    current = status(request, now)
+
+    cond do
+      request.cft_reply_status in @active_cft_reply_statuses ->
+        {:error, :cft_reply_in_flight}
+
+      current == "pending" ->
+        {:error, :task_request_pending}
+
+      current == "accepted" and is_binary(request.task_id) ->
+        {:error, :task_request_has_task}
+
+      current == "accepted" ->
+        {:error, :task_request_active}
+
+      true ->
+        :ok
     end
   end
 
@@ -1321,10 +1416,21 @@ defmodule Comma.TaskRequests do
     end
   end
 
-  @doc "The person's sent requests, newest first, with each accepted one's Task status."
+  @sender_update_actions ~w(complete cancel archive unarchive)
+
+  @doc """
+  The person's sent requests, newest first, with their own sender-side status.
+  Excludes archived requests by default (`archive: "include" | "only"` overrides).
+  """
   def list_sent(user, session, opts \\ []) do
     with :ok <- full_session(session),
-         {:ok, domain} <- resolve_domain(user, session, opts) do
+         {:ok, domain} <- resolve_domain(user, session, opts),
+         {:ok, status_filter} <- sent_status_filter(Keyword.get(opts, :status)),
+         {:ok, archive_filter} <-
+           sent_archive_filter(Keyword.get(opts, :archive), status_filter),
+         limit = sent_limit(Keyword.get(opts, :limit)) do
+      now = now()
+
       requests =
         from(request in TaskRequest,
           where:
@@ -1334,20 +1440,30 @@ defmodule Comma.TaskRequests do
           limit: @page_limit
         )
         |> scope_requests_domain(domain)
+        |> scope_sent_archive(archive_filter)
+        |> scope_sent_status(status_filter, now)
         |> Repo.all()
 
       workspaces = sent_workspaces(requests)
       owners = users(workspaces |> Map.values() |> Enum.map(& &1.owner_user_id))
-      now = now()
 
-      {:ok,
-       Enum.map(requests, fn request ->
-         sent_view(request, workspaces, now, task_state(request), owners)
-       end)}
+      views =
+        requests
+        |> Enum.map(fn request ->
+          sent_view(request, workspaces, now, task_state(request), owners)
+        end)
+        |> then(fn rows ->
+          if status_filter,
+            do: Enum.filter(rows, &(&1["sender_status"] == status_filter)),
+            else: rows
+        end)
+        |> Enum.take(limit)
+
+      {:ok, views}
     end
   end
 
-  @doc "One sent request, with its Task's status and latest reply once accepted."
+  @doc "One sent request, with its sender-side status and any reported reply."
   def get_sent(user, session, request_id, opts \\ []) do
     with :ok <- full_session(session),
          {:ok, domain} <- resolve_domain(user, session, opts),
@@ -1363,6 +1479,343 @@ defmodule Comma.TaskRequests do
       {:error, _reason} = error -> error
     end
   end
+
+  @doc """
+  Updates the sender's own lifecycle state on a sent request: `complete`,
+  `cancel`, `archive`, or `unarchive`.
+
+  - `cancel` withdraws a pending request from the recipient's Inbox, or marks
+    an accepted request cancelled on the sender's side (even after the
+    recipient completed or reported on their Task) without mutating the
+    recipient's Task.
+  - `complete` marks an accepted request completed on the sender's side.
+  - `archive` / `unarchive` moves a non-pending request out of or back into the
+    sender's active lists without touching the recipient's Task.
+  """
+  def update_sent_status(user, session, request_id, action, opts \\ []) do
+    with :ok <- full_session(session),
+         true <-
+           action in @sender_update_actions ||
+             {:error, {:bad_request, "action must be complete, cancel, archive, or unarchive"}},
+         {:ok, domain} <- resolve_domain(user, session, opts),
+         %TaskRequest{sender_hidden_at: nil} = request <-
+           Repo.get_by(TaskRequest, id: to_string(request_id), sender_user_id: user["id"]),
+         true <- request.org_id == domain_org_id(domain) do
+      apply_sender_action(request, user["id"], action, now())
+    else
+      false -> {:error, :not_found}
+      %TaskRequest{} -> {:error, :not_found}
+      nil -> {:error, :not_found}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp apply_sender_action(request, user_id, "cancel", now) do
+    case status(request, now) do
+      "pending" ->
+        case close_pending(request, "withdrawn", now,
+               sender_status: "cancelled",
+               sender_status_updated_at: now
+             ) do
+          {1, _} ->
+            incoming_changed(request.workspace_id)
+            sent_changed(user_id, request.org_id)
+
+            updated = %{
+              request
+              | status: "withdrawn",
+                decided_at: now,
+                sender_status: "cancelled",
+                sender_status_updated_at: now
+            }
+
+            {:ok, sent_view(updated, sent_workspaces([updated]), now, task_state(updated))}
+
+          {0, _} ->
+            case Repo.get(TaskRequest, request.id) do
+              %TaskRequest{status: "accepted"} = accepted ->
+                cancel_accepted_sent(accepted, user_id, now)
+
+              %TaskRequest{status: "withdrawn"} = withdrawn ->
+                {:ok,
+                 sent_view(withdrawn, sent_workspaces([withdrawn]), now, task_state(withdrawn))}
+
+              _other ->
+                {:error, :task_request_closed}
+            end
+        end
+
+      "accepted" ->
+        cancel_accepted_sent(request, user_id, now)
+
+      "withdrawn" ->
+        updated =
+          if request.sender_status == "cancelled" do
+            request
+          else
+            from(r in TaskRequest, where: r.id == ^request.id, select: r)
+            |> Repo.update_all(
+              set: [sender_status: "cancelled", sender_status_updated_at: now, updated_at: now]
+            )
+            |> case do
+              {1, [row]} -> row
+              _ -> %{request | sender_status: "cancelled", sender_status_updated_at: now}
+            end
+          end
+
+        {:ok, sent_view(updated, sent_workspaces([updated]), now, task_state(updated))}
+
+      _declined_or_expired ->
+        {:error, :task_request_closed}
+    end
+  end
+
+  defp apply_sender_action(request, user_id, "complete", now) do
+    case status(request, now) do
+      "accepted" ->
+        if request.sender_status == "completed" and is_nil(request.sender_archived_at) do
+          {:ok, sent_view(request, sent_workspaces([request]), now, task_state(request))}
+        else
+          {updated_count, rows} =
+            from(r in TaskRequest,
+              where:
+                r.id == ^request.id and r.status == "accepted" and is_nil(r.sender_hidden_at),
+              select: r
+            )
+            |> Repo.update_all(
+              set: [
+                sender_status: "completed",
+                sender_archived_at: nil,
+                sender_status_updated_at: now,
+                updated_at: now
+              ]
+            )
+
+          case rows do
+            [row] ->
+              if updated_count == 1, do: sent_changed(user_id, request.org_id)
+              {:ok, sent_view(row, sent_workspaces([row]), now, task_state(row))}
+
+            _ ->
+              {:error, :not_found}
+          end
+        end
+
+      "pending" ->
+        {:error, :task_request_pending}
+
+      _other ->
+        {:error, :task_request_closed}
+    end
+  end
+
+  defp apply_sender_action(request, user_id, "archive", now) do
+    if status(request, now) == "pending" do
+      {:error, :task_request_pending}
+    else
+      if not is_nil(request.sender_archived_at) do
+        {:ok, sent_view(request, sent_workspaces([request]), now, task_state(request))}
+      else
+        {updated_count, rows} =
+          from(r in TaskRequest,
+            where: r.id == ^request.id and is_nil(r.sender_archived_at),
+            select: r
+          )
+          |> Repo.update_all(
+            set: [sender_archived_at: now, sender_status_updated_at: now, updated_at: now]
+          )
+
+        updated =
+          case rows do
+            [row] ->
+              row
+
+            _ ->
+              Repo.get(TaskRequest, request.id) ||
+                %{request | sender_archived_at: now, sender_status_updated_at: now}
+          end
+
+        if updated_count == 1, do: sent_changed(user_id, request.org_id)
+        {:ok, sent_view(updated, sent_workspaces([updated]), now, task_state(updated))}
+      end
+    end
+  end
+
+  defp apply_sender_action(request, user_id, "unarchive", now) do
+    if is_nil(request.sender_archived_at) do
+      {:ok, sent_view(request, sent_workspaces([request]), now, task_state(request))}
+    else
+      {updated_count, rows} =
+        from(r in TaskRequest,
+          where: r.id == ^request.id and not is_nil(r.sender_archived_at),
+          select: r
+        )
+        |> Repo.update_all(
+          set: [sender_archived_at: nil, sender_status_updated_at: now, updated_at: now]
+        )
+
+      updated =
+        case rows do
+          [row] ->
+            row
+
+          _ ->
+            Repo.get(TaskRequest, request.id) ||
+              %{request | sender_archived_at: nil, sender_status_updated_at: now}
+        end
+
+      if updated_count == 1, do: sent_changed(user_id, request.org_id)
+      {:ok, sent_view(updated, sent_workspaces([updated]), now, task_state(updated))}
+    end
+  end
+
+  defp cancel_accepted_sent(request, user_id, now) do
+    if request.sender_status == "cancelled" and is_nil(request.sender_archived_at) do
+      {:ok, sent_view(request, sent_workspaces([request]), now, task_state(request))}
+    else
+      {updated_count, rows} =
+        from(r in TaskRequest,
+          where: r.id == ^request.id and r.status == "accepted" and is_nil(r.sender_hidden_at),
+          select: r
+        )
+        |> Repo.update_all(
+          set: [
+            sender_status: "cancelled",
+            sender_archived_at: nil,
+            sender_status_updated_at: now,
+            updated_at: now
+          ]
+        )
+
+      case rows do
+        [row] ->
+          if updated_count == 1 do
+            sent_changed(user_id, request.org_id)
+            incoming_changed(request.workspace_id)
+          end
+
+          {:ok, sent_view(row, sent_workspaces([row]), now, task_state(row))}
+
+        _ ->
+          {:error, :not_found}
+      end
+    end
+  end
+
+  defp incoming_archive_filter(nil), do: {:ok, :exclude}
+  defp incoming_archive_filter(""), do: {:ok, :exclude}
+  defp incoming_archive_filter("exclude"), do: {:ok, :exclude}
+  defp incoming_archive_filter("include"), do: {:ok, :include}
+
+  defp incoming_archive_filter(_),
+    do: {:error, {:bad_request, "archive must be exclude or include"}}
+
+  defp sent_archive_filter(nil, "archived"), do: {:ok, :only}
+  defp sent_archive_filter("", "archived"), do: {:ok, :only}
+  defp sent_archive_filter(nil, _status), do: {:ok, :exclude}
+  defp sent_archive_filter("", _status), do: {:ok, :exclude}
+  defp sent_archive_filter("exclude", _status), do: {:ok, :exclude}
+  defp sent_archive_filter("include", _status), do: {:ok, :include}
+  defp sent_archive_filter("only", _status), do: {:ok, :only}
+
+  defp sent_archive_filter(_, _status),
+    do: {:error, {:bad_request, "archive must be exclude, include, or only"}}
+
+  defp scope_sent_archive(query, :exclude),
+    do: where(query, [r], is_nil(r.sender_archived_at))
+
+  defp scope_sent_archive(query, :only),
+    do: where(query, [r], not is_nil(r.sender_archived_at))
+
+  defp scope_sent_archive(query, :include), do: query
+
+  defp scope_sent_status(query, nil, _now), do: query
+
+  defp scope_sent_status(query, "archived", _now),
+    do: where(query, [r], not is_nil(r.sender_archived_at))
+
+  defp scope_sent_status(query, "cancelled", _now) do
+    where(
+      query,
+      [r],
+      is_nil(r.sender_archived_at) and
+        (r.sender_status == "cancelled" or
+           ((is_nil(r.sender_status) or r.sender_status != "completed") and
+              r.status == "withdrawn"))
+    )
+  end
+
+  defp scope_sent_status(query, "completed", _now) do
+    where(query, [r], is_nil(r.sender_archived_at) and r.sender_status == "completed")
+  end
+
+  defp scope_sent_status(query, "pending", now) do
+    where(
+      query,
+      [r],
+      is_nil(r.sender_archived_at) and
+        (is_nil(r.sender_status) or r.sender_status not in ["cancelled", "completed"]) and
+        r.status == "pending" and (is_nil(r.expires_at) or r.expires_at > ^now)
+    )
+  end
+
+  defp scope_sent_status(query, "expired", now) do
+    where(
+      query,
+      [r],
+      is_nil(r.sender_archived_at) and
+        (is_nil(r.sender_status) or r.sender_status not in ["cancelled", "completed"]) and
+        r.status == "pending" and not is_nil(r.expires_at) and r.expires_at <= ^now
+    )
+  end
+
+  defp scope_sent_status(query, "declined", _now) do
+    where(
+      query,
+      [r],
+      is_nil(r.sender_archived_at) and
+        (is_nil(r.sender_status) or r.sender_status not in ["cancelled", "completed"]) and
+        r.status == "declined"
+    )
+  end
+
+  defp scope_sent_status(query, "replied", _now) do
+    where(
+      query,
+      [r],
+      is_nil(r.sender_archived_at) and
+        (is_nil(r.sender_status) or r.sender_status not in ["cancelled", "completed"]) and
+        r.status == "accepted" and
+        (not is_nil(r.reported_at) or not is_nil(r.task_reply) or
+           r.cft_reply_status in ["published", "published_confirmed"])
+    )
+  end
+
+  defp scope_sent_status(query, "accepted", _now) do
+    where(
+      query,
+      [r],
+      is_nil(r.sender_archived_at) and
+        (is_nil(r.sender_status) or r.sender_status not in ["cancelled", "completed"]) and
+        r.status == "accepted" and
+        ((is_nil(r.reported_at) and is_nil(r.task_reply)) or
+           (not is_nil(r.cft_reply_status) and
+              r.cft_reply_status not in ["published", "published_confirmed"]))
+    )
+  end
+
+  @valid_sender_statuses ~w(pending accepted replied completed cancelled declined expired archived)
+
+  defp sent_status_filter(nil), do: {:ok, nil}
+  defp sent_status_filter(""), do: {:ok, nil}
+
+  defp sent_status_filter(value) when value in @valid_sender_statuses, do: {:ok, value}
+
+  defp sent_status_filter(_),
+    do: {:error, {:bad_request, "invalid sender status filter"}}
+
+  defp sent_limit(limit) when is_integer(limit) and limit >= 1, do: min(limit, @page_limit)
+  defp sent_limit(_), do: @page_limit
 
   @doc """
   Hides a decided sent request from the sender's lists (`sender_hidden_at`).
@@ -1495,13 +1948,23 @@ defmodule Comma.TaskRequests do
          true <- request.org_id == domain_org_id(domain) do
       now = now()
 
-      case close_pending(request, "withdrawn", now) do
+      case close_pending(request, "withdrawn", now,
+             sender_status: "cancelled",
+             sender_status_updated_at: now
+           ) do
         {1, _} ->
           incoming_changed(request.workspace_id)
+          sent_changed(user["id"], request.org_id)
 
           {:ok,
            sent_view(
-             %{request | status: "withdrawn", decided_at: now},
+             %{
+               request
+               | status: "withdrawn",
+                 decided_at: now,
+                 sender_status: "cancelled",
+                 sender_status_updated_at: now
+             },
              sent_workspaces([request]),
              now,
              %{}
@@ -1630,7 +2093,7 @@ defmodule Comma.TaskRequests do
         )
         |> Repo.update_all(set: updates)
 
-      if updated == 1, do: sent_changed(request.sender_user_id, request.org_id)
+      if updated == 1, do: incoming_changed(request.workspace_id)
       :ok
     else
       {:ok, %TaskRequest{}} -> :ok
@@ -1662,9 +2125,10 @@ defmodule Comma.TaskRequests do
   def for_task_or_request(_group_id, _task_id, _task_request_id), do: nil
 
   @doc """
-  Keeps the status of the request's Task (its Salix record). Tells the sender's
-  clients when it changed. What the Task says stays with the owner's Router, which
-  reports what the sender gets (`record_report/4`). `{:ok, request, previous_status}`.
+  Keeps the recipient's internal status of the request's Task (its Salix
+  record) for recipient-side views and report deduplication. Does not notify or
+  expose internal Task transitions to the sender; only explicit reports
+  (`record_report/4`) reach the sender. `{:ok, request, previous_status}`.
   """
   def record_task(%TaskRequest{} = request, %{"status" => status}) when is_binary(status) do
     if status == request.task_status do
@@ -1676,15 +2140,15 @@ defmodule Comma.TaskRequests do
         from(r in TaskRequest, where: r.id == ^request.id, select: r)
         |> Repo.update_all(set: [task_status: status, task_updated_at: now, updated_at: now])
 
-      sent_changed(request.sender_user_id, request.org_id)
+      incoming_changed(request.workspace_id)
       {:ok, updated, request.task_status}
     end
   end
 
   @doc """
-  Fills in a historical accepted request's missing `task_status` from its Task
-  without clobbering a status recorded meanwhile or bumping `task_updated_at`
-  to the present. Tells the sender's clients when filled.
+  Fills in a historical accepted request's missing recipient-side `task_status`
+  from its Task without clobbering a status recorded meanwhile or leaking
+  internal Task status to the sender.
   """
   def backfill_task(%TaskRequest{} = request, %{"status" => status} = task)
       when is_binary(status) do
@@ -1698,7 +2162,7 @@ defmodule Comma.TaskRequests do
       |> Repo.update_all(set: [task_status: status, task_updated_at: task_at, updated_at: now])
       |> case do
         {1, [updated]} ->
-          sent_changed(request.sender_user_id, request.org_id)
+          incoming_changed(request.workspace_id)
           {:ok, updated, nil}
 
         {0, _} ->
@@ -1940,6 +2404,10 @@ defmodule Comma.TaskRequests do
     |> case do
       {1, [confirmed]} ->
         incoming_changed(confirmed.workspace_id)
+
+        if not is_nil(confirmed.grant_id),
+          do: sent_changed(confirmed.sender_user_id, confirmed.org_id)
+
         {:ok, incoming_view(confirmed, users([confirmed.sender_user_id]), now)}
 
       {0, _} ->
@@ -2038,6 +2506,10 @@ defmodule Comma.TaskRequests do
     case move_cft_reply(request, from, to) do
       {:ok, settled} ->
         incoming_changed(settled.workspace_id)
+
+        if to == "published" and not is_nil(settled.grant_id),
+          do: sent_changed(settled.sender_user_id, settled.org_id)
+
         {:ok, settled}
 
       {:error, _reason} = error ->
@@ -2435,6 +2907,9 @@ defmodule Comma.TaskRequests do
       "accepted_as" => request.accepted_as,
       "decline_reason" => request.decline_reason,
       "task" => task_ref(request),
+      "task_status" => request.task_status,
+      "sender_cancelled" => request.sender_status == "cancelled",
+      "recipient_archived_at" => unix(request.recipient_archived_at),
       "created_at" => unix(request.inserted_at),
       "expires_at" => unix(request.expires_at),
       "decided_at" => unix(request.decided_at)
@@ -2464,6 +2939,69 @@ defmodule Comma.TaskRequests do
     end
   end
 
+  # Sender-side lifecycle state: owned by the sender and the cross-boundary
+  # handoff contract, never the recipient's private Task Conversation.status.
+  defp effective_sender_status(request, now) do
+    cond do
+      not is_nil(request.sender_archived_at) ->
+        "archived"
+
+      request.sender_status == "cancelled" ->
+        "cancelled"
+
+      request.sender_status == "completed" ->
+        "completed"
+
+      true ->
+        case status(request, now) do
+          "pending" -> "pending"
+          "expired" -> "expired"
+          "declined" -> "declined"
+          "withdrawn" -> "cancelled"
+          "accepted" -> if(sender_replied?(request), do: "replied", else: "accepted")
+          other -> other
+        end
+    end
+  end
+
+  # Backwards-compatible `task_status` projection for clients that still read
+  # it on sent requests: derived solely from `effective_sender_status/2`, never
+  # exposing recipient-internal states like `ready_for_review` or recipient
+  # `archived`.
+  defp compat_sender_task_status(request, now) do
+    case effective_sender_status(request, now) do
+      "archived" -> "archived"
+      "cancelled" -> "cancelled"
+      "completed" -> "completed"
+      "replied" -> "completed"
+      "accepted" -> "active"
+      _ -> nil
+    end
+  end
+
+  defp sender_replied?(%TaskRequest{} = request) do
+    if CftPersonalHandoff.cft_personal?(request) do
+      request.cft_reply_status in ["published", "published_confirmed"]
+    else
+      not is_nil(request.reported_at) or not is_nil(request.task_reply)
+    end
+  end
+
+  defp sender_updated_at(%TaskRequest{} = request) do
+    reply_at =
+      if CftPersonalHandoff.cft_personal?(request) do
+        if(request.cft_reply_status in ["published", "published_confirmed"],
+          do: request.cft_reply_published_at
+        )
+      else
+        request.reported_at
+      end
+
+    [request.sender_status_updated_at, reply_at, request.decided_at]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.max(DateTime, fn -> nil end)
+  end
+
   defp sent_view(request, workspaces, now, task_state, owners \\ nil) do
     workspace = workspaces[request.workspace_id]
 
@@ -2481,11 +3019,13 @@ defmodule Comma.TaskRequests do
       "title" => request.title,
       "content" => request.content,
       "status" => status(request, now),
+      "sender_status" => effective_sender_status(request, now),
+      "sender_archived_at" => unix(request.sender_archived_at),
       "accepted_as" => request.accepted_as,
       "decline_reason" => request.decline_reason,
-      "task_status" => task_state["task_status"],
+      "task_status" => compat_sender_task_status(request, now),
       "reply" => task_state["reply"],
-      "task_updated_at" => unix(request.task_updated_at),
+      "task_updated_at" => unix(sender_updated_at(request)),
       "created_at" => unix(request.inserted_at),
       "expires_at" => unix(request.expires_at),
       "decided_at" => unix(request.decided_at)
@@ -2615,7 +3155,7 @@ defmodule Comma.TaskRequests do
   end
 
   # A decision the sender did not make reaches their clients.
-  defp close_pending(request, status, now, extra \\ []) do
+  defp close_pending(request, status, now, extra) do
     closed =
       from(r in TaskRequest,
         where: r.id == ^request.id and r.status == "pending" and r.expires_at > ^now

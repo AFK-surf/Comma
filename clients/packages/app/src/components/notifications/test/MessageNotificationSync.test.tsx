@@ -197,7 +197,7 @@ describe("MessageNotificationSync", () => {
     expect(selectedWorkspaces).toEqual([]);
   });
 
-  it("leaves routed /settings and opens the floating Router when floating layout is enabled", async () => {
+  it("leaves routed /settings and opens the floating Router expanded when floating layout is enabled", async () => {
     const { emit, getFloating, ready, router, selectedWorkspaces } = setup("/tasks", {
       floatingRouter: true,
     });
@@ -207,6 +207,7 @@ describe("MessageNotificationSync", () => {
     });
     expect(router.state.location.pathname).toBe("/settings");
     expect(getFloating().isOpen).toBe(false);
+    expect(getFloating().isExpanded).toBe(false);
 
     emit({
       target: {
@@ -220,7 +221,106 @@ describe("MessageNotificationSync", () => {
     await waitFor(() => {
       expect(router.state.location.pathname).toBe("/");
       expect(getFloating().isOpen).toBe(true);
+      expect(getFloating().isExpanded).toBe(true);
     });
+    expect(selectedWorkspaces).toEqual(["ws_personal"]);
+  });
+
+  it("opens and expands the floating Router when landing on /?router=expanded and clears the param", async () => {
+    const { getFloating, ready, router } = setup("/?router=expanded", {
+      floatingRouter: true,
+    });
+    await ready();
+
+    await waitFor(() => {
+      expect(getFloating().isOpen).toBe(true);
+      expect(getFloating().isExpanded).toBe(true);
+      expect(
+        (router.state.location.search as { router?: unknown }).router
+      ).toBeUndefined();
+    });
+  });
+
+  it("clears /?router=expanded when floating layout is disabled", async () => {
+    const { getFloating, ready, router } = setup("/?router=expanded", {
+      floatingRouter: false,
+    });
+    await ready();
+
+    await waitFor(() => {
+      expect(
+        (router.state.location.search as { router?: unknown }).router
+      ).toBeUndefined();
+    });
+    expect(getFloating().isOpen).toBe(false);
+  });
+
+  it("opens and expands Router in place when preload replays a buffered click on subscribe", async () => {
+    let pending: MessageNotificationEvent | undefined = {
+      target: {
+        conversationId: "conv_1",
+        groupId: "grp_1",
+        workspaceId: "ws_personal",
+      },
+      type: "clicked",
+    };
+    const bridge = installNativeBridgeMock({ platform: "electron", os: "macos" });
+    bridge.messageNotifications.onEvent = (listener) => {
+      if (pending) {
+        const buffered = pending;
+        pending = undefined;
+        listener(buffered);
+      }
+      return () => undefined;
+    };
+
+    const selectedWorkspaces: string[] = [];
+    const core = createScriptedCore({
+      calls: (name, params) => {
+        if (name === "workspace.select") {
+          const { workspace } = params as { workspace: string };
+          selectedWorkspaces.push(workspace);
+        }
+        return null;
+      },
+    });
+
+    let floatingState: ReturnType<typeof useOptionalRouterChatFloatingState> = null;
+    function FloatingProbe() {
+      floatingState = useOptionalRouterChatFloatingState();
+      return null;
+    }
+
+    const rootRoute = createRootRoute({
+      component: () => (
+        <CommaSettingsOverlayProvider>
+          <RouterChatFloatingProvider enabled>
+            <MessageNotificationSync />
+            <FloatingProbe />
+            <Outlet />
+          </RouterChatFloatingProvider>
+        </CommaSettingsOverlayProvider>
+      ),
+    });
+    const tasksRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/tasks",
+      component: () => null,
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([tasksRoute]),
+      history: createMemoryHistory({ initialEntries: ["/tasks"] }),
+    });
+
+    render(<RouterProvider router={router} />, {
+      wrapper: ({ children }: { children: ReactNode }) => core.wrap(children),
+    });
+
+    await waitFor(() => {
+      expect(floatingState?.isOpen).toBe(true);
+      expect(floatingState?.isExpanded).toBe(true);
+    });
+    expect(router.state.location.pathname).toBe("/tasks");
     expect(selectedWorkspaces).toEqual(["ws_personal"]);
   });
 });

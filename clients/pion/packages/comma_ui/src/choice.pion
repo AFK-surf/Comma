@@ -245,11 +245,36 @@ pub fn drop_overlay_node(parent : view::View, active : () -> Bool, title : () ->
 }
 
 ///|
-/// Files from outside taken by `v` (Invar's `ui::files_onto`): `held` is true while they are held over it (the drop
-/// overlay's `active`), and `take` is given their reading (a `ui::Pick`, its files told as the host reads them) as they
-/// are let go on it, while `takes`. `v`.
-pub fn file_drop(v : view::View, held : signals::Signal[Bool], take : (ui::Pick) -> Unit, takes~ : () -> Bool = fn() { true }) -> view::View {
-  ui::files_onto(v, held=fn(at : Option[(Double, Double)]) { held.set(at is Some(_) && signals::untracked(takes)) }, take=fn(_x : Double, _y : Double) {
+/// Files from outside taken by `v` (Invar's `ui::files_onto`, plus `ui::paths_onto` when `on_paths` is provided):
+/// `held` is true while they are held over it (the drop overlay's `active`), and `take` is given their reading (a
+/// `ui::Pick`, its files told as the host reads them) as they are let go on it, while `takes`. Because Invar walks
+/// `paths_onto` and `files_onto` together from innermost to outermost ancestor, an inner `file_drop` (with or without
+/// `on_paths`) always takes drops over its own subtree before any outer window-root `paths_onto` fallback, and takes
+/// drops over a `Field` without pasting path text into the editor. `v`.
+pub fn file_drop(
+  v : view::View,
+  held : signals::Signal[Bool],
+  take : (ui::Pick) -> Unit,
+  takes~ : () -> Bool = fn() { true },
+  on_paths~ : Option[(Array[ui::DroppedPath]) -> Unit] = None,
+  takes_paths~ : () -> Bool = fn() { true },
+) -> view::View {
+  let on_held = fn(at : Option[(Double, Double)]) {
+    held.set(at is Some(_) && signals::untracked(takes))
+  }
+  match on_paths {
+    Some(take_paths) => {
+      let _ = ui::paths_onto(v, held=on_held, take=fn(_x : Double, _y : Double) {
+        held.set(false)
+        if !(signals::untracked(takes) && signals::untracked(takes_paths)) {
+          return None
+        }
+        Some(take_paths)
+      })
+    }
+    None => ()
+  }
+  ui::files_onto(v, held=on_held, take=fn(_x : Double, _y : Double) {
     held.set(false)
     if !signals::untracked(takes) {
       return None

@@ -491,6 +491,10 @@ describe("Drive on a device with a node", () => {
     await t.client.call("workspace.select", { workspace: "w2" });
     await t.settle();
     expect(t.value().node).toEqual({ status: "off" });
+    await expect(t.client.call("drive.addSpace", {})).rejects.toMatchObject({
+      code: "unavailable",
+    });
+    expect(t.drive.ran.filter(([op]) => op === "pickFolder")).toHaveLength(0);
 
     // Hold local node reads so we observe the transitional state before node.state resolves.
     t.drive.hold();

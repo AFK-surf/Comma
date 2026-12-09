@@ -436,7 +436,7 @@ defmodule CommaWeb.RecommendationRuntime do
   """
   def model(agent_id) do
     with {:ok, record} <- AgentControl.get_record(agent_id),
-         {:ok, choice, _source} <- SalixAgent.AgentModel.choice(record) do
+         {:ok, choice, _source} <- SalixAgent.AgentModel.execution_choice(record) do
       {:ok, choice}
     else
       _ -> {:error, :recommendation_model_unavailable}

@@ -639,6 +639,7 @@ defmodule CommaWeb.CommaApiTest do
                "role" => "user",
                "actor_type" => "user",
                "user_id" => user_message["user_id"],
+               "author_name" => "User",
                "text" => "hello"
              })
            ]

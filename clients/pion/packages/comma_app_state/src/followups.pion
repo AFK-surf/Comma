@@ -134,12 +134,14 @@ pub struct RoutineCard {
 
 ///|
 /// Home's Routines as the core reads them: the workspace, the briefing's state (`empty`, `fresh`, `refreshing`,
-/// `stale`, `error`, "" not read yet) and last error, its summary and cards, why it cannot be shown (`unavailable`,
-/// `rate_limited`, "" none), and whether the sources are still being found or a refresh is under way.
+/// `stale`, `error`, "" not read yet) and last error, whether the envelope carries a snapshot (`has_snapshot`), its
+/// summary and cards, why it cannot be shown (`unavailable`, `rate_limited`, "" none), and whether the sources are
+/// still being found or a refresh is under way.
 #derive(Eq, Debug)
 pub struct RoutinesFeed {
   workspace : String
   state : String
+  has_snapshot : Bool
   last_error : String
   summary : String
   cards : Array[RoutineCard]
@@ -153,6 +155,7 @@ pub struct RoutinesFeed {
 pub let routines_none : RoutinesFeed = RoutinesFeed::{
   workspace: "",
   state: "",
+  has_snapshot: false,
   last_error: "",
   summary: "",
   cards: [],
@@ -237,6 +240,7 @@ pub struct NewTaskDevice {
   name : String
   own_station : String
   stations : Array[(String, String)]
+  task_models : Array[(String, Array[String])]
 }
 
 ///|
@@ -423,7 +427,10 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       none
     }
     AppAction::RecommendationsLoaded(f) => {
-      self.recommendations.set(self.without_hidden(f))
+      let next = self.without_hidden(f)
+      if signals::untracked(fn() { self.recommendations.get() }) != next {
+        self.recommendations.set(next)
+      }
       none
     }
     AppAction::StartRecommendations => [Effect::StartRecommendations]
@@ -435,8 +442,18 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
       self.recommendations.set(RoutinesFeed::{ ..f, refreshing: true, failure: "" })
       [Effect::RefreshRecommendations]
     }
-    AppAction::HandleRecommendation(id) => self.mark_routine(id, true)
-    AppAction::DismissRecommendation(id) => self.mark_routine(id, false)
+    AppAction::HandleRecommendation(id) => {
+      if self.find_routine(id).is_some() {
+        self.bump_deck_user_act()
+      }
+      self.mark_routine(id, true)
+    }
+    AppAction::DismissRecommendation(id) => {
+      if self.find_routine(id).is_some() {
+        self.bump_deck_user_act()
+      }
+      self.mark_routine(id, false)
+    }
     AppAction::RevisitRecommendations => [Effect::RevisitRecommendations]
     AppAction::SetTaskFacets(f) => {
       if signals::untracked(fn() { self.task_facets.get() }) == f {
@@ -504,7 +521,7 @@ fn AppModel::followups(self : AppModel, a : AppAction) -> Array[Effect] {
             }
             self.split.inline_target.set(t)
             self.split.inline_stage.set(NewTaskStage::NewTaskEditing)
-            [Effect::KeepNewTaskChoice(new_task_place_code(t), new_task_model_code(signals::untracked(fn() { self.split.inline_model.get() })))]
+            [Effect::KeepNewTaskChoice(new_task_place_code(t), new_task_model_code_with_effort(signals::untracked(fn() { self.split.inline_model.get() }), signals::untracked(fn() { self.new_task_cloud_effort.get() })))]
           } else {
             none
           }

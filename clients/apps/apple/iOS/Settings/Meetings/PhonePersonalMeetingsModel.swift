@@ -86,6 +86,7 @@ struct PersonalMeetingCaptionLanguage: Identifiable, Sendable {
 
 /// The bot's saved settings, as the `personalMeetings` topic gives them.
 struct PersonalMeetingSettings: Equatable, Sendable {
+    var enabled: Bool = false
     var botName: String?
     var effectiveBotName: String
     var captionLanguage: String
@@ -97,6 +98,7 @@ struct PersonalMeetingSettings: Equatable, Sendable {
 
     init?(_ object: NSDictionary?) {
         guard let object else { return nil }
+        enabled = object.optionalBool("enabled") ?? false
         botName = object.string("botName")
         effectiveBotName = object.string("effectiveBotName") ?? "Comma"
         captionLanguage = object.string("captionLanguage") ?? PersonalMeetingCaptionLanguage.auto
@@ -110,6 +112,7 @@ struct PersonalMeetingSettings: Equatable, Sendable {
 
 /// One change to the bot's settings: only the fields set are sent.
 struct PersonalMeetingSettingsChange: Equatable, Sendable {
+    var enabled: Bool?
     /// `.some(nil)` goes back to the default name.
     var botName: String??
     var captionLanguage: String?
@@ -120,6 +123,7 @@ struct PersonalMeetingSettingsChange: Equatable, Sendable {
     /// The `personalMeetings.updateSettings` fields of this change, beside the group and the revision it was made on.
     func params(groupID: String, revision: Int?) -> [String: Any] {
         var params: [String: Any] = ["groupId": groupID]
+        if let enabled { params["enabled"] = enabled }
         if let botName { params["botName"] = botName.map { $0 as Any } ?? NSNull() }
         if let captionLanguage { params["captionLanguage"] = captionLanguage }
         if let autojoin { params["calendarAutojoinMode"] = autojoin.rawValue }
@@ -131,6 +135,7 @@ struct PersonalMeetingSettingsChange: Equatable, Sendable {
 
     func applied(to settings: PersonalMeetingSettings) -> PersonalMeetingSettings {
         var next = settings
+        if let enabled { next.enabled = enabled }
         if let botName {
             next.botName = botName
             if let name = botName { next.effectiveBotName = name }

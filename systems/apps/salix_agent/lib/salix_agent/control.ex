@@ -22,21 +22,25 @@ defmodule SalixAgent.Control do
   defdelegate stop(agent_id, tenant_id, opts \\ []), to: SalixAgent.Stop
 
   defdelegate create(attrs, tenant_id), to: SalixAgent.AgentControl
-  defdelegate create_owned_preallocated(attrs, tenant_id, agent_id), to: SalixAgent.AgentControl
-  defdelegate create_preallocated(attrs, tenant_id, agent_id), to: SalixAgent.AgentControl
+
+  defdelegate create_owned_preallocated(attrs, tenant_id, agent_id, opts \\ []),
+    to: SalixAgent.AgentControl
+
+  defdelegate create_preallocated(attrs, tenant_id, agent_id, opts \\ []),
+    to: SalixAgent.AgentControl
 
   defdelegate rebind_station_worker(agent_id, tenant_id, request, expected),
     to: SalixAgent.AgentControl
 
   defdelegate configure(agent_id, attrs), to: SalixAgent.AgentControl
-  defdelegate configure(agent_id, attrs, tenant_id), to: SalixAgent.AgentControl
+  defdelegate configure(agent_id, attrs, tenant_id, opts \\ []), to: SalixAgent.AgentControl
   defdelegate configure_if(agent_id, attrs, tenant_id, precondition), to: SalixAgent.AgentControl
 
   defdelegate claim_configuration(agent_id, tenant_id), to: SalixAgent.AgentControl
   defdelegate claim_configuration(agent_id, tenant_id, archived_at), to: SalixAgent.AgentControl
 
   defdelegate update(agent_id, attrs), to: SalixAgent.AgentControl
-  defdelegate update(agent_id, attrs, tenant_id), to: SalixAgent.AgentControl
+  defdelegate update(agent_id, attrs, tenant_id, opts \\ []), to: SalixAgent.AgentControl
 
   defdelegate delete(agent_id), to: SalixAgent.AgentControl
   defdelegate delete(agent_id, tenant_id), to: SalixAgent.AgentControl

@@ -132,3 +132,224 @@ test "icon_node: one exact-pixel texture a glyph and size, shared by its nodes, 
   debug_assert(t.query(view::Role::Image, label="Inbox") is Some(_), "read out as an image")
   t.dispose()
 }
+
+test "all 57 brand logos and all 17 model vendor assets rasterize cleanly with proper dark-mode semantics" {
+  let light_c = colors_at(false)
+  let dark_c = colors_at(true)
+  // 1. Every brand logo (57) rasterizes non-empty in both light and dark themes
+  for entry in comma_icons::brand_logos() {
+    let (name, raw_svg) = entry
+    let resolved_light = brand_logo_svg_resolved(raw_svg, light_c.text_primary, light_c.border_primary)
+    let resolved_dark = brand_logo_svg_resolved(raw_svg, dark_c.text_primary, dark_c.border_primary)
+    for pair in [("light", resolved_light), ("dark", resolved_dark)] {
+      let (mode, xml) = pair
+      let (w, h, px) = raster(xml, 32)
+      debug_assert(w > 0 && h > 0, "brand logo \{name} (\{mode}) dimensions: \{w}x\{h}")
+      let mut ink_alpha = 0
+      for i in 0..<(w * h) {
+        ink_alpha += px[i * 4 + 3].to_int()
+      }
+      debug_assert(ink_alpha > 255 * 6, "brand logo \{name} (\{mode}) non-empty: \{ink_alpha}")
+    }
+  }
+  // 2. PostHogProviderLogo: mixed colorful + currentColor preserves palette AND adapts currentColor in dark mode
+  let posthog = match comma_icons::brand_logo("PostHogProviderLogo") { Some(s) => s; None => "" }
+  debug_assert(posthog != "" && !is_pure_current_color_svg(posthog), "PostHog is mixed color+currentColor, never flattened")
+  let (_, _, ph_dark) = raster(brand_logo_svg_resolved(posthog, 0xF5F5F5FFL, dark_c.border_primary), 48)
+  let mut ph_colorful = 0
+  let mut ph_bright_white = 0
+  for i in 0..<(48 * 48) {
+    let a = ph_dark[i * 4 + 3].to_int()
+    if a > 120 {
+      let r = ph_dark[i * 4].to_int() * 255 / a
+      let g = ph_dark[i * 4 + 1].to_int() * 255 / a
+      let b = ph_dark[i * 4 + 2].to_int() * 255 / a
+      let mx = if r >= g && r >= b { r } else if g >= b { g } else { b }
+      let mn = if r <= g && r <= b { r } else if g <= b { g } else { b }
+      if mx - mn > 50 {
+        ph_colorful += 1
+      }
+      if r > 220 && g > 220 && b > 220 {
+        ph_bright_white += 1
+      }
+    }
+  }
+  debug_assert(ph_colorful > 80 && ph_bright_white > 40, "PostHog dark keeps colorful (\{ph_colorful}) + bright ink (\{ph_bright_white})")
+
+  // 3. GoogleMeetAppTileLogo & MicrosoftTeamsAppTileLogo: nested 16x16 icon centered inside tile (not clipped to corner)
+  for tile_name in ["GoogleMeetAppTileLogo", "MicrosoftTeamsAppTileLogo"] {
+    let raw = match comma_icons::brand_logo(tile_name) { Some(s) => s; None => "" }
+    debug_assert(raw != "", "\{tile_name} exists")
+    let (w, h, px) = raster(brand_logo_svg_resolved(raw, light_c.text_primary, light_c.border_primary), 48)
+    let mut center_colorful = 0
+    for y in 12..<36 {
+      for x in 12..<36 {
+        let idx = (y * w + x) * 4
+        let a = px[idx + 3].to_int()
+        if a > 120 {
+          let r = px[idx].to_int() * 255 / a
+          let g = px[idx + 1].to_int() * 255 / a
+          let b = px[idx + 2].to_int() * 255 / a
+          let mx = if r >= g && r >= b { r } else if g >= b { g } else { b }
+          let mn = if r <= g && r <= b { r } else if g <= b { g } else { b }
+          if mx - mn > 30 {
+            center_colorful += 1
+          }
+        }
+      }
+    }
+    debug_assert(center_colorful > 80, "\{tile_name} inner colorful glyph centered (\{center_colorful})")
+  }
+
+  // 4. All 17 ModelVendorIcon.tsx assets rasterize cleanly; Kimi inverts black<->white in dark mode
+  for a in comma_icons::model_vendor_assets() {
+    let (vendor, svg, invert_bw) = a
+    let (w, h, px) = raster(svg, 32)
+    let mut ink_alpha = 0
+    for i in 0..<(w * h) {
+      ink_alpha += px[i * 4 + 3].to_int()
+    }
+    debug_assert(w == 32 && h == 32 && ink_alpha > 255 * 8, "model vendor asset \{vendor} rasterizes non-empty (\{ink_alpha})")
+    if invert_bw {
+      let inv = invert_svg_bw(svg)
+      let (_, _, px_dark) = raster(inv, 32)
+      let mut light_dark_px = 0
+      let mut dark_bright_px = 0
+      let mut dark_inner_dark_px = 0
+      for i in 0..<(32 * 32) {
+        let al = px[i * 4 + 3].to_int()
+        if al > 200 {
+          let rl = px[i * 4].to_int()
+          if rl < 30 {
+            light_dark_px += 1
+          }
+        }
+        let ad = px_dark[i * 4 + 3].to_int()
+        if ad > 200 {
+          let rd = px_dark[i * 4].to_int()
+          if rd > 220 {
+            dark_bright_px += 1
+          } else if rd < 30 {
+            dark_inner_dark_px += 1
+          }
+        }
+      }
+      debug_assert(light_dark_px > 200 && dark_bright_px > 200 && dark_inner_dark_px > 40, "\{vendor} dark:invert flips black card (\{light_dark_px}) to bright card (\{dark_bright_px}) with dark K (\{dark_inner_dark_px})")
+    }
+  }
+}
+
+test "model_vendor_icon_node renders all 36 vendors across light/dark and model_picker_node updates trigger icon on switch" {
+  ui::host_image_bytes_known([("vendor_test", 256 * 1024)])
+  set_dark(Some(false))
+  let choice = signals::signal(model_choice(Some("claude-opus")))
+  let models = [
+    picker_model("claude-opus", "Claude Opus", family="Anthropic", vendor="anthropic"),
+    picker_model("gpt-5", "GPT-5", family="OpenAI", vendor="openai"),
+    picker_model("kimi-k2", "Kimi K2", family="Kimi", vendor="kimi"),
+  ]
+  let picker = ModelPicker::new(models)
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let layer = Layer::new()
+      layer_node(root, layer)
+      let _ = root.box(fn(grid : view::View) -> Unit {
+        let _ = grid.row(view::Live::Is(true))
+        for k in comma_icons::model_vendor_keys {
+          let _ = model_vendor_icon_node(grid, k, side=16.0)
+        }
+      })
+      let _ = model_picker_node(root, layer, picker, fn() { choice.get() }, builtin_icon=comma_icons::brand_comma_mark)
+    },
+    w=800.0,
+    h=200.0,
+    scale=2.0,
+    loc="vendor_test:1",
+  )
+  t.frame(ms=16.0)
+  t.finish_all()
+  t.frame(ms=16.0)
+  let loads_light = t.image_loads().length()
+  debug_assert(loads_light >= 20, "all vendor marks rasterized (\{loads_light})")
+  // Switching dark mode reloads Kimi's inverted AssetInvertBw texture while mono assets stay GPU-tinted
+  set_dark(Some(true))
+  t.frame(ms=16.0)
+  t.finish_all()
+  t.frame(ms=16.0)
+  let loads_dark = t.image_loads().length()
+  debug_assert(loads_dark == loads_light + 1, "only AssetInvertBw (kimi) re-rasterizes on dark toggle: \{loads_light} -> \{loads_dark}")
+  // Switching picker choice updates the trigger icon dynamically (no frozen Bool slot key)
+  choice.set(model_choice(Some("gpt-5")))
+  t.frame(ms=16.0)
+  choice.set(model_choice(Some("kimi-k2")))
+  t.frame(ms=16.0)
+  debug_assert(t.query(view::Role::Button, label="Model") is Some(_), "model picker trigger stays mounted after vendor switches")
+  set_dark(None)
+  t.dispose()
+}
+
+test "icon_svg scales stroke-dasharray with view/side so CircleDashedIcon renders 5 dashes at 16px (matching CSS non-scaling-stroke)" {
+  let dashed = comma_icons::outlined_circle_dashed
+  let scaled = icon_svg(dashed, 16.0)
+  debug_assert(scaled.contains("stroke-dasharray=\"4.5 6"), "16px dasharray scaled by 24/16 = 1.5: \{scaled}")
+  let unscaled = icon_svg(dashed, 16.0, stroke=0.0)
+  debug_assert(unscaled.contains("stroke-dasharray=\"3 4\""), "mobile stroke=0 keeps raw dasharray")
+  // Count drawn dash segments around r=9 circle at 64x64 (4x) via polar sampling
+  let count_dashes = fn(xml : String) -> Int {
+    let (w, h, px) = raster(xml, 64)
+    debug_assert(w == 64 && h == 64, "64x64 raster")
+    let cx = 32.0
+    let cy = 32.0
+    let rad = 24.0 // 9.0 * 64.0 / 24.0
+    let steps = 360
+    let on : Array[Bool] = []
+    for k in 0..<steps {
+      let theta = k.to_double() * 6.283185307179586 / steps.to_double()
+      let x = (cx + rad * theta.cos()).round().to_int()
+      let y = (cy + rad * theta.sin()).round().to_int()
+      let a = if x >= 0 && x < w && y >= 0 && y < h { alpha_at(px, w, x, y) } else { 0 }
+      on.push(a > 100)
+    }
+    let mut transitions = 0
+    for k in 0..<steps {
+      let prev = on[(k + steps - 1) % steps]
+      if !prev && on[k] {
+        transitions += 1
+      }
+    }
+    transitions
+  }
+  let n_desktop = count_dashes(scaled)
+  let n_raw = count_dashes(unscaled)
+  debug_assert(n_desktop == 5, "desktop 16px CircleDashedIcon has 5 dashes (got \{n_desktop})")
+  debug_assert(n_raw == 8, "raw viewBox dasharray has 8 dashes (got \{n_raw})")
+}
+
+test "model_vendor_icon_node distinguishes normal tint=false (pure black/white AssetMono) from Settings tint=true while keeping Kimi crisp inverted K" {
+  ui::host_image_bytes_known([("tint_mode_test", 128 * 1024)])
+  set_dark(Some(false))
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit {
+      let _ = model_vendor_icon_node(root, "anthropic", side=16.0, tint=false, label="Anthropic Normal")
+      let _ = model_vendor_icon_node(root, "anthropic", side=16.0, tint=true, ink=fn() { colors().text_primary }, label="Anthropic Tile")
+      let _ = model_vendor_icon_node(root, "kimi", side=16.0, tint=false, label="Kimi Normal")
+      let _ = model_vendor_icon_node(root, "kimi", side=16.0, tint=true, ink=fn() { colors().text_primary }, label="Kimi Tile")
+    },
+    w=200.0,
+    h=100.0,
+    scale=2.0,
+    loc="tint_mode_test:1",
+  )
+  t.frame(ms=16.0)
+  t.finish_all()
+  t.frame(ms=16.0)
+  debug_assert(t.query(view::Role::Image, label="Anthropic Normal") is Some(_), "normal mode mounts")
+  debug_assert(t.query(view::Role::Image, label="Anthropic Tile") is Some(_), "tile mode mounts")
+  debug_assert(t.query(view::Role::Image, label="Kimi Tile") is Some(_), "kimi tile keeps crisp inverted K")
+  set_dark(Some(true))
+  t.frame(ms=16.0)
+  t.finish_all()
+  t.frame(ms=16.0)
+  set_dark(None)
+  t.dispose()
+}

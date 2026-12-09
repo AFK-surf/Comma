@@ -2,20 +2,38 @@
 // `awaitUploads` and one `transmitReady`): it stands in the chat as sending at once, the words as typed, and goes as one
 // request once each of its files is in the workspace's files (drive_io.pion), its words then naming them
 // (`composeUploadedMessage`: `Attached files in your workspace:`). A file whose upload fails leaves the message failed
-// (`chat_upload_failed`), never sent without it. Where the chat is not open yet (Home's Router chat being resolved), the
-// words wait unseen and go through Home's own queue once ready.
+// (`chat_upload_failed`), never sent without it. Where Home's Router chat is not resolved yet, both plain-text and
+// attachment sends share this single ordered queue and are persisted immediately under the account+workspace Home key so
+// restarts before Router resolution never lose the user's message and FIFO order is always preserved.
 
 import "comma_protocol"
+import "json"
 
 ///|
-/// A message held for its files: its chat ("" none open yet: `thread`), its request id, its words and its files (name,
-/// the upload's key).
+/// One required attachment on a pending/held send: its stable message-scoped id (`<crid>:<idx>`), display filename,
+/// and current workspace upload key.
+pub struct HeldAttachment {
+  pub id : String
+  pub name : String
+  pub upload_key : String
+  pub ready_path : String
+}
+
+///|
+/// A message held for its files, for Home Router resolution, or for same-conversation FIFO send ordering: its
+/// originating thread, its bound conversation ("" while Home's Router chat is still resolving), its stable
+/// client_request_id, its words, its required uploads, any captured reply_to_message_id, and creation timestamp.
 struct HeldSend {
   thread : String
-  conv : String
+  mut conv : String
   crid : String
   text : String
-  files : Array[(String, String)]
+  files : Array[HeldAttachment]
+  reply_to : Option[String]
+  created_at : Int64
+  // Non-empty when this held send belongs to Quick Chat: releases through `Core::quick_chat_send(quick_chat_ws, crid, all)`
+  // once all required uploads finish, preserving frozen workspace, `client_request_id`, and `message_type = "quick_chat"`.
+  quick_chat_ws : String
 }
 
 ///|
@@ -34,77 +52,922 @@ pub fn words_with_files(text : String, files : Array[(String, String)]) -> Strin
   b.to_string()
 }
 
+fn Core::home_workspace_id(self : Core) -> String {
+  if self.live.home.workspace != "" {
+    self.live.home.workspace
+  } else {
+    self.current_workspace.unwrap_or("")
+  }
+}
+
+fn Core::home_queued_count(self : Core) -> Int {
+  let mut n = 0
+  for h in self.live.held {
+    if h.conv == "" && h.thread == "home" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn Core::resolve_conv(self : Core, conv : String) -> String {
+  if conv == "home" { self.home_conversation().unwrap_or("") } else { conv }
+}
+
+fn kept_row_crid(row : json::Json) -> String {
+  match row {
+    json::Json::Array(f) if f.length() >= 3 =>
+      match f[0] {
+        json::Json::Str(id) => id
+        _ => ""
+      }
+    _ => ""
+  }
+}
+
+// Persist all unresolved Home sends (both plain-text and attachment sends) under the account+workspace Home key,
+// merging with any existing pre-restart disk records by stable `client_request_id` while preserving original order.
+fn Core::keep_home_sends(self : Core) -> Unit {
+  let ws = self.home_workspace_id()
+  if ws == "" || self.account_key == "" {
+    return
+  }
+  let rel = "home_sends:" + ws
+  let k = self.acct_key(rel)
+  let live_rows : Map[String, json::Json] = Map::new()
+  let live_order : Array[String] = []
+  let bound_crids : Array[String] = []
+  for h in self.live.held {
+    if h.thread == "home" {
+      if h.conv == "" {
+        let files_opt = if h.files.length() > 0 { Some(h.files) } else { None }
+        live_rows.set(h.crid, encode_send_row(h.crid, h.text, h.created_at, h.reply_to, files_opt))
+        live_order.push(h.crid)
+      } else {
+        bound_crids.push(h.crid)
+      }
+    }
+  }
+  let merged : Array[json::Json] = []
+  let seen : Array[String] = []
+  match self.kept_json(rel) {
+    Some(json::Json::Array(existing)) => {
+      for row in existing {
+        let crid = kept_row_crid(row)
+        if crid == "" || seen.contains(crid) || bound_crids.contains(crid) {
+          continue
+        }
+        seen.push(crid)
+        match live_rows.get(crid) {
+          Some(updated) => merged.push(updated)
+          None => merged.push(row)
+        }
+      }
+    }
+    _ => ()
+  }
+  for crid in live_order {
+    if !seen.contains(crid) {
+      seen.push(crid)
+      match live_rows.get(crid) {
+        Some(row) => merged.push(row)
+        None => ()
+      }
+    }
+  }
+  if merged.length() == 0 {
+    if self.kept.get(k).is_some() {
+      self.kept.remove(k)
+      self.emit(Effect::StoreDelete(k))
+    }
+  } else {
+    self.put_kept(rel, json::Json::Array(merged))
+  }
+}
+
+fn is_returned_plain_row(row : json::Json) -> Bool {
+  match row {
+    json::Json::Array(f) if f.length() >= 6 => {
+      let empty_files = match f[4] {
+        json::Json::Array(arr) => arr.length() == 0
+        _ => false
+      }
+      let is_returned = match f[5] {
+        json::Json::Str(tag) => tag == RETURNED_FOR_EDIT
+        _ => false
+      }
+      empty_files && is_returned
+    }
+    _ => false
+  }
+}
+
+// Removes any plain-text `RETURNED_FOR_EDIT` rows from `home_sends:<ws>` (and `migrated_home_sends[ws]`) when the user
+// explicitly clears the Home composer, while preserving attachment sends and non-returned queued items.
+fn Core::prune_home_returned_draft(self : Core, ws : String) -> Option[StoreOp] {
+  if ws == "" || self.account_key == "" {
+    return None
+  }
+  let rel = "home_sends:" + ws
+  let hk = self.acct_key(rel)
+  let mut op : Option[StoreOp] = None
+  match self.kept_json(rel) {
+    Some(json::Json::Array(rows)) => {
+      let kept : Array[json::Json] = []
+      let mut removed = false
+      for row in rows {
+        if is_returned_plain_row(row) {
+          removed = true
+        } else {
+          kept.push(row)
+        }
+      }
+      if removed {
+        if kept.length() == 0 {
+          self.kept.remove(hk)
+          op = Some(StoreOp::Delete(hk))
+        } else {
+          let encoded = comma_protocol::encode(json::Json::Array(kept))
+          self.kept.set(hk, encoded)
+          op = Some(StoreOp::Put(hk, encoded))
+        }
+      }
+    }
+    _ => ()
+  }
+  match self.live.migrated_home_sends.get(ws) {
+    Some(rows) => {
+      let kept : Array[json::Json] = []
+      let mut removed = false
+      for row in rows {
+        if is_returned_plain_row(row) {
+          removed = true
+        } else {
+          kept.push(row)
+        }
+      }
+      if removed {
+        if kept.length() == 0 {
+          self.live.migrated_home_sends.remove(ws)
+          if op.is_none() {
+            op = Some(StoreOp::Delete(hk))
+          }
+        } else {
+          self.live.migrated_home_sends.set(ws, kept)
+          if op.is_none() {
+            op = Some(StoreOp::PutIfExists(hk, comma_protocol::encode(json::Json::Array(kept))))
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  op
+}
+
+// When a send that originated in `home_sends:<ws>` is discarded or accepted, also remove it from any `home_sends:<ws>`
+// record still on disk after a rolled-back migration batch (using `PutIfExists` when other items remain so a previously
+// committed migration's deleted `home_sends:<ws>` is never resurrected).
+fn Core::prune_migrated_home_send(self : Core, crid : String) -> Unit {
+  if crid == "" || self.account_key == "" {
+    return
+  }
+  for ws in self.live.migrated_home_sends.keys() {
+    match self.live.migrated_home_sends.get(ws) {
+      Some(rows) => {
+        let kept : Array[json::Json] = []
+        let mut removed = false
+        for row in rows {
+          if kept_row_crid(row) == crid {
+            removed = true
+          } else {
+            kept.push(row)
+          }
+        }
+        if removed {
+          let hk = self.acct_key("home_sends:" + ws)
+          if kept.length() == 0 {
+            self.live.migrated_home_sends.remove(ws)
+            self.emit(Effect::StoreDelete(hk))
+          } else {
+            self.live.migrated_home_sends.set(ws, kept)
+            self.emit(Effect::StoreBatch([StoreOp::PutIfExists(hk, comma_protocol::encode(json::Json::Array(kept)))].to_imm()))
+          }
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+// Atomically migrates ALL unresolved Home sends (both pre-restart disk records in `home_sends:<ws>` AND live
+// `self.live.held` entries) into resolved Home conversation `c` inside ONE `Effect::StoreBatch` transaction:
+//   1. Decodes pre-restart disk rows into `c` (attachment/normal rows -> `c.sends`, returned-for-edit plain rows -> single
+//      authoritative Home draft key `draft:home:<ws>` without overwriting any non-empty user draft).
+//   2. Binds every live Home `self.live.held` item into `c.sends` in submission order.
+//   3. Commits `{ Put(sends:<conv_id>), Put(draft:home:<ws>), Delete(home_sends:<ws>) }` in ONE atomic transaction so any
+//      destination write failure rolls back the entire batch and leaves `home_sends:<ws>` completely intact.
+fn Core::migrate_home_to_chat(self : Core, ws : String, c : ChatState) -> Unit {
+  if ws == "" || self.account_key == "" {
+    return
+  }
+  let rel = "home_sends:" + ws
+  let old_k = self.acct_key(rel)
+  let migrated_rows : Array[json::Json] = []
+  let migrated_ids : Array[String] = []
+  let (decoded_changed, returned_text) = match self.kept_json(rel) {
+    Some(json::Json::Array(rows)) => {
+      for row in rows {
+        let id = kept_row_crid(row)
+        if id != "" && !migrated_ids.contains(id) {
+          migrated_ids.push(id)
+          migrated_rows.push(row)
+        }
+      }
+      self.decode_kept_sends_into(c, rows, true)
+    }
+    _ => (false, "")
+  }
+  let mut changed = decoded_changed
+  for h in self.live.held {
+    if h.conv == "" && h.thread == "home" {
+      h.conv = c.conversation_id
+      let mut exists = false
+      for s in c.sends {
+        if s.client_request_id == h.crid {
+          exists = true
+        }
+      }
+      if !exists {
+        c.sends.push(PendingSend::{ client_request_id: h.crid, text: h.text, status: SendStatus::Sending, created_at: h.created_at, message_type: None })
+      }
+      match h.reply_to {
+        Some(r) =>
+          if c.reply_for.get(h.crid).is_none() {
+            c.reply_for.set(h.crid, r)
+          }
+        None => ()
+      }
+      if h.files.length() > 0 {
+        self.live.held_files.set(h.crid, h.files.copy())
+      }
+      if !migrated_ids.contains(h.crid) {
+        let files_opt = if h.files.length() > 0 { Some(h.files) } else { None }
+        migrated_ids.push(h.crid)
+        migrated_rows.push(encode_send_row(h.crid, h.text, h.created_at, h.reply_to, files_opt))
+      }
+      changed = true
+    }
+  }
+  let ops : Array[StoreOp] = []
+  if changed {
+    let sends_rows = self.encode_kept_sends_rows(c)
+    let sends_k = self.acct_key("sends:" + c.conversation_id)
+    if sends_rows.length() == 0 {
+      if self.kept.get(sends_k).is_some() {
+        self.kept.remove(sends_k)
+        ops.push(StoreOp::Delete(sends_k))
+      }
+    } else {
+      let encoded = comma_protocol::encode(json::Json::Array(sends_rows))
+      self.kept.set(sends_k, encoded)
+      ops.push(StoreOp::Put(sends_k, encoded))
+    }
+  }
+  let home_draft_k = self.acct_key("draft:home:" + ws)
+  let current_draft = self.kept.get(home_draft_k).unwrap_or("")
+  let draft_to_persist = if current_draft != "" { current_draft } else { returned_text }
+  if draft_to_persist != "" && (self.kept.get(old_k).is_some() || returned_text != "" || self.drafts_unsaved.get(home_draft_k).is_some()) {
+    self.kept.set(home_draft_k, draft_to_persist)
+    self.drafts_unsaved.remove(home_draft_k)
+    ops.push(StoreOp::Put(home_draft_k, draft_to_persist))
+  }
+  if self.kept.get(old_k).is_some() {
+    self.kept.remove(old_k)
+    ops.push(StoreOp::Delete(old_k))
+  }
+  if migrated_rows.length() > 0 {
+    self.live.migrated_home_sends.set(ws, migrated_rows)
+  }
+  if ops.length() > 0 {
+    self.emit(Effect::StoreBatch(ops.to_imm()))
+  }
+  if changed || returned_text != "" {
+    self.ver_chats = self.ver_chats + 1
+  }
+}
+
+// On transient Home Router resolution failure, merge all unresolved Home sends onto disk in `home_sends:<ws>` stamped
+// with `RETURNED_FOR_EDIT` (durable across restarts: plain text restores to composer without auto-POSTing, attachment
+// sends remain recoverable failed rows), then clear the live auto-send queue.
+fn Core::pause_home_held_on_error(self : Core) -> Unit {
+  self.keep_home_sends()
+  let ws = self.home_workspace_id()
+  if ws != "" && self.account_key != "" {
+    let rel = "home_sends:" + ws
+    match self.kept_json(rel) {
+      Some(json::Json::Array(rows)) if rows.length() > 0 => {
+        let stamped : Array[json::Json] = []
+        for row in rows {
+          stamped.push(stamp_send_row_intent(row, RETURNED_FOR_EDIT))
+        }
+        self.put_kept(rel, json::Json::Array(stamped))
+      }
+      _ => ()
+    }
+  }
+  let kept : Array[HeldSend] = []
+  for h in self.live.held {
+    if h.conv == "" && h.thread == "home" {
+      self.live.held_files.remove(h.crid)
+      for f in h.files {
+        self.release_unused_upload_source(f.upload_key)
+      }
+    } else {
+      kept.push(h)
+    }
+  }
+  self.live.held = kept
+}
+
+// Enqueues a plain-text Home send while Router is still resolving, sharing submission order with attachment sends.
+fn Core::enqueue_home_plain(self : Core, words : String) -> Unit {
+  if self.home_queued_count() >= HOME_QUEUE_MAX {
+    return
+  }
+  let crid = self.random_id("cr")
+  self.live.held.push(HeldSend::{
+    thread: "home",
+    conv: "",
+    crid,
+    text: words,
+    files: [],
+    reply_to: None,
+    created_at: self.now,
+    quick_chat_ws: "",
+  })
+  self.keep_home_sends()
+}
+
+fn Core::ensure_held_pending(self : Core, c : ChatState, h : HeldSend) -> Unit {
+  let mut exists = false
+  for s in c.sends {
+    if s.client_request_id == h.crid {
+      exists = true
+    }
+  }
+  if !exists {
+    c.sends.push(PendingSend::{ client_request_id: h.crid, text: h.text, status: SendStatus::Sending, created_at: h.created_at, message_type: None })
+  }
+  match h.reply_to {
+    Some(r) =>
+      if c.reply_for.get(h.crid).is_none() {
+        c.reply_for.set(h.crid, r)
+      }
+    None => ()
+  }
+  if h.files.length() > 0 {
+    self.live.held_files.set(h.crid, h.files.copy())
+  }
+  self.keep_sends(c)
+  self.ver_chats = self.ver_chats + 1
+}
+
 fn Core::send_after_uploads(self : Core, thread : String, text : String, files : ImmArray[(String, String)]) -> Unit {
   let words = text.trim()
   if words == "" && files.length() == 0 {
     return
   }
-  let conv = if thread == "home" { self.home_conversation() } else { Some(thread) }
+  let crid = self.random_id("cr")
+  let file_list : Array[HeldAttachment] = []
+  for idx, f in files.to_array() {
+    file_list.push(HeldAttachment::{ id: crid + ":" + idx.to_string(), name: f.0, upload_key: f.1, ready_path: "" })
+  }
+  let conv = if thread == "home" {
+    match self.home_conversation() {
+      Some(cv) => Some(cv)
+      None => {
+        if !self.live.home.resolving && !self.live.home.open {
+          self.open_home_chat()
+        }
+        self.home_conversation()
+      }
+    }
+  } else {
+    Some(thread)
+  }
   let held = match conv {
     Some(cv) =>
       match self.chats.get(cv) {
         Some(c) => {
-          let crid = self.random_id("cr")
-          c.sends.push(PendingSend::{ client_request_id: crid, text: words, status: SendStatus::Sending, created_at: self.now })
+          // Consume reply target and clear non-active participant status just like `Core::send`.
+          match c.participant_status {
+            Some(ps) if ps.state != "active" => c.participant_status = None
+            _ => ()
+          }
+          let reply_to = match c.reply_to {
+            Some(r) => {
+              c.reply_for.set(crid, r)
+              c.reply_to = None
+              Some(r)
+            }
+            None => None
+          }
+          if file_list.length() > 0 {
+            self.live.held_files.set(crid, file_list.copy())
+          }
+          c.sends.push(PendingSend::{ client_request_id: crid, text: words, status: SendStatus::Sending, created_at: self.now, message_type: None })
+          self.keep_sends(c)
           self.ver_chats = self.ver_chats + 1
-          HeldSend::{ thread, conv: cv, crid, text: words, files: files.to_array() }
+          HeldSend::{ thread, conv: cv, crid, text: words, files: file_list, reply_to, created_at: self.now, quick_chat_ws: "" }
         }
-        None => HeldSend::{ thread, conv: "", crid: "", text: words, files: files.to_array() }
+        None => {
+          if file_list.length() > 0 {
+            self.live.held_files.set(crid, file_list.copy())
+          }
+          HeldSend::{ thread, conv: "", crid, text: words, files: file_list, reply_to: None, created_at: self.now, quick_chat_ws: "" }
+        }
       }
-    None => HeldSend::{ thread, conv: "", crid: "", text: words, files: files.to_array() }
+    None => {
+      if file_list.length() > 0 {
+        self.live.held_files.set(crid, file_list.copy())
+      }
+      HeldSend::{ thread, conv: "", crid, text: words, files: file_list, reply_to: None, created_at: self.now, quick_chat_ws: "" }
+    }
   }
   self.live.held.push(held)
+  if held.conv == "" && held.thread == "home" {
+    self.keep_home_sends()
+    self.bump_home()
+  }
   // (files already there: it goes now)
   self.release_held()
 }
 
-// The held messages whose files are all in: sent, once each; those with a file that failed: failed.
+// Reuses the unified `self.live.held` / `self.live.held_files` upload wait & encoding queue for Quick Chat sends with
+// in-flight/preparing attachments, preserving frozen workspace, `client_request_id`, and `message_type = "quick_chat"`.
+fn Core::quick_chat_send_after_uploads(
+  self : Core,
+  ws_id : String,
+  crid : String,
+  text : String,
+  files : ImmArray[(String, String, String)],
+) -> Unit {
+  let words = text.trim()
+  if crid == "" || (words == "" && files.length() == 0) {
+    if crid != "" {
+      self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(ws_id, "invalid", "Quick Chat text is empty"))
+      self.bump_qc()
+    }
+    return
+  }
+  if self.lease().is_none() {
+    self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(ws_id, "signed_out", "The session ended before the send."))
+    self.bump_qc()
+    return
+  }
+  let wanted = if ws_id != "" { ws_id } else { self.current_workspace.unwrap_or("") }
+  match self.lost_ws {
+    Some(lost) if wanted == "" || wanted == lost.id => {
+      self.fail_in_home(lost.id, crid, "workspace_lost")
+      self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(lost.id, "workspace_lost", "the team workspace is no longer available"))
+      self.bump_qc()
+      return
+    }
+    _ => ()
+  }
+  let ws = match self.workspace(wanted) {
+    Some(w) => w
+    None => {
+      self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatFailed(wanted, "not_found", "no workspace"))
+      self.bump_qc()
+      return
+    }
+  }
+  let file_list : Array[HeldAttachment] = []
+  for idx, f in files.to_array() {
+    file_list.push(HeldAttachment::{ id: crid + ":" + idx.to_string(), name: f.0, upload_key: f.1, ready_path: f.2 })
+  }
+  if file_list.length() > 0 {
+    self.live.held_files.set(crid, file_list.copy())
+  }
+  self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatSending(ws.id, words))
+  if words != "" {
+    self.hold_in_home(ws.id, crid, words)
+  }
+  self.bump_qc()
+  self.live.held.push(HeldSend::{
+    thread: "quick_chat:" + ws.id,
+    conv: "",
+    crid,
+    text: words,
+    files: file_list,
+    reply_to: None,
+    created_at: self.now,
+    quick_chat_ws: ws.id,
+  })
+  self.release_held()
+}
+
+fn Core::has_home_held(self : Core) -> Bool {
+  self.home_queued_count() > 0
+}
+
+// Whether an earlier held message is waiting for `conv` (so a later send on `conv` must wait behind it in FIFO order).
+fn Core::has_held_for_conv(self : Core, conv : String) -> Bool {
+  let home_conv = self.home_conversation()
+  for h in self.live.held {
+    if h.conv == conv || (h.conv == "" && h.thread == conv) || (h.conv == "" && h.thread == "home" && home_conv == Some(conv)) {
+      return true
+    }
+  }
+  false
+}
+
+fn send_index_in(c : ChatState, crid : String) -> Int {
+  for i, s in c.sends {
+    if s.client_request_id == crid {
+      return i
+    }
+  }
+  c.sends.length()
+}
+
+// Inserts `item` into `self.live.held` preserving `c.sends` persistent position for `c.conversation_id`, so repairing
+// or retrying an earlier row never appends it behind a later waiting followup.
+fn Core::insert_held_in_send_order(self : Core, c : ChatState, item : HeldSend) -> Unit {
+  let target_idx = send_index_in(c, item.crid)
+  let out : Array[HeldSend] = []
+  let mut inserted = false
+  for existing in self.live.held {
+    if existing.crid == item.crid {
+      continue
+    }
+    if !inserted && existing.conv == c.conversation_id && send_index_in(c, existing.crid) > target_idx {
+      out.push(item)
+      inserted = true
+    }
+    out.push(existing)
+  }
+  if !inserted {
+    out.push(item)
+  }
+  self.live.held = out
+}
+
+// True when conversation `c` has a strictly earlier unfinished row ahead of `crid` (`Sending`, `Failed(RESTARTED)`, or
+// an unrepaired failed attachment row), so `crid` must stay queued in strict FIFO order until every earlier row settles.
+fn Core::has_earlier_pending_send(self : Core, c : ChatState, crid : String) -> Bool {
+  for s in c.sends {
+    if crid != "" && s.client_request_id == crid {
+      return false
+    }
+    match s.status {
+      SendStatus::Sending => return true
+      SendStatus::Failed(why) =>
+        if why == RESTARTED || self.live.held_files.get(s.client_request_id).is_some() {
+          return true
+        }
+      SendStatus::Accepted(_) => ()
+    }
+  }
+  false
+}
+
+// Whether `conv` already has an in-flight message POST, an earlier queued/uploading message, or a strictly earlier
+// unfinished row ahead of `crid`.
+fn Core::conv_busy(self : Core, conv : String, crid~ : String = "") -> Bool {
+  if self.live.inflight_sends.get(conv).is_some() || self.has_held_for_conv(conv) {
+    return true
+  }
+  match self.chats.get(conv) {
+    Some(c) => self.has_earlier_pending_send(c, crid)
+    None => false
+  }
+}
+
+fn Core::clear_inflight_send(self : Core, conv : String, crid : String) -> Unit {
+  match self.live.inflight_sends.get(conv) {
+    Some(cur) if cur == crid => self.live.inflight_sends.remove(conv)
+    _ => ()
+  }
+}
+
+// Enqueue a plain-text (or already-composed, including card answer) send behind an earlier held or in-flight message in
+// the same conversation.
+fn Core::enqueue_ordered_send(self : Core, conv : String, crid : String, text : String) -> Unit {
+  self.live.held.push(HeldSend::{ thread: conv, conv, crid, text, files: [], reply_to: None, created_at: self.now, quick_chat_ws: "" })
+  self.ver_chats = self.ver_chats + 1
+}
+
+///|
+/// Missing/unrecoverable attachments `(att_id, file_name)` on a failed send (`crid` in `conv`) that require explicit
+/// user re-selection before the message can be retried.
+pub fn Core::missing_send_attachments(self : Core, conv : String, crid : String) -> Array[(String, String)] {
+  let target = self.resolve_conv(conv)
+  let out : Array[(String, String)] = []
+  let c = match self.chats.get(target) {
+    Some(x) => x
+    None => return out
+  }
+  let mut is_failed = false
+  for s in c.sends {
+    if s.client_request_id == crid {
+      match s.status {
+        SendStatus::Failed(_) => is_failed = true
+        _ => ()
+      }
+      break
+    }
+  }
+  if !is_failed {
+    return out
+  }
+  match self.live.held_files.get(crid) {
+    Some(files) => {
+      for f in files {
+        if f.upload_key == "" {
+          out.push((f.id, f.name))
+        } else {
+          match self.live.drive.uploads.get(f.upload_key) {
+            Some(GroupUpload::Uploaded(_)) | Some(GroupUpload::Uploading) => ()
+            _ =>
+              if !self.has_failed_upload_source(f.upload_key, c.group_id) {
+                out.push((f.id, f.name))
+              }
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  out
+}
+
+// Explicitly rebinds one missing attachment (`att_id`) on a failed send (`crid` in `conv`) to a freshly picked upload
+// (`new_name`, `new_key`), preserving the original message text, client_request_id, and reply_to_message_id. Once all
+// missing attachments on `crid` are bound, automatically resumes `retry_send` so it posts as soon as uploads complete.
+fn Core::rebind_send_attachment(self : Core, conv : String, crid : String, att_id : String, new_name : String, new_key : String) -> Unit {
+  if new_key == "" || att_id == "" || crid == "" {
+    return
+  }
+  let target = self.resolve_conv(conv)
+  let c = match self.chats.get(target) {
+    Some(x) => x
+    None => return
+  }
+  let mut is_failed = false
+  for s in c.sends {
+    if s.client_request_id == crid {
+      match s.status {
+        SendStatus::Failed(_) => is_failed = true
+        _ => ()
+      }
+      break
+    }
+  }
+  if !is_failed {
+    return
+  }
+  let files = match self.live.held_files.get(crid) {
+    Some(fs) => fs.copy()
+    None => return
+  }
+  let mut matched = -1
+  for i, f in files {
+    if f.id == att_id {
+      matched = i
+      break
+    }
+  }
+  if matched < 0 {
+    return
+  }
+  let old = files[matched]
+  files[matched] = HeldAttachment::{
+    id: old.id,
+    name: if new_name != "" { new_name } else { old.name },
+    upload_key: new_key,
+    ready_path: "",
+  }
+  self.live.held_files.set(crid, files)
+  if old.upload_key != new_key {
+    self.release_unused_upload_source(old.upload_key)
+  }
+  self.keep_sends(c)
+  self.ver_chats = self.ver_chats + 1
+  if self.missing_send_attachments(target, crid).length() == 0 {
+    self.retry_send(target, crid)
+  }
+}
+
+fn Core::snapshot_qc_held_files(
+  self : Core,
+  files : Array[HeldAttachment],
+  fallback_err : String,
+) -> Array[QuickChatSendFile] {
+  let out : Array[QuickChatSendFile] = []
+  for f in files {
+    if f.ready_path != "" {
+      out.push(QuickChatSendFile::{ name: f.name, upload_key: f.upload_key, ready_path: f.ready_path, error: "" })
+    } else if f.upload_key == "" {
+      out.push(QuickChatSendFile::{ name: f.name, upload_key: "", ready_path: "", error: fallback_err })
+    } else {
+      match self.live.drive.uploads.get(f.upload_key) {
+        Some(GroupUpload::Uploaded(p)) =>
+          out.push(QuickChatSendFile::{ name: f.name, upload_key: f.upload_key, ready_path: p, error: "" })
+        Some(GroupUpload::UploadFailed(e)) =>
+          out.push(QuickChatSendFile::{
+            name: f.name,
+            upload_key: f.upload_key,
+            ready_path: "",
+            error: if e != "" { e } else { fallback_err },
+          })
+        _ =>
+          if self.live.drive.upload_jobs.get(f.upload_key).is_some() {
+            out.push(QuickChatSendFile::{ name: f.name, upload_key: f.upload_key, ready_path: "", error: "" })
+          } else {
+            out.push(QuickChatSendFile::{ name: f.name, upload_key: f.upload_key, ready_path: "", error: fallback_err })
+          }
+      }
+    }
+  }
+  out
+}
+
+// Settle every held message's PendingSend before dropping the queue (workspace switch or sign-out), so no message stays
+// permanently `Sending`; attachment requirements remain in `held_files` so retries never send bare text without files.
+fn Core::fail_all_held(self : Core, reason : String) -> Unit {
+  if self.live.held.length() == 0 {
+    return
+  }
+  let items = self.live.held.copy()
+  self.live.held.clear()
+  for h in items {
+    if h.quick_chat_ws != "" && h.crid != "" {
+      let code = if h.files.length() > 0 { "chat_upload_failed" } else { reason }
+      if h.files.length() > 0 {
+        self.live.qc_send_files.set(h.crid, self.snapshot_qc_held_files(h.files, code))
+      }
+      self.fail_in_home(h.quick_chat_ws, h.crid, code)
+      self.live.qc_sends.set(h.crid, QuickChatSendStatus::QuickChatFailed(h.quick_chat_ws, code, "Quick Chat upload failed"))
+      self.bump_qc()
+      continue
+    }
+    if h.conv != "" && h.crid != "" {
+      match self.chats.get(h.conv) {
+        Some(c) => {
+          let code = if h.files.length() > 0 { "chat_upload_failed" } else { reason }
+          self.set_send_status(c, h.crid, SendStatus::Failed(code))
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+// The held messages whose files are all in and whose conversation has no earlier in-flight POST: sent once each in
+// strict per-conversation FIFO order (independent conversations transmit concurrently); those with a file that failed:
+// marked failed while keeping their attachment dependency in `held_files`.
 fn Core::release_held(self : Core) -> Unit {
   if self.live.held.length() == 0 {
     return
   }
+  // Take ownership of the queue before iterating so no re-entrant push can ever be overwritten.
+  let queue = self.live.held.copy()
+  self.live.held.clear()
   let left : Array[HeldSend] = []
-  for h in self.live.held {
+  let blocked_lanes : Array[String] = []
+  for conv in self.live.inflight_sends.keys() {
+    blocked_lanes.push(conv)
+  }
+  let mut home_bound = false
+  for h in queue {
+    if h.quick_chat_ws != "" {
+      let named : Array[(String, String)] = []
+      let mut failed = false
+      let mut waiting = false
+      for f in h.files {
+        if f.ready_path != "" {
+          named.push((f.name, f.ready_path))
+        } else if f.upload_key == "" {
+          failed = true
+        } else {
+          match self.live.drive.uploads.get(f.upload_key) {
+            Some(GroupUpload::Uploaded(p)) => named.push((f.name, p))
+            Some(GroupUpload::UploadFailed(_)) => failed = true
+            _ => waiting = true
+          }
+        }
+      }
+      if waiting && !failed {
+        left.push(h)
+      } else if failed {
+        self.live.qc_send_files.set(h.crid, self.snapshot_qc_held_files(h.files, "chat_upload_failed"))
+        self.fail_in_home(h.quick_chat_ws, h.crid, "chat_upload_failed")
+        self.live.qc_sends.set(h.crid, QuickChatSendStatus::QuickChatFailed(h.quick_chat_ws, "chat_upload_failed", "One or more attachments failed to upload."))
+        self.bump_qc()
+      } else {
+        let all = words_with_files(h.text, named)
+        let resolved : Array[QuickChatSendFile] = []
+        for idx, pair in named {
+          let uk = if idx < h.files.length() { h.files[idx].upload_key } else { "" }
+          resolved.push(QuickChatSendFile::{ name: pair.0, upload_key: uk, ready_path: pair.1, error: "" })
+        }
+        self.live.qc_send_files.set(h.crid, resolved)
+        self.live.held_files.remove(h.crid)
+        self.quick_chat_send(h.quick_chat_ws, h.crid, all)
+      }
+      continue
+    }
+    // Bind unresolved conversation in place if it is now available.
+    if h.conv == "" {
+      if h.thread == "home" {
+        match self.home_conversation() {
+          Some(cv) =>
+            match self.chats.get(cv) {
+              Some(c) => {
+                h.conv = cv
+                self.ensure_held_pending(c, h)
+                home_bound = true
+              }
+              None => ()
+            }
+          None => ()
+        }
+      } else {
+        match self.chats.get(h.thread) {
+          Some(c) => {
+            h.conv = h.thread
+            self.ensure_held_pending(c, h)
+          }
+          None => ()
+        }
+      }
+    }
+    let lane = if h.conv != "" { h.conv } else { h.thread }
+    if blocked_lanes.contains(lane) {
+      left.push(h)
+      continue
+    }
     let named : Array[(String, String)] = []
     let mut failed = false
     let mut waiting = false
     for f in h.files {
-      match self.live.drive.uploads.get(f.1) {
-        Some(GroupUpload::Uploaded(p)) => named.push((f.0, p))
-        Some(GroupUpload::UploadFailed(_)) => failed = true
-        _ => waiting = true
+      if f.ready_path != "" {
+        named.push((f.name, f.ready_path))
+      } else if f.upload_key == "" {
+        failed = true
+      } else {
+        match self.live.drive.uploads.get(f.upload_key) {
+          Some(GroupUpload::Uploaded(p)) => named.push((f.name, p))
+          Some(GroupUpload::UploadFailed(_)) => failed = true
+          _ => waiting = true
+        }
       }
     }
     if waiting && !failed {
+      blocked_lanes.push(lane)
       left.push(h)
       continue
     }
     match (h.conv, self.chats.get(h.conv)) {
-      ("", _) =>
-        if !failed {
-          let all = words_with_files(h.text, named)
-          if h.thread == "home" {
-            self.send_home(all)
-          } else {
-            self.set_composer(h.thread, all)
-            self.send(h.thread)
-          }
+      ("", _) => {
+        // Still waiting for Home (or target chat) to resolve: keep in queue until `migrate_home_to_chat` binds it in place.
+        if h.thread == "home" && !self.live.home.resolving {
+          self.open_home_chat()
         }
+        blocked_lanes.push(lane)
+        left.push(h)
+      }
       (_, Some(c)) =>
         if failed {
           self.set_send_status(c, h.crid, SendStatus::Failed("chat_upload_failed"))
+        } else if self.has_earlier_pending_send(c, h.crid) {
+          // Keep queued behind a strictly earlier unfinished send in the same conversation (do not block earlier items).
+          left.push(h)
         } else {
           let all = words_with_files(h.text, named)
+          self.live.held_files.remove(h.crid)
           for i, s in c.sends {
             if s.client_request_id == h.crid {
               c.sends[i] = PendingSend::{ ..s, text: all }
             }
           }
           self.post_send(c, h.crid, all)
+          if self.live.inflight_sends.get(h.conv).is_some() {
+            blocked_lanes.push(h.conv)
+          }
           self.keep_sends(c)
         }
       _ => ()
     }
   }
+  for extra in self.live.held {
+    left.push(extra)
+  }
   self.live.held = left
+  if home_bound {
+    self.keep_home_sends()
+  }
 }

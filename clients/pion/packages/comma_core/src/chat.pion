@@ -74,51 +74,188 @@ fn Core::restore_chat(self : Core, c : ChatState) -> Unit {
   // restart is the same request (Cue #6543): shown failed, sent again when the chat opens.
   match self.kept_json("sends:" + c.conversation_id) {
     Some(json::Json::Array(rows)) => {
-      for r in rows {
-        match r {
-          // ([request id, words, at] or, with the message it replies to, [request id, words, at, reply to])
-          json::Json::Array(f) =>
-            if f.length() == 3 || f.length() == 4 {
-              match (f[0], f[1], f[2]) {
-                (json::Json::Str(crid), json::Json::Str(text), at) => {
-                  let mut known = false
-                  for x in c.sends {
-                    if x.client_request_id == crid {
-                      known = true
-                    }
+      let _ = self.decode_kept_sends_into(c, rows, false)
+    }
+    _ => ()
+  }
+}
+
+fn Core::decode_kept_sends_into(self : Core, c : ChatState, rows : Array[json::Json], skip_in_held : Bool) -> (Bool, String) {
+  let mut added = false
+  let mut returned_text = ""
+  for r in rows {
+    match r {
+      // ([request id, words, at], optionally [.., reply_to], [.., reply_to, files], [.., reply_to, files, intent])
+      json::Json::Array(f) =>
+        if f.length() >= 3 && f.length() <= 6 {
+          match (f[0], f[1], f[2]) {
+            (json::Json::Str(crid), json::Json::Str(text), at) => {
+              let mut known = false
+              for m in c.messages {
+                if m.client_request_id == Some(crid) {
+                  known = true
+                }
+              }
+              if !known {
+                for x in c.sends {
+                  if x.client_request_id == crid {
+                    known = true
                   }
-                  let created_at = match at {
-                    json::Json::Int(i) => i
-                    json::Json::Float(d) => d.to_int64()
-                    _ => 0L
+                }
+              }
+              if !known && skip_in_held {
+                for h in self.live.held {
+                  if h.crid == crid {
+                    known = true
                   }
-                  if !known && crid != "" {
-                    c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Failed(RESTARTED), created_at })
-                    if f.length() == 4 {
-                      match f[3] {
-                        json::Json::Str(r) => if r != "" { c.reply_for.set(crid, r) }
+                }
+              }
+              let created_at = match at {
+                json::Json::Int(i) => i
+                json::Json::Float(d) => d.to_int64()
+                _ => 0L
+              }
+              let files : Array[HeldAttachment] = []
+              if f.length() >= 5 {
+                match f[4] {
+                  json::Json::Array(pairs) => {
+                    for idx, pair in pairs {
+                      match pair {
+                        json::Json::Array(p) if p.length() == 3 =>
+                          match (p[0], p[1], p[2]) {
+                            // Cold recovery never trusts a prior process's local upload_key (counters reset on restart);
+                            // leave upload_key empty so only an explicit `RebindSendAttachment` can bind a new upload.
+                            (json::Json::Str(id), json::Json::Str(name), _) =>
+                              files.push(HeldAttachment::{ id: if id != "" { id } else { crid + ":" + idx.to_string() }, name, upload_key: "", ready_path: "" })
+                            _ => ()
+                          }
+                        json::Json::Array(p) if p.length() == 2 =>
+                          match (p[0], p[1]) {
+                            (json::Json::Str(name), _) =>
+                              files.push(HeldAttachment::{ id: crid + ":" + idx.to_string(), name, upload_key: "", ready_path: "" })
+                            _ => ()
+                          }
                         _ => ()
                       }
                     }
                   }
+                  _ => ()
                 }
-                _ => ()
+              }
+              let intent = if f.length() >= 6 {
+                match f[5] {
+                  json::Json::Str(tag) => tag
+                  _ => ""
+                }
+              } else {
+                ""
+              }
+              let message_type = if f.length() >= 7 {
+                match f[6] {
+                  json::Json::Str(mt) if mt != "" => Some(mt)
+                  _ => None
+                }
+              } else {
+                None
+              }
+              if !known && crid != "" {
+                if files.length() == 0 && intent == RETURNED_FOR_EDIT {
+                  // Returned to the user for editing after Home 500: caller commits into single Home draft key
+                  // `draft:home:<ws>` inside the migration transaction, never auto-POSTed.
+                  if text != "" {
+                    returned_text = if returned_text == "" {
+                      text
+                    } else if returned_text.contains(text) {
+                      returned_text
+                    } else {
+                      returned_text + "\n\n" + text
+                    }
+                  }
+                } else {
+                  let status = if files.length() > 0 { SendStatus::Failed("chat_upload_failed") } else { SendStatus::Failed(RESTARTED) }
+                  c.sends.push(PendingSend::{ client_request_id: crid, text, status, created_at, message_type })
+                  if files.length() > 0 {
+                    self.live.held_files.set(crid, files)
+                  }
+                  if f.length() >= 4 {
+                    match f[3] {
+                      json::Json::Str(r) => if r != "" { c.reply_for.set(crid, r) }
+                      _ => ()
+                    }
+                  }
+                  added = true
+                }
               }
             }
-          _ => ()
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  (added, returned_text)
+}
+
+fn encode_send_row(crid : String, text : String, created_at : Int64, reply_opt : Option[String], files_opt : Option[Array[HeldAttachment]], intent~ : String = "", message_type~ : Option[String] = None) -> json::Json {
+  let row = [comma_protocol::jstr(crid), comma_protocol::jstr(text), comma_protocol::jint(created_at)]
+  let has_files = match files_opt {
+    Some(files) if files.length() > 0 => true
+    _ => false
+  }
+  let has_mt = match message_type {
+    Some(mt) if mt != "" => true
+    _ => false
+  }
+  if has_files || intent != "" || has_mt {
+    row.push(comma_protocol::jstr(reply_opt.unwrap_or("")))
+    let entries : Array[json::Json] = []
+    match files_opt {
+      Some(files) => {
+        for f in files {
+          entries.push(json::Json::Array([comma_protocol::jstr(f.id), comma_protocol::jstr(f.name), comma_protocol::jstr(f.upload_key)]))
         }
       }
+      None => ()
     }
-    _ => ()
+    row.push(json::Json::Array(entries))
+    if intent != "" || has_mt {
+      row.push(comma_protocol::jstr(intent))
+    }
+    match message_type {
+      Some(mt) if mt != "" => row.push(comma_protocol::jstr(mt))
+      _ => ()
+    }
+  } else {
+    match reply_opt {
+      Some(r) if r != "" => row.push(comma_protocol::jstr(r))
+      _ => ()
+    }
+  }
+  json::Json::Array(row)
+}
+
+fn stamp_send_row_intent(row : json::Json, intent : String) -> json::Json {
+  match row {
+    json::Json::Array(f) if f.length() >= 3 => {
+      let out : Array[json::Json] = [f[0], f[1], f[2]]
+      out.push(if f.length() >= 4 { f[3] } else { comma_protocol::jstr("") })
+      out.push(if f.length() >= 5 { f[4] } else { json::Json::Array([]) })
+      out.push(comma_protocol::jstr(intent))
+      json::Json::Array(out)
+    }
+    _ => row
   }
 }
 
 // A send kept across a restart of the core.
 pub let RESTARTED : String = "core_restarted"
 
-// The sends the server has not taken, kept on the device with their request ids (a card's answer is not: it goes as
-// its question's answer, made again from the card).
-fn Core::keep_sends(self : Core, c : ChatState) -> Unit {
+// Durable intent tag for a Home draft returned to the user for editing after transient resolution failure:
+// never auto-POSTed across restarts until the user explicitly submits again.
+pub let RETURNED_FOR_EDIT : String = "returned_for_edit"
+
+// Encodes all unaccepted, unshown sends of `c` (excluding card answers) for durable persistence.
+fn Core::encode_kept_sends_rows(self : Core, c : ChatState) -> Array[json::Json] {
   let rows : Array[json::Json] = []
   for s in c.sends {
     // (a send the thread already shows as a message is taken, whatever its answer said)
@@ -132,15 +269,17 @@ fn Core::keep_sends(self : Core, c : ChatState) -> Unit {
       SendStatus::Accepted(_) => ()
       _ =>
         if !shown && self.live.card_answers.get(s.client_request_id).is_none() {
-          let row = [comma_protocol::jstr(s.client_request_id), comma_protocol::jstr(s.text), comma_protocol::jint(s.created_at)]
-          match c.reply_for.get(s.client_request_id) {
-            Some(r) => row.push(comma_protocol::jstr(r))
-            None => ()
-          }
-          rows.push(json::Json::Array(row))
+          rows.push(encode_send_row(s.client_request_id, s.text, s.created_at, c.reply_for.get(s.client_request_id), self.live.held_files.get(s.client_request_id), message_type=s.message_type))
         }
     }
   }
+  rows
+}
+
+// The sends the server has not taken, kept on the device with their request ids (a card's answer is not: it goes as
+// its question's answer, made again from the card).
+fn Core::keep_sends(self : Core, c : ChatState) -> Unit {
+  let rows = self.encode_kept_sends_rows(c)
   let k = self.acct_key("sends:" + c.conversation_id)
   if rows.length() == 0 {
     if self.kept.get(k).is_some() {
@@ -243,10 +382,28 @@ fn Core::open_chat_now(self : Core, group : String, conv : String) -> Unit {
     self.request_history(c, false)
   }
   self.open_chat_stream(c)
+  self.advance_restored_sends(c)
+}
+
+// Auto-replays the head restored plain send (`RESTARTED`) of an open conversation, stopping at the first in-flight,
+// failed, or unresolved attachment blocker so subsequent messages never overtake an earlier row. Called on chat open
+// and whenever a blocker is discarded or accepted so queued restored followups advance immediately in strict FIFO order.
+fn Core::advance_restored_sends(self : Core, c : ChatState) -> Unit {
+  if !c.open || self.live.inflight_sends.get(c.conversation_id).is_some() {
+    return
+  }
   for x in c.sends.copy() {
     match x.status {
-      SendStatus::Failed(why) => if why == RESTARTED { self.retry_send(conv, x.client_request_id) }
-      _ => ()
+      SendStatus::Failed(why) =>
+        if why == RESTARTED {
+          self.retry_send(c.conversation_id, x.client_request_id)
+          break
+        } else {
+          // Never auto-replay later messages ahead of an earlier failed/unresolved message.
+          break
+        }
+      SendStatus::Sending => break
+      SendStatus::Accepted(_) => ()
     }
   }
 }
@@ -399,6 +556,8 @@ fn Core::on_messages(self : Core, conv : String, older : Bool, v : json::Json) -
       c.history_known = true
       self.keep_chat(c)
       self.keep_sends(c)
+      self.release_held()
+      self.advance_restored_sends(c)
     }
     Err(e) => c.error = Some("bad_response: " + e.to_string())
   }
@@ -435,9 +594,26 @@ fn Core::set_composer(self : Core, conv : String, text : String) -> Unit {
     let k = self.acct_key("draft:" + conv)
     if text == "" {
       self.drafts_unsaved.remove(k)
+      let ops : Array[StoreOp] = []
       if self.kept.get(k) != None {
         self.kept.remove(k)
-        self.emit(Effect::StoreDelete(k))
+        ops.push(StoreOp::Delete(k))
+      }
+      if conv.starts_with("home:") {
+        let ws = conv.slice(5, conv.length())
+        match self.prune_home_returned_draft(ws) {
+          Some(op) => ops.push(op)
+          None => ()
+        }
+      }
+      if ops.length() == 1 {
+        match ops[0] {
+          StoreOp::Delete(dk) => self.emit(Effect::StoreDelete(dk))
+          StoreOp::Put(pk, pv) => self.emit(Effect::StorePut(pk, pv))
+          _ => self.emit(Effect::StoreBatch(ops.to_imm()))
+        }
+      } else if ops.length() > 1 {
+        self.emit(Effect::StoreBatch(ops.to_imm()))
       }
     } else if self.kept.get(k) != Some(text) {
       self.kept.set(k, text)
@@ -497,7 +673,7 @@ fn Core::send(self : Core, conv : String) -> Unit {
     return
   }
   let crid = self.random_id("cr")
-  c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now })
+  c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now, message_type: None })
   // Sending new input clears non-active participant error/stopped banners (`conversationChannel.ts`).
   match c.participant_status {
     Some(ps) if ps.state != "active" => c.participant_status = None
@@ -512,7 +688,11 @@ fn Core::send(self : Core, conv : String) -> Unit {
     None => ()
   }
   self.set_composer(conv, "")
-  self.post_send(c, crid, text)
+  if self.conv_busy(conv, crid~) {
+    self.enqueue_ordered_send(conv, crid, text)
+  } else {
+    self.post_send(c, crid, text)
+  }
   self.keep_sends(c)
 }
 
@@ -523,13 +703,26 @@ fn Core::post_send(self : Core, c : ChatState, crid : String, text : String) -> 
     return
   }
   let gen = self.lease_gen()
-  // A card's answer goes as its `question_answer` (cards.pion), under the same request id each time.
+  // A card's answer goes as its `question_answer` (cards.pion); a Quick Chat message preserves `message_type: "quick_chat"`
+  // through the same frozen request encoder used by Quick Chat panel sends (`quick_chat_send_body`), while normal chat omits it.
+  let mut msg_type : Option[String] = None
+  for s in c.sends {
+    if s.client_request_id == crid {
+      msg_type = s.message_type
+      break
+    }
+  }
   let body = match self.live.card_answers.get(crid) {
     Some(a) => comma_protocol::send_question_answer_body(text, a, self.info.timezone)
-    None => comma_protocol::send_text_body(text, crid, c.reply_for.get(crid), self.info.timezone, skills=self.mentioned_skills(text))
+    None =>
+      if msg_type == Some("quick_chat") {
+        comma_protocol::quick_chat_send_body(text, crid, self.info.timezone)
+      } else {
+        comma_protocol::send_text_body(text, crid, c.reply_for.get(crid), self.info.timezone, skills=self.mentioned_skills(text))
+      }
   }
   match self.api_request("POST", self.chat_path(c.group_id, c.conversation_id, comma_protocol::send_message_path(c.group_id, c.conversation_id)), Some(body), Pending::SendMsg(gen, c.conversation_id, crid)) {
-    Some(_) => ()
+    Some(_) => self.live.inflight_sends.set(c.conversation_id, crid)
     None => self.set_send_status(c, crid, SendStatus::Failed("signed_out"))
   }
   self.ver_chats = self.ver_chats + 1
@@ -560,16 +753,61 @@ fn Core::set_send_status(self : Core, c : ChatState, crid : String, status : Sen
 }
 
 // The same request again: the server makes one message of it whatever the number of tries (`client_request_id`).
+// A send whose attachments have not yet uploaded never transmits bare text: it re-uploads missing files if their
+// source is still held in the active workspace, else stays failed (`chat_upload_failed`) until the user re-picks them.
 fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
-  match self.chats.get(conv) {
+  let target = self.resolve_conv(conv)
+  match self.chats.get(target) {
     Some(c) => {
       for s in c.sends {
         if s.client_request_id == crid {
           match s.status {
-            SendStatus::Failed(_) => {
-              self.set_send_status(c, crid, SendStatus::Sending)
-              self.post_send(c, crid, s.text)
-            }
+            SendStatus::Failed(_) =>
+              match self.live.held_files.get(crid) {
+                Some(files) => {
+                  let to_retry : Array[String] = []
+                  let mut missing_source = false
+                  for f in files {
+                    if f.ready_path != "" {
+                      continue
+                    }
+                    if f.upload_key == "" {
+                      missing_source = true
+                      continue
+                    }
+                    match self.live.drive.uploads.get(f.upload_key) {
+                      Some(GroupUpload::Uploaded(_)) | Some(GroupUpload::Uploading) => ()
+                      _ =>
+                        if self.has_failed_upload_source(f.upload_key, c.group_id) {
+                          if !to_retry.contains(f.upload_key) {
+                            to_retry.push(f.upload_key)
+                          }
+                        } else {
+                          missing_source = true
+                        }
+                    }
+                  }
+                  if missing_source {
+                    self.set_send_status(c, crid, SendStatus::Failed("chat_upload_failed"))
+                    return
+                  }
+                  self.set_send_status(c, crid, SendStatus::Sending)
+                  self.insert_held_in_send_order(c, HeldSend::{ thread: target, conv: target, crid, text: s.text, files: files.copy(), reply_to: c.reply_for.get(crid), created_at: s.created_at, quick_chat_ws: "" })
+                  for k in to_retry {
+                    let _ = self.retry_failed_group_upload(k, c.group_id)
+                  }
+                  self.release_held()
+                }
+                None => {
+                  self.set_send_status(c, crid, SendStatus::Sending)
+                  if self.live.inflight_sends.get(target).is_some() || self.has_earlier_pending_send(c, crid) {
+                    self.insert_held_in_send_order(c, HeldSend::{ thread: target, conv: target, crid, text: s.text, files: [], reply_to: c.reply_for.get(crid), created_at: s.created_at, quick_chat_ws: "" })
+                    self.release_held()
+                  } else {
+                    self.post_send(c, crid, s.text)
+                  }
+                }
+              }
             _ => ()
           }
           return
@@ -581,14 +819,47 @@ fn Core::retry_send(self : Core, conv : String, crid : String) -> Unit {
 }
 
 fn Core::on_sent(self : Core, conv : String, crid : String, v : json::Json) -> Unit {
+  self.clear_inflight_send(conv, crid)
   let c = match self.chats.get(conv) {
     Some(c) => c
-    None => return
+    None => {
+      self.release_held()
+      return
+    }
   }
   match comma_protocol::decode_conversation(v, "$") {
     Ok(conversation) => {
       let accepted = conversation.accepted_message_id.unwrap_or("")
+      let released_files = self.live.held_files.get(crid)
+      self.live.held_files.remove(crid)
+      match released_files {
+        Some(fs) => {
+          for f in fs {
+            self.release_unused_upload_source(f.upload_key)
+          }
+        }
+        None => ()
+      }
+      let mut was_qc = false
+      for s in c.sends {
+        if s.client_request_id == crid && s.message_type == Some("quick_chat") {
+          was_qc = true
+          break
+        }
+      }
       self.set_send_status(c, crid, SendStatus::Accepted(accepted))
+      if was_qc {
+        let mut ws_id = ""
+        for w in self.workspaces {
+          if w.group_id == c.group_id {
+            ws_id = w.id
+            break
+          }
+        }
+        self.live.qc_sends.set(crid, QuickChatSendStatus::QuickChatSent(ws_id, c.group_id, conv, accepted))
+        self.bump_qc()
+      }
+      self.prune_migrated_home_send(crid)
       c.title = conversation.title
       match conversation.messages {
         Some(ms) => {
@@ -605,16 +876,23 @@ fn Core::on_sent(self : Core, conv : String, crid : String, v : json::Json) -> U
     }
     Err(_) => self.set_send_status(c, crid, SendStatus::Failed("bad_response"))
   }
+  self.release_held()
+  self.advance_restored_sends(c)
 }
 
 // A send's failure as its notice says it (conversationChannel.ts `sendErrorDetail` / `sendFailureAction`): a billing
 // refusal `billing_unavailable:<reason>:<exhaustion scope>`, else the error's code (a control-plane value the notice
 // does not show as words).
 fn Core::on_send_error(self : Core, conv : String, crid : String, e : comma_protocol::ApiError, refusal : String) -> Unit {
+  self.clear_inflight_send(conv, crid)
   let why = if refusal != "" { refusal } else { e.code }
   match self.chats.get(conv) {
-    Some(c) => self.set_send_status(c, crid, SendStatus::Failed(why))
-    None => ()
+    Some(c) => {
+      self.set_send_status(c, crid, SendStatus::Failed(why))
+      self.release_held()
+      self.advance_restored_sends(c)
+    }
+    None => self.release_held()
   }
 }
 
@@ -634,7 +912,8 @@ fn send_refusal(r : HttpResult) -> String {
 // A failed send left behind (FailedDeliveryNotice's Discard, conversationChannel.ts `discard`): it leaves the thread and
 // what the device kept of it; one still sending or taken stays.
 fn Core::discard_send(self : Core, conv : String, crid : String) -> Unit {
-  match self.chats.get(conv) {
+  let target = self.resolve_conv(conv)
+  match self.chats.get(target) {
     Some(c) => {
       let kept : Array[PendingSend] = []
       let mut gone = false
@@ -648,8 +927,28 @@ fn Core::discard_send(self : Core, conv : String, crid : String) -> Unit {
         c.sends.clear()
         c.sends.extend(kept)
         c.reply_for.remove(crid)
+        let released_files = self.live.held_files.get(crid)
+        self.live.held_files.remove(crid)
+        let kept_held : Array[HeldSend] = []
+        for h in self.live.held {
+          if h.crid != crid {
+            kept_held.push(h)
+          }
+        }
+        self.live.held = kept_held
+        match released_files {
+          Some(fs) => {
+            for f in fs {
+              self.release_unused_upload_source(f.upload_key)
+            }
+          }
+          None => ()
+        }
         self.keep_sends(c)
+        self.prune_migrated_home_send(crid)
         self.ver_chats = self.ver_chats + 1
+        self.release_held()
+        self.advance_restored_sends(c)
       }
     }
     None => ()
@@ -705,6 +1004,12 @@ fn Core::stop_reply(self : Core, conv : String) -> Unit {
 }
 
 fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> Unit {
+  if self.agent_browser_stream_opened(id, status, body) {
+    return
+  }
+  if self.meeting_stream_opened(id, status, body) {
+    return
+  }
   match self.chat_streams.get(id) {
     Some(conv) =>
     match self.chats.get(conv) {
@@ -749,6 +1054,8 @@ fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> 
       }
     } else if self.chatx.history_stream_id == Some(id) {
       self.on_history_stream_opened(id, status, body)
+    } else if self.steps_owns_stream(id) {
+      self.on_steps_stream_opened(id, status, body)
     } else {
       self.on_requests_stream_opened(id, status, body)
     }
@@ -756,6 +1063,12 @@ fn Core::on_stream_opened(self : Core, id : Int, status : Int, body : Bytes) -> 
 }
 
 fn Core::on_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
+  if self.agent_browser_stream_chunk(id, bytes) {
+    return
+  }
+  if self.meeting_stream_chunk(id, bytes) {
+    return
+  }
   match self.chat_streams.get(id) {
     Some(conv) =>
     match self.chats.get(conv) {
@@ -767,6 +1080,8 @@ fn Core::on_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
       self.on_tasks_stream_chunk(bytes)
     } else if self.chatx.history_stream_id == Some(id) {
       self.on_history_stream_chunk(id, bytes)
+    } else if self.steps_owns_stream(id) {
+      self.on_steps_stream_chunk(id, bytes)
     } else {
       self.on_requests_stream_chunk(id, bytes)
     }
@@ -774,6 +1089,12 @@ fn Core::on_stream_chunk(self : Core, id : Int, bytes : Bytes) -> Unit {
 }
 
 fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit {
+  if self.agent_browser_stream_ended(id, reason) {
+    return
+  }
+  if self.meeting_stream_ended(id, reason) {
+    return
+  }
   match self.chat_streams.get(id) {
     Some(conv) =>
     match self.chats.get(conv) {
@@ -810,6 +1131,8 @@ fn Core::on_stream_ended(self : Core, id : Int, reason : Option[String]) -> Unit
       }
     } else if self.chatx.history_stream_id == Some(id) {
       self.on_history_stream_ended(id, reason)
+    } else if self.steps_owns_stream(id) {
+      self.on_steps_stream_ended(id, reason)
     } else {
       self.on_requests_stream_ended(id, reason)
     }
@@ -957,6 +1280,8 @@ fn Core::handle_chat_event(self : Core, c : ChatState, ev : comma_protocol::Conv
       merge_messages(c, ms)
       self.keep_chat(c)
       self.keep_sends(c)
+      self.release_held()
+      self.advance_restored_sends(c)
       // (the stream's snapshot is the history too: the thread is no longer loading)
       c.history_known = true
     }

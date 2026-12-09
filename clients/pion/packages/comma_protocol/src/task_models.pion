@@ -31,6 +31,7 @@ pub struct CloudTaskModel {
   pub name : String
   pub vendor : String
   pub family : String
+  pub efforts : Array[String]
   pub explicit : Bool
   pub default : Bool
 }
@@ -75,14 +76,14 @@ pub fn cloud_task_models(catalog : ModelCatalog, profiles : Array[ModelProfile],
       known = true
     }
   }
-  let builtin = CloudTaskModel::{ id: "", name: "", vendor: "comma", family: "", explicit: team, default: builtin_chosen }
+  let builtin = CloudTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: team, default: builtin_chosen }
   let builtin_first = builtin_chosen || (team && catalog_chosen && !known)
   let out : Array[CloudTaskModel] = []
   if builtin_first {
     out.push(builtin)
   }
   let choice = fn(m : CatalogModel) -> CloudTaskModel {
-    CloudTaskModel::{ id: m.id, name: m.name, vendor: m.vendor, family: m.family, explicit: false, default: catalog_chosen && m.id == preferred }
+    CloudTaskModel::{ id: m.id, name: m.name, vendor: m.vendor, family: m.family, efforts: m.efforts, explicit: false, default: catalog_chosen && m.id == preferred }
   }
   for m in models {
     if catalog_chosen && m.id == preferred {

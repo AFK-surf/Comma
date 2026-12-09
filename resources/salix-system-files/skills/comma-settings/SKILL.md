@@ -33,7 +33,7 @@ Only a live query can give you the current value.
 
 | Setting | What it does | Who changes it |
 | --- | --- | --- |
-| Tone › Reply style (回复风格) | Default or concise Router replies. | User |
+| Tone › Reply style (回复风格) | Chat (default) or standard Router replies. | User |
 | System prompt › Custom instructions (系统提示词 › 自定义指令) | The owner's custom instructions for the Router. | User |
 | Default home view (默认首页) | The page Comma opens on at launch: `home`, `inbox`, `tasks`, `drive`, `apps` or `plugins`. It applies at the next launch. If the user wants it now, restart Comma with `comma call app restart`. | You (desktop): `client-settings` `defaultHomeView` |
 | Language (语言) | System, English or Simplified Chinese. | You (desktop): `client-settings` `localePreference` |

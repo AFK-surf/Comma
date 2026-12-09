@@ -30,7 +30,7 @@ defmodule SalixAgent.CollaborationPolicyTest do
           ~w(memory.search memory.write fs.grep history.search drive.list browser.open
              mcp.list composio.connect env.exec agent.create_worker
              im_api.internal.read_conversation im_api.internal.task.request_review
-             task_request.send condensed_workspace.update
+             task_request.send task_request.list task_request.update condensed_workspace.update
              loop.subscribe loop.webhook loop.send) do
       refute CollaborationPolicy.allowed_tool?(worker, denied), denied
     end

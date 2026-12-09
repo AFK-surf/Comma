@@ -44,6 +44,7 @@ test "hidden runtime notes: task_manual_status and the watch notes, never a pers
   }
   debug_assert(hidden_runtime_message(msg(",\"metadata\":{\"message_type\":\"task_manual_status\"}")), "manual status hidden")
   debug_assert(hidden_runtime_message(msg(",\"metadata\":{\"message_type\":\"task_worker_nudge\"}")), "nudge hidden")
+  debug_assert(hidden_runtime_message(msg(",\"metadata\":{\"message_type\":\"child_task_report\"}")), "child task report hidden")
   debug_assert(!hidden_runtime_message(msg(",\"metadata\":{\"message_type\":\"sandbox_notice\"}")), "a notice is shown")
   debug_assert(!hidden_runtime_message(msg("")), "no metadata shown")
 }
@@ -106,13 +107,16 @@ test "tasks: facets narrow by any label, origin and client platform; a new Task'
   debug_assert(task_matches_facets(t, task_facets([], ["slack", "lark"], ["macos"])), "origin and client")
   debug_assert(!task_matches_facets(t, task_facets([], [], ["ios"])), "another client")
   debug_assert(task_facets([], [], ["beos", "web", "web"]).client_platforms == ["web"], "unknown client dropped, each once")
-  debug_assert(encode(start_task_body_at("key_12345", " hi ", TaskPlace::StationPlace("dev_1", "st_2"))) == "{\"client_request_id\":\"key_12345\",\"text\":\"hi\",\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_1\",\"station\":\"st_2\"}}", "station body")
-  debug_assert(encode(start_task_body_at("key_12345", "hi", TaskPlace::StationPlace("dev_1", ""))) == "{\"client_request_id\":\"key_12345\",\"text\":\"hi\",\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_1\"}}", "own station")
+  debug_assert(encode(start_task_body_at("key_12345", " hi ", TaskPlace::StationPlace("dev_1", "st_2", "", ""))) == "{\"client_request_id\":\"key_12345\",\"text\":\"hi\",\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_1\",\"station\":\"st_2\"}}", "station body")
+  debug_assert(encode(start_task_body_at("key_12345", "hi", TaskPlace::StationPlace("dev_1", "", "", ""))) == "{\"client_request_id\":\"key_12345\",\"text\":\"hi\",\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_1\"}}", "own station")
+  debug_assert(encode(start_task_body_at("key_12345", "hi", TaskPlace::StationPlace("dev_1", "st_2", "codex", "claude-b"))) == "{\"client_request_id\":\"key_12345\",\"text\":\"hi\",\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_1\",\"station\":\"st_2\"},\"model\":{\"kind\":\"runtime\",\"provider\":\"codex\",\"model\":\"claude-b\"}}", "station runtime+model body")
+  debug_assert(encode(start_task_body_at("key_12345", "hi", TaskPlace::StationPlace("dev_1", "st_2", "codex", ""))) == "{\"client_request_id\":\"key_12345\",\"text\":\"hi\",\"runs_on\":{\"kind\":\"station\",\"device_id\":\"dev_1\",\"station\":\"st_2\"},\"model\":{\"kind\":\"runtime\",\"provider\":\"codex\"}}", "station runtime-only body")
+  debug_assert(task_place_problem(TaskPlace::StationPlace("dev_1", "st_2", "", "claude-b")) == Some("invalid"), "model without provider is invalid")
   debug_assert(encode(start_task_body_at("key_12345", "hi", TaskPlace::CloudPlace)) == encode(start_task_body("key_12345", "hi")), "cloud as before")
   debug_assert(encode(coding_start_body("key_12345", "fix it", "acme", "app", "")) == "{\"client_request_id\":\"key_12345\",\"text\":\"fix it\",\"repo\":{\"owner\":\"acme\",\"name\":\"app\"}}", "repo body")
   debug_assert(task_place_problem(TaskPlace::RepoPlace("", "app", "")) == Some("invalid"), "a repository needs its owner")
-  match decode_task_devices(pj("{\"stations\":[{\"id\":\"dev_1\",\"name\":null,\"connected\":true,\"workspace\":{\"name\":\"Lab\",\"station\":\"st_1\",\"stations\":[{\"id\":\"st_1\",\"name\":\"gt\"},{\"id\":\"st_2\",\"name\":\"pvg\"}]}},{\"id\":\"dev_2\",\"connected\":false}]}"), "$") {
-    Ok(ds) => debug_assert(ds.length() == 2 && ds[0].own_station == "st_1" && ds[0].stations.length() == 2 && ds[1].stations.length() == 0, "devices")
+  match decode_task_devices(pj("{\"stations\":[{\"id\":\"dev_1\",\"name\":null,\"connected\":true,\"task_models\":{\"codex\":[\"gpt-a\",\"claude-b\"]},\"workspace\":{\"name\":\"Lab\",\"station\":\"st_1\",\"stations\":[{\"id\":\"st_1\",\"name\":\"gt\"},{\"id\":\"st_2\",\"name\":\"pvg\"}]}},{\"id\":\"dev_2\",\"connected\":false}]}"), "$") {
+    Ok(ds) => debug_assert(ds.length() == 2 && ds[0].own_station == "st_1" && ds[0].stations.length() == 2 && ds[0].task_models == [("codex", ["gpt-a", "claude-b"])] && ds[1].stations.length() == 0 && ds[1].task_models.length() == 0, "devices with task_models")
     Err(e) => debug_assert(false, e.to_string())
   }
 }

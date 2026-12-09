@@ -1,11 +1,11 @@
-// Files let go on the window from outside (the Finder, Explorer, a Linux file manager), through Invar's drop routing
-// only (`ui::files_onto`: the host's `mbui.drop` message names the pick their reading is; `hostapi::dropped_pick`
-// reads them whole, a folder by its way down). What is let go goes onto the open composer's message as attachments,
-// within the core's bounds (attachments.pion: 10 MB a file, 8 files a message), the rest said in a notice; a folder's
-// own entries carry no bytes and are left out. Let go where nothing composes (signed out), it is let go unread. On
-// Drive (DriveRoute.tsx `useDriveDropZone`) the files go into the folder the list shows, uploaded as files picked for
-// it are (`comma_app::drive_takes_drops`), never onto a message: over a space that takes no file (read-only, System
-// Files) they are let go unread and nothing lights for them.
+// Files let go on the window from outside (the Finder, Explorer, a Linux file manager), through Invar's drop routing:
+// - macOS / Windows / Linux carry `paths` (`ui::paths_onto`, zero-copy metadata + immediate `forget_dropped`): non-images
+//   stream directly from disk via `Effect::HttpFile` with zero core byte buffering, while images are decoded/resized off
+//   the render thread by `FilesHost`;
+// - Byte-only drops (and Drive folder uploads) fall through to `ui::files_onto` (`hostapi::dropped_pick`), routed through
+//   `take_files_for` with the same 512 MiB chunked upload ceiling, 50-file cap, and background image fitting.
+// Every drop captures its originating `(thread, workspace)` explicitly and discards stale arrivals after workspace
+// switch or sign-out. On Drive (`comma_app::drive_takes_drops`), files still upload into the active Drive folder.
 
 import "comma_app"
 import "comma_app_state"
@@ -15,41 +15,74 @@ import "signals"
 import "ui"
 import "view"
 
+struct DropRead {
+  pick : ui::Pick
+  into_drive : Bool
+  thread : String
+  workspace : String
+  account : String
+  mut stale : Bool
+}
+
 ///|
 /// The window's drops for `bridge`: whether files are held over it now (the model told where: Home's composer lights
 /// for them), and how many drops were taken or refused (what the tests and the smoke test read).
 pub struct DropHost {
   bridge : comma_bridge::Bridge
   pub held : signals::Signal[Bool]
-  reading : Array[ui::Pick]
-  // (each reading's place: true where it goes into Drive)
-  into_drive : Array[Bool]
+  reading : Array[DropRead]
   pub mut attached : Int
   pub mut refused : Int
+}
+
+fn on_drive_route(bridge : comma_bridge::Bridge) -> Bool {
+  signals::untracked(fn() { bridge.model.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Drive)
 }
 
 ///|
 /// The host of drops for `bridge`: `root` (the window's) takes files let go anywhere on it.
 pub fn install_drops(root : view::View, bridge : comma_bridge::Bridge) -> DropHost {
-  let h = DropHost::{ bridge, held: signals::signal(false), reading: [], into_drive: [], attached: 0, refused: 0 }
-  let _ = ui::files_onto(root, held=fn(at : Option[(Double, Double)]) {
+  let h = DropHost::{ bridge, held: signals::signal(false), reading: [], attached: 0, refused: 0 }
+  let on_held = fn(at : Option[(Double, Double)]) {
     h.held.set(at is Some(_))
     // (and where, for the page whose composer lights for them: Home's)
     bridge.act(comma_app_state::AppAction::FilesHeld(at))
-  }, take=fn(_x : Double, _y : Double) -> Option[(ui::Pick) -> Unit] {
+  }
+  let _ = ui::paths_onto(root, held=on_held, take=fn(_x : Double, _y : Double) -> Option[(Array[ui::DroppedPath]) -> Unit] {
+    if !h.composing() || on_drive_route(bridge) {
+      return None
+    }
+    let thread = bridge.model.thread_now()
+    Some(fn(paths : Array[ui::DroppedPath]) {
+      h.take_paths_for(thread, paths)
+    })
+  })
+  comma_app::set_composer_path_drop(Some(fn(thread : String, paths : Array[ui::DroppedPath]) {
+    if h.composing() {
+      h.take_paths_for(thread, paths)
+    }
+  }))
+  comma_app::set_composer_files_drop(Some(fn(thread : String, files : Array[(String, Bytes)]) {
+    if h.composing() {
+      h.take_for(thread, files)
+    }
+  }))
+  let _ = ui::files_onto(root, held=on_held, take=fn(_x : Double, _y : Double) -> Option[(ui::Pick) -> Unit] {
     // (signed out there is no message to put them on: left to the host, which lets them go unread)
     if !h.composing() {
       return None
     }
-    let on_drive = signals::untracked(fn() { bridge.model.route.get() }) == comma_app_state::Route::Place(comma_app_state::Nav::Drive)
+    let on_drive = on_drive_route(bridge)
     let into_drive = comma_app::drive_takes_drops(bridge.model)
     // (Drive over a space that takes no file: let go unread, no message's attachment)
     if on_drive && !into_drive {
       return None
     }
+    let thread = bridge.model.thread_now()
+    let workspace = signals::untracked(fn() { bridge.model.ui.workspace_id.get() })
+    let account = signals::untracked(fn() { bridge.model.account.get().email })
     Some(fn(p : ui::Pick) {
-      h.reading.push(p)
-      h.into_drive.push(into_drive)
+      h.reading.push(DropRead::{ pick: p, into_drive, thread, workspace, account, stale: false })
       ui::wake_after(30.0)
     })
   })
@@ -68,54 +101,76 @@ fn DropHost::pump(self : DropHost) -> Unit {
   if self.reading.length() == 0 {
     return
   }
-  let keep : Array[ui::Pick] = []
-  let keep_where : Array[Bool] = []
-  for i, p in self.reading {
-    let drive = i < self.into_drive.length() && self.into_drive[i]
-    match signals::untracked(fn() { p.files() }) {
-      None => {
-        keep.push(p)
-        keep_where.push(drive)
-      }
-      Some(files) => {
-        let got : Array[(String, Bytes)] = []
-        for f in files {
-          got.push((f.name, f.bytes))
+  let signed_out = !self.composing()
+  let cur_ws = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
+  let cur_acct = signals::untracked(fn() { self.bridge.model.account.get().email })
+  let keep : Array[DropRead] = []
+  for r in self.reading {
+    if signed_out || (r.workspace != "" && r.workspace != cur_ws) || (r.account != "" && r.account != cur_acct) {
+      r.stale = true
+    }
+    match signals::untracked(fn() { r.pick.files() }) {
+      None => keep.push(r)
+      Some(files) =>
+        if !r.stale {
+          let got : Array[(String, Bytes)] = []
+          for f in files {
+            got.push((f.name, f.bytes))
+          }
+          if r.into_drive { self.take_into_drive(got) } else { self.take_for(r.thread, got) }
         }
-        if drive { self.take_into_drive(got) } else { self.take(got) }
-      }
     }
   }
   self.reading.clear()
-  self.into_drive.clear()
-  for i, p in keep {
-    self.reading.push(p)
-    self.into_drive.push(keep_where[i])
+  for r in keep {
+    self.reading.push(r)
   }
   if keep.length() > 0 {
     ui::wake_after(30.0)
   }
 }
 
+fn DropHost::finish_drop(self : DropHost, any : Bool, refused : Array[Refusal]) -> Unit {
+  if any {
+    self.attached = self.attached + 1
+  }
+  // (a folder's own entries are no refusal of a file: only what was a file is said)
+  let said : Array[Refusal] = []
+  for r in refused {
+    if !(r is Refusal::Folder(_)) {
+      said.push(r)
+    }
+  }
+  if said.length() > 0 {
+    self.refused = self.refused + 1
+    self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(refusal_words(said), "", comma_app_state::NoticeTone::NoticeFailed)))
+  }
+}
+
 ///|
 /// Files let go (their names and bytes: a folder's own entry named with a "/" at its end and no bytes) put on the
-/// message within its bounds.
+/// active composer's message within its bounds.
 pub fn DropHost::take(self : DropHost, files : Array[(String, Bytes)]) -> Unit {
-  take_files(self.bridge, files, fn(any : Bool, refused : Array[Refusal]) {
-    if any {
-      self.attached = self.attached + 1
-    }
-    // (a folder's own entries are no refusal of a file: only what was a file is said)
-    let said : Array[Refusal] = []
-    for r in refused {
-      if !(r is Refusal::Folder(_)) {
-        said.push(r)
-      }
-    }
-    if said.length() > 0 {
-      self.refused = self.refused + 1
-      self.bridge.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(refusal_words(said), "", comma_app_state::NoticeTone::NoticeFailed)))
-    }
+  self.take_for(self.bridge.model.thread_now(), files)
+}
+
+///|
+/// Files let go (raw bytes) explicitly bound to `thread`.
+pub fn DropHost::take_for(self : DropHost, thread : String, files : Array[(String, Bytes)]) -> Unit {
+  self.held.set(false)
+  self.bridge.act(comma_app_state::AppAction::FilesHeld(None))
+  take_files_for(self.bridge, thread, files, fn(any : Bool, refused : Array[Refusal]) {
+    self.finish_drop(any, refused)
+  })
+}
+
+///|
+/// Local file paths let go from the OS file manager, explicitly bound to `thread` (zero-copy streaming upload).
+pub fn DropHost::take_paths_for(self : DropHost, thread : String, paths : Array[ui::DroppedPath]) -> Unit {
+  self.held.set(false)
+  self.bridge.act(comma_app_state::AppAction::FilesHeld(None))
+  take_dropped_paths(self.bridge, thread, paths, fn(any : Bool, refused : Array[Refusal]) {
+    self.finish_drop(any, refused)
   })
 }
 

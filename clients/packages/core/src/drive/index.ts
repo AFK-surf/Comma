@@ -83,7 +83,8 @@ const MAX_FILES = 50_000;
 const MAX_HISTORY = 500;
 const READ_MAX = 256 * 1024 * 1024;
 const RANGE = 10_000_000;
-const HOSTED_READ_MAX = 10_000_000;
+const HOSTED_READ_MAX = 50 * 1024 * 1024;
+const HOSTED_UPLOAD_MAX = 50 * 1024 * 1024;
 const WRITE_MAX = 10_000_000;
 
 const hostedTreeSchema = lazySchema(() =>
@@ -97,10 +98,13 @@ const hostedTreeSchema = lazySchema(() =>
             kind: z.string(),
             size: z.number().nullable().optional(),
             modified_at: z.number().nullable().optional(),
+            etag: z.string().nullable().optional(),
           })
           .strip()
       ),
       truncated: z.boolean().optional(),
+      next_cursor: z.string().nullable().optional(),
+      writable: z.boolean().optional(),
     })
     .strip()
 );
@@ -171,6 +175,8 @@ export class DriveFiles {
   #nodeFiles: DriveFile[] = [];
   #devices: DriveDevice[] = [];
   #hosted = empty;
+  #hostedWritable = false;
+  #hostedWorkspaceId: string | null = null;
   #system: { groupId: string; files: DriveFile[] } | null = null;
   #taskFiles: { groupId: string; files: DriveFile[] } | null = null;
   /** The device whose copies are listed; null: this one. */
@@ -223,8 +229,11 @@ export class DriveFiles {
       run: (node, op, input) => this.#run(node, op, input),
       node: this.#node,
       desktop: ctx.host.desktop,
+      uploadHosted: (groupId, space, path, bytes) =>
+        this.#uploadHosted(groupId, space, path, bytes),
       changed: () => this.#changed(),
       imported: () => this.#wake("change"),
+      importedHosted: () => this.#wake("refresh"),
       fork: (work) => void ctx.runner.fork(work),
     });
     ctx.kernel.source("drive", {
@@ -255,6 +264,8 @@ export class DriveFiles {
       this.#loadEpoch += 1;
       this.#stopAutoAdopt();
       this.#hosted = empty;
+      this.#hostedWritable = false;
+      this.#hostedWorkspaceId = null;
       this.#system = null;
       this.#taskFiles = null;
       this.#history = [];
@@ -386,10 +397,22 @@ export class DriveFiles {
         doing: true,
         run: (p) => {
           const ids = fileIds(p);
-          return changing(
-            Effect.forEach(ids, (id) => this.#delete(id), { discard: true }).pipe(
-              Effect.as(null)
+          const rawHashes = (p as { expectedHashes?: unknown } | null)?.expectedHashes;
+          let expectedHashes: Record<string, string> | undefined;
+          if (rawHashes !== undefined) {
+            if (
+              !rawHashes ||
+              typeof rawHashes !== "object" ||
+              Array.isArray(rawHashes) ||
+              !Object.values(rawHashes).every((v) => typeof v === "string")
             )
+              throw CoreError.invalid("expectedHashes is a map of file id to hash");
+            expectedHashes = rawHashes as Record<string, string>;
+          }
+          return changing(
+            Effect.forEach(ids, (id) => this.#delete(id, expectedHashes?.[id]), {
+              discard: true,
+            }).pipe(Effect.as(null))
           );
         },
       },
@@ -573,31 +596,53 @@ export class DriveFiles {
         doing: true,
         run: (p) => {
           const space = text(p, "space");
-          const { folderPath, files } = (p ?? {}) as {
+          const { folderPath, workspaceId, files } = (p ?? {}) as {
             folderPath?: unknown;
+            workspaceId?: unknown;
             files?: unknown;
           };
           if (
             (folderPath !== undefined && typeof folderPath !== "string") ||
+            (workspaceId !== undefined &&
+              (typeof workspaceId !== "string" || workspaceId === "")) ||
             !Array.isArray(files) ||
             files.length === 0 ||
             files.length > 1000 ||
             !files.every(
               (
                 file: unknown
-              ): file is { ref: string; name: string; relativeDir?: string } => {
+              ): file is
+                | { ref: string; name: string; relativeDir?: string }
+                | { bytes: Uint8Array; name: string; relativeDir?: string } => {
                 const f = file as Record<string, unknown> | null;
+                if (
+                  !f ||
+                  typeof f.name !== "string" ||
+                  f.name === "" ||
+                  (f.relativeDir !== undefined && typeof f.relativeDir !== "string")
+                )
+                  return false;
+                if (typeof f.ref === "string" && f.ref !== "") return true;
                 return (
-                  typeof f?.ref === "string" &&
-                  f.ref !== "" &&
-                  typeof f.name === "string" &&
-                  f.name !== "" &&
-                  (f.relativeDir === undefined || typeof f.relativeDir === "string")
+                  f.bytes instanceof Uint8Array && f.bytes.length <= HOSTED_UPLOAD_MAX
                 );
               }
             )
           )
-            throw CoreError.invalid("files are staged files with names");
+            throw CoreError.invalid("files are staged files or bytes with names");
+          if (workspaceId !== undefined) {
+            const activeWorkspaceId = this.#activeWorkspaceId();
+            if (
+              !activeWorkspaceId ||
+              activeWorkspaceId !== workspaceId ||
+              (!this.#useNode &&
+                space === HOSTED_SPACE &&
+                this.#hostedWorkspaceId !== workspaceId)
+            )
+              return Effect.fail(
+                new CoreError("cancelled", "Upload cancelled on workspace switch.")
+              );
+          }
           return this.#transfers.upload(space, folderPath || undefined, files);
         },
       },
@@ -724,6 +769,8 @@ export class DriveFiles {
     this.#loadEpoch += 1;
     this.#stopAutoAdopt();
     this.#hosted = empty;
+    this.#hostedWritable = false;
+    this.#hostedWorkspaceId = null;
     this.#system = null;
     this.#taskFiles = null;
     this.#nodeFiles = [];
@@ -860,8 +907,7 @@ export class DriveFiles {
       if (workspace) {
         this.#hydrateFromDoc(account.value, workspace);
         const reads: Effect.Effect<void>[] = [];
-        if (!useNode)
-          reads.push(this.#loadHosted(account.value, workspace.groupId, epoch));
+        if (!useNode) reads.push(this.#loadHosted(account.value, workspace, epoch));
         reads.push(
           this.#loadSystem(account.value, workspace.id, workspace.groupId, epoch)
         );
@@ -871,6 +917,8 @@ export class DriveFiles {
         this.#saveToDoc(account.value, workspace.id, workspace.groupId);
       } else if (resolved.status === "ready") {
         this.#hosted = empty;
+        this.#hostedWritable = false;
+        this.#hostedWorkspaceId = null;
         this.#system = null;
         this.#taskFiles = null;
       }
@@ -1117,55 +1165,99 @@ export class DriveFiles {
     });
   }
 
-  #loadHosted(account: Account, groupId: string, epoch: number): Effect.Effect<void> {
-    return this.#ctx.api
-      .request(
-        account,
-        "GET",
-        route`/v1/comma/groups/${groupId}/drive/tree`,
-        hostedTreeSchema
-      )
-      .pipe(
-        Effect.map((tree) => {
-          if (epoch !== this.#loadEpoch) return;
-          this.#hosted = share(this.#hosted, {
-            spaces: [
-              {
-                id: HOSTED_SPACE,
-                name: "Drive",
-                remote: true,
-                writable: false,
-                synced: true,
-              },
-            ],
-            files: tree.entries.flatMap((entry): DriveFile[] => {
-              if (entry.kind !== "file") return [];
-              const slash = entry.path.lastIndexOf("/");
-              const modifiedAt = (entry.modified_at ?? 0) * 1000;
-              const size = entry.size ?? 0;
-              return [
-                {
-                  // The listing names no content root; size and time stand in for it.
-                  contentsHash: `${size}:${modifiedAt}`,
-                  deviceId: "",
-                  id: driveFileIdFor(HOSTED_SPACE, entry.path),
-                  modifiedAt,
-                  name: entry.name,
-                  sizeBytes: size,
-                  spaceId: HOSTED_SPACE,
-                  writable: false,
-                  ...(slash === -1 ? {} : { folderPath: entry.path.slice(0, slash) }),
-                },
-              ];
-            }),
+  #loadHosted(
+    account: Account,
+    workspace: {
+      id: string;
+      groupId: string;
+      kind?: string | undefined;
+      name: string;
+      orgName?: string | null | undefined;
+    },
+    epoch: number
+  ): Effect.Effect<void> {
+    const spaceName =
+      workspace.kind === "team"
+        ? workspace.orgName || workspace.name || "Drive"
+        : "Drive";
+    return Effect.gen({ self: this }, function* () {
+      const files: DriveFile[] = [];
+      let cursor = "";
+      let writable = false;
+      let truncated = false;
+      while (files.length < MAX_FILES) {
+        const path = cursor
+          ? `${route`/v1/comma/groups/${workspace.groupId}/drive/tree`}?cursor=${encodeURIComponent(cursor)}`
+          : route`/v1/comma/groups/${workspace.groupId}/drive/tree`;
+        const tree = yield* this.#ctx.api.request(
+          account,
+          "GET",
+          path,
+          hostedTreeSchema
+        );
+        if (epoch !== this.#loadEpoch) return;
+        writable = tree.writable === true;
+        for (const entry of tree.entries) {
+          if (entry.kind !== "file") continue;
+          if (files.length >= MAX_FILES) {
+            truncated = true;
+            break;
+          }
+          const slash = entry.path.lastIndexOf("/");
+          const modifiedAt = (entry.modified_at ?? 0) * 1000;
+          const size = entry.size ?? 0;
+          files.push({
+            // Organization Drive returns an ETag; legacy hosted replicas fall back to size and time.
+            contentsHash: entry.etag ?? `${size}:${modifiedAt}`,
+            deviceId: "",
+            id: driveFileIdFor(HOSTED_SPACE, entry.path),
+            modifiedAt,
+            name: entry.name,
+            sizeBytes: size,
+            spaceId: HOSTED_SPACE,
+            writable,
+            ...(slash === -1 ? {} : { folderPath: entry.path.slice(0, slash) }),
           });
-        }),
-        Effect.catch(() =>
-          Effect.sync(() => {
-            if (epoch === this.#loadEpoch) this.#hosted = empty;
-          })
-        )
-      );
+        }
+        const nextCursor = tree.next_cursor ?? "";
+        if (!nextCursor) {
+          truncated = truncated || tree.truncated === true;
+          break;
+        }
+        if (nextCursor === cursor || files.length >= MAX_FILES) {
+          truncated = true;
+          break;
+        }
+        cursor = nextCursor;
+      }
+      if (epoch !== this.#loadEpoch) return;
+      this.#hostedWritable = writable;
+      this.#hostedWorkspaceId = workspace.id;
+      this.#hosted = share(this.#hosted, {
+        spaces: [
+          {
+            id: HOSTED_SPACE,
+            name: spaceName,
+            remote: true,
+            writable,
+            synced: true,
+            workspaceId: workspace.id,
+            ...(truncated ? { truncated: true } : {}),
+          },
+        ],
+        files,
+      });
+    }).pipe(
+      Effect.catch(() =>
+        Effect.sync(() => {
+          if (epoch === this.#loadEpoch) {
+            this.#hosted = empty;
+            this.#hostedWritable = false;
+            this.#hostedWorkspaceId = null;
+          }
+        })
+      )
+    );
   }
 
   #docName(workspaceId: string): string {
@@ -1198,8 +1290,13 @@ export class DriveFiles {
       taskFiles?: { groupId: string; files: DriveFile[] } | null;
     }>(this.#docName(workspace.id))?.value;
     if (!saved || saved.groupId !== workspace.groupId) return;
-    if (!this.#useNode && saved.hosted && saved.hosted.spaces.length > 0)
+    if (!this.#useNode && saved.hosted && saved.hosted.spaces.length > 0) {
       this.#hosted = share(this.#hosted, saved.hosted);
+      this.#hostedWritable = saved.hosted.spaces.some(
+        (space) => space.id === HOSTED_SPACE && space.writable === true
+      );
+      this.#hostedWorkspaceId = workspace.id;
+    }
     if (saved.system && saved.system.groupId === workspace.groupId)
       this.#system = share(this.#system, saved.system);
     if (saved.taskFiles && saved.taskFiles.groupId === workspace.groupId)
@@ -1271,7 +1368,7 @@ export class DriveFiles {
   }
 
   #requireNode(): Effect.Effect<LocalDrivePorts, CoreError> {
-    return this.#node
+    return this.#node && this.#useNode
       ? Effect.succeed(this.#node)
       : Effect.fail(new CoreError("unavailable", "This Drive is read-only here."));
   }
@@ -1298,6 +1395,12 @@ export class DriveFiles {
   }
 
   #writable(space: string): Effect.Effect<void, CoreError> {
+    if (!this.#useNode && space === HOSTED_SPACE && this.#hostedWritable)
+      return Effect.void;
+    if (!this.#useNode)
+      return Effect.fail(
+        new CoreError("read_only", "This Drive space is read-only on this device.")
+      );
     const state = this.#state;
     const known = state?.spaces.find((entry) => entry.id === space);
     const defaultSource =
@@ -1347,7 +1450,7 @@ export class DriveFiles {
     );
   }
 
-  #delete(id: string): Effect.Effect<void, CoreError> {
+  #delete(id: string, expectedHash?: string): Effect.Effect<void, CoreError> {
     return Effect.gen({ self: this }, function* () {
       const file = this.#file(id);
       if (!file)
@@ -1358,6 +1461,34 @@ export class DriveFiles {
         const account = yield* this.#ctx.session.account();
         this.#serverDue = true;
         return yield* deleteSystemFile(this.#ctx, account, file);
+      }
+      if (this.#hostedFile(file) && this.#hostedWritable) {
+        yield* this.#writable(file.spaceId);
+        const groupId = this.#hostedGroup();
+        if (!groupId)
+          return yield* Effect.fail(
+            new CoreError("unavailable", "This Drive is read-only here.")
+          );
+        const account = yield* this.#ctx.session.account();
+        const etag = expectedHash ?? file.contentsHash;
+        const query = etag
+          ? `path=${encodeURIComponent(fullPath(file))}&expected_etag=${encodeURIComponent(etag)}`
+          : `path=${encodeURIComponent(fullPath(file))}`;
+        this.#serverDue = true;
+        yield* this.#ctx.api
+          .raw(
+            account,
+            "DELETE",
+            `${route`/v1/comma/groups/${groupId}/drive/file`}?${query}`
+          )
+          .pipe(
+            Effect.tapError((error) =>
+              error.code === "changed" || error.status === 409
+                ? Effect.sync(() => this.#wake("refresh"))
+                : Effect.void
+            )
+          );
+        return;
       }
       const { node } = yield* this.#nodeFile(id);
       yield* this.#writable(file.spaceId);
@@ -1593,6 +1724,11 @@ export class DriveFiles {
     return resolved.status === "ready" ? (resolved.workspace?.groupId ?? "") : "";
   }
 
+  #activeWorkspaceId(): string {
+    const resolved = this.#workspaces.resolve("");
+    return resolved.status === "ready" ? (resolved.workspace?.id ?? "") : "";
+  }
+
   #putSystem(file: DriveFile): void {
     if (!this.#system) return;
     this.#system = {
@@ -1600,6 +1736,40 @@ export class DriveFiles {
       files: this.#system.files.map((entry) => (entry.id === file.id ? file : entry)),
     };
     this.#changed();
+  }
+
+  #uploadHosted(
+    groupId: string,
+    space: string,
+    path: string,
+    bytes: Uint8Array,
+    expectedHash?: string
+  ): Effect.Effect<void, CoreError> {
+    return Effect.gen({ self: this }, function* () {
+      if (space !== HOSTED_SPACE || this.#useNode || !this.#hostedWritable)
+        return yield* Effect.fail(
+          new CoreError("read_only", "This Drive space is read-only on this device.")
+        );
+      if (bytes.length > HOSTED_UPLOAD_MAX)
+        return yield* Effect.fail(
+          new CoreError("too_large", "This file is too large to upload here.")
+        );
+      const account = yield* this.#ctx.session.account();
+      const query = expectedHash
+        ? `path=${encodeURIComponent(path)}&expected_etag=${encodeURIComponent(expectedHash)}`
+        : `path=${encodeURIComponent(path)}`;
+      yield* this.#ctx.api.raw(
+        account,
+        "PUT",
+        `${route`/v1/comma/groups/${groupId}/drive/file`}?${query}`,
+        {
+          headers: [["content-type", "application/octet-stream"]],
+          body: bytes,
+          timeoutMs: 120_000,
+        }
+      );
+      this.#serverDue = true;
+    });
   }
 
   #write(
@@ -1658,6 +1828,16 @@ export class DriveFiles {
             : {}),
         });
         return { file: file.id };
+      }
+      if (!this.#useNode && space === HOSTED_SPACE && this.#hostedWritable) {
+        yield* this.#writable(space);
+        const groupId = this.#hostedGroup();
+        if (!groupId)
+          return yield* Effect.fail(
+            new CoreError("unavailable", "This Drive is read-only here.")
+          );
+        yield* this.#uploadHosted(groupId, space, path, bytes, expectedHash);
+        return { file: driveFileIdFor(space, path) };
       }
       const node = yield* this.#requireNode();
       yield* this.#writable(space);

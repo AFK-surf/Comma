@@ -26,6 +26,7 @@ import {
   type ConversationFileSource,
 } from "../../runtime-files/fileSources";
 import type { ChatParticipantStatus } from "@comma/core/chat";
+import type { SessionBrowserBinding } from "@comma/core/contract";
 import { filePreviewKind } from "../file-preview/FilePreviewContent";
 import { focusScreenWindow } from "../remote-screen/screenWindows";
 
@@ -180,7 +181,20 @@ export type ChatSidebarMailPreview = {
   workspaceId: string;
 };
 
+/**
+ * An agent's cloud browser docked as a tab: one per browser (`id`, `agentBrowserId`). `conversationId` and
+ * `participantId` name whose browser it is, so the tab can ask the core to read it again.
+ */
+export type ChatSidebarAgentBrowserPage = {
+  id: string;
+  workspaceId: string;
+  binding: SessionBrowserBinding;
+  conversationId: string;
+  participantId?: string | undefined;
+};
+
 export type ChatSidebarSurface =
+  | "agentBrowser"
   | "app"
   | "browser"
   | "chat"
@@ -214,6 +228,8 @@ export type ChatSidebarSession = {
   activeStillfailPreviewId?: string | undefined;
   mailPreviews?: ChatSidebarMailPreview[];
   activeMailPreviewId?: string | undefined;
+  agentBrowsers?: ChatSidebarAgentBrowserPage[];
+  activeAgentBrowserId?: string | undefined;
   /** Tabs the reader pinned, by tab id, in the order they were pinned: they lead the strip. */
   pinnedTabIds?: string[] | undefined;
 };
@@ -238,6 +254,8 @@ export type ChatSidebarContextValue = {
   closeAppPage: (host: ChatSidebarHost, pageId: string) => void;
   closeStillfailPreview: (host: ChatSidebarHost, previewId: string) => void;
   closeMailPreview: (host: ChatSidebarHost, previewId: string) => void;
+  /** Closes an agent browser's tab; the browser itself keeps running. */
+  closeAgentBrowser: (host: ChatSidebarHost, id: string) => void;
   /** Opens a web page's address again in a new tab right after it, and selects it. */
   duplicateBrowserPage: (host: ChatSidebarHost, pageId: string) => void;
   getNativeBrowserCapacityBlockedEpoch: (sessionId: string) => number | undefined;
@@ -281,6 +299,8 @@ export type ChatSidebarContextValue = {
   ) => void;
   /** Opens (or focuses) an Outlook/Gmail email preview tab. */
   openMailPreview: (host: ChatSidebarHost, preview: ChatSidebarMailPreview) => void;
+  /** Docks an agent's browser as a tab (or shows its tab), and opens the sidebar. */
+  openAgentBrowser: (host: ChatSidebarHost, page: ChatSidebarAgentBrowserPage) => void;
   registerHost: (
     host: ChatSidebarHost,
     options?: { commaCenter?: boolean | undefined; owner?: object | undefined }
@@ -309,6 +329,7 @@ export type ChatSidebarContextValue = {
     title: string
   ) => void;
   selectMailPreview: (host: ChatSidebarHost, previewId: string) => void;
+  selectAgentBrowser: (host: ChatSidebarHost, id: string) => void;
   updateMailPreviewTitle: (
     host: ChatSidebarHost,
     previewId: string,
@@ -383,6 +404,7 @@ const emptySession = (): ChatSidebarSession => ({
   appPages: [],
   stillfailPreviews: [],
   mailPreviews: [],
+  agentBrowsers: [],
 });
 
 export function activeSidebarChat(session: ChatSidebarSession | undefined) {
@@ -1269,7 +1291,8 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
           !session.changesPages?.length &&
           !session.appPages?.length &&
           !session.stillfailPreviews?.length &&
-          !session.mailPreviews?.length
+          !session.mailPreviews?.length &&
+          !session.agentBrowsers?.length
         ) {
           touchSidebarSession(sessions, key, emptySession());
           return finishSidebarTabClose(current, sessions, host);
@@ -1805,6 +1828,78 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  const openAgentBrowser = useCallback<ChatSidebarContextValue["openAgentBrowser"]>(
+    (host, page) => {
+      setRegistry((current) => {
+        const sessions = updateSidebarSession(current.sessions, host, (session) => {
+          const existing = session.agentBrowsers ?? [];
+          return {
+            ...session,
+            activeSurface: "agentBrowser",
+            activeAgentBrowserId: page.id,
+            agentBrowsers: existing.some((item) => item.id === page.id)
+              ? existing.map((item) => (item.id === page.id ? page : item))
+              : [...existing, page],
+          };
+        });
+        return {
+          ...current,
+          activeHost: current.activeHost ?? host,
+          sessions,
+          openSessionKeys: openSidebarSession(current.openSessionKeys, sessions, host),
+        };
+      });
+    },
+    []
+  );
+
+  const selectAgentBrowser = useCallback<ChatSidebarContextValue["selectAgentBrowser"]>(
+    (host, id) => {
+      setRegistry((current) => {
+        const key = chatSidebarHostKey(host);
+        const session = current.sessions.get(key);
+        if (!session?.agentBrowsers?.some((item) => item.id === id)) return current;
+        const sessions = new Map(current.sessions);
+        touchSidebarSession(sessions, key, {
+          ...session,
+          activeSurface: "agentBrowser",
+          activeAgentBrowserId: id,
+        });
+        return { ...current, sessions };
+      });
+    },
+    []
+  );
+
+  const closeAgentBrowser = useCallback<ChatSidebarContextValue["closeAgentBrowser"]>(
+    (host, id) => {
+      setRegistry((current) => {
+        const key = chatSidebarHostKey(host);
+        const session = current.sessions.get(key);
+        const index = session?.agentBrowsers?.findIndex((item) => item.id === id) ?? -1;
+        if (!session || index < 0) return current;
+        const agentBrowsers = session.agentBrowsers!.filter((item) => item.id !== id);
+        const closingActive =
+          session.activeSurface === "agentBrowser" &&
+          session.activeAgentBrowserId === id;
+        const sessions = new Map(current.sessions);
+        touchSidebarSession(sessions, key, {
+          ...session,
+          agentBrowsers,
+          activeAgentBrowserId:
+            session.activeAgentBrowserId === id
+              ? agentBrowsers[Math.min(index, agentBrowsers.length - 1)]?.id
+              : session.activeAgentBrowserId,
+          // The sidebar falls through to what else it holds; with nothing left, finishing the close shuts it.
+          activeSurface:
+            closingActive && !agentBrowsers.length ? "chat" : session.activeSurface,
+        });
+        return finishSidebarTabClose(current, sessions, host);
+      });
+    },
+    []
+  );
+
   const selectHistoryPage = useCallback<ChatSidebarContextValue["selectHistoryPage"]>(
     (host, pageId) => {
       setRegistry((current) => {
@@ -1925,6 +2020,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       closeAppPage,
       closeStillfailPreview,
       closeMailPreview,
+      closeAgentBrowser,
       duplicateBrowserPage,
       getActiveHost,
       getSessionForHost,
@@ -1941,6 +2037,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       openApp,
       openStillfailPreview,
       openMailPreview,
+      openAgentBrowser,
       registerHost,
       registerPendingHost,
       recordNativeBrowserState,
@@ -1953,6 +2050,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       selectAppPage,
       selectStillfailPreview,
       selectMailPreview,
+      selectAgentBrowser,
       setTabPinned,
       toggle,
       toggleActive,
@@ -1973,6 +2071,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       closeAppPage,
       closeStillfailPreview,
       closeMailPreview,
+      closeAgentBrowser,
       duplicateBrowserPage,
       getActiveHost,
       getSessionForHost,
@@ -1989,6 +2088,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       openApp,
       openStillfailPreview,
       openMailPreview,
+      openAgentBrowser,
       registerHost,
       registerPendingHost,
       recordNativeBrowserState,
@@ -2001,6 +2101,7 @@ export function ChatSidebarProvider({ children }: { children: ReactNode }) {
       selectAppPage,
       selectStillfailPreview,
       selectMailPreview,
+      selectAgentBrowser,
       setTabPinned,
       toggle,
       toggleActive,
@@ -2248,7 +2349,8 @@ function closeBrowserPageInRegistry(
     !session.changesPages?.length &&
     !session.appPages?.length &&
     !session.stillfailPreviews?.length &&
-    !session.mailPreviews?.length
+    !session.mailPreviews?.length &&
+    !session.agentBrowsers?.length
   ) {
     touchSidebarSession(sessions, key, emptySession());
     return finishSidebarTabCloseForKey(current, sessions, key);
@@ -2447,7 +2549,8 @@ function finishSidebarTabCloseForKey(
       (session.changesPages?.length ?? 0) > 0 ||
       (session.appPages?.length ?? 0) > 0 ||
       (session.stillfailPreviews?.length ?? 0) > 0 ||
-      (session.mailPreviews?.length ?? 0) > 0);
+      (session.mailPreviews?.length ?? 0) > 0 ||
+      (session.agentBrowsers?.length ?? 0) > 0);
   if (hasTabs || !current.openSessionKeys.has(key)) return { ...current, sessions };
   const openSessionKeys = new Set(current.openSessionKeys);
   openSessionKeys.delete(key);
@@ -2631,7 +2734,8 @@ function limitBrowserPageSessions(
       !session.changesPages?.length &&
       !session.appPages?.length &&
       !session.stillfailPreviews?.length &&
-      !session.mailPreviews?.length
+      !session.mailPreviews?.length &&
+      !session.agentBrowsers?.length
     ) {
       sessions.delete(hostKey);
       continue;

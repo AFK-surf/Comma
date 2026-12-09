@@ -1,0 +1,525 @@
+// Desktop Voice Call (`comma.voice.v1`) protocol frames, bounds, and CJK caption normalization.
+// Matches `docs/messaging-voice.md`, `clients/packages/core/src/voice-call.ts`, and
+// `clients/packages/app/src/components/voice/captionText.ts`.
+
+import "json"
+
+pub let VOICE_SUBPROTOCOL : String = "comma.voice.v1"
+
+pub let VOICE_AUDIO_FORMAT : String = "pcm16_24k"
+
+pub let VOICE_SAMPLE_RATE : Int = 24000
+
+pub let VOICE_CLIENT : String = "comma-desktop/1"
+
+pub let MAX_VOICE_FRAME_BYTES : Int = 16384
+
+pub let VOICE_KEY_TTL_MS : Int64 = 3600000L
+
+pub let VOICE_MAX_TRANSCRIPTS : Int = 40
+
+pub let VOICE_MAX_TRANSCRIPT_CHARS : Int = 2000
+
+pub let VOICE_MAX_FINISHED_DELEGATIONS : Int = 8
+
+pub let VOICE_MAX_STRING : Int = 256
+
+pub let VOICE_MAX_TEXT : Int = 1000
+
+pub let VOICE_MAX_TOKEN : Int = 4096
+
+///|
+/// Formats Unix epoch milliseconds as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.sssZ`), matching `new Date(ms).toISOString()`.
+pub fn format_utc_iso_ms(ms : Int64) -> String {
+  let clamped = if ms < 0L { 0L } else { ms }
+  let total_secs = clamped / 1000L
+  let millis = (clamped % 1000L).to_int()
+  let days = total_secs / 86400L
+  let rem = total_secs % 86400L
+  let hour = (rem / 3600L).to_int()
+  let minute = ((rem % 3600L) / 60L).to_int()
+  let second = (rem % 60L).to_int()
+  let z = days + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let y = yoe + era * 400L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let day = (doy - (153L * mp + 2L) / 5L + 1L).to_int()
+  let month = (mp + (if mp < 10L { 3L } else { -9L })).to_int()
+  let year = (y + (if month <= 2 { 1L } else { 0L })).to_int()
+  pad_int(year, 4) + "-" + pad_int(month, 2) + "-" + pad_int(day, 2) + "T" + pad_int(hour, 2) + ":" + pad_int(minute, 2) + ":" + pad_int(second, 2) + "." + pad_int(millis, 3) + "Z"
+}
+
+fn pad_int(v : Int, width : Int) -> String {
+  let s = v.to_string()
+  if s.length() >= width {
+    return s
+  }
+  let sb = StringBuilder::new()
+  for _i in 0..<(width - s.length()) {
+    sb.write_string("0")
+  }
+  sb.write_string(s)
+  sb.to_string()
+}
+
+///|
+/// Request body for minting a temporary desktop voice call API key (`POST .../voice-api-keys`).
+pub fn voice_call_key_create_body(name : String, expires_at_ms : Int64) -> json::Json {
+  jobj([
+    ("name", jstr(name)),
+    ("expires_at", jstr(format_utc_iso_ms(expires_at_ms))),
+  ])
+}
+
+///|
+/// Audio quality statistics reported by the desktop audio layer (`VoiceCallAudioStats` in `contract.ts`).
+#derive(Eq, Debug)
+pub struct VoiceCallAudioStats {
+  pub underruns : Int
+  pub buffer_ms : Int
+  pub jitter_ms : Int
+}
+
+pub fn voice_call_audio_stats_zero() -> VoiceCallAudioStats {
+  VoiceCallAudioStats::{ underruns: 0, buffer_ms: 0, jitter_ms: 0 }
+}
+
+pub fn encode_voice_start(audio_format : String, client : String) -> String {
+  encode(jobj([
+    ("type", jstr("session.start")),
+    ("audio_format", jstr(audio_format)),
+    ("client", jstr(client)),
+  ]))
+}
+
+pub fn encode_voice_resume(resume_token : String, audio_format : String, client : String) -> String {
+  encode(jobj([
+    ("type", jstr("session.resume")),
+    ("resume_token", jstr(resume_token)),
+    ("audio_format", jstr(audio_format)),
+    ("client", jstr(client)),
+  ]))
+}
+
+pub fn encode_voice_end() -> String {
+  encode(jobj([("type", jstr("session.end"))]))
+}
+
+pub fn encode_voice_output_played(name : String) -> String {
+  encode(jobj([
+    ("type", jstr("output.played")),
+    ("name", jstr(name)),
+  ]))
+}
+
+pub fn encode_voice_client_metrics(s : VoiceCallAudioStats) -> String {
+  let underruns = if s.underruns < 0 { 0 } else if s.underruns > 1000000 { 1000000 } else { s.underruns }
+  let jitter_ms = if s.jitter_ms < 0 { 0 } else if s.jitter_ms > 60000 { 60000 } else { s.jitter_ms }
+  let buffer_ms = if s.buffer_ms < 0 { 0 } else if s.buffer_ms > 60000 { 60000 } else { s.buffer_ms }
+  encode(jobj([
+    ("type", jstr("client.metrics")),
+    ("underruns", jint(underruns.to_int64())),
+    ("jitter_ms", jint(jitter_ms.to_int64())),
+    ("buffer_ms", jint(buffer_ms.to_int64())),
+  ]))
+}
+
+#derive(Eq, Debug)
+pub struct VoiceDelegationUpdate {
+  pub id : String
+  pub status : String
+  pub summary : Option[String]
+  pub task_id : Option[String]
+  pub task_title : Option[String]
+}
+
+#derive(Eq, Debug)
+pub enum VoiceServerFrame {
+  // resume_token, agent_name, router_call, resumed
+  SessionStarted(Option[String], Option[String], Option[Bool], Bool)
+  // agent_name, router_call
+  CallIdentity(Option[String], Option[Bool])
+  CallState(String)
+  DelegationUpdated(VoiceDelegationUpdate)
+  // role ("caller" | "agent"), text, final
+  Transcript(String, String, Bool)
+  OutputMark(String)
+  OutputClear
+  SessionEnded(Option[String])
+  Unknown(String)
+}
+
+///|
+/// Truncates a UTF-8 string to at most `max_chars` Unicode scalar values, never splitting a UTF-8 sequence.
+pub fn voice_bound_str(s : String, max_chars : Int) -> String {
+  if max_chars <= 0 {
+    return ""
+  }
+  let mut count = 0
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let b = s.code_unit_at(i)
+    let step = if b < 0x80 {
+      1
+    } else if b < 0xE0 {
+      2
+    } else if b < 0xF0 {
+      3
+    } else {
+      4
+    }
+    if count >= max_chars {
+      return s.slice(0, i)
+    }
+    count = count + 1
+    i = if i + step <= n { i + step } else { n }
+  }
+  s
+}
+
+///|
+/// Keeps the trailing `max_chars` Unicode scalar values of `s`, never splitting a UTF-8 sequence.
+pub fn voice_tail_str(s : String, max_chars : Int) -> String {
+  if max_chars <= 0 {
+    return ""
+  }
+  let starts : Array[Int] = []
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    starts.push(i)
+    let b = s.code_unit_at(i)
+    let step = if b < 0x80 {
+      1
+    } else if b < 0xE0 {
+      2
+    } else if b < 0xF0 {
+      3
+    } else {
+      4
+    }
+    i = if i + step <= n { i + step } else { n }
+  }
+  if starts.length() <= max_chars {
+    return s
+  }
+  s.slice(starts[starts.length() - max_chars], n)
+}
+
+fn opt_non_empty(v : json::Json, key : String, max_chars : Int) -> Option[String] {
+  match v.get_str(key) {
+    Some(s) => if s.length() > 0 { Some(voice_bound_str(s, max_chars)) } else { None }
+    None => None
+  }
+}
+
+///|
+/// Decodes one JSON text frame from the `comma.voice.v1` server (`None` if malformed or invalid).
+pub fn decode_voice_server_frame(text : String) -> Option[VoiceServerFrame] {
+  let v = match json::parse(text) {
+    Ok(j) => j
+    Err(_) => return None
+  }
+  match v {
+    json::Json::Object(_) => ()
+    _ => return None
+  }
+  let kind = match v.get_str("type") {
+    Some(t) => t
+    None => return None
+  }
+  match kind {
+    "session.started" => {
+      let token = opt_non_empty(v, "resume_token", VOICE_MAX_TOKEN)
+      let agent_name = opt_non_empty(v, "agent_name", VOICE_MAX_STRING)
+      let router_call = v.get_bool("router_call")
+      let resumed = v.get_bool("resumed").unwrap_or(false)
+      Some(VoiceServerFrame::SessionStarted(token, agent_name, router_call, resumed))
+    }
+    "call.identity" => {
+      let agent_name = opt_non_empty(v, "agent_name", VOICE_MAX_STRING)
+      let router_call = v.get_bool("router_call")
+      Some(VoiceServerFrame::CallIdentity(agent_name, router_call))
+    }
+    "call.state" => {
+      let st = match v.get_str("state") {
+        Some("listening") | Some("speaking") | Some("thinking") | Some("working") => v.get_str("state").unwrap_or("")
+        _ => return None
+      }
+      Some(VoiceServerFrame::CallState(st))
+    }
+    "delegation.updated" => {
+      let id = match opt_non_empty(v, "delegation_id", VOICE_MAX_STRING) {
+        Some(x) => x
+        None => return None
+      }
+      let status = match v.get_str("status") {
+        Some("started") | Some("progress") | Some("done") | Some("failed") => v.get_str("status").unwrap_or("")
+        _ => return None
+      }
+      Some(VoiceServerFrame::DelegationUpdated(VoiceDelegationUpdate::{
+        id,
+        status,
+        summary: opt_non_empty(v, "summary", VOICE_MAX_TEXT),
+        task_id: opt_non_empty(v, "task_id", VOICE_MAX_STRING),
+        task_title: opt_non_empty(v, "task_title", VOICE_MAX_STRING),
+      }))
+    }
+    "transcript" => {
+      let role = match v.get_str("role") {
+        Some("caller") | Some("agent") => v.get_str("role").unwrap_or("")
+        _ => return None
+      }
+      let body = match v.get_str("text") {
+        Some(t) => if t.length() > 0 { t } else { return None }
+        None => return None
+      }
+      let is_final = match v.get_bool("final") {
+        Some(false) => false
+        _ => true
+      }
+      Some(VoiceServerFrame::Transcript(role, body, is_final))
+    }
+    "output.mark" => {
+      let name = match opt_non_empty(v, "name", VOICE_MAX_STRING) {
+        Some(n) => n
+        None => return None
+      }
+      Some(VoiceServerFrame::OutputMark(name))
+    }
+    "output.clear" => Some(VoiceServerFrame::OutputClear)
+    "session.ended" => {
+      let reason = match v.get_str("reason") {
+        Some(r) => Some(voice_bound_str(r, VOICE_MAX_STRING))
+        None => None
+      }
+      Some(VoiceServerFrame::SessionEnded(reason))
+    }
+    _ => Some(VoiceServerFrame::Unknown(voice_bound_str(kind, VOICE_MAX_STRING)))
+  }
+}
+
+// --- CJK Caption Normalization (`captionText.ts`) --------------------------------------------------------------------
+
+fn utf8_codepoints(s : String) -> Array[Int] {
+  let out : Array[Int] = []
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let b0 = s.code_unit_at(i)
+    if b0 < 0x80 {
+      out.push(b0)
+      i = i + 1
+    } else if b0 < 0xE0 && i + 1 < n {
+      let b1 = s.code_unit_at(i + 1)
+      out.push(((b0 & 0x1F) << 6) | (b1 & 0x3F))
+      i = i + 2
+    } else if b0 < 0xF0 && i + 2 < n {
+      let b1 = s.code_unit_at(i + 1)
+      let b2 = s.code_unit_at(i + 2)
+      out.push(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F))
+      i = i + 3
+    } else if i + 3 < n {
+      let b1 = s.code_unit_at(i + 1)
+      let b2 = s.code_unit_at(i + 2)
+      let b3 = s.code_unit_at(i + 3)
+      out.push(((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F))
+      i = i + 4
+    } else {
+      out.push(b0)
+      i = i + 1
+    }
+  }
+  out
+}
+
+fn push_cp(sb : StringBuilder, cp : Int) -> Unit {
+  if cp < 0x80 {
+    sb.write_byte(cp.to_byte())
+  } else if cp < 0x800 {
+    sb.write_byte((0xC0 | (cp >> 6)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else if cp < 0x10000 {
+    sb.write_byte((0xE0 | (cp >> 12)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  } else {
+    sb.write_byte((0xF0 | (cp >> 18)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 12) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+  }
+}
+
+fn is_cjk_cp(cp : Int) -> Bool {
+  (cp >= 0x3000 && cp <= 0x303F) ||
+  (cp >= 0x3040 && cp <= 0x30FF) ||
+  (cp >= 0x3400 && cp <= 0x4DBF) ||
+  (cp >= 0x4E00 && cp <= 0x9FFF) ||
+  (cp >= 0xF900 && cp <= 0xFAFF) ||
+  (cp >= 0xFF00 && cp <= 0xFFEF)
+}
+
+fn is_digit_cp(cp : Int) -> Bool {
+  cp >= 0x30 && cp <= 0x39
+}
+
+fn is_latin_or_digit_cp(cp : Int) -> Bool {
+  is_digit_cp(cp) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)
+}
+
+fn full_width_mark(cp : Int) -> Int {
+  match cp {
+    0x2C => 0xFF0C
+    0x2E => 0x3002
+    0x3F => 0xFF1F
+    0x21 => 0xFF01
+    0x3A => 0xFF1A
+    0x3B => 0xFF1B
+    _ => 0
+  }
+}
+
+fn full_width_here(cp : Int, prev : Int, next : Int) -> Bool {
+  if cp == 0x2E {
+    if next >= 0 && is_latin_or_digit_cp(next) {
+      return false
+    }
+    return (prev >= 0 && is_cjk_cp(prev)) || (prev >= 0 && is_digit_cp(prev) && next >= 0 && is_cjk_cp(next))
+  }
+  if cp == 0x2C || cp == 0x3A || cp == 0x3B {
+    let near_cjk = (prev >= 0 && is_cjk_cp(prev)) || (next >= 0 && is_cjk_cp(next))
+    let between_digits = prev >= 0 && is_digit_cp(prev) && next >= 0 && is_digit_cp(next)
+    return near_cjk && !between_digits
+  }
+  (prev >= 0 && is_cjk_cp(prev)) || (next >= 0 && is_cjk_cp(next))
+}
+
+///|
+/// Turns ASCII punctuation next to Chinese or Japanese into full-width marks, dropping spaces around them while
+/// preserving numbers (`1,000`, `20.5`, `10:30`), URLs and Latin text (`captionText.ts`).
+pub fn caption_text(text : String) -> String {
+  let chars = utf8_codepoints(text)
+  let mut has_cjk = false
+  for c in chars {
+    if is_cjk_cp(c) {
+      has_cjk = true
+      break
+    }
+  }
+  if !has_cjk {
+    return text
+  }
+  let out : Array[Int] = []
+  let n = chars.length()
+  let mut i = 0
+  while i < n {
+    let ch = chars[i]
+    let mark = full_width_mark(ch)
+    if mark == 0 {
+      out.push(ch)
+      i = i + 1
+      continue
+    }
+    let mut run = 1
+    if ch == 0x2E {
+      while i + run < n && chars[i + run] == 0x2E {
+        run = run + 1
+      }
+    }
+    let mut before = out.length()
+    while before > 0 && out[before - 1] == 0x20 {
+      before = before - 1
+    }
+    let prev = if before > 0 { out[before - 1] } else { -1 }
+    let mut after = i + run
+    while after < n && chars[after] == 0x20 {
+      after = after + 1
+    }
+    let next = if after < n { chars[after] } else { -1 }
+    if ch == 0x2E && run >= 3 && prev >= 0 && is_cjk_cp(prev) {
+      while out.length() > before {
+        let _ = out.pop()
+      }
+      out.push(0x2026)
+      out.push(0x2026)
+      i = after
+      continue
+    }
+    if run > 1 || !full_width_here(ch, prev, next) {
+      out.push(ch)
+      i = i + 1
+      continue
+    }
+    while out.length() > before {
+      let _ = out.pop()
+    }
+    out.push(mark)
+    i = after
+  }
+  let sb = StringBuilder::new()
+  for c in out {
+    push_cp(sb, c)
+  }
+  sb.to_string()
+}
+
+fn vc_eq[T : Eq](a : T, b : T) -> Unit {
+  debug_assert(a == b, "assert_eq failed")
+}
+
+fn vc_ok(ok : Bool) -> Unit {
+  debug_assert(ok, "assert_true failed")
+}
+
+test "voice_call protocol codecs and caption_text" {
+  vc_eq(format_utc_iso_ms(0L), "1970-01-01T00:00:00.000Z")
+  vc_eq(format_utc_iso_ms(1700000000000L), "2023-11-14T22:13:20.000Z")
+  let start = encode_voice_start(VOICE_AUDIO_FORMAT, VOICE_CLIENT)
+  vc_ok(start.contains("\"type\":\"session.start\""))
+  vc_ok(start.contains("\"audio_format\":\"pcm16_24k\""))
+  vc_ok(start.contains("\"client\":\"comma-desktop/1\""))
+  let resume = encode_voice_resume("rt_1", VOICE_AUDIO_FORMAT, VOICE_CLIENT)
+  vc_ok(resume.contains("\"type\":\"session.resume\""))
+  vc_ok(resume.contains("\"resume_token\":\"rt_1\""))
+  vc_eq(encode_voice_end(), "{\"type\":\"session.end\"}")
+  vc_eq(
+    encode_voice_client_metrics(VoiceCallAudioStats::{ underruns: 2, buffer_ms: 120, jitter_ms: 8 }),
+    "{\"type\":\"client.metrics\",\"underruns\":2,\"jitter_ms\":8,\"buffer_ms\":120}",
+  )
+  vc_eq(
+    decode_voice_server_frame("{\"type\":\"session.started\",\"resume_token\":\"rt_1\",\"agent_name\":\"Comma\",\"router_call\":true,\"resumed\":true}"),
+    Some(VoiceServerFrame::SessionStarted(Some("rt_1"), Some("Comma"), Some(true), true)),
+  )
+  vc_eq(
+    decode_voice_server_frame("{\"type\":\"transcript\",\"role\":\"agent\",\"text\":\"hi\"}"),
+    Some(VoiceServerFrame::Transcript("agent", "hi", true)),
+  )
+  vc_eq(
+    decode_voice_server_frame("{\"type\":\"delegation.updated\",\"delegation_id\":\"d1\",\"status\":\"progress\",\"summary\":\"Checking\",\"task_id\":\"t1\",\"task_title\":\"Flights\"}"),
+    Some(VoiceServerFrame::DelegationUpdated(VoiceDelegationUpdate::{
+      id: "d1",
+      status: "progress",
+      summary: Some("Checking"),
+      task_id: Some("t1"),
+      task_title: Some("Flights"),
+    })),
+  )
+  vc_eq(
+    decode_voice_server_frame("{\"type\":\"output.mark\",\"name\":\"m1\"}"),
+    Some(VoiceServerFrame::OutputMark("m1")),
+  )
+  vc_eq(
+    decode_voice_server_frame("{\"type\":\"output.clear\"}"),
+    Some(VoiceServerFrame::OutputClear),
+  )
+  vc_eq(caption_text("Hello, world."), "Hello, world.")
+  vc_eq(caption_text("位置, 现在 天气."), "位置，现在 天气。")
+  vc_eq(caption_text("稍等... 好的!"), "稍等……好的！")
+  vc_eq(caption_text("金额 1,000 和 20.5 元, 10:30 见."), "金额 1,000 和 20.5 元，10:30 见。")
+  vc_eq(caption_text("访问 comma.surf 吧."), "访问 comma.surf 吧。")
+}

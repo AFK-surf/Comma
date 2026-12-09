@@ -60,6 +60,7 @@ export function projectionToChannelState(
     boundWorker: projection.boundWorker,
     taskRun: projection.taskRun,
     taskRunBlocked: projection.taskRunBlocked,
+    ...(projection.taskTurnFailed ? { taskTurnFailed: projection.taskTurnFailed } : {}),
     unsupported: projection.unsupported,
     reply: projection.reply,
     serverMessages: mapKept(

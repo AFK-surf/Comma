@@ -52,7 +52,7 @@ test "Settings: every category draws a body of its own (none is blank)" {
     (comma_app_state::SettingsTab::TaskRequests, msg("common_loading")),
     (comma_app_state::SettingsTab::MiniApps, msg("settings_apps_access")),
     (comma_app_state::SettingsTab::InboundApi, msg("settings_inbound_api_column_name")),
-    (comma_app_state::SettingsTab::Devices, msg("settings_devices_unavailable")),
+    (comma_app_state::SettingsTab::Devices, msg("common_loading")),
     (comma_app_state::SettingsTab::Tailscale, msg("settings_tailscale_description")),
     (comma_app_state::SettingsTab::About, msg("settings_about_check_updates")),
     (comma_app_state::SettingsTab::CondensedWorkspace, msg("settings_condensed_workspace_enabled")),
@@ -823,5 +823,102 @@ test "Meeting recorder overlay: UploadFailed exposes Retry and Show in folder wh
   m.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Meeting(comma_app_state::MeetingEvent::UploadError("too_large"))))
   t.run_shown(300.0)
   debug_assert(!shows(t, msg("tasks_archive_retry")) && shows(t, "Show in folder"), "too_large hides Retry and retains Show in folder")
+  t.dispose()
+}
+
+fn devices_fixture() -> comma_app_state::DevicesFeed {
+  let row = fn(id : String, name : String, access : String) -> comma_app_state::DeviceRow {
+    comma_app_state::DeviceRow::{ id, name, kind: "computer", connected: true, access, station_id: "", screen_view: false, tasks_readiness: "ready", task_models: [], os: "darwin", source: "comma", hostname: id + ".local", cpu_model: "", memory_gb: 0, os_version: "15.2", disconnected_at: 0L, runtimes: [comma_app_state::DeviceRuntimeRow::{ id: "r-" + id, provider: "claude", status: "ready", issue: "", message: "", version: "2.1.4", fresh: true }] }
+  }
+  comma_app_state::DevicesFeed::{
+    ..comma_app_state::devices_feed_empty,
+    workspace: "ws_1",
+    local: "mac-1",
+    rows: [row("mac-1", "Lin Mac", "full"), row("mbp-2", "Studio", "read")],
+    cloud: Some(row("vm-1", "Cloud VM", "full")),
+    loaded: true,
+    loading: false,
+  }
+}
+
+test "Settings › Devices: the list opens a computer's page; Rename and Delete device confirm in a dialog; this computer and the Cloud VM offer no removal" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Devices)
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(devices_fixture())))
+  t.run_shown(300.0)
+  debug_assert(shows(t, "Lin Mac") && shows(t, "Studio") && shows(t, "Cloud VM"), "the rows")
+  // (this computer's page: Rename, no Delete device)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Lin Mac")]))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("settings_devices_rename")) && !shows(t, msg("settings_devices_remove")), "this computer: renamed, not removed")
+  // (back to the list: the page's way back, as its Devices link does)
+  let _ = settings_pop_subpage()
+  t.run_shown(400.0)
+  // (the Cloud VM: no removal either)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Cloud VM")]))
+  t.run_shown(400.0)
+  debug_assert(!shows(t, msg("settings_devices_remove")), "the Cloud VM: not removed")
+  // (back to the list: the page's way back, as its Devices link does)
+  let _ = settings_pop_subpage()
+  t.run_shown(400.0)
+  // (another computer: Delete device opens its confirmation; nothing sent until it is confirmed)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Studio")]))
+  t.run_shown(400.0)
+  t.click(view::Role::Button, label=msg("settings_devices_remove"))
+  t.run_shown(600.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::RemoveDevice("mbp-2"), "its confirmation")
+  debug_assert(!sent(fx, comma_app_state::SettingsCmd::RemoveDevice("mbp-2")), "nothing removed yet")
+  t.key(ui::key_escape)
+  t.run_shown(600.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::NoDialog && !sent(fx, comma_app_state::SettingsCmd::RemoveDevice("mbp-2")), "Escape: put away, nothing sent")
+  // (Rename: its field starts at the computer's name; Save sends it)
+  t.click(view::Role::Button, label=msg("settings_devices_rename"))
+  t.run_shown(600.0)
+  debug_assert(m.settings_dialog.get() == comma_app_state::SettingsDialog::RenameDevice("mbp-2"), "rename dialog")
+  t.click(view::Role::Button, label=msg("settings_profile_save"))
+  t.run_shown(400.0)
+  debug_assert(sent(fx, comma_app_state::SettingsCmd::RenameDevice("mbp-2", "Studio")), "renamed")
+  // (P2-2: real window blur → refocus emits RefreshDevices exactly once)
+  let mut refreshes = 0
+  for e in fx {
+    if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RefreshDevices) { refreshes = refreshes + 1 }
+  }
+  t.app_state(true, false)
+  t.run_shown(100.0)
+  t.app_state(true, true)
+  t.run_shown(100.0)
+  let mut refreshes_after = 0
+  for e in fx {
+    if e == comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::RefreshDevices) { refreshes_after = refreshes_after + 1 }
+  }
+  debug_assert(refreshes_after == refreshes + 1, "blur then refocus refreshes once: \{refreshes} -> \{refreshes_after}")
+  t.dispose()
+}
+
+test "Settings › Devices P1-2: offline local computer rejects Off and routes Read/Full to SetLocalConnectorScope with 0 remote SetDeviceAccess" {
+  let (m, t, fx) = opened(comma_app_state::SettingsTab::Devices)
+  let offline_local = comma_app_state::DeviceRow::{ id: "mac-1", name: "Lin Mac", kind: "computer", connected: false, access: "read", station_id: "", screen_view: false, tasks_readiness: "offline", task_models: [], os: "darwin", source: "comma", hostname: "mac-1.local", cpu_model: "", memory_gb: 0, os_version: "15.2", disconnected_at: 0L, runtimes: [] }
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::DevicesLoaded(comma_app_state::DevicesFeed::{ ..comma_app_state::devices_feed_empty, workspace: "ws_1", local: "mac-1", rows: [offline_local], loaded: true, loading: false })))
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("settings_devices_open", args=[("name", "Lin Mac")]))
+  t.run_shown(400.0)
+  // Pick Off: rejected locally, error shown, 0 SetDeviceAccess / SetLocalConnectorScope emitted.
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetDeviceAccess("mac-1", "off"))))
+  t.run_shown(200.0)
+  debug_assert(m.devices.get().access_failed && shows(t, msg("settings_devices_permission_failed")), "Off rejected locally on offline local")
+  // Pick Full: routes to SetLocalConnectorScope("") (0 remote SetDeviceAccess).
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetDeviceAccess("mac-1", "full"))))
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::LocalDeviceAccessResult("mac-1", "full", "")))
+  // Pick Read: routes to SetLocalConnectorScope("local_file_read") (0 remote SetDeviceAccess).
+  m.act(comma_app_state::AppAction::Settings(comma_app_state::SettingsAction::Do(comma_app_state::SettingsCmd::SetDeviceAccess("mac-1", "read"))))
+  let mut remote_puts = 0
+  let scopes : Array[String] = []
+  for e in fx {
+    match e {
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetDeviceAccess(_, _)) => remote_puts = remote_puts + 1
+      comma_app_state::Effect::Settings(comma_app_state::SettingsCmd::SetLocalConnectorScope(s)) => scopes.push(s)
+      _ => ()
+    }
+  }
+  debug_assert(remote_puts == 0 && scopes == ["", "local_file_read"], "0 remote PUT; local scopes routed")
   t.dispose()
 }

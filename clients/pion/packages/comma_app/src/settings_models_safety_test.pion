@@ -157,6 +157,7 @@ test "models subscription sign-in covers presets, device/callback modes, and cle
       reply_style: "default",
       listed: true,
       profiles: [comma_app_state::ProfileRow::{
+        ..comma_app_state::profile_row_empty,
         id: "pf-exp",
         name: "Claude Pro",
         provider: "Claude",
@@ -287,6 +288,7 @@ test "plugins personal source shows ready account labels" {
       state: "ready",
       selected_account_id: "acc-1",
       account_labels: ["lin@example.com"],
+      accounts: [],
       candidates: ["acc-1"],
       mcp_ids: [],
       missing_scopes: [],

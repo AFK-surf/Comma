@@ -368,8 +368,27 @@ export function DriveRoute() {
     if (!files || files.length === 0) return;
     if (files.some((file) => !driveFileWritable(file, store.getSnapshot().spaces)))
       return;
+    const remoteSpaceIds = new Set(
+      store
+        .getSnapshot()
+        .spaces.filter((space) => space.remote)
+        .map((space) => space.id)
+    );
+    const remoteHashes = Object.fromEntries(
+      files
+        .filter(
+          (file) =>
+            !file.system && remoteSpaceIds.has(file.spaceId) && file.contentsHash
+        )
+        .map((file) => [file.id, file.contentsHash])
+    );
     try {
-      await call("drive.delete", { files: files.map((file) => file.id) });
+      await call("drive.delete", {
+        files: files.map((file) => file.id),
+        ...(Object.keys(remoteHashes).length > 0
+          ? { expectedHashes: remoteHashes }
+          : {}),
+      });
     } catch (error) {
       setDeleteTarget(undefined);
       // The Router changed a System Files entry since it was shown: the latest shows, and the user decides again.
@@ -456,9 +475,11 @@ export function DriveRoute() {
   const onRailAction = useCallback(
     (action: DriveRailMenuAction) => {
       if (action !== "new-folder") {
+        if (!selectedSpaceWritable) return;
         folderInputRef.current?.click();
         return;
       }
+      if (!nodeActive) return;
       // A new space is a folder on this device published to every device: the
       // folder is picked, and its name is the space's.
       void call("drive.addSpace", {})
@@ -476,7 +497,7 @@ export function DriveRoute() {
           nodeRejected(messages.drive_space_add_failed_title(), error)
         );
     },
-    [call, messages, nodeRejected, store]
+    [call, messages, nodeActive, nodeRejected, selectedSpaceWritable, store]
   );
 
   const submitFolderName = useCallback(
@@ -588,38 +609,41 @@ export function DriveRoute() {
   // The composer's drop, aimed at a folder: what lands on the list goes
   // into the folder that is open, and a dropped folder keeps its shape
   // under it.
+  const uploadWorkspaceId =
+    selectedSpace?.workspaceId ?? activeWorkspaceId ?? undefined;
+
   const onDroppedFiles = useCallback(
     (transfer: DataTransfer) => {
       if (!selectedSpaceWritable) return;
+      const targetSpaceId = snapshot.selectedSpaceId;
+      const targetRemote = selectedSpace?.remote === true;
+      const targetWorkspaceId = uploadWorkspaceId;
+      const targetFolderPath = folderPath;
       void collectDroppedFiles(transfer).then((dropped) => {
         if (dropped.length === 0) return;
         openTransfers();
-        const byDir = new Map<string, File[]>();
-        for (const { file, relativeDir } of dropped) {
-          byDir.set(relativeDir, [...(byDir.get(relativeDir) ?? []), file]);
-        }
-        for (const [relativeDir, files] of byDir) {
-          const target = [
-            ...folderPath,
-            ...(relativeDir ? relativeDir.split("/") : []),
-          ];
-          void uploadDriveFiles(
-            files,
-            {
-              ...(target.length > 0 ? { folderPath: target.join("/") } : {}),
-              spaceId: snapshot.selectedSpaceId,
-            },
-            transferDeps
-          );
-        }
+        void uploadDriveFiles(
+          dropped,
+          {
+            ...(targetFolderPath.length > 0
+              ? { folderPath: targetFolderPath.join("/") }
+              : {}),
+            ...(targetRemote ? { remote: true } : {}),
+            ...(targetWorkspaceId ? { workspaceId: targetWorkspaceId } : {}),
+            spaceId: targetSpaceId,
+          },
+          transferDeps
+        );
       });
     },
     [
       folderPath,
       openTransfers,
+      selectedSpace?.remote,
       snapshot.selectedSpaceId,
       transferDeps,
       selectedSpaceWritable,
+      uploadWorkspaceId,
     ]
   );
   const dropZone = useDriveDropZone(onDroppedFiles, selectedSpaceWritable);
@@ -638,6 +662,8 @@ export function DriveRoute() {
         sources,
         {
           ...(folderPath.length > 0 ? { folderPath: folderPath.join("/") } : {}),
+          ...(selectedSpace?.remote ? { remote: true } : {}),
+          ...(uploadWorkspaceId ? { workspaceId: uploadWorkspaceId } : {}),
           spaceId: snapshot.selectedSpaceId,
         },
         transferDeps
@@ -646,9 +672,11 @@ export function DriveRoute() {
     [
       folderPath,
       openTransfers,
+      selectedSpace?.remote,
       snapshot.selectedSpaceId,
       transferDeps,
       selectedSpaceWritable,
+      uploadWorkspaceId,
     ]
   );
 
@@ -847,6 +875,8 @@ export function DriveRoute() {
               width={spaceRailWidth}
             />
             <DriveSpaceRail
+              canAddFolder={nodeActive}
+              canUploadFolder={selectedSpaceWritable}
               onMenuAction={onSpaceMenuAction}
               onRailAction={onRailAction}
               onSelect={(spaceId) => {
@@ -898,6 +928,7 @@ export function DriveRoute() {
                 snapshot.spaces.find((space) => space.id === snapshot.selectedSpaceId)
                   ?.name ?? ""
               }
+              truncated={selectedSpace?.truncated === true}
               writable={selectedSpaceWritable}
             />
             {selectedFiles.length > 0 ? (

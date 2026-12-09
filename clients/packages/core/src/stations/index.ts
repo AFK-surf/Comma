@@ -48,10 +48,13 @@ import {
 import { z } from "zod";
 import type { Account } from "../account.ts";
 import { route } from "../api.ts";
+import { deviceSchema } from "../comma/schemas.ts";
 import type {
   StationEnrollment,
   StationLinkState,
   StationRow,
+  StationRuntimeUpdate,
+  StationRuntimeUpdateKind,
   StationVia,
   StationsHomeValue,
   StationsValue,
@@ -189,12 +192,60 @@ const ownComputersSchema = lazySchema(() =>
   })
 );
 
+const runtimeUpdateSchema = lazySchema(() =>
+  z.object({
+    id: z.string().min(1).max(64),
+    name: z.string().max(256),
+    installed: z.boolean(),
+    version: z.string().max(128).optional(),
+    latest: z.string().max(128).optional(),
+    newer: z.boolean(),
+    updatable: z.boolean(),
+    note: z.string().max(2_048).optional(),
+    state: z.enum(["idle", "updating", "failed"]),
+    progress: z.string().max(2_048).optional(),
+    percent: z.number().min(0).max(100).optional(),
+    done: z.string().max(2_048).optional(),
+    message: z.string().max(4_096).optional(),
+  })
+);
+const runtimeUpdatesListSchema = lazySchema(() => z.array(runtimeUpdateSchema).max(32));
+const overviewUpdatesSchema = lazySchema(() =>
+  z.object({
+    updates: z.array(runtimeUpdateSchema).max(32).default([]),
+  })
+);
+
+const STATION_ID_HEX = /^[0-9a-f]{64}$/;
+const RUNTIME_UPDATE_KINDS = new Set<StationRuntimeUpdateKind>([
+  "claude",
+  "codex",
+  "cursor",
+  "copilot",
+]);
+
 const params = {
   string(raw: unknown, name: string, max = 256): string {
     const v = (raw as Record<string, unknown> | null)?.[name];
     if (typeof v !== "string" || v === "" || v.length > max)
       throw CoreError.invalid(`${name} is required`);
     return v;
+  },
+  optionalString(raw: unknown, name: string, max = 256): string | undefined {
+    const v = (raw as Record<string, unknown> | null)?.[name];
+    if (v === undefined || v === null || v === "") return undefined;
+    if (typeof v !== "string" || v.length > max)
+      throw CoreError.invalid(`${name} is invalid`);
+    return v;
+  },
+  runtime(raw: unknown): StationRuntimeUpdateKind {
+    const v = (raw as Record<string, unknown> | null)?.runtime;
+    if (
+      typeof v !== "string" ||
+      !RUNTIME_UPDATE_KINDS.has(v as StationRuntimeUpdateKind)
+    )
+      throw CoreError.invalid("runtime is claude, codex, cursor or copilot");
+    return v as StationRuntimeUpdateKind;
   },
   access(raw: unknown): StationToolsAccess {
     const v = (raw as Record<string, unknown> | null)?.access;
@@ -393,6 +444,28 @@ export class Stations {
             Effect.flatMap((answer) => parsed(accessSchema, answer)),
             Effect.map((answer) => ({ access: answer.access }))
           );
+        },
+      },
+      "stations.updateRuntime": {
+        doing: true,
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const station = params.optionalString(p, "station");
+          const device = params.optionalString(p, "device");
+          const runtime = params.runtime(p);
+          const lang = params.optionalString(p, "lang", 32);
+          if (!station && !device)
+            throw CoreError.invalid("station or device is required");
+          return this.#updateRuntime(workspace, { station, device }, runtime, lang);
+        },
+      },
+      "stations.runtimeUpdateStatus": {
+        run: (p) => {
+          const workspace = params.string(p, "workspace");
+          const station = params.string(p, "station");
+          const runtime = params.runtime(p);
+          const lang = params.optionalString(p, "lang", 32);
+          return this.#runtimeUpdateStatus(workspace, station, runtime, lang);
         },
       },
     });
@@ -743,7 +816,7 @@ export class Stations {
               if (!d.station_id || d.device_kind === "stillfail") continue;
               const connected =
                 d.status === undefined || d.status === null || d.status === "connected";
-              const name = d.alias?.trim() || d.name?.trim() || undefined;
+              const name = d.name?.trim() || d.alias?.trim() || undefined;
               const deviceId = d.device_id || undefined;
               const prev = byId.get(d.station_id);
               if (!prev || (!prev.connected && connected)) {
@@ -1255,8 +1328,7 @@ export class Stations {
     );
   }
 
-  /**
-   * One request to a station of `workspace`, its JSON answer; a refusal fails with the station's words. A write is sent
+  /** One request to a station of `workspace`, its JSON answer; a refusal fails with the station's words. A write is sent
    * once (`idempotency-key`): the station answers a repeat as it answered the first.
    */
   ask(
@@ -1268,12 +1340,15 @@ export class Stations {
     options: {
       /** The write's key, when it is given again (a message sent again). */
       onceKey?: string;
+      /** Preferred UI language for station-authored progress and error text. */
+      lang?: string;
       /** Bytes to send as they are, with their type (an upload), instead of JSON. */
       raw?: { bytes: Uint8Array; type: string };
     } = {}
   ): Effect.Effect<unknown, CoreError> {
     return Effect.gen({ self: this }, function* () {
       const headers: [string, string][] = [["accept", "application/json"]];
+      if (options.lang) headers.push(["comma-station-lang", options.lang]);
       if (options.raw) headers.push(["content-type", options.raw.type]);
       else if (body !== undefined) headers.push(["content-type", "application/json"]);
       if (method !== "GET")
@@ -1461,6 +1536,103 @@ export class Stations {
         )
       );
     });
+  }
+
+  /** Resolves a station id directly or from a workspace device id. */
+  #resolveStationId(
+    account: Account,
+    workspace: string,
+    target: { station?: string | undefined; device?: string | undefined }
+  ): Effect.Effect<string, CoreError> {
+    if (target.station) return Effect.succeed(target.station);
+    const device = target.device!;
+    if (STATION_ID_HEX.test(device)) return Effect.succeed(device);
+    const own = this.#shown
+      .get(workspace)
+      ?.ownComputers.find((c) => c.deviceId === device)?.id;
+    if (own) return Effect.succeed(own);
+    const listed = account
+      .stationList<ListedStation>(workspace)
+      ?.find((s) => s.id === device)?.id;
+    if (listed) return Effect.succeed(listed);
+    return this.#ctx.api
+      .request(
+        account,
+        "GET",
+        route`/v1/comma/workspaces/${workspace}/devices/${device}`,
+        deviceSchema
+      )
+      .pipe(
+        Effect.flatMap((found) =>
+          found.station_id
+            ? Effect.succeed(found.station_id)
+            : Effect.fail(
+                new CoreError(
+                  "unsupported",
+                  "That computer runs no station that can update runtimes."
+                )
+              )
+        )
+      );
+  }
+
+  #updateRuntime(
+    workspace: string,
+    target: { station?: string | undefined; device?: string | undefined },
+    runtime: StationRuntimeUpdateKind,
+    lang?: string
+  ): Effect.Effect<{ station: string; item: StationRuntimeUpdate | null }, CoreError> {
+    return this.#control((account) =>
+      Effect.gen({ self: this }, function* () {
+        const station = yield* this.#resolveStationId(account, workspace, target);
+        yield* this.#me(account).pipe(Effect.ignore);
+        const release = this.holdComputer(workspace, station);
+        return yield* this.ask(
+          workspace,
+          station,
+          "POST",
+          "/updates",
+          { id: runtime },
+          lang ? { lang } : {}
+        ).pipe(
+          Effect.flatMap((answer) => parsed(runtimeUpdatesListSchema, answer)),
+          Effect.map((list) => ({
+            station,
+            item: list.find((entry) => entry.id === runtime) ?? null,
+          })),
+          Effect.ensuring(Effect.sync(release))
+        );
+      })
+    );
+  }
+
+  #runtimeUpdateStatus(
+    workspace: string,
+    station: string,
+    runtime: StationRuntimeUpdateKind,
+    lang?: string
+  ): Effect.Effect<{ station: string; item: StationRuntimeUpdate | null }, CoreError> {
+    return this.#control((account) =>
+      Effect.gen({ self: this }, function* () {
+        yield* this.#me(account).pipe(Effect.ignore);
+        const release = this.holdComputer(workspace, station);
+        return yield* this.ask(
+          workspace,
+          station,
+          "GET",
+          "/overview",
+          undefined,
+          lang ? { lang } : {}
+        ).pipe(
+          Effect.flatMap((answer) => parsed(overviewUpdatesSchema, answer)),
+          Effect.map((overview) => ({
+            station,
+            item: overview.updates.find((entry) => entry.id === runtime) ?? null,
+          })),
+          Effect.ensuring(Effect.sync(release))
+        );
+      })
+    );
   }
 
   /** `run` with the signed-in account; fails `signed_out` while there is none. */

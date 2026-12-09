@@ -1,3 +1,4 @@
+import type { UpcomingMeetingItem } from "@comma/core/contract";
 import { CommaI18nProvider } from "@comma/i18n/react";
 import type { RecommendationEnvelope } from "@comma/recommendation-contract";
 import { fireEvent, render, screen } from "@testing-library/react";
@@ -451,5 +452,432 @@ describe("HomeDailyReminders", () => {
       ["14:00", "Architecture Review"],
       ["15:30", "Meet at 3:30 PM"],
     ]);
+  });
+
+  it("includes today's direct calendar meetings from Google Calendar and Outlook without a briefing snapshot, keeps distinct occurrences, and omits ambiguous sourceId", () => {
+    const todayNoon = new Date(2026, 11, 9, 10, 0, 0).getTime();
+    const gcalStart1 = new Date(2026, 11, 9, 10, 0, 0).toISOString();
+    const gcalEnd1 = new Date(2026, 11, 9, 10, 30, 0).toISOString();
+    const gcalStart2 = new Date(2026, 11, 9, 14, 0, 0).toISOString();
+    const gcalEnd2 = new Date(2026, 11, 9, 14, 30, 0).toISOString();
+    const outlookStart = new Date(2026, 11, 9, 16, 0, 0).toISOString();
+    const outlookEnd = new Date(2026, 11, 9, 16, 30, 0).toISOString();
+    const tomorrowStart = new Date(2026, 11, 10, 9, 0, 0).toISOString();
+    const tomorrowEnd = new Date(2026, 11, 10, 10, 0, 0).toISOString();
+
+    const upcoming: UpcomingMeetingItem[] = [
+      {
+        attendeeCount: 5,
+        botEligible: true,
+        endAt: gcalEnd1,
+        htmlLink: "https://calendar.google.com/event?eid=tdm-am",
+        id: "evt-tdm-1",
+        meetCode: "tga-erpk-kdp",
+        meetingPlatform: "google_meet",
+        meetingUrl: "https://meet.google.com/tga-erpk-kdp",
+        occurrenceKey: `evt-tdm-1:${gcalStart1}`,
+        organizerSelf: false,
+        sourceToolkit: "googlecalendar",
+        startAt: gcalStart1,
+        title: "Technical Design Meeting",
+      },
+      {
+        // Same title AND same recurring Meet room at a different time today: must not collapse.
+        attendeeCount: 5,
+        botEligible: true,
+        endAt: gcalEnd2,
+        htmlLink: "https://calendar.google.com/event?eid=tdm-pm",
+        id: "evt-tdm-2",
+        meetCode: "tga-erpk-kdp",
+        meetingPlatform: "google_meet",
+        meetingUrl: "https://meet.google.com/tga-erpk-kdp",
+        occurrenceKey: `evt-tdm-2:${gcalStart2}`,
+        organizerSelf: false,
+        sourceToolkit: "googlecalendar",
+        startAt: gcalStart2,
+        title: "Technical Design Meeting",
+      },
+      {
+        attendeeCount: 2,
+        botEligible: false,
+        endAt: outlookEnd,
+        htmlLink: "https://outlook.office.com/calendar/item/2",
+        id: "evt-outlook",
+        meetCode: null,
+        meetingPlatform: "teams",
+        meetingUrl: null,
+        occurrenceKey: `evt-outlook:${outlookStart}`,
+        organizerSelf: true,
+        sourceToolkit: "outlook",
+        startAt: outlookStart,
+        title: "Customer Sync",
+      },
+      {
+        attendeeCount: 3,
+        botEligible: true,
+        endAt: tomorrowEnd,
+        htmlLink: "https://calendar.google.com/event?eid=tomorrow",
+        id: "evt-tomorrow",
+        meetCode: "abc-defg-hij",
+        meetingPlatform: "google_meet",
+        meetingUrl: "https://meet.google.com/abc-defg-hij",
+        occurrenceKey: `evt-tomorrow:${tomorrowStart}`,
+        organizerSelf: false,
+        sourceToolkit: "googlecalendar",
+        startAt: tomorrowStart,
+        title: "Tomorrow Standup",
+      },
+    ];
+
+    const duplicateBriefingItem = makeReviewItem({
+      id: "routine:gcal:tdm",
+      origin: { occurredAt: Date.parse(gcalStart1), relationship: "invited_you" },
+      source: {
+        appId: "googlecalendar",
+        appName: "Google Calendar",
+        connectionId: "conn-gcal",
+        enabled: true,
+        kind: "composio",
+        label: "Google Calendar",
+      },
+      sourceId: "conn-gcal",
+      sourceLabel: "Google Calendar",
+      sourceUrl: "https://calendar.google.com/event?eid=tdm-am",
+      title: "Technical Design Meeting",
+    });
+
+    const multiOutlookEnvelope = makeEnvelope([
+      {
+        appId: "googlecalendar",
+        appName: "Google Calendar",
+        connectionId: "conn-gcal-1",
+        enabled: true,
+        kind: "composio",
+        label: "Google Calendar",
+      },
+      {
+        appId: "outlook",
+        appName: "Microsoft Outlook",
+        connectionId: "conn-outlook-a",
+        enabled: true,
+        kind: "composio",
+        label: "Outlook A",
+      },
+      {
+        appId: "outlook",
+        appName: "Microsoft Outlook",
+        connectionId: "conn-outlook-b",
+        enabled: true,
+        kind: "composio",
+        label: "Outlook B",
+      },
+    ]);
+
+    const model = buildHomeDailyReminders({
+      calendarConnected: true,
+      envelope: multiOutlookEnvelope,
+      items: [duplicateBriefingItem],
+      locale: "en",
+      nowMs: todayNoon,
+      tasks: [],
+      upcomingMeetings: upcoming,
+    });
+
+    expect(model.hasCalendarSource).toBe(true);
+    expect(
+      model.meetings.map((m) => [m.timeLabel, m.title, m.meta, m.href, m.sourceId])
+    ).toEqual([
+      [
+        "10:00",
+        "Technical Design Meeting",
+        "Google Meet",
+        "https://meet.google.com/tga-erpk-kdp",
+        "conn-gcal-1",
+      ],
+      [
+        "14:00",
+        "Technical Design Meeting",
+        "Google Meet",
+        "https://meet.google.com/tga-erpk-kdp",
+        "conn-gcal-1",
+      ],
+      [
+        "16:00",
+        "Customer Sync",
+        "Teams",
+        "https://outlook.office.com/calendar/item/2",
+        undefined,
+      ],
+    ]);
+
+    // When no envelope sources exist yet, sourceId is omitted rather than passing a synthetic ID.
+    const coldModel = buildHomeDailyReminders({
+      calendarConnected: true,
+      envelope: undefined,
+      items: [],
+      locale: "en",
+      nowMs: todayNoon,
+      tasks: [],
+      upcomingMeetings: [upcoming[2]!],
+    });
+    expect(coldModel.meetings[0]?.sourceId).toBeUndefined();
+  });
+
+  it("deduplicates a rescheduled meeting by its event detail link so stale briefing times are dropped", () => {
+    const todayNoon = new Date(2026, 11, 9, 10, 0, 0).getTime();
+    const staleStartMs = new Date(2026, 11, 9, 14, 0, 0).getTime();
+    const movedStart = new Date(2026, 11, 9, 15, 0, 0).toISOString();
+    const movedEnd = new Date(2026, 11, 9, 15, 30, 0).toISOString();
+
+    const movedDirect: UpcomingMeetingItem = {
+      attendeeCount: 3,
+      botEligible: true,
+      endAt: movedEnd,
+      htmlLink: "https://calendar.google.com/event?eid=rescheduled-1",
+      id: "evt-rescheduled",
+      meetCode: "tga-erpk-kdp",
+      meetingPlatform: "google_meet",
+      meetingUrl: "https://meet.google.com/tga-erpk-kdp",
+      occurrenceKey: `evt-rescheduled:${movedStart}`,
+      organizerSelf: false,
+      sourceToolkit: "googlecalendar",
+      startAt: movedStart,
+      title: "Design Sync",
+    };
+
+    const staleBriefingItem = makeReviewItem({
+      id: "routine:gcal:rescheduled",
+      origin: { occurredAt: staleStartMs, relationship: "invited_you" },
+      source: {
+        appId: "googlecalendar",
+        appName: "Google Calendar",
+        connectionId: "conn-gcal",
+        enabled: true,
+        kind: "composio",
+        label: "Google Calendar",
+      },
+      sourceId: "conn-gcal",
+      sourceLabel: "Google Calendar",
+      sourceUrl: "https://calendar.google.com/event?eid=rescheduled-1",
+      title: "Design Sync",
+    });
+
+    const model = buildHomeDailyReminders({
+      calendarConnected: true,
+      envelope: undefined,
+      items: [staleBriefingItem],
+      locale: "en",
+      nowMs: todayNoon,
+      tasks: [],
+      upcomingMeetings: [movedDirect],
+    });
+
+    expect(model.meetings.map((m) => [m.timeLabel, m.title])).toEqual([
+      ["15:00", "Design Sync"],
+    ]);
+
+    // When the same event moves to tomorrow (still inside the 24h upcoming window),
+    // today's stale briefing row is dropped as well.
+    const movedTomorrow: UpcomingMeetingItem = {
+      ...movedDirect,
+      endAt: new Date(2026, 11, 10, 9, 30, 0).toISOString(),
+      occurrenceKey: `evt-rescheduled:${new Date(2026, 11, 10, 9, 0, 0).toISOString()}`,
+      startAt: new Date(2026, 11, 10, 9, 0, 0).toISOString(),
+    };
+    const crossDayModel = buildHomeDailyReminders({
+      calendarConnected: true,
+      envelope: undefined,
+      items: [staleBriefingItem],
+      locale: "en",
+      nowMs: todayNoon,
+      tasks: [],
+      upcomingMeetings: [movedTomorrow],
+    });
+    expect(crossDayModel.meetings).toEqual([]);
+  });
+
+  it("hides the empty meetings copy while upcomingMeetings is loading or errored", () => {
+    const calendarSource = {
+      appId: "googlecalendar",
+      appName: "Google Calendar",
+      connectionId: "conn-gcal",
+      enabled: true,
+      kind: "composio" as const,
+      label: "Google Calendar",
+    };
+
+    const { rerender } = render(
+      <CommaI18nProvider locale="en">
+        <HomeDailyReminders
+          calendarConnected
+          envelope={makeEnvelope([calendarSource])}
+          items={[]}
+          tasks={[]}
+          upcomingMeetings={[]}
+          upcomingMeetingsError
+        />
+      </CommaI18nProvider>
+    );
+    expect(screen.queryByText("No more meetings today")).toBeNull();
+
+    rerender(
+      <CommaI18nProvider locale="en">
+        <HomeDailyReminders
+          calendarConnected
+          envelope={makeEnvelope([calendarSource])}
+          items={[]}
+          tasks={[]}
+          upcomingMeetings={[]}
+          upcomingMeetingsLoading
+        />
+      </CommaI18nProvider>
+    );
+    expect(screen.queryByText("No more meetings today")).toBeNull();
+
+    rerender(
+      <CommaI18nProvider locale="en">
+        <HomeDailyReminders
+          calendarConnected
+          envelope={makeEnvelope([calendarSource])}
+          items={[]}
+          tasks={[]}
+          upcomingMeetings={[]}
+        />
+      </CommaI18nProvider>
+    );
+    expect(screen.getByText("No more meetings today")).toBeVisible();
+  });
+
+  it("lists scheduled and event-triggered loop tasks below in-progress tasks and opens them on click", () => {
+    const onOpenTask = vi.fn();
+    const scheduledTask = makeTask({
+      conversationId: "t-loop-cron",
+      id: "t-loop-cron",
+      loopStanding: {
+        kind: "scheduled",
+        text: "Every weekday at 9:00 AM",
+        title: "Every weekday at 9:00 AM · China Standard Time",
+      },
+      statusBucket: "loops",
+      title: "Morning PR triage digest",
+      updatedAt: 300,
+    });
+    const watchingTask = makeTask({
+      conversationId: "t-loop-watch",
+      id: "t-loop-watch",
+      loopStanding: {
+        kind: "event_triggered",
+        text: "On new GitHub issues",
+      },
+      statusBucket: "loops",
+      title: "Watch production crash alerts",
+      updatedAt: 500,
+    });
+    const pausedTask = makeTask({
+      conversationId: "t-loop-paused",
+      id: "t-loop-paused",
+      loopStanding: {
+        kind: "scheduled",
+        text: "Every hour at :00",
+      },
+      loopStop: {
+        failed: false,
+        text: "Paused until you reply",
+      },
+      statusBucket: "loops",
+      title: "Weekly billing check",
+      updatedAt: 400,
+    });
+    const runningTask = makeTask({
+      conversationId: "t-run",
+      id: "t-run",
+      statusBucket: "in_progress",
+      title: "Ship release notes",
+      updatedAt: 600,
+    });
+
+    const model = buildHomeDailyReminders({
+      items: [],
+      locale: "en",
+      tasks: [scheduledTask, watchingTask, pausedTask, runningTask],
+    });
+    expect(model.todos.map((t) => t.title)).toEqual(["Ship release notes"]);
+    expect(model.loops.map((l) => [l.title, l.meta, l.metaTitle])).toEqual([
+      ["Watch production crash alerts", "On new GitHub issues", undefined],
+      ["Weekly billing check", "Paused until you reply", undefined],
+      [
+        "Morning PR triage digest",
+        "Every weekday at 9:00 AM",
+        "Every weekday at 9:00 AM · China Standard Time",
+      ],
+    ]);
+
+    render(
+      <CommaI18nProvider locale="en">
+        <HomeDailyReminders
+          items={[]}
+          onOpenTask={onOpenTask}
+          tasks={[scheduledTask, watchingTask, pausedTask]}
+        />
+      </CommaI18nProvider>
+    );
+
+    expect(screen.getByTestId("fp-daily-reminders")).toBeInTheDocument();
+    expect(screen.getByTestId("fp-daily-loops")).toBeInTheDocument();
+    const loopRows = screen.getAllByTestId("fp-daily-loop-row");
+    expect(loopRows).toHaveLength(3);
+    expect(loopRows[0]).toHaveTextContent("Watch production crash alerts");
+    expect(loopRows[0]).toHaveTextContent("On new GitHub issues");
+    expect(loopRows[1]).toHaveTextContent("Paused until you reply");
+    fireEvent.click(loopRows[2]!);
+    expect(onOpenTask).toHaveBeenCalledWith(scheduledTask);
+  });
+
+  it("renders the entire connected apps footer bar as a single button covering logos and Manage", () => {
+    const onConnectApps = vi.fn();
+    const github = {
+      appId: "github",
+      appName: "GitHub",
+      connectionId: "conn-gh",
+      enabled: true,
+      kind: "composio" as const,
+      label: "GitHub",
+    };
+    const linear = {
+      appId: "linear",
+      appName: "Linear",
+      connectionId: "conn-linear",
+      enabled: true,
+      kind: "composio" as const,
+      label: "Linear",
+    };
+
+    const { container } = render(
+      <CommaI18nProvider locale="zh-CN">
+        <HomeDailyReminders
+          envelope={makeEnvelope([github, linear])}
+          items={[]}
+          onConnectApps={onConnectApps}
+          tasks={[]}
+        />
+      </CommaI18nProvider>
+    );
+
+    const footerBtn = screen.getByTestId("fp-daily-footer-action");
+    expect(footerBtn.tagName).toBe("BUTTON");
+    const scrollRegion = screen.getByTestId("fp-daily-scroll");
+    expect(scrollRegion.contains(screen.getByTestId("fp-daily-todos"))).toBe(true);
+    expect(scrollRegion.contains(screen.getByTestId("fp-daily-loops"))).toBe(true);
+    expect(scrollRegion.contains(footerBtn)).toBe(false);
+    const logo = container.querySelector<HTMLElement>(".comma-fp-daily-footer-logo");
+    expect(logo).not.toBeNull();
+    expect(footerBtn.contains(logo)).toBe(true);
+    expect(footerBtn).toHaveTextContent("管理");
+    expect(screen.getByTestId("fp-daily-loops")).toHaveTextContent(
+      "暂无定时或 Loop 任务"
+    );
+
+    fireEvent.click(logo!);
+    expect(onConnectApps).toHaveBeenCalledTimes(1);
   });
 });

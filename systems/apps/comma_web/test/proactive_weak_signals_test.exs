@@ -34,11 +34,11 @@ defmodule CommaWeb.ProactiveWeakSignalsTest do
     )
   end
 
-  test "detect/3 aggregates cross-source high weak-signal items and rejects decoys, junk, and single-source spam" do
+  test "detect/3 aggregates cross-source high weak-signal items and rejects duty umbrella terms, resolved alerts, single-source mail, and decoys" do
     portrait = [
       %{
         "text" =>
-          "About you · duty: Account lead for Northstar Bio · 2026-12-01 · watch: term:Northstar Bio"
+          "About you · duty: Owns Comma and Cue client work · 2026-12-01 · watch: repo:AFK-surf/Cue, term:Comma, term:Cue"
       },
       %{
         "text" =>
@@ -47,7 +47,7 @@ defmodule CommaWeb.ProactiveWeakSignalsTest do
     ]
 
     items = [
-      # True cross-source cluster 1: Gmail + Slack + Calendar for Northstar Bio
+      # True cross-source cluster 1: Gmail + Slack + Calendar for Northstar Bio (specific entity)
       item(%{
         toolkit: "gmail",
         title: "Re: Northstar Bio annual plan questions",
@@ -69,7 +69,7 @@ defmodule CommaWeb.ProactiveWeakSignalsTest do
         url: "https://calendar.google.com/event?eid=ns_qbr",
         attention: %{"outcome" => "waiting", "decision" => "briefing", "weak_signal_bp" => 8_200}
       }),
-      # True personal multi-sender Gmail cluster matching portrait term
+      # True personal cross-source cluster matching ongoing portrait term (Gmail + Calendar)
       item(%{
         toolkit: "gmail",
         title: "Maple Elementary December Bulletin",
@@ -80,13 +80,60 @@ defmodule CommaWeb.ProactiveWeakSignalsTest do
         attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_800}
       }),
       item(%{
-        toolkit: "gmail",
-        title: "Re: Maple Elementary booster shot form",
+        toolkit: "googlecalendar",
+        title: "Maple Elementary booster shot deadline",
         excerpt: "Pediatrician clinic is backed up 3 weeks right now.",
-        url: "https://mail.google.com/mail/u/0/#inbox/sch2",
-        facts: %{"from" => "Spouse <spouse@family.example>"},
-        provider_ids: %{"threadId" => "th_sch2"},
+        url: "https://calendar.google.com/event?eid=sch2",
         attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_700}
+      }),
+      # Regression 1: broad duty term ("Comma") across two unrelated sources MUST NOT cluster
+      item(%{
+        toolkit: "gmail",
+        title: "[Security] Comma bft.ifc Feishu access widened",
+        excerpt: "Workspace access policy changed.",
+        url: "https://mail.google.com/mail/u/0/#inbox/comma_sec",
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_800}
+      }),
+      item(%{
+        toolkit: "slack",
+        title: "#comma-ops",
+        excerpt: "Comma staging sandbox cold-start latency rose slightly.",
+        url: "https://acme.slack.com/archives/C200/p2001",
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_900}
+      }),
+      # Regression 2: same-source Gmail-only items (even distinct senders + portrait match) MUST NOT cluster
+      item(%{
+        toolkit: "gmail",
+        title: "Oakridge Permit update A",
+        excerpt: "Oakridge Permit notice one.",
+        url: "https://mail.google.com/mail/u/0/#inbox/oak1",
+        facts: %{"from" => "Clerk <clerk@city.example>"},
+        provider_ids: %{"threadId" => "th_oak1"},
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_800}
+      }),
+      item(%{
+        toolkit: "gmail",
+        title: "Oakridge Permit update B",
+        excerpt: "Oakridge Permit notice two.",
+        url: "https://mail.google.com/mail/u/0/#inbox/oak2",
+        facts: %{"from" => "Agent <agent@realtor.example>"},
+        provider_ids: %{"threadId" => "th_oak2"},
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_700}
+      }),
+      # Regression 3: [RESOLVED - Warning] recovery alert MUST be excluded from emerging signals
+      item(%{
+        toolkit: "gmail",
+        title: "[RESOLVED - Warning] [P3][STG] KestrelQueue wakeup slow",
+        excerpt: "KestrelQueue alert recovered automatically.",
+        url: "https://mail.google.com/mail/u/0/#inbox/res1",
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_900}
+      }),
+      item(%{
+        toolkit: "slack",
+        title: "#ops",
+        excerpt: "KestrelQueue alert fired briefly earlier.",
+        url: "https://acme.slack.com/archives/C201/p1",
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_800}
       }),
       # Decoy 1: routine deploy + dependabot with low weak_signal_bp (< 7500)
       item(%{
@@ -148,12 +195,168 @@ defmodule CommaWeb.ProactiveWeakSignalsTest do
     assert "Northstar Bio" in anchors
     assert "Maple Elementary" in anchors
     refute "Comma" in anchors
+    refute "Oakridge Permit" in anchors
+    refute "KestrelQueue" in anchors
     refute "Helios FinTech" in anchors
 
     ns = Enum.find(patterns, &(&1["anchor"] == "Northstar Bio"))
     assert ns["score_bp"] == 8_750
     assert Enum.sort(ns["sources"]) == ["gmail", "googlecalendar", "slack"]
     assert length(ns["items"]) == 3
+  end
+
+  test "detect/3 drops high document-frequency umbrella anchors while keeping specific cross-source risks" do
+    portrait = [
+      %{
+        "text" =>
+          "About you · ongoing: Rebuilding native UI in Invar · 2026-12-01 · watch: term:Invar"
+      }
+    ]
+
+    # 10 recent items mentioning Invar (workspace umbrella term) plus 2 specific Hypershell items
+    umbrella_noise =
+      for i <- 1..10 do
+        item(%{
+          toolkit: if(rem(i, 2) == 0, do: "github", else: "slack"),
+          title: "Invar routine topic #{i}",
+          excerpt: "Invar update #{i}",
+          url: "https://example.com/invar/#{i}",
+          attention: %{
+            "outcome" => "quiet",
+            "decision" => "briefing",
+            "weak_signal_bp" => if(i <= 2, do: 8_800, else: 400)
+          }
+        })
+      end
+
+    specific = [
+      item(%{
+        toolkit: "slack",
+        title: "Hypershell Hub Connector review",
+        excerpt: "Hypershell Connector needs 5 checks before rollout.",
+        url: "https://acme.slack.com/archives/C300/p1",
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 9_100}
+      }),
+      item(%{
+        toolkit: "gmail",
+        title: "Re: Hypershell Hub onboarding",
+        excerpt: "Hypershell Connector OAuth redirect pending.",
+        url: "https://mail.google.com/mail/u/0/#inbox/hs1",
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_700}
+      })
+    ]
+
+    patterns = ProactiveWeakSignals.detect(umbrella_noise ++ specific, portrait, @now)
+    anchors = Enum.map(patterns, & &1["anchor"])
+
+    assert Enum.any?(anchors, &String.starts_with?(&1, "Hypershell"))
+    refute "Invar" in anchors
+  end
+
+  defmodule SameIssueDecidePlug do
+    @behaviour Plug
+    def init(opts), do: opts
+
+    def call(conn, _opts) do
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      req = Jason.decode!(body)
+      text_a = get_in(req, ["state", "itemA", "text"]) || ""
+      text_b = get_in(req, ["state", "itemB", "text"]) || ""
+
+      p =
+        if String.contains?(text_a, "Northstar Bio") and String.contains?(text_b, "Northstar Bio"),
+          do: 0.84,
+          else: 0.02
+
+      resp = %{
+        "model" => "fixture",
+        "answers" => %{
+          "same_issue" => %{"type" => "noul", "noul" => p}
+        },
+        "usage" => %{"input_tokens" => 10, "output_tokens" => 1}
+      }
+
+      conn
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.send_resp(200, Jason.encode!(resp))
+    end
+  end
+
+  test "detect/4 with decide_ctx confirms same_issue via Jev, rejects unrelated collisions, and fails closed when unavailable" do
+    items = [
+      # True same-issue pair
+      item(%{
+        toolkit: "gmail",
+        title: "Northstar Bio renewal delay",
+        excerpt: "Northstar Bio finance evaluating cheaper tier.",
+        url: "https://mail.google.com/mail/u/0/#inbox/ns_a",
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_600}
+      }),
+      item(%{
+        toolkit: "slack",
+        title: "#cs-triage",
+        excerpt: "Northstar Bio export tickets stalled in L2.",
+        url: "https://acme.slack.com/archives/C400/p1",
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_900}
+      }),
+      # Unrelated cross-source collision sharing a rare proper-noun phrase
+      item(%{
+        toolkit: "gmail",
+        title: "Aurora Labs invoice receipt",
+        excerpt: "Aurora Labs office supplies paid.",
+        url: "https://mail.google.com/mail/u/0/#inbox/au_a",
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_500}
+      }),
+      item(%{
+        toolkit: "slack",
+        title: "#infra",
+        excerpt: "Aurora Labs staging webhook returned 502.",
+        url: "https://acme.slack.com/archives/C401/p1",
+        attention: %{"outcome" => "quiet", "decision" => "briefing", "weak_signal_bp" => 8_700}
+      })
+    ]
+
+    ctx = %{
+      agent_id: "agt_1",
+      session_id: "ses_1",
+      tenant_id: "ten_1",
+      group_id: "grp_1",
+      billing_context: %{}
+    }
+
+    prev = SystemsRuntime.get_env(:salix_agent, :decide)
+
+    # 1. Decide unconfigured -> fail-closed returns []
+    SystemsRuntime.delete_env(:salix_agent, :decide)
+
+    try do
+      assert ProactiveWeakSignals.detect(items, [], @now, decide_ctx: ctx) == []
+
+      # 2. Decide configured -> Northstar Bio passes (8400 bp), Aurora Labs rejected (200 bp)
+      {:ok, server} =
+        Bandit.start_link(plug: {SameIssueDecidePlug, []}, ip: {127, 0, 0, 1}, port: 0)
+
+      {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
+
+      try do
+        SystemsRuntime.put_env(:salix_agent, :decide,
+          endpoint: "http://127.0.0.1:#{port}/v1/decisions",
+          api_key: "test-key",
+          model: "typesafe/jev-1.13",
+          provider: "typesafe"
+        )
+
+        patterns = ProactiveWeakSignals.detect(items, [], @now, decide_ctx: ctx)
+        anchors = Enum.map(patterns, & &1["anchor"])
+        assert anchors == ["Northstar Bio"]
+      after
+        Supervisor.stop(server)
+      end
+    after
+      if is_nil(prev),
+        do: SystemsRuntime.delete_env(:salix_agent, :decide),
+        else: SystemsRuntime.put_env(:salix_agent, :decide, prev)
+    end
   end
 
   test "ProactiveNotebook renders emerging patterns section in English and Chinese and omits it when empty" do

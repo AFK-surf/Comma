@@ -722,24 +722,26 @@ it("follows a request the person sent as the Task it asked for, and raises its r
   );
   expect(screen.queryByTestId("task-request-result")).toBeNull();
 
-  // Its Task waits for review with a reply: the person hears of it, and View opens what came of it.
+  // Its recipient reported a reply: the person hears of it as Replied (never recipient internal status), and View opens it.
   core.emit("taskRequests", {
     ...waiting([]),
     sent: [
-      sentRequest({ task_status: "ready_for_review", reply: "Revenue grew 12%." }),
+      sentRequest({
+        sender_status: "replied",
+        task_status: "completed",
+        reply: "Revenue grew 12%.",
+      }),
     ],
   });
   await flush();
   const result = screen.getByTestId("task-request-result");
-  expect(result).toHaveTextContent("Your request to CatsJuice: Needs Review");
+  expect(result).toHaveTextContent("Your request to CatsJuice: Replied");
   expect(result).toHaveTextContent("Revenue grew 12%.");
   await user().click(screen.getByRole("button", { name: "View" }));
   await flush();
   expect(router.state.location.pathname).toBe("/inbox/request/trq_9");
   // Its details sit beside it as a Task's do: its status, and whom it went to.
-  expect(screen.getByTestId("inbox-sent-request-status")).toHaveTextContent(
-    "Needs Review"
-  );
+  expect(screen.getByTestId("inbox-sent-request-status")).toHaveTextContent("Replied");
   expect(screen.getByTestId("inbox-sent-request-to")).toHaveTextContent("CatsJuice");
   expect(screen.getByTestId("inbox-sent-request-reply")).toHaveTextContent(
     "Revenue grew 12%."
@@ -967,7 +969,7 @@ it("suppresses result toasts for historical backfill, account switches, and olde
   await flush();
   expect(screen.queryByTestId("task-request-result")).toBeNull();
 
-  // Live completion after backfilling to active, and a report with a reply, both still toast.
+  // Only a report with a reply raises a result toast (recipient internal completion without a reply never leaks).
   core.emit("taskRequests", {
     ...waiting([]),
     sent: [
@@ -987,6 +989,7 @@ it("suppresses result toasts for historical backfill, account switches, and olde
       }),
       sentRequest({
         id: "trq_backfill_reported",
+        sender_status: "replied",
         task_status: "completed",
         reply: "Finished cleanly.",
         created_at: 102,
@@ -1002,7 +1005,8 @@ it("suppresses result toasts for historical backfill, account switches, and olde
     ],
   });
   await flush();
-  expect(resultToasts()).toHaveLength(2);
+  expect(resultToasts()).toHaveLength(1);
+  expect(resultToasts()[0]).toHaveTextContent("Finished cleanly.");
   toast.dismissAll();
   await flush();
   await advance(1000);
@@ -1091,8 +1095,45 @@ it("suppresses result toasts for historical backfill, account switches, and olde
   });
   await flush();
   expect(resultToasts()).toHaveLength(1);
-  expect(resultToasts()[0]).toHaveTextContent("Your request to CatsJuice: Done");
+  expect(resultToasts()[0]).toHaveTextContent("Your request to CatsJuice: Replied");
   expect(resultToasts()[0]).toHaveTextContent("All set.");
+});
+
+it("lets the sender mark done, cancel, and archive a sent request from the Inbox row menu", async () => {
+  const { core } = renderInbox([], [], undefined, [
+    sentRequest({
+      id: "trq_replied",
+      sender_status: "replied",
+      task_status: "completed",
+      reply: "Done on my side.",
+    }),
+    sentRequest({
+      id: "trq_archived",
+      sender_status: "archived",
+      sender_archived_at: 1_790_000_050,
+      task_status: "archived",
+    }),
+  ]);
+  await flush();
+  expect(titles()).toEqual(["task-request-sent:trq_replied"]);
+
+  await choose(screen.getByTestId("inbox-task-request-sent"), "Cancel request");
+  expect(core.sent).toContainEqual([
+    "taskRequests.updateSent",
+    { request: "trq_replied", action: "cancel", workspace: "w1" },
+  ]);
+
+  await choose(screen.getByTestId("inbox-task-request-sent"), "Mark as done");
+  expect(core.sent).toContainEqual([
+    "taskRequests.updateSent",
+    { request: "trq_replied", action: "complete", workspace: "w1" },
+  ]);
+
+  await choose(screen.getByTestId("inbox-task-request-sent"), "Archive");
+  expect(core.sent).toContainEqual([
+    "taskRequests.updateSent",
+    { request: "trq_replied", action: "archive", workspace: "w1" },
+  ]);
 });
 
 /** Opens a row's menu as a right click does, and chooses `item` in it. */

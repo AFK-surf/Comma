@@ -28,12 +28,8 @@ export function useBrowserStream(frame: BrowserViewValue["frame"]) {
         const surface = canvas.current;
         surface.width = image.naturalWidth;
         surface.height = image.naturalHeight;
+        // The screen keeps the page's proportions at its panel's width.
         surface.style.aspectRatio = `${image.naturalWidth}/${image.naturalHeight}`;
-        // The screen is never taller than 40% of the window: its width follows the page's proportions.
-        surface.style.setProperty(
-          "--comma-browser-ratio",
-          `${image.naturalWidth / image.naturalHeight}`
-        );
         surface.getContext("2d")?.drawImage(image, 0, 0);
       }
       drawing.current = false;

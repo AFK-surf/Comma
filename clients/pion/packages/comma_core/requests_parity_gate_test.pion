@@ -243,7 +243,7 @@ test "Inbox requests: accepted where chosen, the Task it became is told once; on
   let h = rp_inbox("{\"data\":[" + rp_incoming("rq_1", "pending", "") + "," + rp_incoming("rq_2", "pending", "") + "]}")
   let accept = RP_REQUESTS + "/rq_1/accept"
   // In Comma's cloud on a catalog model: a personal workspace bills the person (`allow_paid`).
-  h.cmd(wx(ExtraCmd::AcceptTaskRequestOn("rq_1", comma_protocol::AcceptPlace::PlaceCloud("claude-opus"))))
+  h.cmd(wx(ExtraCmd::AcceptTaskRequestOn("rq_1", comma_protocol::AcceptPlace::PlaceCloud("claude-opus", ""))))
   debug_assert(wx_body(h, "POST", accept) == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"claude-opus\",\"allow_paid\":true}}", "the placement: " + wx_body(h, "POST", accept))
   debug_assert(h.respond("POST", accept, 200, rp_incoming("rq_1", "accepted", "", task="{\"id\":\"t1\",\"group_id\":\"g_1\"}")), "accepted")
   let x = h.core.extra()
@@ -251,8 +251,10 @@ test "Inbox requests: accepted where chosen, the Task it became is told once; on
   debug_assert(h.has_request("GET", RP_REQUESTS + "?status=all"), "the requests read again")
   // The bodies of the other placements.
   debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceDefault, true)) == "{\"to\":\"task\"}", "the workspace's default names no place")
-  debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloud(""), true)) == "{\"to\":\"task\",\"model\":{\"kind\":\"platform\",\"tier\":\"worker\"}}", "Comma's built-in model")
-  debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloud("m"), false)) == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"m\"}}", "a team's workspace never says allow_paid")
+  debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloudImplicit, true)) == "{\"to\":\"task\",\"runs_on\":{\"kind\":\"salix\"}}", "personal implicit built-in sends runs_on salix without model")
+  debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloud("", ""), true)) == "{\"to\":\"task\",\"model\":{\"kind\":\"platform\",\"tier\":\"worker\"}}", "Comma's built-in model")
+  debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloud("m", ""), false)) == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"m\"}}", "a team's workspace never says allow_paid")
+  debug_assert(comma_protocol::encode(comma_protocol::accept_task_request_body_on(comma_protocol::AcceptPlace::PlaceCloud("claude-b", "high"), true)) == "{\"to\":\"task\",\"model\":{\"kind\":\"catalog\",\"model\":\"claude-b\",\"reasoning_effort\":\"high\",\"allow_paid\":true}}", "effort encoded as reasoning_effort")
   // 409: the sender withdrew it first. 500: it failed. Each is its request's refusal; no Task is told.
   h.cmd(wx(ExtraCmd::AcceptTaskRequestOn("rq_2", comma_protocol::AcceptPlace::PlaceDefault)))
   debug_assert(h.respond("POST", RP_REQUESTS + "/rq_2/accept", 409, "{\"error\":{\"code\":\"task_request_closed\"}}"), "closed first")
@@ -267,6 +269,26 @@ test "Inbox requests: accepted where chosen, the Task it became is told once; on
   h.cmd(wx(ExtraCmd::HideSentRequest("sr_1")))
   debug_assert(h.respond("DELETE", "/v1/comma/sent-task-requests/sr_1?workspace_id=ws_1", 200, "{\"hidden\":true}"), "hidden")
   debug_assert(h.has_request("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1") && !h.core.extra().busy.contains("sent_request:sr_1"), "read again after the change")
+  // Sender lifecycle PATCH (complete/cancel/archive) and recipient incoming archive POST.
+  h.cmd(wx(ExtraCmd::UpdateSentRequest("sr_1", "cancel")))
+  debug_assert(wx_body(h, "PATCH", "/v1/comma/sent-task-requests/sr_1?workspace_id=ws_1") == "{\"action\":\"cancel\"}", "updateSent body")
+  debug_assert(h.respond("PATCH", "/v1/comma/sent-task-requests/sr_1?workspace_id=ws_1", 200, "{\"id\":\"sr_1\",\"workspace\":null,\"title\":\"Book a room\",\"content\":\"Please book a room\",\"status\":\"accepted\",\"sender_status\":\"cancelled\",\"decline_reason\":null,\"task_status\":\"cancelled\",\"reply\":null,\"created_at\":1719900000}"), "cancelled")
+  debug_assert(h.respond("GET", "/v1/comma/sent-task-requests?workspace_id=ws_1", 200, "{\"data\":[]}"), "sent re-read after updateSent")
+  h.cmd(wx(ExtraCmd::ArchiveIncomingRequest("rq_2")))
+  debug_assert(h.respond("POST", RP_REQUESTS + "/rq_2/archive", 200, rp_incoming("rq_2", "declined", "")), "archived incoming")
+  debug_assert(h.has_request("GET", RP_REQUESTS + "?status=all"), "incoming re-read after archive")
+}
+
+test "Inbox requests: archiving a paginated incoming request drops it from incoming_extras so re-read does not resurrect it" {
+  let h = rp_inbox("{\"data\":[" + rp_incoming("rq_p1", "pending", "") + "],\"next_cursor\":\"cur_2\"}")
+  h.cmd(wx(ExtraCmd::MoreTaskRequests))
+  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all&cursor=cur_2", 200, "{\"data\":[" + rp_incoming("rq_p2", "declined", "") + "],\"next_cursor\":null}"), "second page loaded")
+  debug_assert(h.core.extra().incoming_requests.unwrap_or([]).length() == 2, "page 1 and page 2 shown")
+  h.cmd(wx(ExtraCmd::ArchiveIncomingRequest("rq_p2")))
+  debug_assert(h.respond("POST", RP_REQUESTS + "/rq_p2/archive", 200, rp_incoming("rq_p2", "declined", "")), "archived page 2 request")
+  debug_assert(h.respond("GET", RP_REQUESTS + "?status=all", 200, "{\"data\":[" + rp_incoming("rq_p1", "pending", "") + "],\"next_cursor\":null}"), "page 1 re-read")
+  let rows = h.core.extra().incoming_requests.unwrap_or([])
+  debug_assert(rows.length() == 1 && rows[0].id == "rq_p1", "archived paginated incoming request stays gone after re-read")
 }
 
 test "Inbox requests: a Comma for Teams request's source and held reply are read; the draft is published as edited, kept back, or confirmed; a publish already under way is refused" {

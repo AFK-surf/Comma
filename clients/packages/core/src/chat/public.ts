@@ -28,9 +28,12 @@ export {
 export {
   STATION_RUNTIME_NAMES,
   STATION_RUNTIME_VENDORS,
+  stationRunEfforts,
   taskRunOptions,
   type TaskRunOption,
 } from "./model/taskRunOptions";
+export { TASK_TURN_FAILED, unwrapProviderApiError } from "./model/turnFailure";
+export type { ChatTurnFailure, ChatTurnFailureReason } from "@comma/chat-contract";
 export {
   QUICK_CHAT_MESSAGE_TYPE,
   STALE_WARNING_BACKOFF_MS,

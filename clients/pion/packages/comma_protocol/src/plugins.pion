@@ -55,11 +55,24 @@ pub fn plugin_reauthorize_path(workspace : String, plugin : String) -> String {
   plugin_path(workspace, plugin) + "/reauthorize"
 }
 
-pub fn plugin_reauthorize_body(connection_id : String, binding_id : Option[String]) -> json::Json {
+pub fn plugin_reauthorize_body(
+  connection_id : String,
+  binding_id : Option[String],
+  mode : Option[String] = None,
+  account_id : Option[String] = None
+) -> json::Json {
   // Matches `clients/packages/core/src/plugins.ts:1162-1165` & `plugin_connections.ex:579-631` (snake_case).
   let pairs : Array[(String, json::Json)] = [("connection_id", jstr(connection_id))]
   match binding_id {
     Some(b) => if b != "" { pairs.push(("binding_id", jstr(b))) }
+    None => ()
+  }
+  match mode {
+    Some(m) => if m != "" { pairs.push(("mode", jstr(m))) }
+    None => ()
+  }
+  match account_id {
+    Some(a) => if a != "" { pairs.push(("account_id", jstr(a))) }
     None => ()
   }
   jobj(pairs)
@@ -93,6 +106,13 @@ pub fn decode_plugin_tool_groups(v : json::Json, path : String) -> Result[Array[
 // `pluginPersonalSourcesSchema` (comma/schemas.ts:225): `candidates` are the accounts' ids, `mcp_ids` the MCPs a
 // `native_mcp_oauth` grant authorizes.
 #derive(Eq, Debug)
+pub struct PluginPersonalSourceAccount {
+  pub id : String
+  pub label : Option[String]
+  pub state : String
+}
+
+#derive(Eq, Debug)
 pub struct PluginPersonalSource {
   pub binding_id : Option[String]
   pub connection_id : String
@@ -101,6 +121,7 @@ pub struct PluginPersonalSource {
   pub state : String
   pub selected_account_id : Option[String]
   pub account_labels : Array[String]
+  pub accounts : Array[PluginPersonalSourceAccount]
   pub candidates : Array[String]
   pub mcp_ids : Array[String]
   pub missing_scopes : Array[String]
@@ -118,6 +139,21 @@ pub fn decode_plugin_personal_sources(v : json::Json, path : String) -> Result[A
       let _ = obj_of(c, cp)?
       candidates.push(req_str(c, "id", cp)?)
     }
+    let accounts : Array[PluginPersonalSourceAccount] = []
+    match opt_array(r, "accounts", p)? {
+      Some(items) => {
+        for j, a in items {
+          let ap = p + ".accounts[" + j.to_string() + "]"
+          let _ = obj_of(a, ap)?
+          accounts.push(PluginPersonalSourceAccount::{
+            id: req_str(a, "id", ap)?,
+            label: nullish_str(a, "label", ap)?,
+            state: req_enum(a, "state", ap, ["ready", "needs_reauthorization"])?,
+          })
+        }
+      }
+      None => ()
+    }
     out.push(PluginPersonalSource::{
       binding_id: nullish_str(r, "bindingId", p)?,
       connection_id: req_str(r, "connectionId", p)?,
@@ -126,6 +162,7 @@ pub fn decode_plugin_personal_sources(v : json::Json, path : String) -> Result[A
       state: req_enum(r, "state", p, ["ready", "needs_confirmation", "needs_authorization", "needs_reauthorization"])?,
       selected_account_id: nullish_str(r, "selectedAccountId", p)?,
       account_labels: opt_str_array(r, "accountLabels", p)?.unwrap_or([]),
+      accounts,
       candidates,
       mcp_ids: opt_str_array(r, "mcpIds", p)?.unwrap_or([]),
       missing_scopes: opt_str_array(r, "missingScopes", p)?.unwrap_or([]),
@@ -140,8 +177,18 @@ pub fn plugin_sources_prepare_path(workspace : String, plugin : String) -> Strin
   plugin_personal_sources_path(workspace, plugin) + "/prepare"
 }
 
-pub fn plugin_sources_prepare_body(toolkit : String, account : String) -> json::Json {
-  jobj([("toolkit", jstr(toolkit)), ("connection_id", jstr(account))])
+pub fn plugin_sources_prepare_body(toolkit : String, account : String, mode : Option[String] = None) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [("toolkit", jstr(toolkit)), ("connection_id", jstr(account))]
+  match mode {
+    Some(m) => if m != "" { pairs.push(("mode", jstr(m))) }
+    None => ()
+  }
+  jobj(pairs)
+}
+
+pub fn plugin_sources_remove_path(workspace : String, plugin : String, account : String, toolkit : String) -> String {
+  let base = plugin_personal_sources_path(workspace, plugin) + "/accounts/" + enc(account)
+  if toolkit != "" { base + "?toolkit=" + enc(toolkit) } else { base }
 }
 
 pub fn plugin_sources_confirm_path(workspace : String, plugin : String) -> String {

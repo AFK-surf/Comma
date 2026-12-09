@@ -8,19 +8,75 @@ struct MeetingPlatformMark: View {
 
     var body: some View {
         if tile {
-            Image(decorative: "provider-googlemeet").resizable().scaledToFit()
-                .frame(width: size * 0.6, height: size * 0.6)
-                .frame(width: size, height: size)
-                .background(CommaTheme.cardPrimary, in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                        .strokeBorder(CommaTheme.borderPrimary, lineWidth: 0.5)
-                }
-                .accessibilityHidden(true)
+            MeetingPlatformTileFrame(size: size) {
+                Image(decorative: "provider-googlemeet").resizable().scaledToFit()
+                    .frame(width: size * 0.6, height: size * 0.6)
+            }
         } else {
             Image(decorative: "provider-googlemeet").resizable().scaledToFit()
                 .frame(width: size, height: size)
                 .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Shared rounded app tile used by meeting surfaces (`PhoneActiveMeetingBar`, `PhoneUpcomingMeetingCard`).
+struct MeetingPlatformTileFrame<Content: View>: View {
+    let size: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .frame(width: size, height: size)
+            .background(CommaTheme.cardPrimary, in: RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                    .strokeBorder(CommaTheme.borderPrimary, lineWidth: 0.5)
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+/// Platform app tile for an upcoming calendar meeting: Google Meet, Feishu/Lark, calendar provider, or video fallback.
+struct UpcomingMeetingPlatformTile: View {
+    let meeting: UpcomingMeeting
+    var size: CGFloat = 36
+
+    var body: some View {
+        if meeting.meetingURL != nil {
+            switch meeting.meetingPlatform {
+            case .googleMeet:
+                MeetingPlatformMark(size: size, tile: true)
+            case .lark:
+                MeetingPlatformTileFrame(size: size) {
+                    Image(decorative: "provider-feishu").resizable().scaledToFit()
+                        .frame(width: size * 0.6, height: size * 0.6)
+                }
+            case .zoom, .teams, nil:
+                MeetingPlatformTileFrame(size: size) {
+                    Image(systemName: "video.fill")
+                        .font(.system(size: size * 0.42, weight: .semibold))
+                        .foregroundStyle(CommaTheme.brandSolid)
+                }
+            }
+        } else if let calendarAsset = Self.calendarAsset(for: meeting.sourceToolkit) {
+            MeetingPlatformTileFrame(size: size) {
+                Image(decorative: calendarAsset).resizable().scaledToFit()
+                    .frame(width: size * 0.6, height: size * 0.6)
+            }
+        } else {
+            MeetingPlatformTileFrame(size: size) {
+                CentralIcon("central-calendar-days", size: size * 0.5)
+                    .foregroundStyle(CommaTheme.textSecondary)
+            }
+        }
+    }
+
+    private static func calendarAsset(for toolkit: String) -> String? {
+        switch toolkit.lowercased() {
+        case "googlecalendar": "provider-googlecalendar"
+        case "outlook": "provider-outlook"
+        default: nil
         }
     }
 }

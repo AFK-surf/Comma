@@ -136,6 +136,8 @@ pub struct Bridge {
   // Drive: opened this session, the listing last given, the files read (their text), the file previewed.
   mut drive_opened : Bool
   mut drive_ver : Int
+  mut agent_browser_ver : Int
+  mut agent_browser_watch : (String, String, String)
   drive_text : Map[String, String]
   mut preview_seen : Option[String]
   // Plugins: opened this session, the listing last given, the sign-in page last opened.
@@ -165,6 +167,8 @@ pub struct Bridge {
   // The New task window: open when last looked at, and the cloud models last given it (live.pion).
   mut new_task_open : Bool
   mut task_models_seen : Array[comma_protocol::CloudTaskModel]
+  // Quick Chat sends, live dictation tickets, and clip transcriptions (quick_chat.pion).
+  qc : QuickChatBridge
 }
 
 pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.0) -> Bridge {
@@ -174,6 +178,7 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     w~,
     h~,
     platform=ports.platform,
+    account=comma_app_state::Account::{ name: "", email: "", workspace: "" },
     tasks=[],
     chat=[],
     threads=[],
@@ -249,6 +254,8 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     watching: ("", ""),
     drive_opened: false,
     drive_ver: -1,
+    agent_browser_ver: -1,
+    agent_browser_watch: ("", "", ""),
     drive_text: Map::new(),
     preview_seen: None,
     plugins_opened: false,
@@ -266,8 +273,28 @@ pub fn Bridge::new(ports : BridgePorts, w~ : Double = 1280.0, h~ : Double = 820.
     wire: MoreWire::new(),
     new_task_open: false,
     task_models_seen: [],
+    qc: QuickChatBridge::new(),
   }
   m.on_effect(fn(e : comma_app_state::Effect) { b.effect(e) })
+  comma_app::on_preparing_outcome(fn(key : String, outcome : comma_app::PreparingOutcome) {
+    if !b.has_queued_upload(key) {
+      return
+    }
+    match outcome {
+      comma_app::PreparingOutcome::ReadyPicked(id, _) => {
+        (b.ports.dispatch)(comma_core::CoreCmd::AliasGroupUpload(key, comma_app_state::picked_key(id)))
+        b.model.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RemoveAttachment(id)))
+      }
+      comma_app::PreparingOutcome::ReadyPasted(k, _) => {
+        if k != key {
+          (b.ports.dispatch)(comma_core::CoreCmd::AliasGroupUpload(key, k))
+        }
+        b.model.act(comma_app_state::AppAction::More(comma_app_state::MoreAct::Do(comma_app_state::MoreCmd::RemoveAttachment(k))))
+      }
+      comma_app::PreparingOutcome::Failed => b.fail_group_upload(key, "chat_upload_failed")
+    }
+    b.sync()
+  })
   let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::Fed(comma_app_state::MoreFeed::Channel(b.environment()))))
   b.read_files()
   b.install_apps_host()
@@ -314,7 +341,7 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
       send(comma_core::CoreCmd::SignInWithGoogle)
     }
     comma_app_state::Effect::RetrySession => send(comma_core::CoreCmd::RetrySession)
-    comma_app_state::Effect::RenameAssistant(name) => send(comma_core::CoreCmd::RenameRouter(name))
+    comma_app_state::Effect::RenameAssistant(req_id, name) => send(comma_core::CoreCmd::RenameRouter(req_id, name))
     comma_app_state::Effect::RequestHostPermission(_) | comma_app_state::Effect::LocalComputeRefresh => (self.shell)(e)
     comma_app_state::Effect::SendMessage(thread, words) =>
     if thread == "home" {
@@ -330,6 +357,13 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     }
     // (a message sent while its files upload: the core holds it, sending, till they are in: queued_send.pion)
     comma_app_state::Effect::SendAfterUploads(thread, words, files) => send(comma_core::CoreCmd::SendAfterUploads(thread, words, files.to_imm()))
+    comma_app_state::Effect::SendReplyAfterUploads(thread, words, files, reply_to) => {
+      let target = self.resolve_thread_conv(thread)
+      if target != "" {
+        send(comma_core::CoreCmd::SetReplyTo(target, Some(reply_to)))
+      }
+      send(comma_core::CoreCmd::SendAfterUploads(thread, words, files.to_imm()))
+    }
     comma_app_state::Effect::StopRun(thread) =>
     if thread == "home" {
       send(comma_core::CoreCmd::StopHomeReply)
@@ -341,9 +375,10 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
     comma_app_state::Effect::StartTask(key, words) => send(comma_core::CoreCmd::StartTask(key, words))
     comma_app_state::Effect::StartCollaboration(key, ws, people, words) => send(comma_core::CoreCmd::StartCollaboration(key, ws, people.to_imm(), words))
     comma_app_state::Effect::StartTogether(key, ws, people, emails, words) => send(comma_core::CoreCmd::StartTogether(key, ws, people.to_imm(), emails.to_imm(), words))
-    comma_app_state::Effect::StartCloudTask(key, words, model) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::CloudModelPlace(model)))
+    comma_app_state::Effect::StartCloudTask(key, words, model, effort) => send(comma_core::CoreCmd::StartTaskAt(key, "", words, comma_protocol::TaskPlace::CloudModelPlace(model, effort)))
     comma_app_state::Effect::SendTaskRequest(key, grant, words) => send(comma_core::CoreCmd::SendTaskRequest(key, grant, words))
     comma_app_state::Effect::KeepNewTaskChoice(place, model) => send(comma_core::CoreCmd::KeepNewTaskChoice("", place, model))
+    comma_app_state::Effect::KeepNewTaskStillfailRun(dev, provider, model) => send(comma_core::CoreCmd::KeepNewTaskStillfailRun("", dev, provider, model))
     comma_app_state::Effect::SignOut => {
       // (this device's push registration goes with the session that made it, while that session can still end it:
       // CommaStore+Session.swift signOut)
@@ -393,6 +428,10 @@ pub fn Bridge::effect(self : Bridge, e : comma_app_state::Effect) -> Unit {
       }
     comma_app_state::Effect::DismissCreditWarning => send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::DismissCreditWarning))
     comma_app_state::Effect::WatchCreditWarning(active) => send(comma_core::CoreCmd::Extra(comma_core::ExtraCmd::WatchCreditWarning(active)))
+    // (the Mac apps are the desktop host's: the others have none and never say a snapshot)
+    comma_app_state::Effect::MacApps(_) => (self.shell)(e)
+    comma_app_state::Effect::QuickChat(fx) => self.quick_chat_effect(fx)
+    comma_app_state::Effect::AgentBrowser(fx) => self.agent_browser_fx(fx)
   }
   self.sync()
 }
@@ -561,6 +600,8 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.home_watching = ("", "")
   self.drive_opened = false
   self.drive_ver = -1
+  self.agent_browser_ver = -1
+  self.agent_browser_watch = ("", "", "")
   self.drive_text.clear()
   self.preview_seen = None
   self.plugins_opened = false
@@ -578,6 +619,7 @@ fn Bridge::forget_session(self : Bridge) -> Unit {
   self.follow.forget()
   self.more.forget()
   self.wire.forget()
+  self.forget_quick_chat()
 }
 
 // --- Core → model ------------------------------------------------------------------------------------------------------
@@ -691,11 +733,11 @@ fn Bridge::from_core(self : Bridge) -> Unit {
   let rs = self.ports.core.rename_state()
   if rs.rev != self.rename_rev_seen {
     self.rename_rev_seen = rs.rev
-    self.model_do(comma_app_state::AppAction::AssistantRenamed(true, rs.name))
+    self.model_do(comma_app_state::AppAction::AssistantRenamed(rs.req_id, true, rs.name))
   }
   if rs.error_rev != self.rename_error_seen {
     self.rename_error_seen = rs.error_rev
-    self.model_do(comma_app_state::AppAction::AssistantRenamed(false, comma_app::msg("onboarding_name_save_failed")))
+    self.model_do(comma_app_state::AppAction::AssistantRenamed(rs.req_id, false, comma_app::msg("onboarding_name_save_failed")))
   }
   // P1-7: When desktop onboarding opens on the Connect Apps step, trigger real workspace plugin catalog load.
   if on && !self.plugins_opened {
@@ -799,7 +841,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.account_seen = p.email
       let a = m.account.get()
       let name = match p.display_name { Some(n) => n; None => name_of_email(p.email) }
-      self.model_do(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..a, email: p.email, name }))
+      let ws = if a.workspace == comma_app_state::fixture_account.workspace && self.workspace_seen == "" { "" } else { a.workspace }
+      self.model_do(comma_app_state::AppAction::AccountLoaded(comma_app_state::Account::{ ..a, email: p.email, name, workspace: ws }))
     }
     _ => ()
   }
@@ -823,6 +866,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
       self.home_waiting.clear()
       self.drive_opened = false
       self.drive_ver = -1
+  self.agent_browser_ver = -1
+  self.agent_browser_watch = ("", "", "")
       self.drive_text.clear()
       self.preview_seen = None
       self.plugins_opened = false
@@ -842,6 +887,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
         (self.ports.dispatch)(comma_core::CoreCmd::CloseRecommendations)
       }
       self.follow.forget()
+      self.new_task_open = false
+      self.task_models_seen = []
       if switched {
         // (the composer's attachments went to the workspace before's files)
         self.more.attachments = comma_app_state::ThreadAttachments::new()
@@ -867,6 +914,10 @@ fn Bridge::from_core(self : Bridge) -> Unit {
         self.tasks_ver = self.tasks_ver + 1
         self.close_and_forget_mini()
         self.model_do(comma_app_state::AppAction::WorkspaceSwitched)
+      }
+      let sf_runs = self.ports.core.new_task_stillfail_runs("")
+      if sf_runs.length() > 0 {
+        self.model_do(comma_app_state::AppAction::NewTaskStillfailRunsRestore(sf_runs))
       }
       // (the composers' unsent words this account kept on the device, Home's this workspace's)
       self.fed(comma_app_state::MoreFeed::Drafts(self.drafts_from_core()))
@@ -906,6 +957,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.home_from_core()
     self.inbox_from_core()
     self.drive_from_core()
+    self.watch_agent_browser()
+    self.agent_browser_from_core()
     self.plugins_from_core()
     self.mini_from_core()
     self.new_task_from_core()
@@ -915,6 +968,7 @@ fn Bridge::from_core(self : Bridge) -> Unit {
     self.followups_from_core()
     self.more_from_core()
     self.wire_from_core()
+    self.quick_chat_from_core()
   }
   // Credential-free public routes (IM guest claim preview, Public Task Share) sync both signed-out and signed-in.
   self.public_from_core()
@@ -934,6 +988,8 @@ fn Bridge::from_core(self : Bridge) -> Unit {
   if self.locale_seen != Some(st.locale) {
     self.locale_seen = Some(st.locale)
     comma_app::set_locale(locale_of(st.locale))
+    // (what the bridge words itself, such as the Task cards' Worker steps, is worded again in the new language)
+    self.again = true
   }
 }
 
@@ -1197,6 +1253,10 @@ fn assistant_parts_of(
   collab_group~ : String = "",
   collab_task~ : String = "",
 ) -> Array[comma_app_state::Part] {
+  match comma_protocol::parse_salix_turn_failure(msg) {
+    Some(tf) => return [comma_app_state::Part::TurnFailed(comma_app_state::TurnFailure::{ reason: tf.reason, error: tf.error, code: tf.code })]
+    None => ()
+  }
   let parts : Array[comma_app_state::Part] = []
   let has_platform = match msg.raw.get("platform_message") {
     Some(json::Json::Null) | None => false
@@ -1329,6 +1389,41 @@ fn thread_rows_of(
           } else {
             let decoded = comma_protocol::decode_user_message(stripped)
             (user_parts_of_decoded(decoded), decoded.files.length() > 0)
+          }
+          if comma_protocol::message_type(msg) == Some("quick_chat") {
+            // Match React `conversationChannel.ts:4392-4411,4643-4671` & `inlineElementContract.ts:162-197`:
+            // inline `agent_task` refs first (excluding `unavailable: true`), then non-inline `agent_task` refs,
+            // excluding non-task kinds (e.g. `user_chat`) and deduplicating by `conversation_id`.
+            let seen_task_ids : Map[String, Bool] = Map::new()
+            let deferred_refs : Array[String] = []
+            for p in msg.content {
+              match p {
+                comma_protocol::ContentPart::Other("conversation_ref", block) => {
+                  let unavailable = block.get_bool("unavailable").unwrap_or(false)
+                  let kind = block.get_str("kind").unwrap_or("")
+                  let pres = block.get_str("presentation").unwrap_or("")
+                  match block.get_str("conversation_id") {
+                    Some(cid) if cid != "" && !unavailable && kind == "agent_task" =>
+                      if pres == "inline" {
+                        if !seen_task_ids.contains(cid) {
+                          seen_task_ids.set(cid, true)
+                          parts.push(comma_app_state::Part::TaskCard(cid))
+                        }
+                      } else {
+                        deferred_refs.push(cid)
+                      }
+                    _ => ()
+                  }
+                }
+                _ => ()
+              }
+            }
+            for cid in deferred_refs {
+              if !seen_task_ids.contains(cid) {
+                seen_task_ids.set(cid, true)
+                parts.push(comma_app_state::Part::TaskCard(cid))
+              }
+            }
           }
           if parts.length() > 0 || decoded_files || has_attachment_block(msg) {
             out.push(comma_app_state::Message::{ id: msg.message_id, from: "", at_ms: at, parts })
@@ -1496,6 +1591,7 @@ fn Bridge::from_model(self : Bridge) -> Unit {
     self.open_conv = want
     self.chat_seen = []
     self.title_seen = ("", "")
+    send(comma_core::CoreCmd::WatchActiveTaskWorker(if comma_protocol::is_station_hosted_task_id(want) { "" } else { want }))
     if want != "" {
       let row = match route {
         comma_app_state::Route::InboxOpen(_) => self.inbox_ids.get(want)
@@ -1510,6 +1606,7 @@ fn Bridge::from_model(self : Bridge) -> Unit {
     self.thread_switched(want)
   }
   self.watch_requests()
+  self.watch_agent_browser()
   match route {
     comma_app_state::Route::Tasks(_, f, _) =>
     if f != self.filter_seen && self.signed_in {

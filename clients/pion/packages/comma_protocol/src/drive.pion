@@ -8,20 +8,31 @@ import "json"
 // `HOSTED_SPACE` (drive/index.ts:80) and `TASK_FILES_SPACE` (drive/task-files.ts:13).
 pub let DRIVE_HOSTED_SPACE : String = "comma-drive"
 pub let DRIVE_TASK_FILES_SPACE : String = "comma-task-files"
-// `HOSTED_READ_MAX` (drive/index.ts:86): a file over 10 MB is not read here (`too_large`).
-pub let DRIVE_HOSTED_READ_MAX : Int = 10000000
+// `HOSTED_READ_MAX` and `HOSTED_UPLOAD_MAX` (drive/index.ts:86-87): 50 MiB cap for hosted / Organization Drive reads and uploads.
+pub let DRIVE_HOSTED_READ_MAX : Int = 52428800
+pub let DRIVE_HOSTED_UPLOAD_MAX : Int = 52428800
+// `MAX_FILES` (drive/index.ts:82): 50,000-file listing cap.
+pub let DRIVE_MAX_FILES : Int = 50000
 // `PAGE` (task-files.ts:20) and `MAX_PAGES` (drive/task-files.ts:14): the newest 1,000 Task files.
 pub let TASK_FILES_PAGE : Int = 200
 pub let TASK_FILES_MAX_PAGES : Int = 5
 
-// GET (drive/index.ts:1101).
-pub fn drive_tree_path(group : String) -> String {
-  "/v1/comma/groups/" + enc(group) + "/drive/tree"
+// GET (drive/index.ts:1190): optional pagination cursor for Organization Drive listings.
+pub fn drive_tree_path(group : String, cursor~ : Option[String] = None) -> String {
+  let base = "/v1/comma/groups/" + enc(group) + "/drive/tree"
+  match cursor {
+    Some(c) if c != "" => base + "?cursor=" + enc(c)
+    _ => base
+  }
 }
 
-// GET `?path=` (drive/index.ts:1456): the file's bytes.
-pub fn drive_file_path(group : String, path : String) -> String {
-  "/v1/comma/groups/" + enc(group) + "/drive/file?path=" + enc(path)
+// GET / PUT / DELETE `?path=` with optional `&expected_etag=` (drive/index.ts:1475, 1759).
+pub fn drive_file_path(group : String, path : String, expected_etag~ : Option[String] = None) -> String {
+  let base = "/v1/comma/groups/" + enc(group) + "/drive/file?path=" + enc(path)
+  match expected_etag {
+    Some(etag) if etag != "" => base + "&expected_etag=" + enc(etag)
+    _ => base
+  }
 }
 
 // GET (task-files.ts:37).
@@ -33,18 +44,21 @@ pub fn task_files_path(group : String, cursor : Option[String]) -> String {
   }
 }
 
-// `hostedTreeSchema` (drive/index.ts:89).
+// `hostedTreeSchema` (drive/index.ts:90).
 pub struct DriveTreeEntry {
   pub path : String
   pub name : String
   pub kind : String
   pub size : Option[Double]
   pub modified_at : Option[Double]
+  pub etag : Option[String]
 }
 
 pub struct DriveTree {
   pub entries : Array[DriveTreeEntry]
   pub truncated : Bool
+  pub next_cursor : Option[String]
+  pub writable : Bool
 }
 
 pub fn decode_drive_tree(v : json::Json, path : String) -> Result[DriveTree, DecodeError] {
@@ -60,9 +74,15 @@ pub fn decode_drive_tree(v : json::Json, path : String) -> Result[DriveTree, Dec
       kind: req_str(r, "kind", p)?,
       size: nullish_num(r, "size", p)?,
       modified_at: nullish_num(r, "modified_at", p)?,
+      etag: nullish_str(r, "etag", p)?,
     })
   }
-  Ok(DriveTree::{ entries, truncated: opt_bool(v, "truncated", path)?.unwrap_or(false) })
+  Ok(DriveTree::{
+    entries,
+    truncated: opt_bool(v, "truncated", path)?.unwrap_or(false),
+    next_cursor: nullish_str(v, "next_cursor", path)?,
+    writable: opt_bool(v, "writable", path)?.unwrap_or(false),
+  })
 }
 
 // `taskFileSchema` (comma/schemas.ts:1696).

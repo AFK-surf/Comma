@@ -2,15 +2,37 @@
 // `Interrupt` that ends a connection's blocked read at once from another thread.
 //
 // The TCP socket is opened here (native/comma_sock.c: the system resolver, IPv6 and IPv4) and handed to the platform
-// TLS stack (`tls_wrap_fd`), so this package holds its descriptor: firing the `Interrupt` shuts the socket down
-// (`shutdown(SHUT_RDWR)`), and the read under way returns at once (OpenSSL reads the socket itself; on macOS the
-// stack's relay sees the socket end and ends its Network.framework connection), instead of waiting for the server to
-// end the stream or a timeout.
+// TLS stack (`tls_wrap_fd` or `comma_duplex_tls_wrap`), so this package holds its descriptor: firing the `Interrupt`
+// shuts the socket down (`shutdown(SHUT_RDWR)`), and any connect/read/write under way returns at once.
 
 import "tls"
 
+extern "C" fn comma_cstr_len(s : Ptr, cap : Int) -> Int
 extern "C" fn comma_sock_shutdown(fd : Int) -> Int
+extern "C" fn comma_sock_set_timeout(fd : Int, timeout_ms : Int) -> Int
 extern "C" fn comma_sock_connect(host : Ptr, port : Int) -> Int
+extern "C" fn comma_sock_connect_timeout(host : Ptr, port : Int, timeout_ms : Int) -> Int
+extern "C" fn comma_sock_readable(fd : Int, timeout_ms : Int) -> Int
+extern "C" fn comma_sock_set_write_timeout(fd : Int, timeout_ms : Int) -> Int
+extern "C" fn comma_sock_set_read_timeout(fd : Int, timeout_ms : Int) -> Int
+extern "C" fn comma_sock_deadline_arm(fd : Int, timeout_ms : Int) -> Int64
+extern "C" fn comma_sock_deadline_disarm(handle : Int64) -> Int
+extern "C" fn comma_duplex_tls_supported() -> Int
+extern "C" fn comma_duplex_plain(fd : Int) -> Int
+extern "C" fn comma_duplex_tls_wrap(fd : Int, host : Ptr, verify_cert : Int, timeout_ms : Int, err_buf : Ptr, err_cap : Int) -> Int
+extern "C" fn comma_duplex_wait(h : Int, want_write : Int, timeout_ms : Int) -> Int
+extern "C" fn comma_duplex_read(h : Int, buf : Ptr, cap : Int) -> Int
+extern "C" fn comma_duplex_write(h : Int, buf : Ptr, len : Int) -> Int
+extern "C" fn comma_duplex_flush(h : Int) -> Int
+extern "C" fn comma_duplex_wake(h : Int) -> Unit
+extern "C" fn comma_duplex_close(h : Int) -> Unit
+extern "C" fn comma_mactls_wrap(fd : Int, host : Ptr, verify_cert : Int, err_buf : Ptr, err_cap : Int) -> Int
+extern "C" fn comma_mactls_read(h : Int, buf : Ptr, cap : Int) -> Int
+extern "C" fn comma_mactls_write(h : Int, buf : Ptr, len : Int, err_buf : Ptr, err_cap : Int) -> Int
+extern "C" fn comma_mactls_close(h : Int) -> Unit
+extern "C" fn comma_test_tls_listen(host : Ptr, port : Int, cert : Ptr, key : Ptr, out_port : Ptr, err_buf : Ptr, err_cap : Int) -> Int
+extern "C" fn comma_test_tls_accept(lh : Int, err_buf : Ptr, err_cap : Int) -> Int
+extern "C" fn comma_test_tls_listener_close(lh : Int) -> Unit
 
 // A cancel that reaches a socket blocked in a read. One per connection; fired at most once matters.
 pub struct Interrupt {
@@ -64,14 +86,22 @@ pub struct SecureConn {
 
 // A TCP connection to host:port (a name the system resolves, or an address), registered with `intr`.
 pub fn plain_connect(w : World, host : String, port : Int, intr : Interrupt) -> Result[Int, String] {
+  plain_connect_timeout(w, host, port, 0, intr)
+}
+
+// Same as `plain_connect`, with a bounded connect timeout in ms (0 = OS default).
+pub fn plain_connect_timeout(w : World, host : String, port : Int, timeout_ms : Int, intr : Interrupt) -> Result[Int, String] {
   let _ = w
-  let fd = comma_sock_connect(host.as_cstr(), port)
+  if intr.fired() {
+    return Err("cancelled")
+  }
+  let fd = comma_sock_connect_timeout(host.as_cstr(), port, timeout_ms)
   let _ = host.length()
   if fd == -2 {
     return Err("cannot resolve " + host)
   }
   if fd < 0 {
-    return Err("cannot connect to " + host + ":" + port.to_string())
+    return Err(if intr.fired() { "cancelled" } else { "cannot connect to " + host + ":" + port.to_string() })
   }
   if !intr.attach(fd) {
     tcp_close(w, fd)
@@ -83,6 +113,10 @@ pub fn plain_connect(w : World, host : String, port : Int, intr : Interrupt) -> 
 pub fn plain_close(w : World, fd : Int, intr : Interrupt) -> Unit {
   intr.detach()
   tcp_close(w, fd)
+}
+
+pub fn sock_set_timeout(fd : Int, timeout_ms : Int) -> Unit {
+  let _ = comma_sock_set_timeout(fd, timeout_ms)
 }
 
 pub fn secure_connect(w : World, host : String, port : Int, intr : Interrupt) -> Result[SecureConn, String] {
@@ -104,8 +138,124 @@ pub fn secure_over(w : World, fd : Int, host : String, intr : Interrupt) -> Resu
   }
 }
 
+///|
+/// Active per-socket absolute deadline watchdog. When `timeout_ms` expires, the watchdog calls
+/// `comma_sock_shutdown(fd)` to unblock OpenSSL, macOS Network.framework relay/read, and Windows Schannel alike.
+/// Callers MUST call `disarm()` strictly BEFORE closing `fd` (idempotent; safe to call multiple times).
+pub struct SockDeadline {
+  mut handle : Int64
+  mut fired : Bool
+}
+
+pub fn SockDeadline::none() -> SockDeadline {
+  SockDeadline::{ handle: 0L, fired: false }
+}
+
+pub fn SockDeadline::arm(fd : Int, timeout_ms : Int) -> SockDeadline {
+  if fd < 0 || timeout_ms <= 0 {
+    SockDeadline::none()
+  } else {
+    SockDeadline::{ handle: comma_sock_deadline_arm(fd, timeout_ms), fired: false }
+  }
+}
+
+pub fn SockDeadline::disarm(self : SockDeadline) -> Bool {
+  if self.handle != 0L {
+    let did = comma_sock_deadline_disarm(self.handle) != 0
+    self.handle = 0L
+    if did {
+      self.fired = true
+    }
+  }
+  self.fired
+}
+
+// Test-only insecure TLS wrap for loopback self-signed WSS verification (never used for production URLs).
+pub fn secure_over_insecure_for_test(w : World, fd : Int, host : String, intr : Interrupt) -> Result[SecureConn, String] {
+  match tls::tls_wrap_fd(w, fd, host, false) {
+    Ok(c) => Ok(SecureConn::{ conn: c, intr })
+    Err(e) => {
+      plain_close(w, fd, intr)
+      Err(if intr.fired() { "cancelled" } else { e })
+    }
+  }
+}
+
+///|
+/// Wraps `fd` in TLS while an externally-owned `SockDeadline` stays armed across both TLS handshake AND subsequent
+/// protocol upgrade (e.g., HTTP/1.1 101). On error, `deadline.disarm()` is invoked strictly BEFORE `plain_close(fd)`;
+/// on success, `deadline` remains armed for the caller to keep active through HTTP 101 validation and disarm before close.
+pub fn secure_over_with_deadline(
+  w : World,
+  fd : Int,
+  host : String,
+  intr : Interrupt,
+  deadline : SockDeadline,
+  verify_cert~ : Bool = true,
+) -> Result[SecureConn, String] {
+  if intr.fired() {
+    let _ = deadline.disarm()
+    plain_close(w, fd, intr)
+    return Err("cancelled")
+  }
+  match tls::tls_wrap_fd(w, fd, host, verify_cert) {
+    Ok(c) => Ok(SecureConn::{ conn: c, intr })
+    Err(e) => {
+      // Disarm strictly BEFORE closing `fd` so the watchdog can never touch a closed/reused descriptor.
+      let timed_out = deadline.disarm()
+      plain_close(w, fd, intr)
+      Err(if intr.fired() {
+        "cancelled"
+      } else if timed_out {
+        "websocket tls handshake timeout"
+      } else {
+        e
+      })
+    }
+  }
+}
+
+///|
+/// Performs a verified TLS handshake over `fd` under an absolute `timeout_ms` deadline that actively shuts down
+/// `fd` when the budget expires (unblocking OpenSSL, macOS Network.framework relay, and Windows Schannel alike).
+pub fn secure_over_timeout(
+  w : World,
+  fd : Int,
+  host : String,
+  intr : Interrupt,
+  timeout_ms : Int,
+) -> Result[SecureConn, String] {
+  if intr.fired() {
+    plain_close(w, fd, intr)
+    return Err("cancelled")
+  }
+  if timeout_ms <= 0 {
+    return secure_over(w, fd, host, intr)
+  }
+  let _ = comma_sock_set_read_timeout(fd, timeout_ms)
+  let _ = comma_sock_set_write_timeout(fd, timeout_ms)
+  let dl = SockDeadline::arm(fd, timeout_ms)
+  match secure_over_with_deadline(w, fd, host, intr, dl) {
+    Ok(c) =>
+      if dl.disarm() {
+        secure_close(w, c)
+        Err("websocket tls handshake timeout")
+      } else {
+        Ok(c)
+      }
+    Err(e) => Err(e)
+  }
+}
+
 pub fn secure_write(w : World, c : SecureConn, data : String) -> Result[Unit, String] {
   match tls::tls_write(w, c.conn, data) {
+    Ok(_) => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+pub fn secure_write_bytes(w : World, c : SecureConn, data : Bytes) -> Result[Unit, String] {
+  match tls::tls_write_bytes(w, c.conn, data) {
     Ok(_) => Ok(())
     Err(e) => Err(e)
   }
@@ -128,4 +278,367 @@ pub fn secure_backend() -> String {
 
 pub fn secure_protocol(c : SecureConn) -> String {
   tls::tls_protocol(c.conn)
+}
+
+// --- Socket readability, timeouts, and full-duplex non-blocking TLS/TCP streams --------------------------------------
+
+///|
+/// Waits up to `timeout_ms` for a plain TCP descriptor to become readable (or hit EOF/error).
+pub fn plain_readable(fd : Int, timeout_ms : Int) -> Bool {
+  comma_sock_readable(fd, timeout_ms) != 0
+}
+
+///|
+/// Waits up to `timeout_ms` for a TLS connection's underlying descriptor to become readable.
+pub fn secure_readable(c : SecureConn, timeout_ms : Int) -> Bool {
+  comma_sock_readable(c.conn.fd, timeout_ms) != 0
+}
+
+///|
+/// Whether the platform TLS backend uses a background loopback relay (`Network.framework` on macOS/iOS).
+pub fn secure_uses_relay() -> Bool {
+  tls::tls_version().contains("Network")
+}
+
+///|
+/// Configures `SO_SNDTIMEO` on a plain TCP descriptor (`timeout_ms <= 0` clears the timeout).
+pub fn plain_set_write_timeout(fd : Int, timeout_ms : Int) -> Bool {
+  comma_sock_set_write_timeout(fd, timeout_ms) == 0
+}
+
+///|
+/// Configures `SO_SNDTIMEO` on a TLS session's underlying TCP descriptor.
+pub fn secure_set_write_timeout(c : SecureConn, timeout_ms : Int) -> Bool {
+  comma_sock_set_write_timeout(c.conn.fd, timeout_ms) == 0
+}
+
+///|
+/// Configures `SO_RCVTIMEO` on a plain TCP descriptor (`timeout_ms <= 0` clears the timeout).
+pub fn plain_set_read_timeout(fd : Int, timeout_ms : Int) -> Bool {
+  comma_sock_set_read_timeout(fd, timeout_ms) == 0
+}
+
+///|
+/// Configures `SO_RCVTIMEO` on a TLS session's underlying TCP descriptor (`timeout_ms <= 0` clears).
+pub fn secure_set_read_timeout(c : SecureConn, timeout_ms : Int) -> Bool {
+  comma_sock_set_read_timeout(c.conn.fd, timeout_ms) == 0
+}
+
+// --- Full-duplex non-blocking TLS/TCP stream (single-thread owner + Send-safe DuplexWaker) ---------------------------
+
+pub fn duplex_tls_supported() -> Bool {
+  comma_duplex_tls_supported() != 0
+}
+
+// Thread-safe wakeup handle for a live `DuplexConn` (cleared under mutex before `comma_duplex_close` frees the handle).
+pub struct DuplexWaker {
+  mu : Mutex[Array[Int]]
+}
+
+pub fn DuplexWaker::new() -> DuplexWaker {
+  DuplexWaker::{ mu: Mutex::new([]) }
+}
+
+fn DuplexWaker::attach(self : DuplexWaker, handle : Int) -> Unit {
+  self.mu.with_lock(fn(arr : Array[Int]) -> Unit {
+    arr.clear()
+    arr.push(handle)
+  })
+}
+
+fn DuplexWaker::detach(self : DuplexWaker) -> Unit {
+  self.mu.with_lock(fn(arr : Array[Int]) -> Unit {
+    arr.clear()
+  })
+}
+
+pub fn DuplexWaker::wake(self : DuplexWaker) -> Unit {
+  self.mu.with_lock(fn(arr : Array[Int]) -> Unit {
+    if arr.length() > 0 && arr[0] > 0 {
+      comma_duplex_wake(arr[0])
+    }
+  })
+}
+
+pub struct DuplexConn {
+  handle : Int
+  intr : Interrupt
+  waker : DuplexWaker
+  rbuf : Ptr
+  rcap : Int
+}
+
+pub fn duplex_wrap_plain(w : World, fd : Int, intr : Interrupt, waker : DuplexWaker) -> Result[DuplexConn, String] {
+  let h = comma_duplex_plain(fd)
+  if h <= 0 {
+    plain_close(w, fd, intr)
+    return Err("duplex_plain_failed")
+  }
+  waker.attach(h)
+  let cap = 65536
+  Ok(DuplexConn::{ handle: h, intr, waker, rbuf: ptr_alloc(cap.to_int64()), rcap: cap })
+}
+
+fn duplex_wrap_tls_impl(
+  w : World,
+  fd : Int,
+  host : String,
+  verify_cert : Bool,
+  timeout_ms : Int,
+  intr : Interrupt,
+  waker : DuplexWaker,
+) -> Result[DuplexConn, String] {
+  let err_cap = 256
+  let err_buf = ptr_alloc(err_cap.to_int64())
+  ptr_write_i32(err_buf, 0L, 0)
+  let h = comma_duplex_tls_wrap(fd, host.as_cstr(), if verify_cert { 1 } else { 0 }, timeout_ms, err_buf, err_cap)
+  let _ = host.length()
+  let elen = comma_cstr_len(err_buf, err_cap)
+  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
+  ptr_free(err_buf)
+  if h <= 0 {
+    plain_close(w, fd, intr)
+    return Err(if intr.fired() { "cancelled" } else if err_s != "" { err_s } else { "tls_handshake_failed" })
+  }
+  waker.attach(h)
+  let cap = 65536
+  Ok(DuplexConn::{ handle: h, intr, waker, rbuf: ptr_alloc(cap.to_int64()), rcap: cap })
+}
+
+pub fn duplex_wrap_tls(
+  w : World,
+  fd : Int,
+  host : String,
+  timeout_ms : Int,
+  intr : Interrupt,
+  waker : DuplexWaker,
+) -> Result[DuplexConn, String] {
+  duplex_wrap_tls_impl(w, fd, host, true, timeout_ms, intr, waker)
+}
+
+// Test-only insecure TLS duplex wrap for loopback self-signed WSS verification (never used for production URLs).
+pub fn duplex_wrap_tls_insecure_for_test(
+  w : World,
+  fd : Int,
+  host : String,
+  timeout_ms : Int,
+  intr : Interrupt,
+  waker : DuplexWaker,
+) -> Result[DuplexConn, String] {
+  duplex_wrap_tls_impl(w, fd, host, false, timeout_ms, intr, waker)
+}
+
+// Waits for TLS-pending data, socket readability/writability, wakeup pipe, or timeout_ms.
+pub fn DuplexConn::wait(self : DuplexConn, want_write : Bool, timeout_ms : Int) -> Int {
+  comma_duplex_wait(self.handle, if want_write { 1 } else { 0 }, timeout_ms)
+}
+
+// Non-blocking read: Ok(Some(bytes)) on data, Ok(None) on WOULD_BLOCK, Err("eof") on EOF/error.
+pub fn DuplexConn::read(self : DuplexConn) -> Result[Option[Bytes], String] {
+  let n = comma_duplex_read(self.handle, self.rbuf, self.rcap)
+  if n > 0 {
+    Ok(Some(bytes_from_ptr(self.rbuf, n)))
+  } else if n == 0 {
+    Ok(None)
+  } else {
+    Err("eof")
+  }
+}
+
+// Non-blocking write of `data[off..]`: Ok(n) bytes accepted (0 = WOULD_BLOCK), Err("write_failed") on fatal error.
+pub fn DuplexConn::write_slice(self : DuplexConn, data : Bytes, off : Int) -> Result[Int, String] {
+  let rem = data.length() - off
+  if rem <= 0 {
+    return Ok(0)
+  }
+  let sub = if off == 0 {
+    data
+  } else {
+    let b = Bytes::new(rem)
+    for i in 0..<rem {
+      b[i] = data[off + i]
+    }
+    b
+  }
+  let raw = sub.to_string()
+  let n = comma_duplex_write(self.handle, raw.as_cstr(), rem)
+  let _ = raw.length()
+  if n < 0 {
+    Err("write_failed")
+  } else {
+    Ok(n)
+  }
+}
+
+// Flushes buffered TLS ciphertext: Ok(true) = drained, Ok(false) = still pending (poll write), Err = error.
+pub fn DuplexConn::flush(self : DuplexConn) -> Result[Bool, String] {
+  let rc = comma_duplex_flush(self.handle)
+  if rc < 0 {
+    Err("flush_failed")
+  } else {
+    Ok(rc == 0)
+  }
+}
+
+pub fn DuplexConn::close(self : DuplexConn) -> Unit {
+  self.waker.detach()
+  self.intr.detach()
+  comma_duplex_close(self.handle)
+  ptr_free(self.rbuf)
+}
+
+// --- Send-safe TLS handle for macOS/iOS Network.framework concurrent reader+writer & test TLS loopback server --------
+
+pub struct MacTlsConn {
+  handle : Int
+  intr : Interrupt
+}
+
+fn mactls_over_impl(w : World, fd : Int, host : String, verify_cert : Bool, intr : Interrupt) -> Result[MacTlsConn, String] {
+  let err_cap = 256
+  let err_buf = ptr_alloc(err_cap.to_int64())
+  ptr_write_i32(err_buf, 0L, 0)
+  let h = comma_mactls_wrap(fd, host.as_cstr(), if verify_cert { 1 } else { 0 }, err_buf, err_cap)
+  let _ = host.length()
+  let elen = comma_cstr_len(err_buf, err_cap)
+  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
+  ptr_free(err_buf)
+  if h <= 0 {
+    plain_close(w, fd, intr)
+    return Err(if intr.fired() { "cancelled" } else if err_s != "" { err_s } else { "tls_wrap_failed" })
+  }
+  Ok(MacTlsConn::{ handle: h, intr })
+}
+
+pub fn mactls_over(w : World, fd : Int, host : String, intr : Interrupt) -> Result[MacTlsConn, String] {
+  mactls_over_impl(w, fd, host, true, intr)
+}
+
+pub fn mactls_over_insecure_for_test(w : World, fd : Int, host : String, intr : Interrupt) -> Result[MacTlsConn, String] {
+  mactls_over_impl(w, fd, host, false, intr)
+}
+
+pub fn MacTlsConn::read(self : MacTlsConn) -> Bytes {
+  let cap = 65536
+  let buf = ptr_alloc(cap.to_int64())
+  let n = comma_mactls_read(self.handle, buf, cap)
+  let out = if n > 0 { bytes_from_ptr(buf, n) } else { Bytes::new(0) }
+  ptr_free(buf)
+  out
+}
+
+pub fn MacTlsConn::write_bytes(self : MacTlsConn, data : Bytes) -> Result[Unit, String] {
+  let len = data.length()
+  if len <= 0 {
+    return Ok(())
+  }
+  let raw = data.to_string()
+  let err_cap = 256
+  let err_buf = ptr_alloc(err_cap.to_int64())
+  ptr_write_i32(err_buf, 0L, 0)
+  let n = comma_mactls_write(self.handle, raw.as_cstr(), len, err_buf, err_cap)
+  let _ = raw.length()
+  let elen = comma_cstr_len(err_buf, err_cap)
+  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
+  ptr_free(err_buf)
+  if n < 0 {
+    Err(if err_s != "" { err_s } else { "tls_write_failed" })
+  } else {
+    Ok(())
+  }
+}
+
+pub fn MacTlsConn::close(self : MacTlsConn) -> Unit {
+  self.intr.detach()
+  comma_mactls_close(self.handle)
+}
+
+pub struct TestTlsListener {
+  handle : Int
+  pub port : Int
+}
+
+pub struct TestTlsConn {
+  handle : Int
+}
+
+pub fn test_tls_listen(w : World, host : String, port : Int, cert_path : String, key_path : String) -> Result[TestTlsListener, String] {
+  let _ = w
+  let out_port = ptr_alloc(8L)
+  ptr_write_i32(out_port, 0L, 0)
+  let err_cap = 256
+  let err_buf = ptr_alloc(err_cap.to_int64())
+  ptr_write_i32(err_buf, 0L, 0)
+  let h = comma_test_tls_listen(host.as_cstr(), port, cert_path.as_cstr(), key_path.as_cstr(), out_port, err_buf, err_cap)
+  let _ = host.length()
+  let _ = cert_path.length()
+  let _ = key_path.length()
+  let bound_port = ptr_read_i32(out_port, 0L)
+  let elen = comma_cstr_len(err_buf, err_cap)
+  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
+  ptr_free(out_port)
+  ptr_free(err_buf)
+  if h <= 0 {
+    Err(if err_s != "" { err_s } else { "tls_listen_failed" })
+  } else {
+    Ok(TestTlsListener::{ handle: h, port: bound_port })
+  }
+}
+
+pub fn test_tls_accept(w : World, l : TestTlsListener) -> Result[TestTlsConn, String] {
+  let _ = w
+  let err_cap = 256
+  let err_buf = ptr_alloc(err_cap.to_int64())
+  ptr_write_i32(err_buf, 0L, 0)
+  let h = comma_test_tls_accept(l.handle, err_buf, err_cap)
+  let elen = comma_cstr_len(err_buf, err_cap)
+  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
+  ptr_free(err_buf)
+  if h <= 0 {
+    Err(if err_s != "" { err_s } else { "tls_accept_failed" })
+  } else {
+    Ok(TestTlsConn::{ handle: h })
+  }
+}
+
+pub fn test_tls_read(w : World, c : TestTlsConn) -> Bytes {
+  let _ = w
+  let cap = 65536
+  let buf = ptr_alloc(cap.to_int64())
+  let n = comma_mactls_read(c.handle, buf, cap)
+  let out = if n > 0 { bytes_from_ptr(buf, n) } else { Bytes::new(0) }
+  ptr_free(buf)
+  out
+}
+
+pub fn test_tls_write(w : World, c : TestTlsConn, data : Bytes) -> Result[Int, String] {
+  let _ = w
+  let len = data.length()
+  if len <= 0 {
+    return Ok(0)
+  }
+  let raw = data.to_string()
+  let err_cap = 256
+  let err_buf = ptr_alloc(err_cap.to_int64())
+  ptr_write_i32(err_buf, 0L, 0)
+  let n = comma_mactls_write(c.handle, raw.as_cstr(), len, err_buf, err_cap)
+  let _ = raw.length()
+  let elen = comma_cstr_len(err_buf, err_cap)
+  let err_s = if elen > 0 { bytes_from_ptr(err_buf, elen).to_string() } else { "" }
+  ptr_free(err_buf)
+  if n < 0 {
+    Err(if err_s != "" { err_s } else { "tls_write_failed" })
+  } else {
+    Ok(n)
+  }
+}
+
+pub fn test_tls_close(w : World, c : TestTlsConn) -> Unit {
+  let _ = w
+  comma_mactls_close(c.handle)
+}
+
+pub fn test_tls_listener_close(w : World, l : TestTlsListener) -> Unit {
+  let _ = w
+  comma_test_tls_listener_close(l.handle)
 }

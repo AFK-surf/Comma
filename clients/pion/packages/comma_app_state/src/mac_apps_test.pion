@@ -1,0 +1,175 @@
+// The Mac apps' state held to MacApps.tsx `useMacApps` and `AccessNotice`: only newer snapshots win, one switch asked
+// at a time per app, an app macOS did not allow said and remembered, the plugin's install without this Mac's device said,
+// what keeps an app from working, and the recent calls the page lists.
+
+import "signals"
+
+fn ma_req(requirement : String, state : String, on_enable~ : Bool = true, tools~ : Array[String] = []) -> MacAppRequirement {
+  MacAppRequirement::{ requirement, state, on_enable, tools }
+}
+
+fn ma_app(id : String, enabled : Bool, reqs : Array[MacAppRequirement]) -> MacAppState {
+  MacAppState::{ id, enabled, tools: [MacAppTool::{ name: id + "_list", title: "List " + id, read_only: true, destructive: false }], requirements: reqs }
+}
+
+fn ma_snap(revision : Int, apps~ : Array[MacAppState] = [], activity~ : Array[MacAppActivity] = [], status~ : String = "ready") -> MacAppsSnapshot {
+  MacAppsSnapshot::{ revision, status, message: "", apps, activity }
+}
+
+fn ma_some(s : Option[MacAppsSnapshot]) -> MacAppsSnapshot {
+  match s {
+    Some(x) => x
+    None => abort("no snapshot")
+  }
+}
+
+fn ma_now(m : AppModel) -> MacAppsSnapshot {
+  ma_some(signals::untracked(fn() { m.mac.snapshot.get() }))
+}
+
+fn ma_do(m : AppModel, a : MacAppsAct) -> Array[Effect] {
+  m.dispatch(AppAction::MacApps(a))
+}
+
+fn ma_said(m : AppModel) -> Array[(String, Array[(String, String)])] {
+  let out : Array[(String, Array[(String, String)])] = []
+  for n in signals::untracked(fn() { m.ui.notice_queue.get() }) {
+    out.push((n.said, n.said_args))
+  }
+  out
+}
+
+fn ma_row(installed : Bool) -> Option[(Plugin, String)] {
+  Some((Plugin::{ id: mac_apps_plugin_id, name: "Mac apps", summary: "", description: "", icon: "", kind: PluginKind::Account, category: "", status: if installed { PluginStatus::Connected } else { PluginStatus::Available }, tools: [], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" }, "idle"))
+}
+
+test "mac apps: shown only where the host says a snapshot that is not unavailable, and the catalog has the row" {
+  let m = AppModel::new()
+  let _ = ma_do(m, MacAppsAct::MacRow(ma_row(false)))
+  debug_assert(!signals::untracked(fn() { m.mac.available() }) && signals::untracked(fn() { m.mac.shown_row() }) is None, "nothing said (Windows, Linux, the browser, the phone): none")
+  let _ = ma_do(m, MacAppsAct::MacSnapshot(ma_snap(1, status="unavailable")))
+  debug_assert(signals::untracked(fn() { m.mac.shown_row() }) is None, "a Mac without MacAppsHost: none")
+  let _ = ma_do(m, MacAppsAct::MacSnapshot(ma_snap(2)))
+  debug_assert(signals::untracked(fn() { m.mac.shown_row() }) is Some(_), "Comma on a Mac: shown")
+  let _ = ma_do(m, MacAppsAct::MacRow(None))
+  debug_assert(signals::untracked(fn() { m.mac.shown_row() }) is None, "the catalog without it: none")
+}
+
+test "mac apps: only a newer snapshot wins, whatever order they come in" {
+  let m = AppModel::new()
+  let _ = ma_do(m, MacAppsAct::MacSnapshot(ma_snap(5, apps=[ma_app("calendar", true, [])])))
+  let _ = ma_do(m, MacAppsAct::MacSnapshot(ma_snap(4, apps=[ma_app("calendar", false, [])])))
+  debug_assert(ma_now(m).apps[0].enabled, "the older one is let go")
+  let _ = ma_do(m, MacAppsAct::MacSnapshot(ma_snap(6, apps=[ma_app("calendar", false, [])])))
+  debug_assert(!ma_now(m).apps[0].enabled, "the newer one wins")
+}
+
+test "mac apps: a switch is asked once at a time, is free again with its answer, and an app macOS did not allow is said and remembered" {
+  let m = AppModel::new()
+  let _ = ma_do(m, MacAppsAct::MacRow(ma_row(false)))
+  debug_assert(ma_do(m, MacAppsAct::MacSetEnabled("calendar", true)) == [Effect::MacApps(MacAppsFx::MacSwitch("calendar", true, 1))], "asked of the host")
+  debug_assert(ma_do(m, MacAppsAct::MacSetEnabled("calendar", false)).length() == 0, "not again while it is asked")
+  debug_assert(ma_do(m, MacAppsAct::MacSetEnabled("safari", true)).length() == 0, "no such app")
+  let fx = ma_do(m, MacAppsAct::MacToggled("calendar", true, false, ma_snap(3, apps=[ma_app("calendar", false, [ma_req("calendars", "denied")])]), 1))
+  debug_assert(fx.length() == 0 && signals::untracked(fn() { m.mac.pending.get() }).length() == 0, "free again")
+  debug_assert(signals::untracked(fn() { m.mac.not_allowed.get() }) == ["calendar"], "remembered")
+  debug_assert(ma_said(m).contains(("plugins_mac_not_allowed", [("name", "msg:plugins_mac_app_calendar")])), "said, the app named in the reader's words")
+  let _ = ma_do(m, MacAppsAct::MacSetEnabled("calendar", true))
+  let _ = ma_do(m, MacAppsAct::MacToggled("calendar", true, true, ma_snap(4, apps=[ma_app("calendar", true, [ma_req("calendars", "granted")])]), 2))
+  debug_assert(signals::untracked(fn() { m.mac.not_allowed.get() }).length() == 0, "allowed now: forgotten")
+  let _ = ma_do(m, MacAppsAct::MacSetEnabled("notes", true))
+  let _ = ma_do(m, MacAppsAct::MacToggleFailed("notes", 3))
+  debug_assert(signals::untracked(fn() { m.mac.pending.get() }).length() == 0, "a switch the host could not ask is free again")
+}
+
+test "mac apps: installed, a switch's answer installs again, which says this Mac has no device; Install says so too; Uninstall is the workspace's" {
+  let m = AppModel::new()
+  let _ = ma_do(m, MacAppsAct::MacRow(ma_row(true)))
+  let _ = ma_do(m, MacAppsAct::MacSetEnabled("notes", true))
+  let _ = ma_do(m, MacAppsAct::MacToggled("notes", true, true, ma_snap(2), 1))
+  debug_assert(ma_said(m).contains(("plugins_mac_no_device", [])), "said")
+  let m2 = AppModel::new()
+  debug_assert(ma_do(m2, MacAppsAct::MacInstall).length() == 0 && ma_said(m2).contains(("plugins_mac_no_device", [])), "Install: said, nothing asked")
+  debug_assert(ma_do(m2, MacAppsAct::MacUninstall) == [Effect::SetPlugin("mac-apps", false)], "Uninstall: the core's")
+  // (the catalog's Add on its row is the Mac's Install, never the core's install without a device)
+  let m3 = AppModel::new()
+  debug_assert(m3.dispatch(AppAction::SetPlugin("mac-apps", true)).length() == 0 && ma_said(m3).contains(("plugins_mac_no_device", [])), "Add: said, nothing asked")
+  debug_assert(m3.dispatch(AppAction::SetPlugin("mac-apps", false)) == [Effect::SetPlugin("mac-apps", false)], "taken out: the core's")
+  debug_assert(ma_do(m2, MacAppsAct::MacOpenSettings("calendars")) == [Effect::MacApps(MacAppsFx::MacOpenPrivacySettings("calendars"))], "System Settings")
+  debug_assert(ma_do(m2, MacAppsAct::MacRefresh) == [Effect::MacApps(MacAppsFx::MacReadState)], "read again")
+}
+
+test "mac apps: what keeps an app from working (AccessNotice)" {
+  // (asked when turned on and needed by every tool, refused: Denied, on or off)
+  debug_assert(mac_access_notice(ma_app("contacts", false, [ma_req("contacts", "denied")]), []) == Some((true, "contacts")), "denied")
+  debug_assert(mac_access_notice(ma_app("contacts", true, [ma_req("contacts", "restricted")]), []) == Some((true, "contacts")), "restricted")
+  // (macOS did not allow it just now: what it asked for, whatever it reports)
+  debug_assert(mac_access_notice(ma_app("notes", false, [ma_req("automation:com.apple.Notes", "not_determined")]), ["notes"]) == Some((true, "automation:com.apple.Notes")), "not allowed")
+  debug_assert(mac_access_notice(ma_app("notes", false, [ma_req("automation:com.apple.Notes", "not_determined")]), []) is None, "off and never refused: nothing")
+  // (on, a tool's permission missing: Some tools need access; an Automation target not running counts as allowed)
+  debug_assert(mac_access_notice(ma_app("system", true, [ma_req("screen_recording", "not_granted", on_enable=false, tools=["system_screenshot"])]), []) == Some((false, "screen_recording")), "partial")
+  debug_assert(mac_access_notice(ma_app("mail", true, [ma_req("automation:com.apple.mail", "unknown")]), []) is None, "unknown: allowed")
+  debug_assert(mac_access_notice(ma_app("mail", true, [ma_req("automation:com.apple.mail", "granted")]), []) is None, "granted")
+}
+
+test "mac apps: the apps listed (each off before the first snapshot) and the newest ten calls, none until installed" {
+  let listed = mac_apps_listed(None)
+  debug_assert(listed.length() == 10 && listed[0].id == "calendar" && listed[9].id == "vision" && !listed[3].enabled, "the ten, off")
+  let calls : Array[MacAppActivity] = []
+  for i in 0..<12 {
+    calls.push(MacAppActivity::{ at: "", at_ms: i.to_int64(), app: "calendar", tool: "calendar_list", outcome: "ok" })
+  }
+  let s = Some(ma_snap(1, apps=[ma_app("calendar", true, [])], activity=calls))
+  debug_assert(mac_activity_listed(s, false).length() == 0, "not installed: none")
+  let shown = mac_activity_listed(s, true)
+  debug_assert(shown.length() == 10 && shown[0].at_ms == 0L, "the newest ten, as the host orders them")
+  debug_assert(mac_tool_title(ma_some(s).apps, "calendar_list") == "List calendar" && mac_tool_title([], "x_y") == "x_y", "the tool's title, else its name")
+  debug_assert(mac_outcome_key("ok") == "plugins_mac_outcome_ok" && mac_outcome_key("permission_required") == "plugins_mac_outcome_permission" && mac_outcome_key("plugin_off") == "plugins_mac_outcome_off" && mac_outcome_key("timeout") == "plugins_mac_outcome_failed", "outcomes")
+  // (two-digit hour and minute on this machine's clock: 2026-12-08T13:05:00Z at UTC, and at UTC+8)
+  set_local_offset(fn(_ms : Int64) { 0 })
+  debug_assert(mac_activity_time(1796735100000L, false) == "01:05 PM" && mac_activity_time(1796735100000L, true) == "13:05", mac_activity_time(1796735100000L, false))
+  set_local_offset(fn(_ms : Int64) { 480 })
+  debug_assert(mac_activity_time(1796735100000L, false) == "09:05 PM", mac_activity_time(1796735100000L, false))
+  set_local_offset(fn(_ms : Int64) { 0 })
+}
+
+test "mac apps: WorkspaceSwitched clears row; SignedOut clears row, not_allowed and pending; MacReset clears not_allowed and pending" {
+  let m = AppModel::new()
+  let _ = ma_do(m, MacAppsAct::MacSnapshot(ma_snap(1)))
+  let _ = ma_do(m, MacAppsAct::MacRow(ma_row(true)))
+  let _ = ma_do(m, MacAppsAct::MacSetEnabled("calendar", true))
+  let _ = ma_do(m, MacAppsAct::MacToggled("calendar", true, false, ma_snap(2, apps=[ma_app("calendar", false, [ma_req("calendars", "denied")])]), 1))
+  let _ = ma_do(m, MacAppsAct::MacSetEnabled("notes", true))
+  debug_assert(signals::untracked(fn() { m.mac.row.get() }) is Some(_) && signals::untracked(fn() { m.mac.not_allowed.get() }) == ["calendar"] && signals::untracked(fn() { m.mac.pending.get() }) == ["notes"], "seeded")
+  let _ = m.dispatch(AppAction::WorkspaceSwitched)
+  debug_assert(signals::untracked(fn() { m.mac.row.get() }) is None && signals::untracked(fn() { m.mac.available() }), "WorkspaceSwitched clears row, keeps machine snapshot")
+  let _ = ma_do(m, MacAppsAct::MacRow(ma_row(true)))
+  let _ = m.dispatch(AppAction::SignedOut)
+  debug_assert(signals::untracked(fn() { m.mac.row.get() }) is None && signals::untracked(fn() { m.mac.not_allowed.get() }).length() == 0 && signals::untracked(fn() { m.mac.pending.get() }).length() == 0, "SignedOut clears row, not_allowed and pending")
+  // (App Reset: clears not_allowed and pending even when already signed out)
+  let _ = ma_do(m, MacAppsAct::MacSetEnabled("contacts", true))
+  let _ = ma_do(m, MacAppsAct::MacToggled("contacts", true, false, ma_snap(3), 3))
+  let _ = ma_do(m, MacAppsAct::MacSetEnabled("mail", true))
+  let _ = ma_do(m, MacAppsAct::MacReset)
+  debug_assert(signals::untracked(fn() { m.mac.not_allowed.get() }).length() == 0 && signals::untracked(fn() { m.mac.pending.get() }).length() == 0, "MacReset clears not_allowed and pending")
+}
+
+test "mac apps: late refusal or failure arriving after SignedOut does not restore not_allowed, toast, or clear a new session's pending" {
+  let m = AppModel::new()
+  let _ = ma_do(m, MacAppsAct::MacRow(ma_row(true)))
+  debug_assert(ma_do(m, MacAppsAct::MacSetEnabled("contacts", true)) == [Effect::MacApps(MacAppsFx::MacSwitch("contacts", true, 1))], "session 1 op 1")
+  let _ = m.dispatch(AppAction::SignedOut)
+  // (late refusal from session 1 while signed out: no not_allowed, no toast)
+  let _ = ma_do(m, MacAppsAct::MacToggled("contacts", true, false, ma_snap(2), 1))
+  debug_assert(signals::untracked(fn() { m.mac.not_allowed.get() }).length() == 0 && ma_said(m).length() == 0, "late refusal after SignedOut ignored")
+  // (session 2 starts its own toggle for contacts -> op 2)
+  let _ = ma_do(m, MacAppsAct::MacRow(ma_row(true)))
+  debug_assert(ma_do(m, MacAppsAct::MacSetEnabled("contacts", true)) == [Effect::MacApps(MacAppsFx::MacSwitch("contacts", true, 2))], "session 2 op 2")
+  // (stale failure or refusal from session 1 op 1 must not clear session 2's pending or toast)
+  let _ = ma_do(m, MacAppsAct::MacToggleFailed("contacts", 1))
+  let _ = ma_do(m, MacAppsAct::MacToggled("contacts", true, false, ma_snap(3), 1))
+  debug_assert(signals::untracked(fn() { m.mac.pending.get() }) == ["contacts"] && signals::untracked(fn() { m.mac.not_allowed.get() }).length() == 0 && ma_said(m).length() == 0, "session 2 pending untouched by stale op 1")
+  // (session 2 op 2 completes cleanly)
+  let _ = ma_do(m, MacAppsAct::MacToggled("contacts", true, true, ma_snap(4), 2))
+  debug_assert(signals::untracked(fn() { m.mac.pending.get() }).length() == 0, "session 2 op 2 cleared")
+}

@@ -13,6 +13,7 @@ import {
   GithubProviderLogo,
   GoogleDriveProviderLogo,
   LinearProviderLogo,
+  normalizeProviderBrandName,
   SlackProviderLogo,
 } from "@comma/ui/components/provider-brand-logos";
 import type { ReactNode } from "react";
@@ -115,6 +116,28 @@ const sampleSourceLogos = [
 ];
 const maxEmptyStateSourceLogos = sampleSourceLogos.length;
 
+export function dedupeSourcesByApp(
+  sources: readonly RecommendationSource[]
+): RecommendationSource[] {
+  const seen = new Set<string>();
+  const unique: RecommendationSource[] = [];
+  for (const source of sources) {
+    const normalizedId = source.appId
+      ? (normalizeProviderBrandName(source.appId) ??
+        source.appId.toLowerCase().replace(/[^a-z0-9]/g, ""))
+      : "";
+    const normalizedName = (source.appName ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, " ");
+    const key = normalizedId || normalizedName || source.connectionId;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(source);
+  }
+  return unique;
+}
+
 function RecommendationsEmptyState({
   children,
   sources,
@@ -124,9 +147,9 @@ function RecommendationsEmptyState({
   sources: readonly RecommendationSource[] | undefined;
   testId: string;
 }) {
-  const connectedSources = (sources ?? [])
-    .filter((source) => source.enabled)
-    .slice(0, maxEmptyStateSourceLogos);
+  const connectedSources = dedupeSourcesByApp(
+    (sources ?? []).filter((source) => source.enabled)
+  ).slice(0, maxEmptyStateSourceLogos);
   return (
     <div className="comma-recommendations-empty-state" data-testid={testId}>
       <div aria-hidden="true" className="comma-recommendations-empty-logos">

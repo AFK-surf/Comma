@@ -1,5 +1,5 @@
 import { useTopic } from "@comma/core-client";
-import type { ChatMessage } from "@comma/core/chat";
+import { TASK_TURN_FAILED, type ChatMessage } from "@comma/core/chat";
 import type { ChatSuggestion } from "@comma/core/contract";
 import { useCallback, useState } from "react";
 import type { ConversationViewState } from "../composer/conversationDraft";
@@ -8,6 +8,7 @@ import { TASK_RUN_BLOCKED } from "../tasks/taskRunSwitch";
 const noSuggestions: readonly ChatSuggestion[] = [];
 const NON_REPLY_MESSAGE_TYPES = new Set([
   TASK_RUN_BLOCKED,
+  TASK_TURN_FAILED,
   "sandbox_notice",
   "cloud_vm_notice",
 ]);

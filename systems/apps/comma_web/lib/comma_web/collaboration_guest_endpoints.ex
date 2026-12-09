@@ -685,6 +685,8 @@ defmodule CommaWeb.CollaborationGuestEndpoints do
                 "content" => blocks
               }
               |> maybe_put_seq(msg["seq"])
+              |> maybe_put("reply_to_message_id", blank_to_nil(msg["reply_to_message_id"]))
+              |> maybe_put("thread_root_message_id", blank_to_nil(msg["thread_root_message_id"]))
             end
         end
     end

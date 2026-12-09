@@ -543,26 +543,34 @@ defmodule CommaWeb.SalixClient do
   end
 
   @doc """
-  Set how the Workspace's Router writes to people (`reply_style`): `default`
-  or `concise`. Answers the stored style.
+  Set how the Workspace's Router writes to people (`reply_style`): `chat`
+  (default) or `default` (Standard). Legacy `concise` writes are persisted as
+  `chat` and echo `concise` in the PUT response so older clients accept the
+  save without showing an error.
   """
-  def update_workspace_reply_style(workspace, style) when style in ["default", "concise"] do
+  def update_workspace_reply_style(workspace, style)
+      when style in ["default", "chat", "concise"] do
+    canonical = if style == "concise", do: "chat", else: style
+
     observe_salix(:salix_boundary, fn ->
       with {:ok, scope} <- resolve_workspace_scope(workspace),
            {:ok, router} <- workspace_agent(scope, "router"),
            {:ok, updated} <-
              SalixAgent.Control.configure(
                router["agent_id"],
-               %{"reply_style" => style},
+               %{"reply_style" => canonical},
                scope["salix_tenant_id"]
-             ),
-           do: {:ok, %{"reply_style" => reply_style(updated)}}
+             ) do
+        echoed = if style == "concise", do: "concise", else: reply_style(updated)
+        {:ok, %{"reply_style" => echoed}}
+      end
     end)
   end
 
   def update_workspace_reply_style(_workspace, _style), do: {:error, :invalid_reply_style}
 
-  defp reply_style(agent), do: agent["reply_style"] || "default"
+  defp reply_style(%{"reply_style" => "default"}), do: "default"
+  defp reply_style(_agent), do: "chat"
 
   @doc """
   The Worker list old clients read (`GET …/agent-models/workers`): always an

@@ -1,0 +1,155 @@
+// The Mac apps plugin in Plugins held to the React app (PluginsRoute.tsx's `macPlugin`, MacApps.tsx `MacAppsDetail`):
+// no Mac apps anywhere a host does not serve them; on a Mac, the first category Mac until installed, then an installed
+// tile; its page lists the ten apps in their order with their own icons, each switch (once installed) asks the host,
+// what keeps an app from working opens System Settings, and the newest calls show their time and outcome.
+
+import "comma_app_state"
+import "ui"
+import "view"
+
+fn pmg_req(requirement : String, state : String, tools~ : Array[String] = []) -> comma_app_state::MacAppRequirement {
+  comma_app_state::MacAppRequirement::{ requirement, state, on_enable: tools.length() == 0, tools }
+}
+
+fn pmg_snap(revision : Int, status~ : String = "ready", calendar_on~ : Bool = false, activity~ : Array[comma_app_state::MacAppActivity] = []) -> comma_app_state::MacAppsSnapshot {
+  let apps : Array[comma_app_state::MacAppState] = []
+  for id in comma_app_state::mac_app_ids {
+    let reqs = match id {
+      "contacts" => [pmg_req("contacts", "denied")]
+      "system" => [pmg_req("screen_recording", "not_granted", tools=["system_screenshot"])]
+      _ => []
+    }
+    apps.push(comma_app_state::MacAppState::{ id, enabled: (id == "calendar" && calendar_on) || id == "system", tools: [comma_app_state::MacAppTool::{ name: id + "_list_events", title: "List " + id, read_only: true, destructive: false }], requirements: reqs })
+  }
+  comma_app_state::MacAppsSnapshot::{ revision, status, message: "", apps, activity }
+}
+
+fn pmg_row(installed : Bool, activity~ : String = "idle") -> Option[(comma_app_state::Plugin, String)] {
+  Some((comma_app_state::Plugin::{ id: "mac-apps", name: "mac-apps", summary: "", description: "", icon: "", kind: comma_app_state::PluginKind::Account, category: "", status: if installed { comma_app_state::PluginStatus::Connected } else { comma_app_state::PluginStatus::Available }, tools: [], mcp_ids: [], skills: [], stations: false, tool_groups: false, locked: false, credential: "" }, activity))
+}
+
+fn pmg_mac(m : comma_app_state::AppModel, a : comma_app_state::MacAppsAct) -> Unit {
+  let _ = m.dispatch(comma_app_state::AppAction::MacApps(a))
+}
+
+fn pmg_open(t : ui::Tester) -> Unit {
+  t.click(view::Role::Button, label=msg("plugins_view_details", args=[("name", msg("plugins_mac_name"))]))
+  t.run_shown(400.0)
+}
+
+test "plugins mac: no Mac apps where the host serves none (Windows, Linux, the browser, the phone, a Mac without MacAppsHost)" {
+  let (m, _fx, t) = pcg_page(pcg_catalog())
+  pmg_mac(m, comma_app_state::MacAppsAct::MacRow(pmg_row(false)))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("plugins_mac_name")) && !shows(t, msg("plugins_mac")), "no host said: none")
+  pmg_mac(m, comma_app_state::MacAppsAct::MacSnapshot(pmg_snap(1, status="unavailable")))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("plugins_mac_name")), "unavailable: none")
+  t.dispose()
+}
+
+test "plugins mac: on a Mac the first category, Mac, until installed; then an installed tile; its page lists the ten apps without switches until installed" {
+  let (m, fx, t) = pcg_page(pcg_catalog())
+  pmg_mac(m, comma_app_state::MacAppsAct::MacRow(pmg_row(false)))
+  pmg_mac(m, comma_app_state::MacAppsAct::MacSnapshot(pmg_snap(1)))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("plugins_mac")) && shows(t, msg("plugins_mac_name")) && shows(t, msg("plugins_mac_summary")), "the Mac category: \{joined(drawn_words(t))}")
+  let mac_y = t.get(view::Role::Button, label=msg("plugins_view_details", args=[("name", msg("plugins_mac_name"))])).rect.1
+  debug_assert(mac_y < pcg_rect(t, "a1").1, "first, before the catalog's categories")
+  pmg_open(t)
+  for id in comma_app_state::mac_app_ids {
+    debug_assert(shows(t, msg("plugins_mac_app_" + id)), "lists " + id)
+  }
+  debug_assert(t.query(view::Role::Switch, label=msg("plugins_mac_toggle_named", args=[("name", msg("plugins_mac_app_calendar"))])) is None, "no switch until installed")
+  debug_assert(shows(t, msg("plugins_mac_description")), "described")
+  // (Add to Comma: the workspace's plugin for this Mac's device, which this app has none of: said)
+  t.click(view::Role::Button, label=msg("plugins_add_to_comma_named", args=[("name", msg("plugins_mac_name"))]))
+  t.run_shown(400.0)
+  debug_assert(shows(t, msg("plugins_mac_no_device")), "no device: said")
+  debug_assert(!fx.contains(comma_app_state::Effect::SetPlugin("mac-apps", true)), "nothing asked of the server")
+  t.click(view::Role::Button, label=msg("plugins_back"))
+  t.run_shown(400.0)
+  pmg_mac(m, comma_app_state::MacAppsAct::MacRow(pmg_row(true)))
+  t.run_shown(400.0)
+  debug_assert(!shows(t, msg("plugins_mac")) && t.query(view::Role::Button, label=msg("plugins_view_details", args=[("name", msg("plugins_mac_name"))])) is Some(_), "installed: a tile, no Mac category")
+  t.dispose()
+}
+
+test "plugins mac: installed, each switch asks the host and waits; Denied and Some tools need access open System Settings; Uninstall is the core's" {
+  let (m, fx, t) = pcg_page(pcg_catalog())
+  pmg_mac(m, comma_app_state::MacAppsAct::MacRow(pmg_row(true)))
+  pmg_mac(m, comma_app_state::MacAppsAct::MacSnapshot(pmg_snap(1)))
+  t.run_shown(300.0)
+  pmg_open(t)
+  let cal = msg("plugins_mac_toggle_named", args=[("name", msg("plugins_mac_app_calendar"))])
+  debug_assert(t.get(view::Role::Switch, label=cal).check != Some(view::Check::On), "off")
+  t.click(view::Role::Switch, label=cal)
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::MacApps(comma_app_state::MacAppsFx::MacSwitch("calendar", true, 1))), "asked of the host")
+  debug_assert(t.get(view::Role::Switch, label=cal).disabled, "waits while asked")
+  pmg_mac(m, comma_app_state::MacAppsAct::MacToggled("calendar", true, true, pmg_snap(2, calendar_on=true), 1))
+  t.run_shown(400.0)
+  let now = t.get(view::Role::Switch, label=cal)
+  debug_assert(now.check == Some(view::Check::On) && !now.disabled, "on, free again")
+  // (Contacts refused: Denied; System Control on with a tool's permission missing: Some tools need access)
+  debug_assert(shows(t, msg("plugins_mac_denied")) && shows(t, msg("plugins_mac_partial")), "\{joined(drawn_words(t))}")
+  let settings = t.all(view::Role::Button, label=msg("plugins_mac_open_settings"))
+  debug_assert(settings.length() == 2, "two ways to System Settings")
+  // (Contacts' row comes before System Control's: its button first)
+  let first = settings[0].rect
+  t.tap(first.0 + first.2 * 0.5, first.1 + first.3 * 0.5)
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::MacApps(comma_app_state::MacAppsFx::MacOpenPrivacySettings("contacts"))), "System Settings at Contacts' pane")
+  let second = settings[1].rect
+  t.tap(second.0 + second.2 * 0.5, second.1 + second.3 * 0.5)
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::MacApps(comma_app_state::MacAppsFx::MacOpenPrivacySettings("screen_recording"))), "and at Screen Recording's")
+  debug_assert(t.query(view::Role::Button, label=msg("plugins_try_in_chat_named", args=[("name", msg("plugins_mac_name"))])) is Some(_), "Try in Chat carries named aria label")
+  t.click(view::Role::Button, label=msg("plugins_uninstall_named", args=[("name", msg("plugins_mac_name"))]))
+  t.run_shown(200.0)
+  debug_assert(fx.contains(comma_app_state::Effect::SetPlugin("mac-apps", false)), "uninstalled through the core")
+  t.dispose()
+}
+
+test "plugins mac: the newest calls with their tool's title, time and outcome; the server not read said over the switches" {
+  let (m, _fx, t) = pcg_page(pcg_catalog())
+  comma_app_state::set_local_offset(fn(_ms : Int64) { 0 })
+  pmg_mac(m, comma_app_state::MacAppsAct::MacRow(pmg_row(true)))
+  let calls = [
+    comma_app_state::MacAppActivity::{ at: "2026-12-08T13:05:00.000Z", at_ms: 1796735100000L, app: "calendar", tool: "calendar_list_events", outcome: "ok" },
+    comma_app_state::MacAppActivity::{ at: "2026-12-08T13:04:00.000Z", at_ms: 1796735040000L, app: "notes", tool: "notes_list_events", outcome: "plugin_off" },
+  ]
+  pmg_mac(m, comma_app_state::MacAppsAct::MacSnapshot(pmg_snap(1, activity=calls)))
+  t.run_shown(300.0)
+  pmg_open(t)
+  debug_assert(shows(t, msg("plugins_mac_activity")) && shows(t, "List calendar") && shows(t, "01:05 PM · " + msg("plugins_mac_outcome_ok")) && shows(t, "01:04 PM · " + msg("plugins_mac_outcome_off")), "\{joined(drawn_words(t))}")
+  pmg_mac(m, comma_app_state::MacAppsAct::MacSnapshot(pmg_snap(2, status="error")))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_mac_load_failed")) && !shows(t, msg("plugins_mac_activity")), "the server not read: said, no calls")
+  t.dispose()
+}
+
+test "plugins mac: Installed View all reacts to mac_plugin changes, and losing shown_row on mac-apps detail falls back to list" {
+  let (m, _fx, t) = pcg_page(pcg_catalog())
+  t.run_shown(300.0)
+  t.click(view::Role::Button, label=msg("plugins_view_all_installed"))
+  t.run_shown(300.0)
+  debug_assert(!shows(t, msg("plugins_mac_name")), "initially absent in Installed View all")
+  pmg_mac(m, comma_app_state::MacAppsAct::MacRow(pmg_row(true)))
+  pmg_mac(m, comma_app_state::MacAppsAct::MacSnapshot(pmg_snap(1)))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_mac_name")), "reactively appears in Installed View all once connected")
+  pmg_open(t)
+  debug_assert(shows(t, msg("plugins_mac_description")), "on mac-apps detail")
+  // (if MacAppsHost becomes unavailable while viewing mac-apps detail, fall back to Installed list instead of a dead blank screen)
+  pmg_mac(m, comma_app_state::MacAppsAct::MacSnapshot(pmg_snap(2, status="unavailable")))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_installed")) && t.query(view::Role::Button, label=msg("plugins_back")) is Some(_) && !shows(t, msg("plugins_mac_name")), "fell back to Installed list with Back, Mac apps gone")
+  // (back to catalog; opening mac-apps when unavailable also stays on catalog instead of blank screen)
+  t.click(view::Role::Button, label=msg("plugins_back"))
+  t.run_shown(300.0)
+  let _ = m.dispatch(comma_app_state::AppAction::OpenPlugin(Some(comma_app_state::mac_apps_plugin_id)))
+  t.run_shown(300.0)
+  debug_assert(shows(t, msg("plugins_title")), "unavailable mac-apps detail falls back to catalog")
+  t.dispose()
+}

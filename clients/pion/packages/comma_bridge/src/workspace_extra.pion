@@ -39,10 +39,12 @@ pub struct ExtraBridge {
   net : NetBridge
   // Settings › Team Workspace's read & writes (team_settings_wire.pion).
   team_admin : TeamSettingsBridge
+  // Settings › Devices (devices_wire.pion).
+  devices : DevicesBridge
 }
 
 pub fn ExtraBridge::new() -> ExtraBridge {
-  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, archiving: [], account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new() }
+  ExtraBridge::{ tab_seen: None, channels_shown: [], channels_ws: "", people_seen: false, inbox_seen: false, ver: -1, tasks_ver: -1, page_seen: 0, accepted_seen: 0, request_seen: "", prefs_given: false, archiving: [], account_note_seen: 0, name_failures_seen: 0, net: NetBridge::new(), team_admin: TeamSettingsBridge::new(), devices: DevicesBridge::new() }
 }
 
 // The account changed or signed out: what is shown is read again for the next one.
@@ -59,6 +61,7 @@ fn ExtraBridge::forget(self : ExtraBridge) -> Unit {
   self.archiving.clear()
   self.net.forget()
   self.team_admin.forget()
+  self.devices.forget()
 }
 
 fn extra(c : comma_core::ExtraCmd) -> comma_core::CoreCmd {
@@ -144,7 +147,8 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     comma_app_state::SettingsCmd::AcceptTaskRequestOn(id, place) =>
     send(extra(comma_core::ExtraCmd::AcceptTaskRequestOn(id, match place {
       comma_app_state::RequestPlace::RequestDefault => comma_protocol::AcceptPlace::PlaceDefault
-      comma_app_state::RequestPlace::RequestCloud(model) => comma_protocol::AcceptPlace::PlaceCloud(model)
+      comma_app_state::RequestPlace::RequestCloudImplicit => comma_protocol::AcceptPlace::PlaceCloudImplicit
+      comma_app_state::RequestPlace::RequestCloud(model, effort) => comma_protocol::AcceptPlace::PlaceCloud(model, effort)
     })))
     comma_app_state::SettingsCmd::MoreTaskRequests => send(extra(comma_core::ExtraCmd::MoreTaskRequests))
     comma_app_state::SettingsCmd::ReplyCftRequest(id, answer) =>
@@ -154,7 +158,9 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
       comma_app_state::CftAnswer::CftConfirm => comma_protocol::CftReplyAction::Confirm
     })))
     comma_app_state::SettingsCmd::WithdrawSentRequest(id) => send(extra(comma_core::ExtraCmd::WithdrawSentRequest(id)))
+    comma_app_state::SettingsCmd::UpdateSentRequest(id, action) => send(extra(comma_core::ExtraCmd::UpdateSentRequest(id, action)))
     comma_app_state::SettingsCmd::HideSentRequest(id) => send(extra(comma_core::ExtraCmd::HideSentRequest(id)))
+    comma_app_state::SettingsCmd::ArchiveIncomingRequest(id) => send(extra(comma_core::ExtraCmd::ArchiveIncomingRequest(id)))
     // (the host's own: a sound, the system's notification settings)
     comma_app_state::SettingsCmd::PlaySound(_) | comma_app_state::SettingsCmd::OpenNotificationSettings => (self.shell)(comma_app_state::Effect::Settings(c))
     comma_app_state::SettingsCmd::ResolveLabelProposal(id, ok) => send(extra(comma_core::ExtraCmd::ResolveLabelProposal(id, ok)))
@@ -182,6 +188,14 @@ fn Bridge::settings_effect(self : Bridge, c : comma_app_state::SettingsCmd) -> U
     | comma_app_state::SettingsCmd::ReadTeamMcp
     | comma_app_state::SettingsCmd::RefreshTeam
     | comma_app_state::SettingsCmd::RefreshTeamPlugins => self.team_admin_effect(c)
+    comma_app_state::SettingsCmd::RefreshDevices
+    | comma_app_state::SettingsCmd::MoreDevices
+    | comma_app_state::SettingsCmd::CheckDevice(_)
+    | comma_app_state::SettingsCmd::SetDeviceAccess(_, _)
+    | comma_app_state::SettingsCmd::SetLocalConnectorScope(_)
+    | comma_app_state::SettingsCmd::RenameDevice(_, _)
+    | comma_app_state::SettingsCmd::RemoveDevice(_)
+    | comma_app_state::SettingsCmd::ClearDeviceError => self.devices_effect(c)
   }
 }
 
@@ -248,6 +262,7 @@ fn Bridge::extra_from_model(self : Bridge) -> Unit {
   self.channels_from_model(tab)
   self.net_from_model(tab)
   self.team_admin_from_model(tab)
+  self.devices_from_model(tab)
   let people = m.route.get() == comma_app_state::Route::Place(comma_app_state::Nav::People)
   if people != x.people_seen {
     x.people_seen = people
@@ -305,7 +320,7 @@ fn plan_row(p : comma_protocol::BillingPlan) -> comma_app_state::BillingPlanRow 
 // scheduled downgrade named by the catalog's plan, what is left of the active grants (billing.ts `creditAllowance`),
 // the subscription credits' earliest end (`subscription_cycle` and `redeem_subscription_cycle` grants with credits
 // left), the bought packs' ends (`stripe_checkout`).
-fn billing_view_of(s : comma_protocol::BillingSummary, plans : Array[comma_protocol::BillingPlan], workspace : String) -> comma_app_state::BillingView {
+fn billing_view_of(s : comma_protocol::BillingSummary, plans : Array[comma_protocol::BillingPlan], workspace : String, read_ms~ : Int64 = 0L) -> comma_app_state::BillingView {
   let sub = s.subscription
   let active = match sub { Some(x) => match x.plan { Some(p) => Some(plan_row(p)); None => None }; None => None }
   let scheduled = match sub {
@@ -325,8 +340,12 @@ fn billing_view_of(s : comma_protocol::BillingSummary, plans : Array[comma_proto
     None => None
   }
   let mut sub_expires = 0L
+  let mut unlimited = false
   let packs : Array[String] = []
   for g in s.grants {
+    if g.source_type == "selfhost" {
+      unlimited = true
+    }
     if (g.source_type == "subscription_cycle" || g.source_type == "redeem_subscription_cycle") && g.remaining_credits > 0L && g.expires_at != "" {
       let at = comma_app_state::iso_ms(g.expires_at)
       if at != 0L && (sub_expires == 0L || at < sub_expires) {
@@ -339,6 +358,16 @@ fn billing_view_of(s : comma_protocol::BillingSummary, plans : Array[comma_proto
         packs.push(day)
       }
     }
+  }
+  let (pu_used, pu_other, pu_ends_ms, pu_ends_kind) = match comma_protocol::plan_usage(s) {
+    Some(pu) => {
+      let ends_ms = match pu.ends_epoch_sec {
+        Some(t) => ms_of_time(t)
+        None => comma_app_state::iso_ms(pu.ends_iso)
+      }
+      (pu.used_percent, pu.other_credits, ends_ms, pu.ends_kind)
+    }
+    None => (-1, 0L, 0L, "")
   }
   comma_app_state::BillingView::{
     plan: match sub { Some(x) => match x.plan { Some(p) => p.name; None => x.package_code }; None => "" },
@@ -357,6 +386,12 @@ fn billing_view_of(s : comma_protocol::BillingSummary, plans : Array[comma_proto
     sub_expires_ms: sub_expires,
     pack_expiries: packs,
     org: workspace,
+    unlimited,
+    plan_usage_used_percent: pu_used,
+    plan_usage_other_credits: pu_other,
+    plan_usage_ends_ms: pu_ends_ms,
+    plan_usage_ends_kind: pu_ends_kind,
+    read_ms,
   }
 }
 
@@ -377,9 +412,7 @@ fn quota_row(w : comma_protocol::QuotaWindow) -> comma_app_state::QuotaRow {
   comma_app_state::QuotaRow::{ period, model: w.model.unwrap_or(""), percent, reset_at: w.reset_at.unwrap_or("") }
 }
 
-// Model & API from the Agents, the profiles and the catalog (model-view.ts `modelsView`): every profile, off ones
-// included, and the models with the usable profiles serving each.
-fn models_view_of(mm : comma_protocol::AgentModels, v : comma_core::ExtraView) -> comma_app_state::ModelsView {
+fn profile_rows_of(v : comma_core::ExtraView) -> Array[comma_app_state::ProfileRow] {
   let profiles : Array[comma_app_state::ProfileRow] = []
   for p in v.profiles {
     let mut provider = p.source
@@ -391,8 +424,15 @@ fn models_view_of(mm : comma_protocol::AgentModels, v : comma_core::ExtraView) -
     for w in p.windows {
       windows.push(quota_row(w))
     }
-    profiles.push(comma_app_state::ProfileRow::{ id: p.id, name: p.name, source: p.source, provider, models: if p.disabled { [] } else { p.models }, subscription: p.subscription, disabled: p.disabled, status: p.status, key_hint: p.key_hint.unwrap_or(""), plan: p.plan, windows })
+    profiles.push(comma_app_state::ProfileRow::{ id: p.id, name: p.name, source: p.source, provider, models: if p.disabled { [] } else { p.models }, subscription: p.subscription, disabled: p.disabled, status: p.status, key_hint: p.key_hint.unwrap_or(""), plan: p.plan, observed_at: p.observed_at, windows })
   }
+  profiles
+}
+
+// Model & API from the Agents, the profiles and the catalog (model-view.ts `modelsView`): every profile, off ones
+// included, and the models with the usable profiles serving each.
+fn models_view_of(mm : comma_protocol::AgentModels, v : comma_core::ExtraView) -> comma_app_state::ModelsView {
+  let profiles = profile_rows_of(v)
   let models : Array[comma_app_state::PickModel] = []
   match v.catalog {
     Some(c) => {
@@ -521,7 +561,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
     avatar_pending: v.avatar_pending,
     other_accounts: v.accounts,
     billing: match v.summary {
-      Some(s) => Some(billing_view_of(s, v.plans, v.workspace_name))
+      Some(s) => Some(billing_view_of(s, v.plans, v.workspace_name, read_ms=v.billing_read_ms))
       None => None
     },
     plans: {
@@ -532,6 +572,8 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
       out
     },
     billing_failed: v.billing_error.unwrap_or(""),
+    billing_loading: v.billing_loading,
+    profiles_loading: v.profiles_loading,
     redeemed: v.redeemed == "ok",
     quote: match v.preview {
       Some((plan, p)) => Some(comma_app_state::PlanQuote::{ plan, effect: p.effect, amount_minor: p.amount_minor, currency: p.currency, period_end_ms: p.period_end * 1000L })
@@ -540,7 +582,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
     channel: v.channel,
     models: match v.models {
       Some(mm) => Some(models_view_of(mm, v))
-      None => None
+      None => if v.profiles_read { Some(comma_app_state::ModelsView::{ ..comma_app_state::models_view_empty, profiles: profile_rows_of(v), listed: false }) } else { None }
     },
     models_failed: v.models_error.unwrap_or(""),
     sign_in: match v.sign_in {
@@ -704,6 +746,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
             title: r.title,
             content: r.content,
             status: r.status,
+            task_status: r.task_status.unwrap_or(""),
             created_ms: ms_of_time(r.created_at.unwrap_or(0.0)),
             decline_reason: r.decline_reason.unwrap_or(""),
             cft: match r.cft {
@@ -755,6 +798,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
             title: r.title,
             content: r.content,
             status: r.status,
+            sender_status: r.sender_status.unwrap_or(""),
             decline_reason: r.decline_reason.unwrap_or(""),
             task_status: r.task_status.unwrap_or(""),
             reply: r.reply.unwrap_or(""),
@@ -818,7 +862,15 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
     },
     team: v.team,
     busy: v.busy,
+    quota_busy: v.quota_busy,
     failed: v.failed,
+    quota_results: {
+      let out : Array[comma_app_state::ProfileResultRow] = []
+      for pr in v.quota_results {
+        out.push(comma_app_state::ProfileResultRow::{ id: pr.id, seq: pr.seq, ok: pr.ok, err: pr.err })
+      }
+      out
+    },
   }
 }
 
@@ -826,6 +878,7 @@ pub fn settings_feed_of(v : comma_core::ExtraView, tasks~ : Array[comma_protocol
 fn Bridge::extra_from_core(self : Bridge) -> Unit {
   self.net_from_core()
   self.team_admin_from_core()
+  self.devices_from_core()
   let core = self.ports.core
   let x = self.extra
   let ver_changed = core.version_extra() != x.ver
@@ -993,7 +1046,7 @@ pub fn DemoExtra::new() -> DemoExtra {
     zone: "Asia/Shanghai",
     name: "Lin",
     instructions: "",
-    style: "default",
+    style: "chat",
     grant_auto: false,
     grant_on: true,
     keys_gone: [],
@@ -1133,7 +1186,8 @@ pub fn DemoExtra::settle(self : DemoExtra, h : comma_core::FakeHost, g : String,
   // Model & API.
   match h.find("PUT", ws + "/reply-style") {
     Some(r) => {
-      self.style = if r.req.body.unwrap_or("").contains("concise") { "concise" } else { "default" }
+      let body = r.req.body.unwrap_or("")
+      self.style = if body.contains("default") { "default" } else { "chat" }
       answer("PUT", r.req.path, "{\"reply_style\":\"" + self.style + "\"}")
     }
     None => ()

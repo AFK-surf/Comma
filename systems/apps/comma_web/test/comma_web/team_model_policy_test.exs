@@ -255,6 +255,11 @@ defmodule CommaWeb.TeamModelPolicyTest do
     assert {:ok, %{"model" => "gpt-5.2", "credential_scope" => "platform"}} =
              LlmResolver.resolve_runtime(record["agent_id"], record)
 
+    assert {:ok, rec_model} = CommaWeb.RecommendationRuntime.model(record["agent_id"])
+
+    assert {:ok, %{"model" => "gpt-5.2", "credential_scope" => "platform"}} =
+             SalixAgent.ModelChoice.resolve_llm(rec_model, record["tenant_id"])
+
     assert {:ok, worker} = CommaWeb.AgentManagement.task_worker(scope)
     assert {:ok, worker_record} = Control.get_record(worker)
 
@@ -283,6 +288,57 @@ defmodule CommaWeb.TeamModelPolicyTest do
 
     assert {:error, :model_not_allowed_by_org} =
              CommaWeb.AgentManagement.session_model(scope, pinned)
+  end
+
+  test "personal and team workspace members cannot write arbitrary platform models", ctx do
+    platform_router = %{"kind" => "platform", "tier" => "router", "model" => "gpt-5.2"}
+    platform_worker = %{"kind" => "platform", "tier" => "worker", "model" => "gpt-5.2"}
+
+    # Team Workspace: TeamModelPolicy.check/2 allows platform choices for
+    # runtime governance, but every member write path still rejects
+    # platform+model through ModelChoice.choose/3.
+    project!(ctx.org_id, 2, %{})
+    assert :ok = Comma.TeamModelPolicy.check(ctx.workspace, platform_router)
+
+    assert {:error, :invalid_model_configuration} =
+             CommaWeb.SalixClient.update_workspace_agent_model(
+               ctx.workspace,
+               "router",
+               platform_router
+             )
+
+    base = "/v1/comma/workspaces/#{ctx.workspace["id"]}"
+    router_path = base <> "/agents/#{ctx.workspace["router_agent_id"]}/model"
+    assert call(:put, router_path, ctx.token, %{"selection" => platform_router}).status == 400
+
+    assert call(:put, base <> "/task-model", ctx.token, %{"selection" => platform_worker}).status ==
+             400
+
+    scope = %{
+      tenant_id: ctx.workspace["salix_tenant_id"],
+      group_id: ctx.workspace["default_group_id"]
+    }
+
+    assert {:error, :invalid_model_configuration} =
+             CommaWeb.AgentManagement.session_model(scope, platform_worker)
+
+    # Personal (standard) Workspace: member write paths also reject platform+model.
+    {personal_user, personal_token} = create_user_and_token!("personal_platform_reject")
+    {:ok, personal_ws} = Workspaces.create_for_user(personal_user["id"], %{})
+    personal_ws = converge!(personal_ws["id"])
+
+    assert {:error, :invalid_model_configuration} =
+             CommaWeb.SalixClient.update_workspace_agent_model(
+               personal_ws,
+               "router",
+               platform_router
+             )
+
+    personal_router_path =
+      "/v1/comma/workspaces/#{personal_ws["id"]}/agents/#{personal_ws["router_agent_id"]}/model"
+
+    assert call(:put, personal_router_path, personal_token, %{"selection" => platform_router}).status ==
+             400
   end
 
   defp project!(org_id, version, policy) do

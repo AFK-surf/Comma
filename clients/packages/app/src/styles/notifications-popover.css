@@ -92,12 +92,3 @@
 :root[data-comma-reduced-motion="true"] .comma-notifications-popover {
   transform: none;
 }
-
-/* A rail label longer than the rest (English "Notifications") fits by size and
-   the item's inner padding rather than truncating. */
-.comma-sidebar-link-long-label [data-slot="left-rail-item-label"] {
-  width: calc(100% + 8px);
-  margin-inline: -4px;
-  font-size: 10px;
-  letter-spacing: -0.015em;
-}

@@ -415,6 +415,28 @@ defmodule CommaWeb.CollaborationGuestTest do
                %{}
              )
 
+    assert [
+             %{
+               "id" => "msg_worker_reply_1",
+               "role" => "assistant",
+               "reply_to_message_id" => "msg_user_1",
+               "thread_root_message_id" => "msg_user_1"
+             }
+           ] =
+             CommaWeb.CollaborationGuestEndpoints.project_guest_messages(
+               [
+                 %{
+                   "message_id" => "msg_worker_reply_1",
+                   "actor_type" => "agent",
+                   "reply_to_message_id" => "msg_user_1",
+                   "thread_root_message_id" => "msg_user_1",
+                   "content" => [%{"type" => "text", "text" => "Got it."}]
+                 }
+               ],
+               alice_row,
+               %{}
+             )
+
     # Alice reads GET /task: projected roles/names/is_self/attachments/mini_app, ZERO leaks!
     alice_view =
       guest_req(guest_token, :get, "/v1/comma/public/collaborations/task")

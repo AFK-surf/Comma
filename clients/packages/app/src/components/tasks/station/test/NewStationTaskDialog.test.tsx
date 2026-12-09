@@ -793,7 +793,14 @@ it("starts a coding session in a cloud sandbox with a repository, its base branc
   await user().click(screen.getByRole("button", { name: "Base branch" }));
   await user().click(screen.getByRole("menuitemradio", { name: "from release/2.1" }));
   await user().click(screen.getByRole("button", { name: "Model" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Claude Code" }));
+  await user().hover(screen.getByRole("menuitem", { name: "Claude Code" }));
+  await advance(250);
+  await user().click(
+    within(screen.getByRole("menu", { name: "Claude Code" })).getByRole(
+      "menuitemradio",
+      { name: "Default" }
+    )
+  );
   await user().type(
     screen.getByRole("textbox", { name: "What should it do?" }),
     "fix the flaky test"
@@ -857,7 +864,14 @@ it("closes at once on a coding Task, and its failure toast retries the same Task
   await user().click(screen.getByRole("menuitemradio", { name: "Code" }));
   await flush();
   await user().click(screen.getByRole("button", { name: "Model" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Claude Code" }));
+  await user().hover(screen.getByRole("menuitem", { name: "Claude Code" }));
+  await advance(250);
+  await user().click(
+    within(screen.getByRole("menu", { name: "Claude Code" })).getByRole(
+      "menuitemradio",
+      { name: "Default" }
+    )
+  );
   await user().type(
     screen.getByRole("textbox", { name: "What should it do?" }),
     "fix the flaky test"
@@ -918,7 +932,14 @@ it("keeps a coding Task too long to send in the window, and Edit on a failure ha
   await user().click(screen.getByRole("menuitemradio", { name: "Code" }));
   await flush();
   await user().click(screen.getByRole("button", { name: "Model" }));
-  await user().click(screen.getByRole("menuitemradio", { name: "Claude Code" }));
+  await user().hover(screen.getByRole("menuitem", { name: "Claude Code" }));
+  await advance(250);
+  await user().click(
+    within(screen.getByRole("menu", { name: "Claude Code" })).getByRole(
+      "menuitemradio",
+      { name: "Default" }
+    )
+  );
   const box = screen.getByRole("textbox", { name: "What should it do?" });
   await user().click(box);
   await user().paste("x".repeat(16_001));
@@ -1184,9 +1205,12 @@ it("runs a coding session on the subscription and model chosen, or the runtime's
 
   // Each subscription's default and the models it serves; Claude Code, with no subscription, on its default.
   await user().click(screen.getByRole("button", { name: "Model" }));
-  const offered = screen.getAllByRole("menuitemradio").map((item) => item.textContent);
+  const rootMenu = screen.getByRole("menu", { name: "Model" });
+  const offered = Array.from(
+    rootMenu.querySelectorAll('[role="menuitem"],[role="menuitemradio"]')
+  ).map((item) => item.textContent);
   expect(offered).toEqual([
-    "CodexWork ChatGPT",
+    "CodexWork ChatGPTDefault",
     "GPT-5.6 SolWork ChatGPT",
     "GPT-6 SolWork ChatGPT",
     "CodexHome ChatGPT",
@@ -1250,10 +1274,23 @@ it("offers a sandbox a runtime without its own subscription only where the accou
   // Claude Code has no subscription here, and Salix lends the sandbox nothing that runs it: it is not offered.
   // Codex runs on the platform's model.
   await user().click(screen.getByRole("button", { name: "Model" }));
-  expect(screen.getAllByRole("menuitemradio").map((item) => item.textContent)).toEqual([
-    "Codex",
-  ]);
-  await user().click(screen.getByRole("menuitemradio", { name: "Codex" }));
+  const codexItem = within(screen.getByRole("menu", { name: "Model" })).getByRole(
+    "menuitem",
+    { name: /Codex/ }
+  );
+  expect(codexItem).toBeVisible();
+  expect(
+    within(screen.getByRole("menu", { name: "Model" })).queryByRole("menuitem", {
+      name: /Claude Code/,
+    })
+  ).toBeNull();
+  await user().hover(codexItem);
+  await advance(250);
+  await user().click(
+    within(screen.getByRole("menu", { name: "Codex" })).getByRole("menuitemradio", {
+      name: "Default",
+    })
+  );
   await user().type(
     screen.getByRole("textbox", { name: "What should it do?" }),
     "convert the videos to mp4"
@@ -2725,9 +2762,7 @@ it("collapses multi-version sandbox subscription model families into submenus", 
 
   await user().click(screen.getByRole("button", { name: "Model" }));
   const rootMenu = screen.getByRole("menu", { name: "Model" });
-  expect(
-    within(rootMenu).getByRole("menuitemradio", { name: "Claude Code" })
-  ).toBeVisible();
+  expect(within(rootMenu).getByRole("menuitem", { name: /Claude Code/ })).toBeVisible();
   expect(within(rootMenu).getByRole("menuitem", { name: "Opus" })).toBeVisible();
 
   await user().hover(within(rootMenu).getByRole("menuitem", { name: "Opus" }));
@@ -3382,4 +3417,212 @@ it("surfaces the station's 4xx error message when creating a Task fails", async 
   await flush();
 
   expect(screen.getByRole("alert")).toHaveTextContent("no claude profile configured");
+});
+
+it("lets the user pick thinking effort from the Model submenu for a station Task, remembers it, and keeps effort-less models flat", async () => {
+  const sent: [string, unknown][] = [];
+  const makeCore = () =>
+    createScriptedCore({
+      values: (topic) =>
+        topic.topic === "stations"
+          ? {
+              workspace: "w1",
+              loading: false,
+              stations: [station("st_mac", "Lin's Mac", "online")],
+            }
+          : undefined,
+      calls: (name, params) => {
+        sent.push([name, params]);
+        if (name === "stations.profiles")
+          return [
+            {
+              id: "codex",
+              name: "Codex",
+              runtimes: ["codex"],
+              model: "gpt-6-astra",
+              models: ["gpt-6-astra", "gpt-no-effort"],
+              modelEfforts: {
+                codex: {
+                  "gpt-6-astra": ["low", "medium", "high", "xhigh"],
+                  "gpt-no-effort": [],
+                },
+              },
+            },
+          ];
+        if (name === "stations.newTask")
+          return {
+            session: "s_codex_1",
+            thread: 1,
+            groupId: "g1",
+            conversationId: "station:st_mac:1",
+          };
+        return null;
+      },
+    });
+
+  renderDialog(makeCore());
+  await flush();
+
+  // Single Model chip only (no separate effort chip).
+  expect(screen.queryByRole("button", { name: "Thinking effort" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
+    "gpt-6-astra"
+  );
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  await user().hover(screen.getByRole("menuitem", { name: /gpt-6-astra/ }));
+  await advance(250);
+  await user().click(
+    within(screen.getByRole("menu", { name: "gpt-6-astra" })).getByRole(
+      "menuitemradio",
+      { name: "xhigh" }
+    )
+  );
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
+    "gpt-6-astraxhigh"
+  );
+
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "audit the scheduler"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+
+  expect(sent.find(([name]) => name === "stations.newTask")?.[1]).toMatchObject({
+    station: "st_mac",
+    runtime: "codex",
+    profile: "codex",
+    model: "gpt-6-astra",
+    effort: "xhigh",
+    text: "audit the scheduler",
+  });
+  cleanup();
+
+  // Reopening restores the remembered xhigh effort for this machine on the single Model chip.
+  renderDialog(makeCore());
+  await flush();
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
+    "gpt-6-astraxhigh"
+  );
+
+  // Switching to a model with no supported efforts picks it as a flat leaf and omits effort.
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  await user().click(screen.getByRole("menuitemradio", { name: "gpt-no-effort" }));
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
+    "gpt-no-effort"
+  );
+});
+
+it("sends chosen thinking effort from the Model submenu for cloud and sandbox Tasks", async () => {
+  const sent: [string, unknown][] = [];
+  const core = createScriptedCore({
+    values: (topic) => {
+      if (topic.topic === "stations")
+        return { workspace: "w1", loading: false, stations: [] };
+      if (topic.topic === "models")
+        return {
+          workspace: "w1",
+          catalog: { sources: {}, models: [] },
+          presets: [],
+          profiles: [],
+          moreProfiles: false,
+          models: [
+            {
+              id: "gpt-6-astra",
+              name: "GPT-6 Astra",
+              vendor: "openai",
+              efforts: ["low", "medium", "high", "xhigh"],
+              routes: {},
+              serving: ["p1"],
+            },
+          ],
+          cloudTaskModels: [
+            {
+              id: "gpt-6-astra",
+              name: "GPT-6 Astra",
+              vendor: "openai",
+              efforts: ["low", "medium", "high", "xhigh"],
+            },
+          ],
+          sandboxTaskRuns: [
+            {
+              runtime: "codex",
+              accountId: "p1",
+              accountName: "Work",
+              model: "gpt-6-astra",
+              modelName: "GPT-6 Astra",
+              efforts: ["low", "medium", "high", "xhigh"],
+            },
+          ],
+          agents: null,
+          error: false,
+        };
+      return undefined;
+    },
+    calls: (name, params) => {
+      sent.push([name, params]);
+      if (name === "chat.startTask") return { groupId: "g1", conversationId: "t1" };
+      if (name === "coding.repos")
+        return [{ owner: "acme", name: "app", defaultBranch: "main" }];
+      if (name === "coding.branches") return ["main"];
+      if (name === "coding.start") return { groupId: "g1", taskId: "t2" };
+      return null;
+    },
+  });
+
+  renderDialog(core);
+  await flush();
+
+  // Cloud Task with xhigh effort via Model submenu.
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  await user().hover(screen.getByRole("menuitem", { name: /GPT-6 Astra/ }));
+  await advance(250);
+  await user().click(
+    within(screen.getByRole("menu", { name: "GPT-6 Astra" })).getByRole(
+      "menuitemradio",
+      { name: "xhigh" }
+    )
+  );
+  expect(screen.getByRole("button", { name: "Model" })).toHaveTextContent(
+    "GPT-6 Astraxhigh"
+  );
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "summarize incidents"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(sent.find(([name]) => name === "chat.startTask")?.[1]).toMatchObject({
+    workspaceId: "w1",
+    model: { id: "gpt-6-astra", name: "GPT-6 Astra", effort: "xhigh" },
+    text: "summarize incidents",
+  });
+  cleanup();
+
+  // Switch to Sandbox and send with high effort via Model submenu.
+  renderDialog(core);
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Machine" }));
+  await user().click(screen.getByRole("menuitemradio", { name: /Code/i }));
+  await flush();
+  await user().click(screen.getByRole("button", { name: "Model" }));
+  await user().hover(screen.getByRole("menuitem", { name: /GPT-6 Astra/ }));
+  await advance(250);
+  await user().click(
+    within(screen.getByRole("menu", { name: "GPT-6 Astra" })).getByRole(
+      "menuitemradio",
+      { name: "high" }
+    )
+  );
+  await user().type(
+    screen.getByRole("textbox", { name: "What should it do?" }),
+    "patch the parser"
+  );
+  await user().click(screen.getByRole("button", { name: "Create task" }));
+  await flush();
+  expect(sent.find(([name]) => name === "coding.start")?.[1]).toMatchObject({
+    workspaceId: "w1",
+    model: { provider: "codex", model: "gpt-6-astra", effort: "high" },
+    text: "patch the parser",
+  });
 });

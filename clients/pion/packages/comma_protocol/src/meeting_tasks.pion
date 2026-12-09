@@ -1,0 +1,765 @@
+// A desktop meeting's Task on the wire and in the device's journal (`clients/packages/core/src/meeting/tasks.ts`,
+// `outputs.ts`; the server's `Comma.MeetingTasks`, `Comma.GroupFiles` and the router's `/meeting-tasks` and
+// `/uploads` routes):
+//
+// - `POST /v1/comma/groups/{group}/meeting-tasks` enters a meeting (`{occurrence_id, name, started_at, archive_date}`);
+//   `POST …/meeting-tasks/{occurrence}` sends one command (`{action, version}`; a finalize adds `smart_summary`,
+//   `recording` and `file`). Both answer the receipt (`{group_id, task_id, status, meeting}`).
+// - A recording goes up in parts: `POST /v1/comma/groups/{group}/uploads` `{size}` answers `{upload_id, part_size}`;
+//   `PUT …/uploads/{upload}/parts/{n}` (n from 1, the raw bytes) answers `{etag}`; `POST …/uploads/{upload}/complete`
+//   `{name, etags}` answers `{path, name, size}`.
+// - The journal (`meeting-tasks` in the device's store) is the TypeScript core's JSON, field for field, at most
+//   `MEETING_JOURNAL_MAX` entries, each its account's (`audience:userId`). `capturePath` (the recording's file while
+//   it is captured, for a restart that finds it interrupted) is the desktop's own; the TypeScript reader drops it.
+
+import "json"
+
+///|
+/// Where the journal is kept on the device.
+pub let MEETING_JOURNAL_KEY : String = "meeting-tasks"
+
+///|
+/// The most meetings the journal keeps.
+pub let MEETING_JOURNAL_MAX : Int = 32
+
+///|
+/// The longest journal text read (a longer one is refused, as tasks.ts's 512 000 characters).
+pub let MEETING_JOURNAL_TEXT_MAX : Int = 512000
+
+///|
+/// The presence key of a meeting started by hand (no meeting detected).
+pub let MANUAL_KEY_PREFIX : String = "manual:"
+
+///|
+/// The outputs of a summarized meeting, after its recording's stem (outputs.ts `meetingOutputExtensions`).
+pub let MEETING_OUTPUT_EXTENSIONS : FixedArray[String] = ["transcript.txt", "transcript.json", "summary.md"]
+
+///|
+/// The largest recording the server takes in parts (`Comma.GroupFiles` `@max_stream_upload_bytes`, 512 MiB).
+pub let MEETING_UPLOAD_MAX : Int64 = 536870912L
+
+///|
+/// A meeting's phase on the server.
+pub let MEETING_PHASES : FixedArray[String] = [
+  "awaiting_recording", "recording", "paused", "dismissed", "discarded", "saving", "processing", "saved",
+]
+
+///|
+/// The Task the server keeps for a meeting (`meetingTaskReceiptSchema`).
+#derive(Eq, Debug)
+pub struct MeetingReceipt {
+  pub group_id : String
+  pub task_id : String
+  pub status : String
+  pub occurrence_id : String
+  pub name : String
+  pub archive_date : String
+  pub started_at : Int64
+  pub phase : String
+  pub version : Int
+}
+
+///|
+/// The saved recording (`MeetingRecording`): its place in Drive (`space`, `path` under `recording/`), its file and
+/// format.
+#derive(Eq, Debug)
+pub struct MeetingRecording {
+  pub channels : Int
+  pub duration_ms : Int64
+  pub space : String
+  pub path : String
+  pub media_type : String
+  pub file_name : String
+  pub size : Int64
+  pub sample_rate : Int
+}
+
+///|
+/// The file a finalize sends (`MeetingLocalFile`): the desktop's reference is the recording's own path.
+#derive(Eq, Debug)
+pub struct MeetingFile {
+  pub local_file_ref : String
+  pub media_type : String
+  pub name : String
+  pub size : Int64
+}
+
+///|
+/// An upload under way: the parts sent so far (their etags, in order).
+#derive(Eq, Debug)
+pub struct MeetingUploadProgress {
+  pub group_id : String
+  pub local_file_ref : String
+  pub upload_id : String
+  pub part_size : Int64
+  pub etags : Array[String]
+}
+
+///|
+/// An upload completed: where the server keeps the file.
+#derive(Eq, Debug)
+pub struct MeetingUploaded {
+  pub group_id : String
+  pub local_file_ref : String
+  pub path : String
+  pub name : String
+  pub size : Int64
+}
+
+///|
+/// What the meeting saved when it was finalized.
+#derive(Eq, Debug)
+pub struct MeetingFinal {
+  pub recording : MeetingRecording
+  pub source_path : String
+  pub recording_id : String
+  pub smart_summary : Bool
+}
+
+///|
+/// One meeting in the journal (tasks.ts `entrySchema`).
+#derive(Debug)
+pub struct MeetingEntry {
+  pub account : String
+  pub mut key : String
+  pub app : String
+  pub mut occurrence_id : String
+  pub name : String
+  pub started_at : Int64
+  pub archive_date : String
+  // (workspace id, its group)
+  pub mut workspace : Option[(String, String)]
+  pub mut receipt : Option[MeetingReceipt]
+  pub mut file : Option[MeetingFile]
+  pub mut upload : Option[MeetingUploadProgress]
+  pub mut uploaded : Option[MeetingUploaded]
+  pub mut outputs : Array[String]
+  pub mut archive_failure_shown : Bool
+  pub mut version : Int
+  // "" none, else recording | paused | dismiss | discard | finalize
+  pub mut action : String
+  pub mut final_ : Option[MeetingFinal]
+  pub mut capture_path : String
+}
+
+///|
+/// Whether `key` is a meeting started by hand.
+pub fn is_manual_meeting_key(key : String) -> Bool {
+  key.starts_with(MANUAL_KEY_PREFIX)
+}
+
+pub fn meeting_tasks_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/meeting-tasks"
+}
+
+pub fn meeting_task_path(group : String, occurrence : String) -> String {
+  meeting_tasks_path(group) + "/" + enc(occurrence)
+}
+
+pub fn uploads_path(group : String) -> String {
+  "/v1/comma/groups/" + enc(group) + "/uploads"
+}
+
+pub fn upload_part_path(group : String, upload : String, part : Int) -> String {
+  uploads_path(group) + "/" + enc(upload) + "/parts/" + part.to_string()
+}
+
+pub fn upload_complete_path(group : String, upload : String) -> String {
+  uploads_path(group) + "/" + enc(upload) + "/complete"
+}
+
+///|
+/// The Task list's change stream for one Task, held up to `wait_ms` (outputs.ts `events`).
+pub fn meeting_task_events_path(group : String, task : String, wait_ms : Int) -> String {
+  "/v1/comma/groups/" + enc(group) + "/conversations/events?wait=" + wait_ms.to_string() + "&conversation_id=" + enc(task)
+}
+
+///|
+/// A Task read whole, or its messages after `after_seq`.
+pub fn meeting_task_read_path(group : String, task : String, after_seq : Option[Int64]) -> String {
+  let base = conversation_path(group, task)
+  match after_seq {
+    Some(s) => base + "?after_seq=" + s.to_string()
+    None => base
+  }
+}
+
+///|
+/// A message's attachment `index`'s bytes.
+pub fn meeting_attachment_path(group : String, task : String, message : String, index : Int) -> String {
+  conversation_path(group, task) + "/messages/" + enc(message) + "/attachments/" + index.to_string()
+}
+
+///|
+/// The entry's body (`entry.entry`).
+pub fn meeting_enter_body(e : MeetingEntry) -> json::Json {
+  jobj([
+    ("occurrence_id", jstr(e.occurrence_id)),
+    ("name", jstr(e.name)),
+    ("started_at", jint(e.started_at)),
+    ("archive_date", jstr(e.archive_date)),
+  ])
+}
+
+///|
+/// A control's body (`{action, version}`).
+pub fn meeting_command_body(action : String, version : Int) -> json::Json {
+  jobj([("action", jstr(action)), ("version", jint(version.to_int64()))])
+}
+
+///|
+/// A finalize's body: the saved recording and the uploaded file (`uploadedPath`).
+pub fn meeting_finalize_body(version : Int, f : MeetingFinal, file : MeetingFile, uploaded_path : String) -> json::Json {
+  jobj([
+    ("action", jstr("finalize")),
+    ("version", jint(version.to_int64())),
+    ("smart_summary", json::Json::Bool(f.smart_summary)),
+    (
+      "recording",
+      jobj([
+        ("recording_id", jstr(f.recording_id)),
+        ("durationMs", jint(f.recording.duration_ms)),
+        ("driveFile", jobj([("space", jstr(f.recording.space)), ("path", jstr(f.recording.path))])),
+      ]),
+    ),
+    (
+      "file",
+      jobj([
+        ("uploadedPath", jstr(uploaded_path)),
+        ("name", jstr(file.name)),
+        ("mediaType", jstr(file.media_type)),
+        ("size", jint(file.size)),
+      ]),
+    ),
+  ])
+}
+
+pub fn upload_start_body(size : Int64) -> json::Json {
+  jobj([("size", jint(size))])
+}
+
+pub fn upload_complete_body(name : String, etags : Array[String]) -> json::Json {
+  let xs : Array[json::Json] = []
+  for t in etags {
+    xs.push(jstr(t))
+  }
+  jobj([("name", jstr(name)), ("etags", json::Json::Array(xs))])
+}
+
+fn int_of(v : json::Json, key : String, path : String) -> Result[Int64, DecodeError] {
+  match v.get(key) {
+    Some(json::Json::Int(i)) => Ok(i)
+    Some(json::Json::Float(d)) =>
+      if d == d.floor() { Ok(d.to_int64()) } else { Err(DecodeError::new(path + "." + key, "expected integer")) }
+    _ => Err(DecodeError::new(path + "." + key, "expected integer"))
+  }
+}
+
+///|
+/// The receipt the server answered.
+pub fn decode_meeting_receipt(v : json::Json, path : String) -> Result[MeetingReceipt, DecodeError] {
+  let _ = obj_of(v, path)?
+  let m = match opt_obj(v, "meeting", path)? {
+    Some(m) => m
+    None => return Err(DecodeError::new(path + ".meeting", "expected object"))
+  }
+  let mp = path + ".meeting"
+  let phases : Array[String] = []
+  for p in MEETING_PHASES {
+    phases.push(p)
+  }
+  let version = int_of(m, "version", mp)?
+  if version < 0L {
+    return Err(DecodeError::new(mp + ".version", "expected a nonnegative integer"))
+  }
+  Ok(MeetingReceipt::{
+    group_id: req_str(v, "group_id", path)?,
+    task_id: req_str(v, "task_id", path)?,
+    status: req_str(v, "status", path)?,
+    occurrence_id: req_str(m, "occurrence_id", mp)?,
+    name: req_str(m, "name", mp)?,
+    archive_date: req_str(m, "archive_date", mp)?,
+    started_at: int_of(m, "started_at", mp)?,
+    phase: req_enum(m, "phase", mp, phases)?,
+    version: version.to_int(),
+  })
+}
+
+fn receipt_json(r : MeetingReceipt) -> json::Json {
+  jobj([
+    ("group_id", jstr(r.group_id)),
+    ("task_id", jstr(r.task_id)),
+    ("status", jstr(r.status)),
+    (
+      "meeting",
+      jobj([
+        ("occurrence_id", jstr(r.occurrence_id)),
+        ("name", jstr(r.name)),
+        ("archive_date", jstr(r.archive_date)),
+        ("started_at", jint(r.started_at)),
+        ("phase", jstr(r.phase)),
+        ("version", jint(r.version.to_int64())),
+      ]),
+    ),
+  ])
+}
+
+///|
+/// `{upload_id, part_size}` (both required, the part size positive).
+pub fn decode_upload_start(v : json::Json) -> Result[(String, Int64), DecodeError] {
+  let id = req_str(v, "upload_id", "$")?
+  let size = int_of(v, "part_size", "$")?
+  if id == "" || size <= 0L {
+    return Err(DecodeError::new("$", "invalid upload"))
+  }
+  Ok((id, size))
+}
+
+///|
+/// A part's `{etag}`.
+pub fn decode_upload_part(v : json::Json) -> Result[String, DecodeError] {
+  let t = req_str(v, "etag", "$")?
+  if t == "" {
+    return Err(DecodeError::new("$.etag", "empty"))
+  }
+  Ok(t)
+}
+
+///|
+/// The completed upload's `{path, name, size}`.
+pub fn decode_upload_complete(v : json::Json) -> Result[(String, String, Int64), DecodeError] {
+  let p = req_str(v, "path", "$")?
+  let n = req_str(v, "name", "$")?
+  let s = int_of(v, "size", "$")?
+  if p == "" || n == "" || s < 0L {
+    return Err(DecodeError::new("$", "invalid upload"))
+  }
+  Ok((p, n, s))
+}
+
+fn str_array(xs : Array[String]) -> json::Json {
+  let out : Array[json::Json] = []
+  for x in xs {
+    out.push(jstr(x))
+  }
+  json::Json::Array(out)
+}
+
+fn entry_json(e : MeetingEntry) -> json::Json {
+  let pairs : Array[(String, json::Json)] = [
+    ("account", jstr(e.account)),
+    ("key", jstr(e.key)),
+    ("app", jstr(e.app)),
+    ("entry", meeting_enter_body(e)),
+  ]
+  match e.workspace {
+    Some((id, group)) => pairs.push(("workspace", jobj([("id", jstr(id)), ("group_id", jstr(group))])))
+    None => ()
+  }
+  match e.receipt {
+    Some(r) => pairs.push(("receipt", receipt_json(r)))
+    None => ()
+  }
+  match e.file {
+    Some(f) =>
+      pairs.push(("file", jobj([("localFileRef", jstr(f.local_file_ref)), ("mediaType", jstr(f.media_type)), ("name", jstr(f.name)), ("size", jint(f.size))])))
+    None => ()
+  }
+  match e.upload {
+    Some(u) =>
+      pairs.push((
+        "upload",
+        jobj([
+          ("groupId", jstr(u.group_id)),
+          ("localFileRef", jstr(u.local_file_ref)),
+          ("uploadId", jstr(u.upload_id)),
+          ("partSize", jint(u.part_size)),
+          ("etags", str_array(u.etags)),
+        ]),
+      ))
+    None => ()
+  }
+  match e.uploaded {
+    Some(u) =>
+      pairs.push((
+        "uploaded",
+        jobj([("groupId", jstr(u.group_id)), ("localFileRef", jstr(u.local_file_ref)), ("path", jstr(u.path)), ("name", jstr(u.name)), ("size", jint(u.size))]),
+      ))
+    None => ()
+  }
+  pairs.push(("outputs", str_array(e.outputs)))
+  if e.archive_failure_shown {
+    pairs.push(("archiveFailureShown", json::Json::Bool(true)))
+  }
+  pairs.push(("version", jint(e.version.to_int64())))
+  if e.action != "" {
+    pairs.push(("action", jstr(e.action)))
+  }
+  match e.final_ {
+    Some(f) => {
+      let r = f.recording
+      pairs.push((
+        "final",
+        jobj([
+          (
+            "recording",
+            jobj([
+              ("channels", jint(r.channels.to_int64())),
+              ("durationMs", jint(r.duration_ms)),
+              ("driveFile", jobj([("space", jstr(r.space)), ("path", jstr(r.path))])),
+              ("file", jobj([("mediaType", jstr(r.media_type)), ("name", jstr(r.file_name)), ("size", jint(r.size))])),
+              ("sampleRate", jint(r.sample_rate.to_int64())),
+            ]),
+          ),
+          ("sourcePath", jstr(f.source_path)),
+          ("recordingId", jstr(f.recording_id)),
+          ("smartSummary", json::Json::Bool(f.smart_summary)),
+        ]),
+      ))
+    }
+    None => ()
+  }
+  if e.capture_path != "" {
+    pairs.push(("capturePath", jstr(e.capture_path)))
+  }
+  jobj(pairs)
+}
+
+///|
+/// The journal as the device keeps it.
+pub fn encode_meeting_journal(entries : Array[MeetingEntry]) -> String {
+  let xs : Array[json::Json] = []
+  for e in entries {
+    xs.push(entry_json(e))
+  }
+  encode(json::Json::Array(xs))
+}
+
+fn req_obj(v : json::Json, key : String, path : String) -> Result[json::Json, DecodeError] {
+  match opt_obj(v, key, path)? {
+    Some(o) => Ok(o)
+    None => Err(DecodeError::new(path + "." + key, "expected object"))
+  }
+}
+
+fn decode_entry(v : json::Json, path : String) -> Result[MeetingEntry, DecodeError] {
+  let _ = obj_of(v, path)?
+  let en = req_obj(v, "entry", path)?
+  let ep = path + ".entry"
+  let workspace = match opt_obj(v, "workspace", path)? {
+    Some(w) => Some((req_str(w, "id", path + ".workspace")?, req_str(w, "group_id", path + ".workspace")?))
+    None => None
+  }
+  let receipt = match opt_obj(v, "receipt", path)? {
+    Some(r) => Some(decode_meeting_receipt(r, path + ".receipt")?)
+    None => None
+  }
+  let file = match opt_obj(v, "file", path)? {
+    Some(f) => {
+      let fp = path + ".file"
+      Some(MeetingFile::{ local_file_ref: req_str(f, "localFileRef", fp)?, media_type: req_str(f, "mediaType", fp)?, name: req_str(f, "name", fp)?, size: int_of(f, "size", fp)? })
+    }
+    None => None
+  }
+  let upload = match opt_obj(v, "upload", path)? {
+    Some(u) => {
+      let up = path + ".upload"
+      let part_size = int_of(u, "partSize", up)?
+      if part_size <= 0L {
+        return Err(DecodeError::new(up + ".partSize", "expected a positive integer"))
+      }
+      Some(MeetingUploadProgress::{
+        group_id: req_str(u, "groupId", up)?,
+        local_file_ref: req_str(u, "localFileRef", up)?,
+        upload_id: req_str(u, "uploadId", up)?,
+        part_size,
+        etags: opt_str_array(u, "etags", up)?.unwrap_or([]),
+      })
+    }
+    None => None
+  }
+  let uploaded = match opt_obj(v, "uploaded", path)? {
+    Some(u) => {
+      let up = path + ".uploaded"
+      Some(MeetingUploaded::{ group_id: req_str(u, "groupId", up)?, local_file_ref: req_str(u, "localFileRef", up)?, path: req_str(u, "path", up)?, name: req_str(u, "name", up)?, size: int_of(u, "size", up)? })
+    }
+    None => None
+  }
+  let outputs : Array[String] = []
+  for o in opt_str_array(v, "outputs", path)?.unwrap_or([]) {
+    let mut known = false
+    for x in MEETING_OUTPUT_EXTENSIONS {
+      if x == o {
+        known = true
+      }
+    }
+    if !known || outputs.length() >= 3 {
+      return Err(DecodeError::new(path + ".outputs", "unexpected output"))
+    }
+    outputs.push(o)
+  }
+  let version = int_of(v, "version", path)?
+  if version < 0L {
+    return Err(DecodeError::new(path + ".version", "expected a nonnegative integer"))
+  }
+  let action = match opt_enum(v, "action", path, ["recording", "paused", "dismiss", "discard", "finalize"])? {
+    Some(a) => a
+    None => ""
+  }
+  let final_ = match opt_obj(v, "final", path)? {
+    Some(f) => {
+      let fp = path + ".final"
+      let r = req_obj(f, "recording", fp)?
+      let rp = fp + ".recording"
+      let drive = req_obj(r, "driveFile", rp)?
+      let rf = req_obj(r, "file", rp)?
+      Some(MeetingFinal::{
+        recording: MeetingRecording::{
+          channels: int_of(r, "channels", rp)?.to_int(),
+          duration_ms: int_of(r, "durationMs", rp)?,
+          space: req_str(drive, "space", rp + ".driveFile")?,
+          path: req_str(drive, "path", rp + ".driveFile")?,
+          media_type: req_str(rf, "mediaType", rp + ".file")?,
+          file_name: req_str(rf, "name", rp + ".file")?,
+          size: int_of(rf, "size", rp + ".file")?,
+          sample_rate: int_of(r, "sampleRate", rp)?.to_int(),
+        },
+        source_path: req_str(f, "sourcePath", fp)?,
+        recording_id: req_str(f, "recordingId", fp)?,
+        smart_summary: req_bool(f, "smartSummary", fp)?,
+      })
+    }
+    None => None
+  }
+  Ok(MeetingEntry::{
+    account: req_str(v, "account", path)?,
+    key: req_str(v, "key", path)?,
+    app: req_str(v, "app", path)?,
+    occurrence_id: req_str(en, "occurrence_id", ep)?,
+    name: req_str(en, "name", ep)?,
+    started_at: int_of(en, "started_at", ep)?,
+    archive_date: req_str(en, "archive_date", ep)?,
+    workspace,
+    receipt,
+    file,
+    upload,
+    uploaded,
+    outputs,
+    archive_failure_shown: opt_bool(v, "archiveFailureShown", path)?.unwrap_or(false),
+    version: version.to_int(),
+    action,
+    final_,
+    capture_path: opt_str(v, "capturePath", path)?.unwrap_or(""),
+  })
+}
+
+///|
+/// The journal from the device's text: refused whole when it is too long, not JSON, longer than
+/// `MEETING_JOURNAL_MAX` or any entry is malformed (tasks.ts reads it with one schema, all or nothing).
+pub fn decode_meeting_journal(text : String) -> Result[Array[MeetingEntry], String] {
+  if text.length() > MEETING_JOURNAL_TEXT_MAX {
+    return Err("too_large")
+  }
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return Err("not_json")
+  }
+  let xs = match v {
+    json::Json::Array(xs) => xs
+    _ => return Err("not_array")
+  }
+  if xs.length() > MEETING_JOURNAL_MAX {
+    return Err("too_many")
+  }
+  let out : Array[MeetingEntry] = []
+  for i, x in xs {
+    match decode_entry(x, "$[" + i.to_string() + "]") {
+      Ok(e) => out.push(e)
+      Err(e) => return Err(e.to_string())
+    }
+  }
+  Ok(out)
+}
+
+// --- Titles and dates (tasks.ts `meetingTitle`, `DateTime.formatIsoDate` in the machine's zone) ----------------------
+
+fn civil_of(days : Int64) -> (Int64, Int, Int) {
+  let z = days + 719468L
+  let era = (if z >= 0L { z } else { z - 146096L }) / 146097L
+  let doe = z - era * 146097L
+  let yoe = (doe - doe / 1460L + doe / 36524L - doe / 146096L) / 365L
+  let doy = doe - (365L * yoe + yoe / 4L - yoe / 100L)
+  let mp = (5L * doy + 2L) / 153L
+  let d = doy - (153L * mp + 2L) / 5L + 1L
+  let m = if mp < 10L { mp + 3L } else { mp - 9L }
+  let y = yoe + era * 400L + (if m <= 2L { 1L } else { 0L })
+  (y, m.to_int(), d.to_int())
+}
+
+fn floor_day(ms : Int64) -> Int64 {
+  if ms >= 0L { ms / 86400000L } else { (ms - 86399999L) / 86400000L }
+}
+
+fn pad2(n : Int) -> String {
+  if n < 10 { "0" + n.to_string() } else { n.to_string() }
+}
+
+///|
+/// The day a meeting's recording is archived on (`YYYY-MM-DD` on the machine's clock, `offset_min` ahead of UTC).
+pub fn meeting_archive_date(started_at : Int64, offset_min : Int) -> String {
+  let (y, m, d) = civil_of(floor_day(started_at + offset_min.to_int64() * 60000L))
+  y.to_string() + "-" + pad2(m) + "-" + pad2(d)
+}
+
+///|
+/// When a meeting started as its title says it (`formatDate(…, {month: "short", day: "numeric", hour: "numeric",
+/// minute: "2-digit"})`): "Dec 8, 6:20 PM", or in Chinese "12月8日 18:20".
+pub fn meeting_title_time(started_at : Int64, offset_min : Int, zh : Bool) -> String {
+  let local = started_at + offset_min.to_int64() * 60000L
+  let day = floor_day(local)
+  let (_, m, d) = civil_of(day)
+  let minutes = ((local - day * 86400000L) / 60000L).to_int()
+  let h = minutes / 60
+  let mm = minutes % 60
+  if zh {
+    m.to_string() + "月" + d.to_string() + "日 " + pad2(h) + ":" + pad2(mm)
+  } else {
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 }
+    names[m - 1] + " " + d.to_string() + ", " + h12.to_string() + ":" + pad2(mm) + (if h < 12 { " AM" } else { " PM" })
+  }
+}
+
+// --- A summarized meeting's outputs (outputs.ts) -------------------------------------------------------------------
+
+///|
+/// A Task's status after which no output comes (outputs.ts `SETTLED`).
+pub fn meeting_task_settled(status : String) -> Bool {
+  status == "completed" || status == "cancelled" || status == "failed" || status == "archived" || status == "ready_for_review"
+}
+
+///|
+/// The recording's stem: its file's name without `.wav` / `.m4a` (any case).
+pub fn meeting_recording_stem(file_name : String) -> String {
+  let mut i = file_name.length() - 1
+  while i >= 0 && file_name.code_unit_at(i) != 0x2F {
+    i = i - 1
+  }
+  let base = if i < 0 { file_name } else { file_name.slice(i + 1, file_name.length()) }
+  let low = ascii_lower(base)
+  if low.ends_with(".wav") || low.ends_with(".m4a") {
+    base.slice(0, base.length() - 4)
+  } else {
+    base
+  }
+}
+
+///|
+/// An attachment the Task's Agent published that is one of the meeting's outputs not saved yet.
+#derive(Eq, Debug)
+pub struct MeetingOutputFound {
+  pub message_id : String
+  pub index : Int
+  pub extension : String
+}
+
+fn base_of(path : String) -> String {
+  let mut i = path.length() - 1
+  while i >= 0 && path.code_unit_at(i) != 0x2F {
+    i = i - 1
+  }
+  if i < 0 { path } else { path.slice(i + 1, path.length()) }
+}
+
+///|
+/// The Task's read: its status, its title, and the newest message `seq` in it (None when none carries one).
+pub fn meeting_task_read(v : json::Json) -> (String, String, Option[Int64]) {
+  let mut newest : Option[Int64] = None
+  match v.get_array("messages") {
+    Some(ms) => {
+      for m in ms {
+        match m.get_i64("seq") {
+          Some(s) =>
+            match newest {
+              Some(n) => if s > n { newest = Some(s) }
+              None => newest = Some(s)
+            }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  (v.get_str("status").unwrap_or(""), v.get_str("title").unwrap_or(""), newest)
+}
+
+///|
+/// The expected outputs an Agent attached (exact names `<stem>.<extension>`, file blocks of `agent` messages only),
+/// those in `completed` left out, in the order they come.
+pub fn meeting_outputs_found(v : json::Json, stem : String, completed : Array[String]) -> Array[MeetingOutputFound] {
+  let out : Array[MeetingOutputFound] = []
+  let ms = match v.get_array("messages") {
+    Some(ms) => ms
+    None => return out
+  }
+  for m in ms {
+    if m.get_str("actor_type") != Some("agent") {
+      continue
+    }
+    let id = match m.get_str("message_id") {
+      Some(id) => id
+      None => continue
+    }
+    let content = match m.get_array("content") {
+      Some(c) => c
+      None => continue
+    }
+    for index, block in content {
+      if block.get_str("type") != Some("file") {
+        continue
+      }
+      let name = match block.get_str("file_name") {
+        Some(n) => n
+        None =>
+          match block.get_str("path") {
+            Some(p) => base_of(p)
+            None => ""
+          }
+      }
+      for ext in MEETING_OUTPUT_EXTENSIONS {
+        if name == stem + "." + ext && !completed.contains(ext) {
+          let mut seen = false
+          for f in out {
+            if f.extension == ext {
+              seen = true
+            }
+          }
+          if !seen {
+            out.push(MeetingOutputFound::{ message_id: id, index, extension: ext })
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+/// The summary's first level-1 heading (`/^# +(.+)$/m`), trimmed; None when it has none.
+pub fn meeting_summary_title(summary : String) -> Option[String] {
+  for line in summary.split("\n") {
+    let l = line.to_string()
+    let l = if l.ends_with("\r") { l.slice(0, l.length() - 1) } else { l }
+    if l.starts_with("# ") {
+      let mut i = 1
+      while i < l.length() && l.code_unit_at(i) == 0x20 {
+        i = i + 1
+      }
+      let t = l.slice(i, l.length()).trim()
+      if t != "" {
+        return Some(t)
+      }
+    }
+  }
+  None
+}

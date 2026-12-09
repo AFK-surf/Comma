@@ -19,7 +19,7 @@ test "Question card images: the image button asks the picker for this card's ima
   for e in fx {
     match e {
       comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickCardImages(id))) => if id == "q-shots" { asked = true }
-      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickAttach)) => debug_assert(false, "the composer's picker")
+      comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickAttach)) | comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFilesFor(_, comma_app_state::PickFor::PickAttach)) => debug_assert(false, "the composer's picker")
       _ => ()
     }
   }

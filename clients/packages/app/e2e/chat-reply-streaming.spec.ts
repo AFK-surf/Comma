@@ -197,6 +197,13 @@ test("chat bubbles group blocks, keep actions beside messages, and tighten conse
             const composer = document
               .querySelector(".comma-chat-composer")!
               .getBoundingClientRect();
+            // On narrow panes `.comma-chat-composer-frame` reserves trailing
+            // padding for the Floating Router FAB, so compare message actions
+            // against the shared frame's right edge while keeping the leading
+            // edge aligned with `.comma-chat-composer`.
+            const composerFrame = document
+              .querySelector(".comma-chat-composer-frame")!
+              .getBoundingClientRect();
             const viewport = document
               .querySelector(".comma-chat-scroll-viewport")!
               .getBoundingClientRect();
@@ -217,7 +224,7 @@ test("chat bubbles group blocks, keep actions beside messages, and tighten conse
                 Math.abs(bubble.left - composer.left),
                 viewport.left - avatar.left,
                 avatar.right - bubble.left,
-                actions.right - composer.right
+                actions.right - composerFrame.right
               );
             }, 0);
           })

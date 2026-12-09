@@ -86,14 +86,18 @@ defmodule Comma.MeetingTasks do
 
   defp recording(_), do: invalid()
 
+  # A desktop recording is AAC in MP4 (Electron) or 16-bit PCM WAV (the Pion desktop app).
+  @recording_media_types ~w(audio/mp4 audio/wav)
+
   defp valid_recording_file?(
          %{
            "uploadedPath" => upload_path,
            "name" => name,
-           "mediaType" => "audio/mp4",
+           "mediaType" => media_type,
            "size" => size
          } = file
-       ) do
+       )
+       when media_type in @recording_media_types do
     map_size(file) == 4 and
       is_binary(upload_path) and
       Regex.match?(~r|\A/uploads/[A-Za-z0-9_-]{22}-[A-Za-z0-9._-]{1,255}\z|, upload_path) and
@@ -104,10 +108,11 @@ defmodule Comma.MeetingTasks do
          %{
            "localFileRef" => ref,
            "name" => name,
-           "mediaType" => "audio/mp4",
+           "mediaType" => media_type,
            "size" => size
          } = file
-       ) do
+       )
+       when media_type in @recording_media_types do
     map_size(file) == 4 and
       is_binary(ref) and
       Regex.match?(~r/^lfi1_[A-Za-z0-9_-]{43}$/, ref) and

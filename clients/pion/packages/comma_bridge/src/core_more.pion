@@ -14,11 +14,15 @@ import "comma_core"
 import "comma_protocol"
 import "signals"
 
-// A file a composer holds, as it was given: its upload's key, name, bytes.
+// A file a composer holds, as it was given: its upload's key, name, bytes (empty for path-streamed files), local path,
+// size, and optional explicit workspace id (non-empty for Quick Chat workspace-scoped attachments).
 struct KeptFile {
   key : String
   name : String
   bytes : Bytes
+  path : String
+  size : Int64
+  workspace_id : String
 }
 
 struct MoreLink {
@@ -34,13 +38,14 @@ struct MoreLink {
   // The files the composers hold, let go as they are; the keys of the pictures among them last given the model.
   mut kept : Array[KeptFile]
   mut pictures_seen : Array[String]
+  mut progress_seen : Array[(String, Int64)]
   // The dictation whose transcription the model waits on ("" none), and how many were sent (dictation.pion).
   mut dictating : String
   mut dictations : Int
 }
 
 fn MoreLink::new() -> MoreLink {
-  MoreLink::{ opened: [], conn_ver: -1, lost: comma_app_state::LostWorkspace::Clear, ws_seen: "", attachments: comma_app_state::ThreadAttachments::new(), kept: [], pictures_seen: [], dictating: "", dictations: 0 }
+  MoreLink::{ opened: [], conn_ver: -1, lost: comma_app_state::LostWorkspace::Clear, ws_seen: "", attachments: comma_app_state::ThreadAttachments::new(), kept: [], pictures_seen: [], progress_seen: [], dictating: "", dictations: 0 }
 }
 
 // Another account (or none): nothing of the one before is kept.
@@ -52,6 +57,7 @@ fn MoreLink::forget(self : MoreLink) -> Unit {
   self.attachments = comma_app_state::ThreadAttachments::new()
   self.kept = []
   self.pictures_seen = []
+  self.progress_seen = []
   self.dictating = ""
 }
 
@@ -140,20 +146,25 @@ fn choice_of_lost(l : comma_core::LostWorkspaceInfo) -> comma_app_state::Workspa
   comma_app_state::WorkspaceChoice::{ id: l.id, name: l.name, org_name: l.org_name, own: false }
 }
 
-// Each attachment as its upload stands.
+// Each attachment as its upload stands, plus live byte progress for every in-flight attachment.
 fn Bridge::attachments_from_core(self : Bridge) -> Unit {
   let core = self.ports.core
   let x = self.more
   let mut all = x.attachments
+  let progress : Array[(String, Int64)] = []
   for t in x.attachments.by {
     let mut next = t.1
     for it in t.1.items {
       match it.status {
-        comma_app_state::AttachmentStatus::Uploading =>
+        comma_app_state::AttachmentStatus::Uploading | comma_app_state::AttachmentStatus::Queued =>
           match core.group_upload(it.key) {
             Some(comma_core::GroupUpload::Uploaded(p)) => next = next.uploaded(it.key, Ok(p))
             Some(comma_core::GroupUpload::UploadFailed(e)) => next = next.uploaded(it.key, Err(e))
-            _ => ()
+            _ =>
+              match core.group_upload_progress(it.key) {
+                Some(pr) if pr.uploaded_bytes > 0L => progress.push((it.key, pr.uploaded_bytes))
+                _ => ()
+              }
           }
         _ => ()
       }
@@ -163,11 +174,40 @@ fn Bridge::attachments_from_core(self : Bridge) -> Unit {
     }
   }
   x.attachments = all
+  for a in signals::untracked(fn() { self.model.ui.attachments.get() }) {
+    if a.stage == comma_app_state::AttachStage::Attaching {
+      match self.surf.sent.get(a.id) {
+        Some(key) =>
+          match core.group_upload_progress(key) {
+            Some(pr) if pr.uploaded_bytes > 0L => progress.push((key, pr.uploaded_bytes))
+            _ => ()
+          }
+        None => ()
+      }
+    }
+  }
+  if progress != x.progress_seen {
+    x.progress_seen = progress
+    self.fed(comma_app_state::MoreFeed::AttachProgress(progress))
+  }
 }
 
 // The bytes of the files the composers hold now: those just picked taken while the pick has them (`Bridge::picked`
 // lists them in the model and keeps their bytes only until it is done), those no composer holds any more let go, and
 // the pictures among them given the model.
+///|
+/// Total resident RAM budget for raw-byte attachments held by byte-only hosts (Web, clipboard, non-path pickers):
+/// 128 MiB across active drafts. Path-streamed attachments (`KeptFile.path != ""`) buffer 0 bytes and do not count.
+pub let BYTE_BUFFER_MAX : Int64 = 134217728L
+
+pub fn MoreLink::buffered_bytes(self : MoreLink) -> Int64 {
+  let mut total = 0L
+  for f in self.kept {
+    total = total + f.bytes.length().to_int64()
+  }
+  total
+}
+
 fn Bridge::keep_files(self : Bridge) -> Unit {
   let x = self.more
   let picked = signals::untracked(fn() { self.model.ui.attachments.get() })
@@ -180,7 +220,7 @@ fn Bridge::keep_files(self : Bridge) -> Unit {
     for i, f in self.surf.waiting {
       if !taken.contains(i) && f.0 == a.name && f.1.length().to_int64() == a.size {
         taken.push(i)
-        x.kept.push(KeptFile::{ key, name: f.0, bytes: f.1 })
+        x.kept.push(KeptFile::{ key, name: f.0, bytes: f.1, path: "", size: f.1.length().to_int64(), workspace_id: f.2 })
         break
       }
     }
@@ -196,10 +236,18 @@ fn Bridge::keep_files(self : Bridge) -> Unit {
       }
     }
     if on {
-      held.push(f)
-      if comma_app_state::kind_of_name(f.name) == comma_app_state::FileKind::KindImage {
-        keys.push(f.key)
-        pictures.push((f.key, f.bytes))
+      let is_img = comma_app_state::kind_of_name(f.name) == comma_app_state::FileKind::KindImage
+      let uploaded = self.ports.core.group_upload(f.key) is Some(comma_core::GroupUpload::Uploaded(_))
+      // Release completed non-image raw-byte buffers promptly so uploaded files do not stay resident in RAM.
+      let item = if !is_img && uploaded && f.bytes.length() > 0 {
+        KeptFile::{ ..f, bytes: Bytes::new(0) }
+      } else {
+        f
+      }
+      held.push(item)
+      if item.bytes.length() > 0 && is_img {
+        keys.push(item.key)
+        pictures.push((item.key, item.bytes))
       }
     }
   }
@@ -255,42 +303,171 @@ pub fn Bridge::attach(self : Bridge, thread : String, files : Array[(String, Str
   self.sync()
 }
 
+fn Bridge::upload_workspace_for(self : Bridge, thread : String) -> String {
+  match comma_app_state::quick_chat_thread_workspace(thread) {
+    Some(ws) if ws != "" => ws
+    _ => self.ports.core.current_workspace().unwrap_or("")
+  }
+}
+
 // (`attach` within a sync: the files taken in and their uploads asked for, the model told on this sync)
 fn Bridge::attach_now(self : Bridge, thread : String, files : Array[(String, String, Bytes)], pasted : Bool) -> Unit {
-  let sizes : Array[(String, String, Int64)] = []
-  for f in files {
-    sizes.push((f.0, f.1, f.2.length().to_int64()))
-  }
   let all = self.more.attachments
-  // (a key another thread already holds is that thread's)
+  let picked_count = signals::untracked(fn() { self.model.attachments_for(thread).length() })
+  let cur_count = all.of(thread).items.length() + picked_count
+  let room = if cur_count >= comma_app_state::ATTACHMENTS_MAX { 0 } else { comma_app_state::ATTACHMENTS_MAX - cur_count }
+  // (a key another thread already holds is that thread's; enforce unified 50-file cap and 128 MiB raw-byte RAM budget)
   let fresh : Array[(String, String, Int64)] = []
-  for f in sizes {
+  let mut used_bytes = self.more.buffered_bytes()
+  let mut skipped_limit = 0
+  let mut skipped_mem = 0
+  for f in files {
     match all.thread_of(f.0) {
       Some(t) if t != thread => ()
-      _ => fresh.push(f)
+      _ => {
+        let sz = f.2.length().to_int64()
+        if fresh.length() >= room {
+          skipped_limit = skipped_limit + 1
+        } else if used_bytes + sz > BYTE_BUFFER_MAX {
+          skipped_mem = skipped_mem + 1
+        } else {
+          used_bytes = used_bytes + sz
+          fresh.push((f.0, f.1, sz))
+        }
+      }
     }
   }
   let (next, start) = all.of(thread).add(fresh, pasted)
   self.more.attachments = all.with(thread, next)
+  let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
   for f in files {
     if start.contains(f.0) {
-      self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: f.2 })
-      (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(f.0, f.1, to_imm(f.2)))
+      self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: f.2, path: "", size: f.2.length().to_int64(), workspace_id: explicit_ws })
+      if explicit_ws != "" {
+        (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(f.0, explicit_ws, f.1, to_imm(f.2)))
+      } else {
+        (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(f.0, f.1, to_imm(f.2)))
+      }
     }
+  }
+  if skipped_limit > 0 {
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+      comma_app::en_zh(
+        "Skipped " + skipped_limit.to_string() + (if skipped_limit == 1 { " file" } else { " files" }) + " (up to " + comma_app_state::ATTACHMENTS_MAX.to_string() + " files per message)",
+        "已跳过 " + skipped_limit.to_string() + " 个文件（每条消息最多 " + comma_app_state::ATTACHMENTS_MAX.to_string() + " 个附件）",
+      ),
+      "",
+      comma_app_state::NoticeTone::NoticeFailed,
+    )))
+  }
+  if skipped_mem > 0 {
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+      comma_app::en_zh(
+        "Skipped " + skipped_mem.to_string() + (if skipped_mem == 1 { " file" } else { " files" }) + " (in-memory attachment budget 128 MB exceeded)",
+        "已跳过 " + skipped_mem.to_string() + " 个文件（超出内存附件 128 MB 预算）",
+      ),
+      "",
+      comma_app_state::NoticeTone::NoticeFailed,
+    )))
   }
 }
 
 ///|
-/// The composer's file `key` whose upload failed (pasted or dropped, or picked: `comma_app_state::picked_key`) sent
-/// again from the bytes kept: uploading from now. One not failed, or no longer held, is left as it is.
+/// Local disk files dropped on or picked for `thread`'s composer: (key, name, local_path, size) each.
+/// Streamed in chunks from disk via `Effect::HttpFile` (`CoreCmd::UploadGroupFilePath`); no file bytes are held in
+/// bridge or core memory.
+pub fn Bridge::attach_paths(self : Bridge, thread : String, files : Array[(String, String, String, Int64)]) -> Unit {
+  let all = self.more.attachments
+  let picked_count = signals::untracked(fn() { self.model.attachments_for(thread).length() })
+  let cur_count = all.of(thread).items.length() + picked_count
+  let room = if cur_count >= comma_app_state::ATTACHMENTS_MAX { 0 } else { comma_app_state::ATTACHMENTS_MAX - cur_count }
+  let fresh : Array[(String, String, Int64)] = []
+  let mut skipped_limit = 0
+  for f in files {
+    match all.thread_of(f.0) {
+      Some(t) if t != thread => ()
+      _ =>
+        if fresh.length() >= room {
+          skipped_limit = skipped_limit + 1
+        } else {
+          fresh.push((f.0, f.1, f.3))
+        }
+    }
+  }
+  let (next, start) = all.of(thread).add(fresh, false)
+  self.more.attachments = all.with(thread, next)
+  let ws = self.upload_workspace_for(thread)
+  let explicit_ws = comma_app_state::quick_chat_thread_workspace(thread).unwrap_or("")
+  for f in files {
+    if start.contains(f.0) {
+      self.more.kept.push(KeptFile::{ key: f.0, name: f.1, bytes: Bytes::new(0), path: f.2, size: f.3, workspace_id: explicit_ws })
+      (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(f.0, ws, f.1, f.2, f.3))
+    }
+  }
+  if skipped_limit > 0 {
+    self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+      comma_app::en_zh(
+        "Skipped " + skipped_limit.to_string() + (if skipped_limit == 1 { " file" } else { " files" }) + " (up to " + comma_app_state::ATTACHMENTS_MAX.to_string() + " files per message)",
+        "已跳过 " + skipped_limit.to_string() + " 个文件（每条消息最多 " + comma_app_state::ATTACHMENTS_MAX.to_string() + " 个附件）",
+      ),
+      "",
+      comma_app_state::NoticeTone::NoticeFailed,
+    )))
+  }
+  self.sync()
+}
+
+///|
+/// Whether a message send already submitted to `Core` is waiting on upload `key`.
+pub fn Bridge::has_queued_upload(self : Bridge, key : String) -> Bool {
+  self.ports.core.has_queued_upload(key)
+}
+
+///|
+/// Marks a preparing/queued upload `key` as failed in `Core` (when referenced by a submitted message).
+pub fn Bridge::fail_group_upload(self : Bridge, key : String, reason : String) -> Unit {
+  (self.ports.dispatch)(comma_core::CoreCmd::FailGroupUpload(key, reason))
+  self.sync()
+}
+
+///|
+/// Uploads prepared bytes directly into `workspace_id` under an already-submitted `key` without touching composer chips.
+pub fn Bridge::upload_queued_bytes(self : Bridge, workspace_id : String, key : String, name : String, bytes : Bytes) -> Unit {
+  if self.qc.is_claimed_key(key) {
+    self.qc.claimed_files.set(key, KeptFile::{ key, name, bytes, path: "", size: bytes.length().to_int64(), workspace_id })
+  }
+  (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(key, workspace_id, name, to_imm(bytes)))
+  self.sync()
+}
+
+///|
+/// Streams a local file path directly into `workspace_id` under an already-submitted `key` without touching composer chips.
+pub fn Bridge::upload_queued_path(self : Bridge, workspace_id : String, key : String, name : String, path : String, size : Int64) -> Unit {
+  if self.qc.is_claimed_key(key) {
+    self.qc.claimed_files.set(key, KeptFile::{ key, name, bytes: Bytes::new(0), path, size, workspace_id })
+  }
+  (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, workspace_id, name, path, size))
+  self.sync()
+}
+
+///|
+/// The composer's file `key` whose upload failed (pasted, dropped, local-path or picked: `comma_app_state::picked_key`)
+/// sent again from its kept bytes or local path: uploading from now. One not failed, or no longer held, is left as it is.
 pub fn Bridge::retry_attachment(self : Bridge, key : String) -> Unit {
   let all = self.more.attachments
   match (self.more.file_kept(key), all.thread_of(key)) {
     (Some(f), Some(t)) => {
+      let ws = if f.workspace_id != "" { f.workspace_id } else { self.upload_workspace_for(t) }
       let (next, go) = all.of(t).retry(key)
       self.more.attachments = all.with(t, next)
       if go {
-        (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, f.name, to_imm(f.bytes)))
+        if f.path != "" {
+          (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, ws, f.name, f.path, f.size))
+        } else if f.workspace_id != "" {
+          (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(key, ws, f.name, to_imm(f.bytes)))
+        } else {
+          (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, f.name, to_imm(f.bytes)))
+        }
       }
     }
     (Some(f), None) => {
@@ -298,9 +475,16 @@ pub fn Bridge::retry_attachment(self : Bridge, key : String) -> Unit {
         match a.stage {
           comma_app_state::AttachStage::AttachRefused(_) =>
             if comma_app_state::picked_key(a.id) == key {
+              let ws = if f.workspace_id != "" { f.workspace_id } else { self.upload_workspace_for(a.thread) }
               self.surf.sent.set(a.id, key)
               self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::AttachmentSaid(a.id, comma_app_state::AttachStage::Attaching)))
-              (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, f.name, to_imm(f.bytes)))
+              if f.path != "" {
+                (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFilePath(key, ws, f.name, f.path, f.size))
+              } else if f.workspace_id != "" {
+                (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFileIn(key, ws, f.name, to_imm(f.bytes)))
+              } else {
+                (self.ports.dispatch)(comma_core::CoreCmd::UploadGroupFile(key, f.name, to_imm(f.bytes)))
+              }
             }
           _ => ()
         }
@@ -312,13 +496,29 @@ pub fn Bridge::retry_attachment(self : Bridge, key : String) -> Unit {
 }
 
 pub fn Bridge::remove_attachment(self : Bridge, key : String) -> Unit {
+  self.model.forget_attachment_order(key)
+  (self.ports.dispatch)(comma_core::CoreCmd::CancelGroupUpload(key))
   self.more.attachments = self.more.attachments.remove(key)
+  let keep : Array[KeptFile] = []
+  for f in self.more.kept {
+    if f.key != key {
+      keep.push(f)
+    }
+  }
+  self.more.kept = keep
 }
 
 ///|
-/// Every composer's attachments let go (another workspace or account).
+/// Every composer's attachments let go (another workspace or account), cancelling any in-flight uploads.
 pub fn Bridge::clear_attachments(self : Bridge) -> Unit {
+  for t in self.more.attachments.by {
+    for it in t.1.items {
+      (self.ports.dispatch)(comma_core::CoreCmd::CancelGroupUpload(it.key))
+    }
+  }
   self.more.attachments = comma_app_state::ThreadAttachments::new()
+  self.more.kept = []
+  self.more.progress_seen = []
 }
 
 // --- The demo's answers ---------------------------------------------------------------------------------------------------

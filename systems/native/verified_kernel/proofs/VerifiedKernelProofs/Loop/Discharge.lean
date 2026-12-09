@@ -260,6 +260,53 @@ theorem transitionEvents_discharge {decision sid hwm : Term} {out : List Term} {
          obtain ⟨event, _, _, read, found⟩ := normal
          exact literal_quiet (by simp [b, Term.text, Term.isBinary]) (by decide) (by decide) _ _ _ read found)
 
+theorem backgroundExhaustedEvents_discharge {attempts sid hwm : Term} {out : List Term} {j r : List Term}
+    (call : Presentation.backgroundExhaustedEvents attempts sid hwm j = .ok (out, r)) :
+    ∀ raw ∈ out, NormalizesTo raw DischargeEvent → raw = ackEvent sid hwm := by
+  unfold Presentation.backgroundExhaustedEvents at call
+  repeat' first
+    | (execution_head_is call "Pure.pure"; have same := pure_ok call; subst out)
+    | (execution_head_is call "Bind.bind"; obtain ⟨_, _, prior, call⟩ := bind_ok call
+       try (execution_head_is prior "VerifiedKernel.fail"; exact (fail_ok prior).elim))
+    | (execution_head_is call "VerifiedKernel.fail"; exact (fail_ok call).elim)
+    | split at call
+    | dsimp only at call
+  intro raw member normal
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at member
+  rcases member with rfl | rfl | rfl | rfl
+  · exfalso
+    obtain ⟨event, _, _, read, found⟩ := normal
+    exact literal_quiet (by simp [b, Term.text, Term.isBinary]) (by decide) (by decide) _ _ _ read found
+  · exfalso
+    obtain ⟨event, _, _, read, found⟩ := normal
+    exact literal_quiet (by simp [b, Term.text, Term.isBinary]) (by decide) (by decide) _ _ _ read found
+  · rfl
+  · exfalso
+    obtain ⟨event, _, _, read, found⟩ := normal
+    exact literal_quiet (by simp [b, Term.text, Term.isBinary]) (by decide) (by decide) _ _ _ read found
+
+theorem repairTransition_discharge {state decision sid hwm : Term} {out : List Term × Bool} {j r : List Term}
+    (call : Presentation.repairTransition state decision sid hwm j = .ok (out, r)) :
+    ∀ raw ∈ out.1, NormalizesTo raw DischargeEvent → raw = ackEvent sid hwm := by
+  unfold Presentation.repairTransition at call
+  split at call
+  · obtain ⟨bg, _, _, call⟩ := bind_ok call
+    split at call
+    · obtain ⟨ev, _, hev, call⟩ := bind_ok call
+      have same := pure_ok call
+      subst out
+      exact backgroundExhaustedEvents_discharge hev
+    · obtain ⟨ev, _, hev, call⟩ := bind_ok call
+      have same := pure_ok call
+      subst out
+      intro raw member normal
+      exact (transitionEvents_discharge hev raw member normal).1
+  · obtain ⟨ev, _, hev, call⟩ := bind_ok call
+    have same := pure_ok call
+    subst out
+    intro raw member normal
+    exact (transitionEvents_discharge hev raw member normal).1
+
 /-- The facts behind an ack of `finish_output`. Either the model settled the
 turn in a clean phase with no blocking card; or, in a repair phase, it ended a
 `done` turn with `no_reply: true` and no carried reply (`terminal` is
@@ -903,8 +950,7 @@ theorem finishOutput_discharge {s leading assistant hwm phase terminal unsettled
       obtain ⟨extra, _, hextra, call⟩ := bind_ok call
       refine ⟨_, _, _, pure_ok call, allQ_append (allQ_append baseQ ?_) ?_⟩
       · intro raw member normal
-        obtain ⟨same, _⟩ := transitionEvents_discharge hextra raw member normal
-        exact Or.inr (Or.inr (Or.inl ⟨_, _, same⟩))
+        exact Or.inr (Or.inr (Or.inl ⟨_, _, repairTransition_discharge hextra raw member normal⟩))
       · apply allQ_quiet
         intro raw member
         rw [mem_ite_nil member]

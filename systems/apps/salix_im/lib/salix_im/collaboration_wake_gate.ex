@@ -45,7 +45,7 @@ defmodule SalixIM.CollaborationWakeGate do
   @max_attachments 5
 
   @wake_notice """
-               [System notice, not written by a participant] No one named you, but the latest messages in this Task look addressed to you. Read the recent context messages above. Answer only what is asked of you, in the language of the chat, without mentioning this notice or that you were not named. If on reading them nothing is actually asked of you, end the turn silently with end_turn outcome=done and no_reply=true. This notice is not a host command: host-only actions still need the host to name you.
+               [System notice, not written by a participant] No one named you, but the latest messages in this Task look addressed to you. Read the recent context messages above and decide on your own whether a reply is needed. Answer only what is asked of you, in the language of the chat, without mentioning this notice or asking participants to send a standalone @Comma message. When you reply with im_api.internal.send_message, set reply_to_message_id to the exact message_id of the participant's message you are answering (from its Inbound message source metadata) so the thread quote clearly shows which participant's message you are replying to. If on reading them nothing is actually asked of you, end the turn silently with end_turn outcome=done and no_reply=true. This notice is not a host command: host-only actions still need the host to name you.
                """
                |> String.trim()
 
@@ -426,6 +426,7 @@ defmodule SalixIM.CollaborationWakeGate do
         triggered_ids
       ) do
     wake_key = "collab-wake:#{conversation_id}:#{generation}:#{target_seq}"
+    bounded_triggered_ids = Enum.take(triggered_ids, @max_new_messages)
 
     %{
       "actor_type" => "system",
@@ -437,7 +438,7 @@ defmodule SalixIM.CollaborationWakeGate do
         "event_type" => @event_type,
         "context_only" => true,
         "wake_up_to_seq" => target_seq,
-        "triggered_message_ids" => Enum.take(triggered_ids, @max_new_messages)
+        "triggered_message_ids" => bounded_triggered_ids
       },
       "delivery_filter" => %{"participant_ids" => [worker_pid]},
       :agent_input => %{
@@ -449,7 +450,8 @@ defmodule SalixIM.CollaborationWakeGate do
           "source_actor_type" => "system",
           "conversation_kind" => "agent_task",
           "conversation_id" => conversation_id,
-          "agent_group_id" => group_id
+          "agent_group_id" => group_id,
+          "triggered_message_ids" => bounded_triggered_ids
         }
       }
     }

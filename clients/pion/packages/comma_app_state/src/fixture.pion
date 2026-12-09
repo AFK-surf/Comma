@@ -28,6 +28,17 @@ pub struct TaskItem {
 }
 
 ///|
+/// Structured station turn failure (`ChatTurnFailure` in `@comma/chat-contract`):
+/// `reason` (`failed`, `exited`, `oom`, `auth`, `rate_limit`, `no_result`, `other`),
+/// human-readable `error`, and optional structured provider/runtime `code` ("" when absent).
+#derive(Eq, Debug)
+pub struct TurnFailure {
+  pub reason : String
+  pub error : String
+  pub code : String
+}
+
+///|
 /// A part of a chat message.
 #derive(Eq, Debug)
 pub enum Part {
@@ -45,6 +56,8 @@ pub enum Part {
   TaskCard(String)
   // A card the agent puts in the chat (a question, a dynamic UI card, a request).
   Card(Card)
+  // A Task's station turn that failed (`task_turn_failed`), rendered as a structured notice card.
+  TurnFailed(TurnFailure)
 }
 
 ///|

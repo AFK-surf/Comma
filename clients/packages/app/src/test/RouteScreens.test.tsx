@@ -12,6 +12,10 @@ import { Toaster } from "@comma/ui/components/toast";
 import { createContext, useContext, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { HomeRoute } from "../components/RouteScreens";
+import {
+  getWorkspaceCapabilities,
+  type WorkspaceCapability,
+} from "@comma/core/contract";
 import type { ChatMessage } from "@comma/core/chat";
 import {
   ChatSidebarProvider,
@@ -143,7 +147,10 @@ vi.mock("../components/activeWorkspace", async (importOriginal) => {
       selected: Boolean(harness.activeWorkspace),
       workspace: harness.activeWorkspace,
     }),
-    useWorkspaceCapabilityInScope: () => harness.activeWorkspace?.kind !== "team",
+    useWorkspaceCapabilityInScope: (capability: WorkspaceCapability) =>
+      harness.activeWorkspace
+        ? getWorkspaceCapabilities(harness.activeWorkspace).has(capability)
+        : undefined,
   };
 });
 
@@ -1054,7 +1061,7 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
     expect(screen.queryByTestId("home-greet-rail")).toBeNull();
   });
 
-  it("starts the deck afresh in another workspace, with no personal briefing in a Team one", async () => {
+  it("starts the deck afresh in another workspace and loads a Team workspace's own briefing", async () => {
     const user = userEvent.setup();
     const source = {
       appId: "linear",
@@ -1064,8 +1071,8 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
       kind: "composio",
       label: "Linear",
     };
-    const briefing = {
-      workspace: "wsp_chat",
+    const makeBriefing = (workspace: string, cardId: string, label: string) => ({
+      workspace,
       envelope: {
         state: "fresh",
         settings: {
@@ -1079,12 +1086,12 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
           cards: [
             {
               fallbackText: "Linear",
-              id: "linear-1",
+              id: cardId,
               items: [
                 {
                   action: {
                     label: "Use prompt",
-                    prompt: "Triage the Q1 launch issues",
+                    prompt: label,
                     requiresConfirmation: true,
                     type: "send_to_comma",
                   },
@@ -1094,8 +1101,8 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
                       kind: "inline-link",
                       link: {
                         href: "https://linear.example.com/issue/GLASS-412",
-                        label: "Triage the Q1 launch issues",
-                        objective: "Triage the Q1 launch issues",
+                        label,
+                        objective: label,
                         sourceId: source.connectionId,
                       },
                     },
@@ -1119,10 +1126,23 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
       failure: null,
       discovering: false,
       refreshing: false,
-    };
+    });
+    const personalBriefing = makeBriefing(
+      "wsp_chat",
+      "linear-1",
+      "Triage the Q1 launch issues"
+    );
+    const teamBriefing = makeBriefing(
+      "wsp_team",
+      "linear-team-1",
+      "Review the team sprint blockers"
+    );
     const core = createScriptedCore({
       owns: () => true,
-      values: (topic) => (topic.topic === "recommendations" ? briefing : undefined),
+      values: (topic) => {
+        if (topic.topic !== "recommendations") return undefined;
+        return topic.workspace === "wsp_team" ? teamBriefing : personalBriefing;
+      },
     });
     const wrapper = ({ children }: { children: ReactNode }) => core.wrap(children);
     harness.activeWorkspace = { groupId: "grp_chat", id: "wsp_chat", name: "Lin" };
@@ -1135,8 +1155,8 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
     await user.click(within(card).getByTestId("fp-dismiss-routine:linear-1:row-1"));
     expect(screen.getByTestId("fp-settled-banner")).toBeVisible();
 
-    // The Team workspace has neither this workspace's settled note nor the
-    // personal briefing.
+    // Switching to the Team workspace clears the personal workspace's settled
+    // state and loads the Team workspace's own briefing.
     harness.activeWorkspace = {
       groupId: "grp_team",
       id: "wsp_team",
@@ -1153,6 +1173,10 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
     expect(screen.getByTestId("home-first-principles")).toBeVisible();
     expect(screen.queryByTestId("fp-settled-banner")).toBeNull();
     expect(screen.queryByTestId("fp-card-routine:linear-1:row-1")).toBeNull();
+    expect(
+      await screen.findByTestId("fp-card-routine:linear-team-1:row-1")
+    ).toBeVisible();
+    expect(screen.getByTestId("fp-refresh-briefing")).toBeVisible();
     // The dismiss made in the personal workspace went to it, not the Team one.
     expect(core.sentTo("recommendations.dismiss")).toEqual([
       {
@@ -1248,6 +1272,96 @@ describe("HomeRoute default Two-Hemisphere Home", () => {
         reason: "handled",
       },
     ]);
+  });
+
+  it("shows an error toast and restores the card when recommendations.dismiss fails", async () => {
+    const user = userEvent.setup();
+    const briefing = {
+      envelope: {
+        state: "fresh" as const,
+        settings: {
+          autoEnableNewSources: true,
+          schedule: { enabled: true, hour: 9, minute: 0, timezone: "UTC" },
+          sourceRevision: 1,
+          sourcesCheckedAt: null,
+          sources: [
+            {
+              appId: "slack",
+              appName: "Slack",
+              connectionId: "conn-slack",
+              enabled: true,
+              kind: "managed_oauth" as const,
+              label: "Slack",
+            },
+          ],
+        },
+        snapshot: {
+          protocolVersion: 1,
+          templateCatalogVersion: 1,
+          generation: 1,
+          sourceRevision: 1,
+          generatedAt: 1_796_363_877_000,
+          summary: [],
+          warnings: [],
+          cards: [
+            {
+              id: "slack-1",
+              template: "text-list@1",
+              title: "Slack",
+              sourceIds: ["conn-slack"],
+              fallbackText: "Confirm empty project scope",
+              items: [
+                {
+                  id: "row-1",
+                  parts: [
+                    {
+                      kind: "inline-link",
+                      link: {
+                        label: "Confirm empty project scope",
+                        objective: "Confirm empty project scope",
+                        href: "https://team.slack.com/archives/C1/p1",
+                        sourceId: "conn-slack",
+                      },
+                    },
+                  ],
+                  action: {
+                    type: "send_to_comma",
+                    label: "Use prompt",
+                    prompt: "Confirm empty project scope",
+                    requiresConfirmation: true,
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      },
+      failure: null,
+      discovering: false,
+      refreshing: false,
+    };
+    const core = createScriptedCore({
+      owns: () => true,
+      values: (topic) => (topic.topic === "recommendations" ? briefing : undefined),
+      calls: (name) =>
+        name === "recommendations.dismiss"
+          ? Promise.reject(new Error("server rejected"))
+          : undefined,
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => core.wrap(children);
+    harness.activeWorkspace = { groupId: "grp_chat", id: "wsp_chat", name: "Lin" };
+    render(homeUi("wsp_chat"), { wrapper });
+
+    const card = await screen.findByTestId("fp-card-routine:slack-1:row-1");
+    await user.click(within(card).getByTestId("fp-dismiss-routine:slack-1:row-1"));
+    expect(screen.queryByTestId("fp-card-routine:slack-1:row-1")).toBeNull();
+
+    // Flushing via refresh surfaces the server rejection and restores the card.
+    await user.click(screen.getByTestId("fp-refresh-briefing"));
+    expect(await screen.findByTestId("fp-card-routine:slack-1:row-1")).toBeVisible();
+    expect(await screen.findByTestId("routine-problem-toast")).toHaveTextContent(
+      "Couldn’t remove this item. Try again."
+    );
   });
 
   it("keeps needs_review Tasks out of the right-hand Home deck", () => {

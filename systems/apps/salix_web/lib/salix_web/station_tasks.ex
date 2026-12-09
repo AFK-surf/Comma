@@ -5813,6 +5813,7 @@ defmodule SalixWeb.StationTasks do
             )
           )
           |> put_cannot_start(params["cannot_start"])
+          |> put_turn_failed(params["turn_failed"])
       }
 
       with {:ok, _answered} <- answered([row], view.group_id, row.conversation_id, view.device_id),
@@ -5857,6 +5858,24 @@ defmodule SalixWeb.StationTasks do
     "rate_limit" => :turn_rate_limit,
     "no_result" => :no_result
   }
+
+  # The station's word that its Session's turn ended without a result
+  # (`turn_failed`, why): the Message is a `task_turn_failed` one so clients
+  # show it as a notice card rather than an ordinary Worker reply.
+  defp put_turn_failed(metadata, why) when is_binary(why) and why != "" do
+    if Map.has_key?(metadata, "message_type") do
+      metadata
+    else
+      reason = if Map.has_key?(@turn_interruptions, why), do: why, else: "other"
+
+      Map.merge(metadata, %{
+        "message_type" => "task_turn_failed",
+        "task_turn_failed" => %{"reason" => reason}
+      })
+    end
+  end
+
+  defp put_turn_failed(metadata, _turn_failed), do: metadata
 
   defp turn_interruption(%{"cannot_start" => %{"error" => error}})
        when is_binary(error) and error != "",

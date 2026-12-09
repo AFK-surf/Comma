@@ -116,6 +116,22 @@ internal class GlassMenuMorph(
         }
     }
 
+    /** Whether this morph currently hides and restores [view]. */
+    fun owns(view: View): Boolean = anchor === view
+
+    /** Immediately stops any running open/close springs and restores [anchor]'s original alpha. */
+    fun cancelAndRestore() {
+        closed = NOTHING
+        list.removeCallbacks(spread)
+        list.removeCallbacks(draw)
+        openWide.cancel()
+        openTall.cancel()
+        closeWide.cancel()
+        closeTall.cancel()
+        detachFlush()
+        anchor.alpha = shown
+    }
+
     /** Back into the control, from wherever the shape has got to. */
     fun close(done: () -> Unit) {
         closed = done
@@ -170,6 +186,9 @@ internal class GlassMenuMorph(
     private fun finish() {
         val done = closed ?: return
         closed = NOTHING
+        list.removeCallbacks(draw)
+        closeWide.cancel()
+        closeTall.cancel()
         detachFlush()
         anchor.alpha = shown
         done()

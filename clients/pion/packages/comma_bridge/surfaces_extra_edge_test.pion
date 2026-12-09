@@ -27,6 +27,9 @@ test "new task refusal mapping: billing reasons, machine_offline, rate limit, cu
 
   // NewTaskDraft preserves idempotency key across refusal and retry.
   let m = comma_app_state::AppModel::new()
+  let _ = m.dispatch(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   let _ = m.dispatch(comma_app_state::AppAction::OpenNewTask)
   let _ = m.dispatch(comma_app_state::AppAction::NewTaskType("Draft release notes"))
   let k1 = match m.new_task.get() {

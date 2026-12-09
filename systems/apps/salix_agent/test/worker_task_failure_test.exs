@@ -169,6 +169,223 @@ defmodule SalixAgent.WorkerTaskFailureTest do
     assert_received {:interrupted, %{kind: :worker, reason: :guard_parked}}
   end
 
+  test "a Worker that already replied to its Task before hitting the runaway guard does not send a failure report",
+       %{agent: agent} do
+    reply_call = %{
+      id: "call_reply_1",
+      name: "call",
+      args: %{
+        "tool" => "im_api.internal.send_message",
+        "params" => %{
+          "connect_id" => "internal",
+          "conversation_id" => @task,
+          "content" => [%{"type" => "text", "text" => "Got it, crossed off those items."}]
+        }
+      }
+    }
+
+    plain = {:assistant, "All set.", []}
+    Mock.script([{:assistant, "", [reply_call]} | List.duplicate(plain, 6)])
+    count_interruptions()
+
+    deliver_task_message(agent)
+    run(agent)
+
+    assert [{"internal", "internal.send_message", %{"params" => params}}] = im_calls(agent)
+    assert params["conversation_id"] == @task
+    assert [%{"type" => "text", "text" => "Got it, crossed off those items."}] = params["content"]
+    refute_received {:interrupted, _}
+  end
+
+  test "a Worker that sent only a milestone before hitting the runaway guard still reports to its Task",
+       %{agent: agent} do
+    milestone_call = %{
+      id: "call_milestone_1",
+      name: "call",
+      args: %{
+        "tool" => "im_api.internal.send_message",
+        "params" => %{
+          "connect_id" => "internal",
+          "conversation_id" => @task,
+          "content" => [%{"type" => "milestone", "title" => "Checked recent messages"}]
+        }
+      }
+    }
+
+    empty = {:assistant, "", [], %{"chat_message_extra" => %{"reasoning" => "thinking only"}}}
+    Mock.script([{:assistant, "", [milestone_call]} | List.duplicate(empty, 6)])
+    count_interruptions()
+
+    deliver_task_message(agent)
+    run(agent)
+
+    assert [
+             {"internal", "internal.send_message", %{"params" => first_params}},
+             {"internal", "internal.send_message", %{"params" => second_params}}
+           ] = im_calls(agent)
+
+    assert [%{"type" => "milestone", "title" => "Checked recent messages"}] =
+             first_params["content"]
+
+    assert [%{"type" => "text", "text" => report_text}] = second_params["content"]
+    assert report_text =~ "I stopped without a result"
+    assert_received {:interrupted, %{kind: :worker, reason: :guard_parked}}
+  end
+
+  test "a Worker whose Task send failed before hitting the runaway guard still reports to its Task",
+       %{agent: agent} do
+    session =
+      SalixAgent.InternalSession.open(%{
+        agent_id: agent,
+        session_id: @session_id,
+        messages: [
+          %{
+            id: 1,
+            role: "user",
+            content: "check status",
+            source_message_id: @encoded_source,
+            trusted_origin: %{
+              "provider" => "internal",
+              "conversation_kind" => "agent_task",
+              "conversation_id" => @task,
+              "message_id" => @source_message_id,
+              "source_actor_type" => "user"
+            }
+          },
+          %{
+            id: 2,
+            role: "assistant",
+            content: "",
+            tool_calls: [
+              %{
+                "id" => "call_failed_reply_1",
+                "name" => "call",
+                "args" => %{
+                  "tool" => "im_api.internal.send_message",
+                  "params" => %{
+                    "connect_id" => "internal",
+                    "conversation_id" => @task,
+                    "content" => [%{"type" => "text", "text" => "Attempted reply"}]
+                  }
+                }
+              }
+            ]
+          },
+          %{
+            id: 3,
+            role: "tool",
+            tool_call_id: "call_failed_reply_1",
+            tool_name: "im_api.internal.send_message",
+            status: "async_running",
+            content: ~s({"status":"running"})
+          },
+          %{
+            id: 4,
+            role: "runtime",
+            type: "tool_call_completed",
+            source_refs: %{
+              "tool_call_id" => "call_failed_reply_1",
+              "tool_name" => "im_api.internal.send_message",
+              "status" => "error",
+              "error_class" => "tool_error",
+              "error_message" => "unavailable"
+            }
+          }
+        ]
+      })
+
+    {:ok, config} =
+      SalixAgent.RoundConfig.build_runtime_session_config(agent, "worker", %{
+        platform: nil,
+        session_context: session
+      })
+
+    count_interruptions()
+
+    assert :sent =
+             SalixAgent.WorkerTaskFailureReport.maybe_send(
+               session,
+               config,
+               %{agent_id: agent, session_id: @session_id},
+               [@encoded_source],
+               :guard,
+               %{"guard" => "runaway_guard_parked"}
+             )
+
+    assert [{"internal", "internal.send_message", %{"params" => params}}] = im_calls(agent)
+    assert [%{"type" => "text", "text" => text}] = params["content"]
+    assert text =~ "I stopped without a result"
+    assert_received {:interrupted, %{kind: :worker, reason: :guard_parked}}
+  end
+
+  test "a tool-loop guard after an interim Task message still reports to its Task",
+       %{agent: agent} do
+    session =
+      SalixAgent.InternalSession.open(%{
+        agent_id: agent,
+        session_id: @session_id,
+        messages: [
+          %{
+            id: 1,
+            role: "user",
+            content: "check status",
+            source_message_id: @encoded_source,
+            trusted_origin: %{
+              "provider" => "internal",
+              "conversation_kind" => "agent_task",
+              "conversation_id" => @task,
+              "message_id" => @source_message_id,
+              "source_actor_type" => "user"
+            }
+          },
+          %{
+            id: 2,
+            role: "assistant",
+            content: "",
+            tool_calls: [
+              %{
+                "id" => "call_interim_1",
+                "name" => "im_api.internal.send_message",
+                "args" => %{
+                  "connect_id" => "internal",
+                  "conversation_id" => @task,
+                  "content" => [%{"type" => "text", "text" => "Checking now."}]
+                }
+              }
+            ]
+          },
+          %{
+            id: 3,
+            role: "tool",
+            tool_call_id: "call_interim_1",
+            tool_name: "im_api.internal.send_message",
+            status: "completed",
+            content: ~s({"ok":true})
+          }
+        ]
+      })
+
+    {:ok, config} =
+      SalixAgent.RoundConfig.build_runtime_session_config(agent, "worker", %{
+        platform: nil,
+        session_context: session
+      })
+
+    assert :sent =
+             SalixAgent.WorkerTaskFailureReport.maybe_send(
+               session,
+               config,
+               %{agent_id: agent, session_id: @session_id},
+               [@encoded_source],
+               :guard,
+               %{"guard" => "repeated_tool_result_parked"}
+             )
+
+    assert [{"internal", "internal.send_message", %{"params" => params}}] = im_calls(agent)
+    assert [%{"type" => "text", "text" => text}] = params["content"]
+    assert text =~ "I stopped without a result"
+  end
+
   # A model call that the request time limit kills has no round that reports
   # a model failure. With a model that accepted each request and never
   # answered, such a Worker stopped without a message to its Task.

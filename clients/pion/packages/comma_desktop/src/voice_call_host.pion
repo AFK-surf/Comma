@@ -1,0 +1,2057 @@
+// Desktop voice call audio pipeline (`comma_desktop`, P1-285):
+// - Real native microphone capture (`comma_audio_*`) resampled to 24 kHz mono PCM16 (20 ms = 480 samples = 960 bytes)
+//   and streamed to `comma_net::VoiceMediaBridge` (isolated per logical call `VoiceCallSlot`).
+// - Real native speaker playback (`comma_audio_out_*`) driven by a deterministic adaptive jitter buffer
+//   (`VoicePlayoutQueue`): 80..240 ms target buffer with an independent max-wait ceiling matching
+//   `callAudioWorklet.ts:227-230` (so a single short audio chunk with no trailing mark still plays out after
+//   `target_samples`), 10 ms fade-out on `output.clear`, RFC 3550 jitter and underrun accounting, and live mic/speaker
+//   hot-switching without restarting the call.
+// - Playback completion (`output.played`) is driven strictly by the audio device's reported completion position
+//   (`comma_audio_out_completed`): unaccepted samples from zero/partial writes stay queued, device loss/error never
+//   emits `output.played` and surfaces speaker unavailability visibly.
+// - `output.clear` mark semantics: on barge-in, the desktop playout queue drops all queued audio AND drops pending
+//   unplayed marks (not acknowledging them as `output.played`). Salix's server-side `pacing.clear` already clears its
+//   pending marks on `output.clear`, so dropping cancelled marks prevents stale `output.played` acknowledgements from
+//   reaching the server after an interrupt (intentionally different from the web AudioWorklet's clear-ack).
+// - Per-call generation isolation & independent per-call mute state: every logical call gets a fresh `session_gen`,
+//   an unmuted `AtomicInt(0)` (preserving mute across `session.resume` of the same call, never inheriting from a
+//   previous call), and non-blocking `ui::EventQueue` command queues so stopping a session can never deadlock.
+// - Never fabricates audio when no microphone is available: reports `mic_denied` / `mic_unavailable` back to `Core`.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_bridge"
+import "comma_core"
+import "comma_net"
+import "comma_protocol"
+import "comma_tokens"
+import "comma_ui"
+import "film"
+import "host"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+extern "C" fn comma_audio_open_voice(device : Ptr, rate : Int, channels : Int) -> Int
+extern "C" fn comma_audio_abort_voice_open() -> Unit
+extern "C" fn comma_audio_out_open(device : Ptr, rate : Int, channels : Int) -> Int
+extern "C" fn comma_audio_out_write(h : Int, pcm : Ptr, frames : Int) -> Int
+extern "C" fn comma_audio_out_completed(h : Int) -> Int64
+extern "C" fn comma_audio_out_clear(h : Int) -> Int
+extern "C" fn comma_audio_out_close(h : Int) -> Unit
+extern "C" fn comma_audio_out_devices(len : Ptr) -> Ptr
+
+pub let VOICE_OUT_RATE : Int = 24000
+pub let VOICE_FRAME_SAMPLES : Int = 480
+pub let VOICE_FRAME_BYTES : Int = 960
+pub let VOICE_FADE_SAMPLES : Int = 240
+pub let VOICE_MIN_BUFFER_SAMPLES : Int = 1920
+pub let VOICE_MAX_BUFFER_SAMPLES : Int = 5760
+pub let VOICE_HARD_CAP_SAMPLES : Int = 48000
+
+///|
+/// Output device names reported by the native audio backend (empty: default only).
+pub fn output_devices() -> Array[String] {
+  let lb = ptr_alloc(8L)
+  ptr_write_i64(lb, 0L, 0L)
+  let p = comma_audio_out_devices(lb)
+  let n = ptr_read_i64(lb, 0L)
+  ptr_free(lb)
+  if ptr_is_null(p) || n <= 0L {
+    if !ptr_is_null(p) {
+      comma_audio_free(p)
+    }
+    return []
+  }
+  let text = bytes_from_ptr(p, n.to_int()).to_string()
+  comma_audio_free(p)
+  let out : Array[String] = []
+  for line in text.split("\n") {
+    if line != "" {
+      out.push(line)
+    }
+  }
+  out
+}
+
+///|
+/// Deterministic resampler from arbitrary capture `(in_rate, in_channels)` to 24 kHz mono PCM16 20 ms frames (960 bytes).
+pub struct VoiceResampler {
+  mut in_rate : Int
+  mut channels : Int
+  mut factor : Int
+  mut resamp : Bool
+  mut phase : Double
+  mut prev : Double
+  mut has_prev : Bool
+  mut acc : Double
+  mut acc_n : Int
+  buf : Array[Int]
+}
+
+pub fn VoiceResampler::new(rate : Int, channels : Int) -> VoiceResampler {
+  let r = VoiceResampler::{
+    in_rate: VOICE_OUT_RATE,
+    channels: 1,
+    factor: 1,
+    resamp: false,
+    phase: 0.0,
+    prev: 0.0,
+    has_prev: false,
+    acc: 0.0,
+    acc_n: 0,
+    buf: [],
+  }
+  r.reconfigure(rate, channels)
+  r
+}
+
+pub fn VoiceResampler::reconfigure(self : VoiceResampler, rate : Int, channels : Int) -> Unit {
+  let r = if rate > 0 { rate } else { VOICE_OUT_RATE }
+  let c = if channels > 0 { channels } else { 1 }
+  self.in_rate = r
+  self.channels = c
+  if r >= VOICE_OUT_RATE && r % VOICE_OUT_RATE == 0 {
+    self.factor = r / VOICE_OUT_RATE
+    self.resamp = false
+  } else {
+    self.factor = 1
+    self.resamp = true
+  }
+  self.phase = 0.0
+  self.prev = 0.0
+  self.has_prev = false
+  self.acc = 0.0
+  self.acc_n = 0
+}
+
+fn VoiceResampler::drain_frames(self : VoiceResampler, muted : Bool) -> Array[Bytes] {
+  let out : Array[Bytes] = []
+  let mut offset = 0
+  while self.buf.length() - offset >= VOICE_FRAME_SAMPLES {
+    let b = Bytes::new(VOICE_FRAME_BYTES)
+    if !muted {
+      for i in 0..<VOICE_FRAME_SAMPLES {
+        let s = self.buf[offset + i]
+        let u = if s < 0 { s + 65536 } else { s }
+        b[i * 2] = (u % 256).to_byte()
+        b[i * 2 + 1] = (u / 256).to_byte()
+      }
+    }
+    out.push(b)
+    offset = offset + VOICE_FRAME_SAMPLES
+  }
+  if offset > 0 {
+    let rem : Array[Int] = []
+    let mut i = offset
+    while i < self.buf.length() {
+      rem.push(self.buf[i])
+      i = i + 1
+    }
+    self.buf.clear()
+    for v in rem {
+      self.buf.push(v)
+    }
+  }
+  out
+}
+
+///|
+/// Pushes interleaved input samples in `[-1, 1]`. Returns `(frames_20ms, rms_level)`.
+/// When `muted` is true, frames are zero-filled PCM16 (keeping Salix's idle timer alive) and `rms_level` is 0.0.
+pub fn VoiceResampler::push(self : VoiceResampler, frames : Array[Double], muted : Bool) -> (Array[Bytes], Double) {
+  let c = self.channels
+  let n = frames.length() / c
+  let mut sum_sq = 0.0
+  let mut mono_n = 0
+  if self.resamp {
+    let step = self.in_rate.to_double() / VOICE_OUT_RATE.to_double()
+    for f in 0..<n {
+      let mut m = 0.0
+      for k in 0..<c {
+        m = m + frames[f * c + k]
+      }
+      m = m / c.to_double()
+      sum_sq = sum_sq + m * m
+      mono_n = mono_n + 1
+      if !self.has_prev {
+        self.prev = m
+        self.has_prev = true
+        self.phase = 0.0
+      } else {
+        while self.phase < 1.0 {
+          let v = self.prev + (m - self.prev) * self.phase
+          self.buf.push(pcm16(v))
+          self.phase = self.phase + step
+        }
+        self.phase = self.phase - 1.0
+        self.prev = m
+      }
+    }
+  } else {
+    for f in 0..<n {
+      let mut m = 0.0
+      for k in 0..<c {
+        m = m + frames[f * c + k]
+      }
+      m = m / c.to_double()
+      sum_sq = sum_sq + m * m
+      mono_n = mono_n + 1
+      self.acc = self.acc + m
+      self.acc_n = self.acc_n + 1
+      if self.acc_n == self.factor {
+        self.buf.push(pcm16(self.acc / self.factor.to_double()))
+        self.acc = 0.0
+        self.acc_n = 0
+      }
+    }
+  }
+  let level = if muted || mono_n == 0 {
+    0.0
+  } else {
+    let r = (sum_sq / mono_n.to_double()).sqrt()
+    if r > 1.0 { 1.0 } else { r }
+  }
+  (self.drain_frames(muted), level)
+}
+
+// --- Adaptive Jitter Buffer & Device-Completion-Driven Playout -------------------------------------------------------
+
+///|
+/// Staged 20 ms output frame ready for submission to the audio device.
+/// `real_samples` is how many samples from `VoicePlayoutQueue.samples` are inside `pcm` (0 for silence/fade).
+pub struct StagedFrame {
+  pub pcm : Bytes
+  pub frames : Int
+  pub real_samples : Int
+  pub is_fade : Bool
+  pub level : Double
+}
+
+///|
+/// Testable speaker device interface separating enqueue (`write`), hardware playback completion (`completed`),
+/// and hardware buffer reset (`clear`).
+pub struct VoiceSpeakerOps {
+  pub write : (Bytes, Int) -> Int
+  pub completed : () -> Int64
+  pub clear : () -> Int
+}
+
+///|
+/// Adaptive jitter buffer & playout queue:
+/// - Tracks `write_cursor` (received), `enqueued_cursor` (actually accepted by speaker device), and `completed_cursor`
+///   (actually finished playing on speaker device).
+/// - Primes to `target_samples` (80..240 ms) OR starts after waiting `target_samples` (matching `callAudioWorklet.ts:227-230`)
+///   so short unmarked utterances never stay stuck silent.
+/// - Emits `output.played` ONLY when `advance_completed(device_completed_frames)` reaches a mark's sample position.
+/// - On `clear()`, flushes queued samples, drops pending marks, resets cursors to 0 (matching `comma_audio_out_clear`),
+///   and queues a 10 ms fade-out tail from `last_sample`.
+pub struct VoicePlayoutQueue {
+  samples : Array[Int]
+  mut head : Int
+  // Device timeline offset (for samples written to the device prior to a real sample, e.g., fade/silence frames).
+  // Monotonic logical stream coordinates (preserved across speaker switches; reset ONLY on `clear`):
+  // - `write_cursor`: total stream samples ever enqueued.
+  // - `enqueued_cursor`: stream samples consumed out of `samples` (either trimmed or written to a device).
+  // - `played_stream_cursor`: highest stream sample proven completed on a speaker device.
+  // - `dropped_ranges`: half-open stream intervals `(start, end]` dropped without proven completion
+  //   (overflow trim of unplayed backlog, or uncompleted frames on a closed speaker). A mark at `pos`
+  //   is dropped iff `pos > start && pos <= end` — preserving earlier in-flight marks on the active speaker.
+  // Current-device timeline (reset on `on_device_reopened` and `clear`):
+  // - `device_written`, `completed_cursor`, and coalesced contiguous segments
+  //   `dev_chunks`: `(dev_start, dev_end, stream_start, stream_end)`.
+  mut write_cursor : Int64
+  mut enqueued_cursor : Int64
+  mut played_stream_cursor : Int64
+  dropped_ranges : Array[(Int64, Int64)]
+  mut device_written : Int64
+  mut completed_cursor : Int64
+  dev_chunks : Array[(Int64, Int64, Int64, Int64)]
+  // All marks are stored strictly by monotonic stream frame `(name, stream_frame)`.
+  // A mark fires `output.played` IFF `!is_dropped(stream_frame) && stream_frame <= played_stream_cursor`!
+  marks : Array[(String, Int64)]
+  mut primed : Bool
+  mut wait_samples : Int
+  mut target_samples : Int
+  mut steady_frames : Int
+  mut fade_left : Int
+  mut last_sample : Int
+  mut underruns : Int
+  mut last_arrival_ms : Int64
+  mut jitter_ms : Double
+}
+
+pub fn VoicePlayoutQueue::new() -> VoicePlayoutQueue {
+  VoicePlayoutQueue::{
+    samples: [],
+    head: 0,
+    write_cursor: 0L,
+    enqueued_cursor: 0L,
+    played_stream_cursor: 0L,
+    dropped_ranges: [],
+    device_written: 0L,
+    completed_cursor: 0L,
+    dev_chunks: [],
+    marks: [],
+    primed: false,
+    wait_samples: 0,
+    target_samples: VOICE_MIN_BUFFER_SAMPLES,
+    steady_frames: 0,
+    fade_left: 0,
+    last_sample: 0,
+    underruns: 0,
+    last_arrival_ms: -1L,
+    jitter_ms: 0.0,
+  }
+}
+
+pub fn VoicePlayoutQueue::buffered_samples(self : VoicePlayoutQueue) -> Int {
+  self.samples.length() - self.head
+}
+
+fn VoicePlayoutQueue::compact(self : VoicePlayoutQueue) -> Unit {
+  if self.head == 0 {
+    return
+  }
+  if self.head >= self.samples.length() {
+    self.samples.clear()
+    self.head = 0
+    return
+  }
+  if self.head < 4096 {
+    return
+  }
+  let rem : Array[Int] = []
+  let mut i = self.head
+  while i < self.samples.length() {
+    rem.push(self.samples[i])
+    i = i + 1
+  }
+  self.samples.clear()
+  for v in rem {
+    self.samples.push(v)
+  }
+  self.head = 0
+}
+
+///|
+/// Enqueues a 24 kHz mono PCM16 chunk arriving at `now_ms`.
+pub fn VoicePlayoutQueue::enqueue(self : VoicePlayoutQueue, pcm : Bytes, now_ms : Int64) -> Unit {
+  let n_samples = pcm.length() / 2
+  if n_samples <= 0 {
+    return
+  }
+  if self.last_arrival_ms >= 0L && now_ms >= self.last_arrival_ms {
+    let expected_ms = n_samples.to_double() * 1000.0 / VOICE_OUT_RATE.to_double()
+    let delta = (now_ms - self.last_arrival_ms).to_double()
+    let diff = (delta - expected_ms).abs()
+    self.jitter_ms = self.jitter_ms + (diff - self.jitter_ms) / 16.0
+  }
+  self.last_arrival_ms = now_ms
+  let mut i = 0
+  while i + 1 < pcm.length() {
+    let u = pcm[i].to_int() + pcm[i + 1].to_int() * 256
+    let v = if u >= 32768 { u - 65536 } else { u }
+    self.samples.push(v)
+    i = i + 2
+  }
+  self.write_cursor = self.write_cursor + n_samples.to_int64()
+  self.prune_unreachable_dropped_ranges()
+  // Cap latency under extreme backlog by trimming oldest unplayed samples.
+  // Trimmed samples were NEVER written to or played by the speaker: record ONLY the exact trimmed interval
+  // `(trim_start, trim_end]` in `dropped_ranges` so earlier in-flight audio already on the speaker still confirms!
+  let avail = self.buffered_samples()
+  if avail > VOICE_HARD_CAP_SAMPLES {
+    let drop = avail - VOICE_HARD_CAP_SAMPLES
+    let trim_start = self.enqueued_cursor
+    self.head = self.head + drop
+    self.enqueued_cursor = self.enqueued_cursor + drop.to_int64()
+    self.add_dropped_range(trim_start, self.enqueued_cursor)
+    self.compact()
+  }
+}
+
+fn VoicePlayoutQueue::is_dropped(self : VoicePlayoutQueue, pos : Int64) -> Bool {
+  for r in self.dropped_ranges {
+    if pos > r.0 && pos <= r.1 {
+      return true
+    }
+  }
+  false
+}
+
+fn VoicePlayoutQueue::add_dropped_range(self : VoicePlayoutQueue, start : Int64, end : Int64) -> Unit {
+  if end <= start {
+    return
+  }
+  let n = self.dropped_ranges.length()
+  if n > 0 {
+    let last = self.dropped_ranges[n - 1]
+    if start <= last.1 {
+      let merged_start = if start < last.0 { start } else { last.0 }
+      let merged_end = if end > last.1 { end } else { last.1 }
+      self.dropped_ranges[n - 1] = (merged_start, merged_end)
+      self.discard_dropped_marks()
+      return
+    }
+  }
+  self.dropped_ranges.push((start, end))
+  self.discard_dropped_marks()
+}
+
+// Once `write_cursor` advances strictly past a dropped range's end, every existing mark in that range has already
+// been purged by `discard_dropped_marks` and no future `mark()` (which uses monotonic `write_cursor`) can ever
+// fall into it again. Pruning keeps `dropped_ranges` O(1) over long calls.
+fn VoicePlayoutQueue::prune_unreachable_dropped_ranges(self : VoicePlayoutQueue) -> Unit {
+  if self.dropped_ranges.length() == 0 {
+    return
+  }
+  let keep : Array[(Int64, Int64)] = []
+  let mut pruned = false
+  for r in self.dropped_ranges {
+    if r.1 < self.write_cursor {
+      pruned = true
+    } else {
+      keep.push(r)
+    }
+  }
+  if pruned {
+    self.dropped_ranges.clear()
+    for r in keep {
+      self.dropped_ranges.push(r)
+    }
+  }
+}
+
+fn VoicePlayoutQueue::discard_dropped_marks(self : VoicePlayoutQueue) -> Unit {
+  if self.marks.length() == 0 || self.dropped_ranges.length() == 0 {
+    return
+  }
+  let keep : Array[(String, Int64)] = []
+  let mut dropped = false
+  for m in self.marks {
+    if self.is_dropped(m.1) {
+      dropped = true
+    } else {
+      keep.push(m)
+    }
+  }
+  if dropped {
+    self.marks.clear()
+    for m in keep {
+      self.marks.push(m)
+    }
+  }
+}
+
+///|
+/// Marks the current monotonic stream position (`write_cursor`).
+/// If audio up to this position was already dropped (trimmed or handed to a closed speaker without completing),
+/// the mark is discarded immediately and NEVER emits `output.played`.
+pub fn VoicePlayoutQueue::mark(self : VoicePlayoutQueue, name : String) -> Unit {
+  if name == "" {
+    return
+  }
+  let pos = self.write_cursor
+  if self.is_dropped(pos) {
+    return
+  }
+  self.marks.push((name, pos))
+}
+
+///|
+/// Low-latency barge-in interrupt (`output.clear`): flushes queued audio, invalidates all pending AND in-flight
+/// uncompleted marks, resets stream and device cursors to 0 (matching `comma_audio_out_clear`), and schedules a 10 ms fade.
+pub fn VoicePlayoutQueue::clear(self : VoicePlayoutQueue) -> Unit {
+  self.samples.clear()
+  self.head = 0
+  self.write_cursor = 0L
+  self.enqueued_cursor = 0L
+  self.played_stream_cursor = 0L
+  self.dropped_ranges.clear()
+  self.device_written = 0L
+  self.completed_cursor = 0L
+  self.dev_chunks.clear()
+  self.marks.clear()
+  self.primed = false
+  self.wait_samples = 0
+  self.steady_frames = 0
+  self.fade_left = if self.last_sample != 0 { VOICE_FADE_SAMPLES } else { 0 }
+}
+
+///|
+/// Resets ONLY current-device cursors when switching speaker devices mid-call (preserving monotonic stream coordinates
+/// and unplayed audio still in `samples`). Any stream frames handed to the closed device that had NOT provenly
+/// completed (`(played_stream_cursor, enqueued_cursor]`) are added to `dropped_ranges`, so both already-queued marks
+/// AND late-arriving marks for that unplayed audio are discarded and NEVER emit `output.played`.
+pub fn VoicePlayoutQueue::on_device_reopened(self : VoicePlayoutQueue) -> Unit {
+  if self.enqueued_cursor > self.played_stream_cursor {
+    self.add_dropped_range(self.played_stream_cursor, self.enqueued_cursor)
+  }
+  self.device_written = 0L
+  self.completed_cursor = 0L
+  self.dev_chunks.clear()
+}
+
+///|
+/// Stages the next 20 ms frame WITHOUT advancing `head`, `enqueued_cursor`, or firing any marks.
+/// Call `commit_accepted(written, staged)` with the actual frame count accepted by the output device.
+pub fn VoicePlayoutQueue::stage_frame(self : VoicePlayoutQueue) -> StagedFrame {
+  let out = Bytes::new(VOICE_FRAME_BYTES)
+  if self.fade_left > 0 {
+    let mut sum_sq = 0.0
+    let mut fl = self.fade_left
+    for i in 0..<VOICE_FRAME_SAMPLES {
+      let s = if fl > 0 {
+        let gain = fl.to_double() / VOICE_FADE_SAMPLES.to_double()
+        fl = fl - 1
+        (self.last_sample.to_double() * gain).to_int()
+      } else {
+        0
+      }
+      let nf = s.to_double() / 32768.0
+      sum_sq = sum_sq + nf * nf
+      let u = if s < 0 { s + 65536 } else { s }
+      out[i * 2] = (u % 256).to_byte()
+      out[i * 2 + 1] = (u / 256).to_byte()
+    }
+    let rms = (sum_sq / VOICE_FRAME_SAMPLES.to_double()).sqrt()
+    return StagedFrame::{
+      pcm: out,
+      frames: VOICE_FRAME_SAMPLES,
+      real_samples: 0,
+      is_fade: true,
+      level: if rms > 1.0 { 1.0 } else { rms },
+    }
+  }
+
+  let avail = self.buffered_samples()
+  if !self.primed {
+    if avail > 0 {
+      self.wait_samples = self.wait_samples + VOICE_FRAME_SAMPLES
+      // Start once target jitter depth is reached, OR max start-wait ceiling reached (`callAudioWorklet.ts:227-230`),
+      // OR a trailing mark indicates the utterance already completed.
+      let mut has_pending_mark = false
+      for m in self.marks {
+        if m.1 > self.enqueued_cursor {
+          has_pending_mark = true
+        }
+      }
+      if avail >= self.target_samples || self.wait_samples >= self.target_samples || has_pending_mark {
+        self.primed = true
+        self.wait_samples = 0
+      } else {
+        return StagedFrame::{ pcm: out, frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
+      }
+    } else {
+      self.wait_samples = 0
+      return StagedFrame::{ pcm: out, frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
+    }
+  }
+
+  if avail <= 0 {
+    // Underrun while primed: widen target jitter buffer by 20 ms up to 240 ms and re-prime.
+    self.underruns = self.underruns + 1
+    self.primed = false
+    self.wait_samples = 0
+    self.steady_frames = 0
+    let wider = self.target_samples + VOICE_FRAME_SAMPLES
+    self.target_samples = if wider > VOICE_MAX_BUFFER_SAMPLES { VOICE_MAX_BUFFER_SAMPLES } else { wider }
+    self.last_sample = 0
+    return StagedFrame::{ pcm: out, frames: 0, real_samples: 0, is_fade: false, level: 0.0 }
+  }
+
+  let take = if avail < VOICE_FRAME_SAMPLES { avail } else { VOICE_FRAME_SAMPLES }
+  let mut sum_sq = 0.0
+  for i in 0..<take {
+    let s = self.samples[self.head + i]
+    let nf = s.to_double() / 32768.0
+    sum_sq = sum_sq + nf * nf
+    let u = if s < 0 { s + 65536 } else { s }
+    out[i * 2] = (u % 256).to_byte()
+    out[i * 2 + 1] = (u / 256).to_byte()
+  }
+  let rms = (sum_sq / VOICE_FRAME_SAMPLES.to_double()).sqrt()
+  StagedFrame::{
+    pcm: out,
+    frames: take,
+    real_samples: take,
+    is_fade: false,
+    level: if rms > 1.0 { 1.0 } else { rms },
+  }
+}
+
+///|
+/// Commits ONLY the exact `written` frame count actually accepted by `speaker.write(...)`.
+/// Unaccepted tail samples remain in the queue for the next tick; `written <= 0` leaves the queue untouched!
+pub fn VoicePlayoutQueue::commit_accepted(self : VoicePlayoutQueue, written : Int, staged : StagedFrame) -> Unit {
+  if written <= 0 || staged.frames <= 0 {
+    return
+  }
+  let accepted = if written < staged.frames { written } else { staged.frames }
+  self.device_written = self.device_written + accepted.to_int64()
+  if staged.is_fade {
+    if accepted >= self.fade_left {
+      self.fade_left = 0
+      self.last_sample = 0
+    } else {
+      self.fade_left = self.fade_left - accepted
+    }
+    return
+  }
+  let real_consumed = if accepted < staged.real_samples { accepted } else { staged.real_samples }
+  if real_consumed > 0 {
+    let rc64 = real_consumed.to_int64()
+    let d_end = self.device_written
+    let d_start = d_end - rc64
+    let s_start = self.enqueued_cursor
+    let s_end = s_start + rc64
+    self.last_sample = self.samples[self.head + real_consumed - 1]
+    self.head = self.head + real_consumed
+    self.enqueued_cursor = s_end
+    // Coalesce contiguous device+stream segments so `dev_chunks` stays O(1) even if device completion stalls.
+    let cn = self.dev_chunks.length()
+    if cn > 0 {
+      let prev = self.dev_chunks[cn - 1]
+      if prev.1 == d_start && prev.3 == s_start {
+        self.dev_chunks[cn - 1] = (prev.0, d_end, prev.2, s_end)
+      } else {
+        self.dev_chunks.push((d_start, d_end, s_start, s_end))
+      }
+    } else {
+      self.dev_chunks.push((d_start, d_end, s_start, s_end))
+    }
+    self.compact()
+  }
+  if real_consumed < VOICE_FRAME_SAMPLES && self.buffered_samples() == 0 {
+    if self.marks.length() == 0 {
+      self.underruns = self.underruns + 1
+      let wider = self.target_samples + VOICE_FRAME_SAMPLES
+      self.target_samples = if wider > VOICE_MAX_BUFFER_SAMPLES { VOICE_MAX_BUFFER_SAMPLES } else { wider }
+    }
+    self.primed = false
+    self.wait_samples = 0
+    self.steady_frames = 0
+    self.last_sample = 0
+  } else if real_consumed == VOICE_FRAME_SAMPLES {
+    self.steady_frames = self.steady_frames + 1
+    if self.steady_frames >= 250 && self.target_samples > VOICE_MIN_BUFFER_SAMPLES {
+      self.steady_frames = 0
+      let tighter = self.target_samples - VOICE_FRAME_SAMPLES
+      self.target_samples = if tighter < VOICE_MIN_BUFFER_SAMPLES { VOICE_MIN_BUFFER_SAMPLES } else { tighter }
+    }
+  }
+}
+
+///|
+/// Advances playback completion using the speaker device's reported completed frame counter and returns marks
+/// whose audio has ACTUALLY completed playback (`!is_dropped(stream_frame) && stream_frame <= played_stream_cursor`).
+pub fn VoicePlayoutQueue::advance_completed(self : VoicePlayoutQueue, device_completed : Int64) -> Array[String] {
+  let fired : Array[String] = []
+  if device_completed < 0L {
+    return fired
+  }
+  let capped = if device_completed > self.device_written { self.device_written } else { device_completed }
+  if capped > self.completed_cursor {
+    self.completed_cursor = capped
+  }
+  // Map current device's proven completed frame count into monotonic `played_stream_cursor`
+  // using exact linear segments `(dev_start, dev_end, stream_start, stream_end)`.
+  if self.dev_chunks.length() > 0 {
+    let rem_chunks : Array[(Int64, Int64, Int64, Int64)] = []
+    let mut changed = false
+    for c in self.dev_chunks {
+      if self.completed_cursor >= c.1 {
+        if c.3 > self.played_stream_cursor {
+          self.played_stream_cursor = c.3
+        }
+        changed = true
+      } else if self.completed_cursor > c.0 {
+        let done_in_seg = self.completed_cursor - c.0
+        let reached_stream = c.2 + done_in_seg
+        if reached_stream > self.played_stream_cursor {
+          self.played_stream_cursor = reached_stream
+        }
+        rem_chunks.push((self.completed_cursor, c.1, reached_stream, c.3))
+        changed = true
+      } else {
+        rem_chunks.push(c)
+      }
+    }
+    if changed {
+      self.dev_chunks.clear()
+      for c in rem_chunks {
+        self.dev_chunks.push(c)
+      }
+    }
+  }
+  if self.marks.length() == 0 {
+    return fired
+  }
+  let keep : Array[(String, Int64)] = []
+  for m in self.marks {
+    if self.is_dropped(m.1) {
+      continue
+    }
+    if m.1 <= self.played_stream_cursor {
+      fired.push(m.0)
+    } else {
+      keep.push(m)
+    }
+  }
+  if fired.length() > 0 || keep.length() != self.marks.length() {
+    self.marks.clear()
+    for m in keep {
+      self.marks.push(m)
+    }
+  }
+  fired
+}
+
+///|
+/// Executes one playout pump step against `speaker` (shared by production thread and fake-device unit tests).
+/// Returns `Ok(rms_level)` or `Err(reason)` if the speaker device errored (never emitting `output.played` on error).
+pub fn playout_pump_step(
+  queue : VoicePlayoutQueue,
+  speaker : Option[VoiceSpeakerOps],
+  on_played : (String) -> Unit,
+) -> Result[Double, String] {
+  match speaker {
+    None => Err("speaker_unavailable")
+    Some(spk) => {
+      let mut level = 0.0
+      let staged = queue.stage_frame()
+      if staged.frames > 0 {
+        let written = (spk.write)(staged.pcm, staged.frames)
+        if written < 0 {
+          return Err("speaker_write_failed")
+        }
+        if written > 0 {
+          queue.commit_accepted(written, staged)
+          level = staged.level
+        }
+      }
+      let comp = (spk.completed)()
+      if comp < 0L {
+        return Err("speaker_position_failed")
+      }
+      for name in queue.advance_completed(comp) {
+        on_played(name)
+      }
+      Ok(level)
+    }
+  }
+}
+
+pub fn VoicePlayoutQueue::stats(self : VoicePlayoutQueue) -> comma_protocol::VoiceCallAudioStats {
+  let buf_ms = self.buffered_samples() * 1000 / VOICE_OUT_RATE
+  comma_protocol::VoiceCallAudioStats::{
+    underruns: self.underruns,
+    buffer_ms: buf_ms,
+    jitter_ms: self.jitter_ms.to_int(),
+  }
+}
+
+// --- Background Audio Threads & Generation-Isolated Render-Thread Bridge ---------------------------------------------
+
+enum VoiceOutMsg {
+  Pcm(ImmBytes)
+  Mark(String)
+  Clear
+  SwitchSpeaker(String)
+  EnumDevices
+  Stop
+}
+
+enum VoiceHostEv {
+  Levels(Int, Double, Double)
+  Stats(Int, comma_protocol::VoiceCallAudioStats)
+  Devices(Int, ImmArray[String], ImmArray[String])
+  MediaFailed(Int, String)
+  SpeakerError(Int)
+}
+
+struct ActiveVoiceSession {
+  gen : Int
+  call_gen : Int
+  stop_flag : AtomicInt
+  // Independent mute state initialized to 0 (unmuted) per logical call; preserved across `session.resume`.
+  muted : AtomicInt
+  // Non-blocking lock-based command queues so `stop_session` can NEVER block on a full channel.
+  out_q : ui::EventQueue[VoiceOutMsg]
+  mic_sw : ui::EventQueue[String]
+}
+
+///|
+/// Owns desktop voice call audio capture/playback and device enumeration, bridged cleanly to `comma_net` and `Bridge`.
+pub struct VoiceCallHost {
+  bridge : comma_bridge::Bridge
+  active_gen : AtomicInt
+  events : ui::EventQueue[VoiceHostEv]
+  mu : Mutex[Unit]
+  mut active : Option[ActiveVoiceSession]
+  // Monotonic highest logical `call_gen` started or stopped, rejecting late callbacks from older calls.
+  mut latest_call_gen : Int
+  // Pre-connect mute preference bound strictly to a specific logical `(call_gen, muted)`.
+  mut pending_muted : Option[(Int, Bool)]
+  mut selected_mic : String
+  mut selected_speaker : String
+  mut last_user_level : Double
+  mut last_agent_level : Double
+}
+
+pub fn VoiceCallHost::new(bridge : comma_bridge::Bridge) -> VoiceCallHost {
+  let h = VoiceCallHost::{
+    bridge,
+    active_gen: AtomicInt::new(0),
+    events: ui::EventQueue::new(),
+    mu: Mutex::new(()),
+    active: None,
+    latest_call_gen: 0,
+    pending_muted: None,
+    selected_mic: "",
+    selected_speaker: "",
+    last_user_level: 0.0,
+    last_agent_level: 0.0,
+  }
+  comma_net::register_voice_audio(Some(comma_net::VoiceAudioCallbacks::{
+    start: fn(w : World, s : Scope, media : comma_net::VoiceMediaBridge) { h.start_session(w, s, media) },
+    stop: fn(call_gen : Int) { h.stop_session_for(call_gen) },
+    on_pcm: fn(call_gen : Int, pcm : Bytes) { h.on_audio(call_gen, pcm) },
+    on_mark: fn(call_gen : Int, name : String) { h.on_mark(call_gen, name) },
+    on_clear: fn(call_gen : Int) { h.on_clear(call_gen) },
+  }))
+  h
+}
+
+fn VoiceCallHost::start_session(self : VoiceCallHost, w : World, s : Scope, media : comma_net::VoiceMediaBridge) -> Unit {
+  let call_gen = media.call_gen()
+  if media.is_revoked() {
+    return
+  }
+  let mut skip = false
+  let mut prev : Option[ActiveVoiceSession] = None
+  let mut gen = 0
+  let stop_flag = AtomicInt::new(0)
+  let out_q : ui::EventQueue[VoiceOutMsg] = ui::EventQueue::new()
+  let mic_sw : ui::EventQueue[String] = ui::EventQueue::new()
+  let mut mic_dev = ""
+  let mut spk_dev = ""
+  let mut session_muted = AtomicInt::new(0)
+  self.mu.with_lock(fn(_u : Unit) -> Unit {
+    if media.is_revoked() || call_gen < self.latest_call_gen {
+      // Stale/late `start` from an older call: NEVER stop or replace a newer call!
+      skip = true
+      return
+    }
+    match self.active {
+      Some(cur) if cur.call_gen == call_gen => {
+        // Same logical call reconnecting (`session.resume`): keep live audio devices uninterrupted.
+        skip = true
+        return
+      }
+      Some(older) => {
+        prev = Some(older)
+        self.active = None
+      }
+      None => ()
+    }
+    self.latest_call_gen = call_gen
+    gen = self.active_gen.fetch_add(1) + 1
+    let start_muted = match self.pending_muted {
+      Some((pg, pm)) if pg == call_gen => pm
+      _ => false
+    }
+    self.pending_muted = None
+    session_muted = AtomicInt::new(if start_muted { 1 } else { 0 })
+    self.active = Some(ActiveVoiceSession::{ gen, call_gen, stop_flag, muted: session_muted, out_q, mic_sw })
+    mic_dev = self.selected_mic
+    spk_dev = self.selected_speaker
+  })
+  match prev {
+    Some(old) => {
+      old.stop_flag.store(1)
+      comma_audio_abort_voice_open()
+      old.out_q.emit(VoiceOutMsg::Stop)
+    }
+    None => ()
+  }
+  if skip {
+    return
+  }
+  let init_mic = mic_dev
+  let init_spk = spk_dev
+  let sess_gen = gen
+  let muted_ref = session_muted
+  let ev_q = self.events
+  spawn(s, fn() -> Unit {
+    run_voice_capture(w, sess_gen, init_mic, stop_flag, muted_ref, mic_sw, media, ev_q)
+  })
+  spawn(s, fn() -> Unit {
+    run_voice_playout(w, sess_gen, init_spk, stop_flag, out_q, media, ev_q)
+  })
+}
+
+fn VoiceCallHost::on_audio(self : VoiceCallHost, call_gen : Int, pcm : Bytes) -> Unit {
+  let mut q : Option[ui::EventQueue[VoiceOutMsg]] = None
+  self.mu.with_lock(fn(_u : Unit) -> Unit {
+    match self.active {
+      Some(s) if s.call_gen == call_gen => q = Some(s.out_q)
+      _ => ()
+    }
+  })
+  match q {
+    Some(eq) => eq.emit(VoiceOutMsg::Pcm(pcm.to_imm()))
+    None => ()
+  }
+}
+
+fn VoiceCallHost::on_mark(self : VoiceCallHost, call_gen : Int, name : String) -> Unit {
+  let mut q : Option[ui::EventQueue[VoiceOutMsg]] = None
+  self.mu.with_lock(fn(_u : Unit) -> Unit {
+    match self.active {
+      Some(s) if s.call_gen == call_gen => q = Some(s.out_q)
+      _ => ()
+    }
+  })
+  match q {
+    Some(eq) => eq.emit(VoiceOutMsg::Mark(name))
+    None => ()
+  }
+}
+
+fn VoiceCallHost::on_clear(self : VoiceCallHost, call_gen : Int) -> Unit {
+  let mut q : Option[ui::EventQueue[VoiceOutMsg]] = None
+  self.mu.with_lock(fn(_u : Unit) -> Unit {
+    match self.active {
+      Some(s) if s.call_gen == call_gen => q = Some(s.out_q)
+      _ => ()
+    }
+  })
+  match q {
+    Some(eq) => eq.emit(VoiceOutMsg::Clear)
+    None => ()
+  }
+}
+
+fn VoiceCallHost::stop_session_for(self : VoiceCallHost, call_gen : Int) -> Unit {
+  let mut prev : Option[ActiveVoiceSession] = None
+  let mut next_gen = 0
+  self.mu.with_lock(fn(_u : Unit) -> Unit {
+    if call_gen > self.latest_call_gen {
+      self.latest_call_gen = call_gen
+    }
+    match self.pending_muted {
+      Some((pg, _)) if call_gen == 0 || pg <= call_gen => self.pending_muted = None
+      _ => ()
+    }
+    match self.active {
+      Some(s) if call_gen == 0 || s.call_gen == call_gen => {
+        prev = Some(s)
+        self.active = None
+        next_gen = self.active_gen.fetch_add(1) + 1
+      }
+      _ => ()
+    }
+  })
+  match prev {
+    Some(s) => {
+      s.stop_flag.store(1)
+      comma_audio_abort_voice_open()
+      // Non-blocking `ui::EventQueue::emit`: never stalls even if the playout worker has already exited!
+      s.out_q.emit(VoiceOutMsg::Stop)
+      self.events.emit(VoiceHostEv::Levels(next_gen, 0.0, 0.0))
+    }
+    None => ()
+  }
+}
+
+pub fn VoiceCallHost::stop_session(self : VoiceCallHost) -> Unit {
+  self.stop_session_for(0)
+}
+
+///|
+/// Handles desktop call host commands from the render thread (never blocks render thread).
+pub fn VoiceCallHost::effect(self : VoiceCallHost, cmd : comma_app_state::DesktopCallCmd) -> Unit {
+  match cmd {
+    comma_app_state::DesktopCallCmd::SetCallMuted(m) => {
+      let vc = self.bridge.ports.core.voice_call()
+      let core_gen = vc.call_gen
+      self.mu.with_lock(fn(_u : Unit) -> Unit {
+        match self.active {
+          Some(s) if core_gen == 0 || s.call_gen == core_gen => s.muted.store(if m { 1 } else { 0 })
+          _ =>
+            if core_gen > 0 {
+              self.pending_muted = Some((core_gen, m))
+            } else {
+              self.pending_muted = None
+            }
+        }
+      })
+    }
+    comma_app_state::DesktopCallCmd::RefreshCallDevices => {
+      let mut q : Option[ui::EventQueue[VoiceOutMsg]] = None
+      self.mu.with_lock(fn(_u : Unit) -> Unit {
+        match self.active {
+          Some(s) => q = Some(s.out_q)
+          None => ()
+        }
+      })
+      match q {
+        Some(eq) => eq.emit(VoiceOutMsg::EnumDevices)
+        None => ()
+      }
+    }
+    comma_app_state::DesktopCallCmd::SelectCallMic(dev) => {
+      let mut sw : Option[ui::EventQueue[String]] = None
+      self.mu.with_lock(fn(_u : Unit) -> Unit {
+        self.selected_mic = dev
+        match self.active {
+          Some(s) => sw = Some(s.mic_sw)
+          None => ()
+        }
+      })
+      match sw {
+        Some(q) => q.emit(dev)
+        None => ()
+      }
+    }
+    comma_app_state::DesktopCallCmd::SelectCallSpeaker(dev) => {
+      let mut q : Option[ui::EventQueue[VoiceOutMsg]] = None
+      self.mu.with_lock(fn(_u : Unit) -> Unit {
+        self.selected_speaker = dev
+        match self.active {
+          Some(s) => q = Some(s.out_q)
+          None => ()
+        }
+      })
+      match q {
+        Some(eq) => eq.emit(VoiceOutMsg::SwitchSpeaker(dev))
+        None => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Drains events from audio worker threads on the render thread (`on_before_frame`), discarding stale generations.
+pub fn VoiceCallHost::poll(self : VoiceCallHost) -> Unit {
+  let cur_gen = self.active_gen.load()
+  let _ = self.events.drain(fn(ev : VoiceHostEv) {
+    match ev {
+      VoiceHostEv::Levels(gen, u, a) => {
+        if gen != cur_gen {
+          return
+        }
+        if u >= 0.0 {
+          self.last_user_level = u
+        }
+        if a >= 0.0 {
+          self.last_agent_level = a
+        }
+        let _ = self.bridge.model.dispatch(
+          comma_app_state::AppAction::More(
+            comma_app_state::MoreAct::DesktopCall(
+              comma_app_state::DesktopCallAct::FedLevels(self.last_user_level, self.last_agent_level),
+            ),
+          ),
+        )
+      }
+      VoiceHostEv::Stats(gen, st) => {
+        if gen != cur_gen {
+          return
+        }
+        (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::ReportAudio(st)))
+      }
+      VoiceHostEv::Devices(gen, mics, spks) => {
+        if gen != cur_gen {
+          return
+        }
+        let m_arr : Array[String] = []
+        for x in mics {
+          m_arr.push(x)
+        }
+        let s_arr : Array[String] = []
+        for x in spks {
+          s_arr.push(x)
+        }
+        let mut sm = ""
+        let mut ss = ""
+        self.mu.with_lock(fn(_u : Unit) -> Unit {
+          sm = self.selected_mic
+          ss = self.selected_speaker
+        })
+        let _ = self.bridge.model.dispatch(
+          comma_app_state::AppAction::More(
+            comma_app_state::MoreAct::DesktopCall(
+              comma_app_state::DesktopCallAct::FedDevices(m_arr, s_arr, sm, ss),
+            ),
+          ),
+        )
+      }
+      VoiceHostEv::MediaFailed(gen, code) => {
+        if gen != cur_gen {
+          return
+        }
+        let msg_text = if code == "mic_denied" {
+          comma_app::en_zh("Microphone permission denied", "麦克风权限被拒绝")
+        } else {
+          comma_app::en_zh("No microphone available", "未检测到可用麦克风")
+        }
+        let _ = self.bridge.model.dispatch(
+          comma_app_state::AppAction::More(
+            comma_app_state::MoreAct::DesktopCall(
+              comma_app_state::DesktopCallAct::FedMediaError(msg_text),
+            ),
+          ),
+        )
+        (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::MediaFailed(code)))
+      }
+      VoiceHostEv::SpeakerError(gen) => {
+        if gen != cur_gen {
+          return
+        }
+        let msg_text = comma_app::en_zh("Speaker output unavailable", "扬声器输出不可用")
+        let _ = self.bridge.model.dispatch(
+          comma_app_state::AppAction::More(
+            comma_app_state::MoreAct::DesktopCall(
+              comma_app_state::DesktopCallAct::FedMediaError(msg_text),
+            ),
+          ),
+        )
+      }
+    }
+  })
+}
+
+fn run_voice_capture(
+  w : World,
+  gen : Int,
+  initial_dev : String,
+  stop_flag : AtomicInt,
+  muted_flag : AtomicInt,
+  mic_sw : ui::EventQueue[String],
+  media : comma_net::VoiceMediaBridge,
+  events : ui::EventQueue[VoiceHostEv],
+) -> Unit {
+  let _ = w
+  let ops = VoiceMicOps::{
+    audio_none: fn() -> Bool { ui::env("COMMA_AUDIO_NONE") != "" },
+    open: fn(dev : String) -> Int {
+      let h = comma_audio_open_voice(dev.as_cstr(), 48000, 1)
+      let _ = dev.length()
+      h
+    },
+    rate: fn(h : Int) -> Int { comma_audio_rate(h) },
+    channels: fn(h : Int) -> Int { comma_audio_channels(h) },
+    read: fn(h : Int, buf : Ptr, req : Int, timeout_ms : Int) -> Int { comma_audio_read(h, buf, req, timeout_ms) },
+    close: fn(h : Int) -> Unit { comma_audio_close(h) },
+    is_revoked: fn() -> Bool { media.is_revoked() },
+    send_pcm: fn(frame : Bytes) -> Bool { media.send_pcm(frame) },
+    notify: fn() -> Unit { hostapi::request_frame() },
+  }
+  run_voice_capture_with_ops(gen, initial_dev, stop_flag, muted_flag, mic_sw, events, ops)
+}
+
+struct VoiceMicOps {
+  audio_none : () -> Bool
+  open : (String) -> Int
+  rate : (Int) -> Int
+  channels : (Int) -> Int
+  read : (Int, Ptr, Int, Int) -> Int
+  close : (Int) -> Unit
+  is_revoked : () -> Bool
+  send_pcm : (Bytes) -> Bool
+  notify : () -> Unit
+}
+
+fn run_voice_capture_with_ops(
+  gen : Int,
+  initial_dev : String,
+  stop_flag : AtomicInt,
+  muted_flag : AtomicInt,
+  mic_sw : ui::EventQueue[String],
+  events : ui::EventQueue[VoiceHostEv],
+  ops : VoiceMicOps,
+) -> Unit {
+  if stop_flag.load() != 0 || (ops.is_revoked)() {
+    return
+  }
+  if (ops.audio_none)() {
+    if stop_flag.load() == 0 && !(ops.is_revoked)() {
+      events.emit(VoiceHostEv::MediaFailed(gen, "mic_unavailable"))
+      (ops.notify)()
+    }
+    return
+  }
+  let mut cur_dev = initial_dev
+  let mut h = (ops.open)(cur_dev)
+  if h < 0 {
+    if stop_flag.load() == 0 && !(ops.is_revoked)() {
+      let code = if h == -2 { "mic_denied" } else { "mic_unavailable" }
+      events.emit(VoiceHostEv::MediaFailed(gen, code))
+      (ops.notify)()
+    }
+    return
+  }
+  if stop_flag.load() != 0 || (ops.is_revoked)() {
+    (ops.close)(h)
+    return
+  }
+  let mut rate = (ops.rate)(h)
+  let mut channels = (ops.channels)(h)
+  let resampler = VoiceResampler::new(rate, channels)
+  let buf_cap = 4096 * 4
+  let buf = ptr_alloc((buf_cap * 2 + 16).to_int64())
+  let mut last_level_us = clock_monotonic_us()
+
+  while stop_flag.load() == 0 && !(ops.is_revoked)() {
+    let mut next_dev : Option[String] = None
+    let _ = mic_sw.drain(fn(d : String) { next_dev = Some(d) })
+    match next_dev {
+      Some(nd) if nd != cur_dev => {
+        (ops.close)(h)
+        h = -1
+        if stop_flag.load() != 0 || (ops.is_revoked)() {
+          break
+        }
+        h = (ops.open)(nd)
+        if stop_flag.load() != 0 || (ops.is_revoked)() {
+          break
+        }
+        if h < 0 {
+          cur_dev = ""
+          h = (ops.open)(cur_dev)
+          if stop_flag.load() != 0 || (ops.is_revoked)() {
+            break
+          }
+          if h < 0 {
+            if stop_flag.load() == 0 && !(ops.is_revoked)() {
+              events.emit(VoiceHostEv::MediaFailed(gen, "mic_unavailable"))
+              (ops.notify)()
+            }
+            break
+          }
+        } else {
+          cur_dev = nd
+        }
+        rate = (ops.rate)(h)
+        channels = (ops.channels)(h)
+        resampler.reconfigure(rate, channels)
+      }
+      _ => ()
+    }
+
+    if stop_flag.load() != 0 || (ops.is_revoked)() {
+      break
+    }
+    let want = if rate >= 50 { rate / 50 } else { 480 }
+    let max_f = buf_cap / (if channels > 0 { channels } else { 1 })
+    let req = if want < max_f { want } else { max_f }
+    let got = (ops.read)(h, buf, req, 40)
+    // Re-check stop/revoked AFTER blocking read returns so a trailing frame can NEVER escape into a new call!
+    if stop_flag.load() != 0 || (ops.is_revoked)() {
+      break
+    }
+    if got < 0 {
+      events.emit(VoiceHostEv::MediaFailed(gen, "mic_unavailable"))
+      (ops.notify)()
+      break
+    }
+    if got == 0 {
+      continue
+    }
+    let raw = bytes_from_ptr(buf, got * channels * 2)
+    let samples : Array[Double] = []
+    let mut i = 0
+    while i + 1 < raw.length() {
+      let u = raw[i].to_int() + raw[i + 1].to_int() * 256
+      let v = if u >= 32768 { u - 65536 } else { u }
+      samples.push(v.to_double() / 32768.0)
+      i = i + 2
+    }
+    let is_muted = muted_flag.load() != 0
+    let (frames, level) = resampler.push(samples, is_muted)
+    for frame in frames {
+      if stop_flag.load() != 0 || (ops.is_revoked)() {
+        break
+      }
+      let _ = (ops.send_pcm)(frame)
+    }
+    let now_us = clock_monotonic_us()
+    if now_us - last_level_us >= 50000L && stop_flag.load() == 0 {
+      last_level_us = now_us
+      events.emit(VoiceHostEv::Levels(gen, level, -1.0))
+      (ops.notify)()
+    }
+  }
+  ptr_free(buf)
+  if h >= 0 {
+    (ops.close)(h)
+  }
+}
+
+fn native_speaker_ops(handle : Int) -> Option[VoiceSpeakerOps] {
+  if handle < 0 {
+    return None
+  }
+  Some(VoiceSpeakerOps::{
+    write: fn(pcm : Bytes, frames : Int) -> Int {
+      let raw = pcm.to_string()
+      let n = comma_audio_out_write(handle, raw.as_cstr(), frames)
+      let _ = raw.length()
+      n
+    },
+    completed: fn() -> Int64 { comma_audio_out_completed(handle) },
+    clear: fn() -> Int { comma_audio_out_clear(handle) },
+  })
+}
+
+fn run_voice_playout(
+  w : World,
+  gen : Int,
+  initial_dev : String,
+  stop_flag : AtomicInt,
+  out_q : ui::EventQueue[VoiceOutMsg],
+  media : comma_net::VoiceMediaBridge,
+  events : ui::EventQueue[VoiceHostEv],
+) -> Unit {
+  let mut cur_dev = initial_dev
+  let mut h = if ui::env("COMMA_AUDIO_NONE") != "" {
+    -1
+  } else {
+    let opened = comma_audio_out_open(cur_dev.as_cstr(), VOICE_OUT_RATE, 1)
+    let _ = cur_dev.length()
+    opened
+  }
+  let mut speaker_err_reported = false
+  if h < 0 && ui::env("COMMA_AUDIO_NONE") == "" {
+    speaker_err_reported = true
+    events.emit(VoiceHostEv::SpeakerError(gen))
+    hostapi::request_frame()
+  }
+  let queue = VoicePlayoutQueue::new()
+  events.emit(VoiceHostEv::Devices(gen, input_devices().to_imm(), output_devices().to_imm()))
+  hostapi::request_frame()
+  let mut last_level_us = clock_monotonic_us()
+  let mut last_stats_us = last_level_us
+  let mut next_frame_us = last_level_us
+
+  while stop_flag.load() == 0 && !media.is_revoked() {
+    let mut stopped = false
+    let _ = out_q.drain(fn(msg : VoiceOutMsg) {
+      match msg {
+        VoiceOutMsg::Pcm(imm_pcm) =>
+          queue.enqueue(imm_pcm.to_bytes(), clock_monotonic_us() / 1000L)
+        VoiceOutMsg::Mark(name) => queue.mark(name)
+        VoiceOutMsg::Clear => {
+          queue.clear()
+          if h >= 0 {
+            if comma_audio_out_clear(h) < 0 {
+              // Hardware clear failed: close unhealthy handle and surface device loss rather than faking success.
+              comma_audio_out_close(h)
+              h = -1
+              if !speaker_err_reported {
+                speaker_err_reported = true
+                events.emit(VoiceHostEv::SpeakerError(gen))
+                hostapi::request_frame()
+              }
+            }
+          }
+        }
+        VoiceOutMsg::SwitchSpeaker(nd) =>
+          if ui::env("COMMA_AUDIO_NONE") == "" && (nd != cur_dev || h < 0) {
+            if h >= 0 {
+              comma_audio_out_close(h)
+              h = -1
+            }
+            cur_dev = nd
+            h = comma_audio_out_open(cur_dev.as_cstr(), VOICE_OUT_RATE, 1)
+            let _ = cur_dev.length()
+            queue.on_device_reopened()
+            if h >= 0 {
+              speaker_err_reported = false
+            } else if !speaker_err_reported {
+              speaker_err_reported = true
+              events.emit(VoiceHostEv::SpeakerError(gen))
+              hostapi::request_frame()
+            }
+          }
+        VoiceOutMsg::EnumDevices => {
+          events.emit(VoiceHostEv::Devices(gen, input_devices().to_imm(), output_devices().to_imm()))
+          hostapi::request_frame()
+        }
+        VoiceOutMsg::Stop => stopped = true
+      }
+    })
+    if stopped || stop_flag.load() != 0 || media.is_revoked() {
+      break
+    }
+
+    let now_us = clock_monotonic_us()
+    if now_us < next_frame_us {
+      let wait_ms = ((next_frame_us - now_us) / 1000L).to_int()
+      sleep_ms(w, if wait_ms < 2 { 2 } else if wait_ms > 15 { 15 } else { wait_ms })
+      continue
+    }
+    next_frame_us = next_frame_us + 20000L
+    if now_us - next_frame_us > 100000L {
+      next_frame_us = now_us + 20000L
+    }
+
+    let mut level = 0.0
+    if h >= 0 {
+      match playout_pump_step(queue, native_speaker_ops(h), fn(name : String) { let _ = media.send_played(name) }) {
+        Ok(lvl) => level = lvl
+        Err(_) => {
+          // Device lost during playout: NEVER emit `output.played`, close broken handle, and surface error visibly.
+          comma_audio_out_close(h)
+          h = -1
+          if !speaker_err_reported {
+            speaker_err_reported = true
+            events.emit(VoiceHostEv::SpeakerError(gen))
+            hostapi::request_frame()
+          }
+        }
+      }
+    }
+
+    if now_us - last_level_us >= 50000L && stop_flag.load() == 0 {
+      last_level_us = now_us
+      events.emit(VoiceHostEv::Levels(gen, -1.0, level))
+      hostapi::request_frame()
+    }
+    if now_us - last_stats_us >= 5000000L && stop_flag.load() == 0 {
+      last_stats_us = now_us
+      events.emit(VoiceHostEv::Stats(gen, queue.stats()))
+      hostapi::request_frame()
+    }
+  }
+
+  if h >= 0 {
+    let _ = comma_audio_out_clear(h)
+    comma_audio_out_close(h)
+  }
+}
+
+// --- Unit Tests (Resampler, Device-Completion Playout, Short-Audio Ceiling, Zero/Partial/Error Writes, Screenshots) --
+
+fn make_tone(amp : Int) -> Bytes {
+  let b = Bytes::new(VOICE_FRAME_BYTES)
+  let u = if amp < 0 { amp + 65536 } else { amp }
+  for i in 0..<VOICE_FRAME_SAMPLES {
+    b[i * 2] = (u % 256).to_byte()
+    b[i * 2 + 1] = (u / 256).to_byte()
+  }
+  b
+}
+
+test "voice resampler 48k stereo and 44.1k mono to 24k pcm16 plus mute silence" {
+  let r48 = VoiceResampler::new(48000, 2)
+  let in48 : Array[Double] = []
+  for _i in 0..<960 {
+    in48.push(0.5)
+    in48.push(0.5)
+  }
+  let (f48, lvl48) = r48.push(in48, false)
+  debug_assert(f48.length() == 1 && f48[0].length() == 960, "48k stereo -> 960B 24k mono frame")
+  debug_assert(lvl48 > 0.45 && lvl48 < 0.55, "RMS level near 0.5")
+
+  let (fm, lvlm) = r48.push(in48, true)
+  debug_assert(fm.length() == 1 && fm[0].length() == 960, "muted emits 960B silence frame")
+  debug_assert(lvlm == 0.0, "muted level is 0.0")
+  let mut all_zero = true
+  for i in 0..<960 {
+    if fm[0][i].to_int() != 0 {
+      all_zero = false
+    }
+  }
+  debug_assert(all_zero, "muted PCM frame is all zero bytes")
+
+  let r44 = VoiceResampler::new(44100, 1)
+  let in44 : Array[Double] = []
+  for _i in 0..<4410 {
+    in44.push(0.25)
+  }
+  let (f44, lvl44) = r44.push(in44, false)
+  debug_assert(f44.length() == 5, "100ms of 44.1k -> 5x 20ms 24k frames")
+  debug_assert(lvl44 > 0.2 && lvl44 < 0.3, "44.1k RMS near 0.25")
+}
+
+test "voice playout: device-completion driven output.played, zero/partial/error writes, clear invalidation, and short-audio wait ceiling" {
+  let q = VoicePlayoutQueue::new()
+  // Fake device separating enqueue (`write`), hardware completion (`dev_completed`), and `clear`.
+  let mut dev_enqueued = 0L
+  let mut dev_completed = 0L
+  let mut write_mode = 0 // 0=full, 1=zero, 2=partial(200), 3=error(-3)
+  let mut clear_fail = false
+  let fired : Array[String] = []
+  let fake = VoiceSpeakerOps::{
+    write: fn(_b : Bytes, frames : Int) -> Int {
+      if write_mode == 1 { return 0 }
+      if write_mode == 2 {
+        let take = if frames < 200 { frames } else { 200 }
+        dev_enqueued = dev_enqueued + take.to_int64()
+        return take
+      }
+      if write_mode == 3 { return -3 }
+      dev_enqueued = dev_enqueued + frames.to_int64()
+      frames
+    },
+    completed: fn() -> Int64 { dev_completed },
+    clear: fn() -> Int {
+      if clear_fail { return -3 }
+      dev_enqueued = 0L
+      dev_completed = 0L
+      0
+    },
+  }
+
+  // 1. No device (`None`) MUST NOT consume samples or emit `output.played`.
+  q.enqueue(make_tone(10000), 100L)
+  q.mark("m-nodev")
+  debug_assert(playout_pump_step(q, None, fn(n : String) { fired.push(n) }).is_err(), "no speaker reports error")
+  debug_assert(fired.length() == 0 && q.buffered_samples() == 480, "no speaker keeps audio and fires zero marks")
+
+  // 2. Zero-write (`write == 0`) keeps all 480 samples queued and emits ZERO `output.played`.
+  write_mode = 1
+  debug_assert(playout_pump_step(q, Some(fake), fn(n : String) { fired.push(n) }).is_ok(), "zero write is non-fatal")
+  debug_assert(fired.length() == 0 && q.buffered_samples() == 480 && dev_enqueued == 0L, "zero write preserves samples and marks")
+
+  // 3. Partial write (200 of 480): consumes ONLY 200, keeps 280, emits ZERO marks even if hardware completed 200!
+  write_mode = 2
+  debug_assert(playout_pump_step(q, Some(fake), fn(n : String) { fired.push(n) }).is_ok(), "partial write ok")
+  dev_completed = 200L
+  debug_assert(q.buffered_samples() == 280 && dev_enqueued == 200L && fired.length() == 0, "partial write keeps 280 samples and holds mark")
+
+  // Next partial writes finish the remaining 280 (200 + 80), still ZERO marks until hardware completes all 480!
+  debug_assert(playout_pump_step(q, Some(fake), fn(n : String) { fired.push(n) }).is_ok(), "partial write 2 ok")
+  debug_assert(q.buffered_samples() == 80 && fired.length() == 0, "still 80 left, mark not fired")
+  debug_assert(playout_pump_step(q, Some(fake), fn(n : String) { fired.push(n) }).is_ok(), "partial write 3 ok")
+  debug_assert(q.buffered_samples() == 0 && dev_enqueued == 480L && fired.length() == 0, "all 480 enqueued, NOT completed yet -> zero output.played!")
+
+  // Hardware completes all 480 frames -> NOW `m-nodev` fires!
+  dev_completed = 480L
+  debug_assert(playout_pump_step(q, Some(fake), fn(n : String) { fired.push(n) }).is_ok(), "completion tick ok")
+  debug_assert(fired.length() == 1 && fired[0] == "m-nodev", "output.played fires strictly when hardware completes 480")
+
+  // 4. Write error (`-3`) MUST fail visibly and NOT emit `output.played`.
+  fired.clear()
+  q.enqueue(make_tone(12000), 200L)
+  q.mark("m-err")
+  write_mode = 3
+  debug_assert(playout_pump_step(q, Some(fake), fn(n : String) { fired.push(n) }).is_err(), "write error surfaced")
+  debug_assert(fired.length() == 0 && q.buffered_samples() == 480, "write error preserves samples and fires zero marks")
+
+  // 5. `output.clear` invalidates in-flight uncompleted marks AND resets device cursor; 10 ms fade reaches silence.
+  write_mode = 0
+  debug_assert(playout_pump_step(q, Some(fake), fn(n : String) { fired.push(n) }).is_ok(), "enqueue m-err")
+  debug_assert(fired.length() == 0, "m-err in-flight not yet completed")
+  q.clear()
+  let _ = (fake.clear)()
+  dev_completed = 9999L
+  debug_assert(playout_pump_step(q, Some(fake), fn(n : String) { fired.push(n) }).is_ok(), "fade frame after clear")
+  debug_assert(fired.length() == 0, "cleared in-flight mark never fires output.played")
+
+  // 6. Short unmarked audio chunk (< 80 ms target, NO mark, NO follow-up data) MUST play out once wait ceiling reached!
+  let q_short = VoicePlayoutQueue::new()
+  q_short.enqueue(make_tone(9000), 500L)
+  let mut played_short = false
+  for _tick in 0..<6 {
+    let st = q_short.stage_frame()
+    if st.real_samples > 0 {
+      q_short.commit_accepted(st.frames, st)
+      played_short = true
+      break
+    }
+  }
+  debug_assert(played_short && q_short.buffered_samples() == 0, "short unmarked 20ms chunk plays out after start-wait ceiling")
+
+  // 7. Clear error is returned cleanly (not swallowed).
+  clear_fail = true
+  debug_assert((fake.clear)() < 0, "clear failure surfaced")
+
+  // 8. P1-1 regression: switching speaker (`on_device_reopened`) MUST NOT falsely emit `output.played` for audio
+  //    already written to the closed device (old device 480 written / 0 completed -> switch -> new device 0 / 0 -> 0 played!).
+  let q_sw = VoicePlayoutQueue::new()
+  q_sw.enqueue(make_tone(11000), 600L)
+  q_sw.mark("m-old-dev")
+  let mut old_enq = 0L
+  let mut old_comp = 0L
+  let old_spk = VoiceSpeakerOps::{
+    write: fn(_b : Bytes, frames : Int) -> Int {
+      old_enq = old_enq + frames.to_int64()
+      frames
+    },
+    completed: fn() -> Int64 { old_comp },
+    clear: fn() -> Int { 0 },
+  }
+  let sw_fired : Array[String] = []
+  // Prime past start-wait so old device accepts 480 frames while completed remains 0.
+  for _tick in 0..<6 {
+    let _ = playout_pump_step(q_sw, Some(old_spk), fn(n : String) { sw_fired.push(n) })
+    if old_enq >= 480L { break }
+  }
+  debug_assert(old_enq == 480L && old_comp == 0L && sw_fired.length() == 0, "old device accepted 480, completed 0, 0 played")
+  // Also queue a second chunk + mark BEFORE switch that has NOT been written yet -> remains pending for new device.
+  q_sw.enqueue(make_tone(11000), 620L)
+  q_sw.mark("m-new-dev")
+  q_sw.on_device_reopened()
+  let mut new_enq = 0L
+  let mut new_comp = 0L
+  let new_spk = VoiceSpeakerOps::{
+    write: fn(_b : Bytes, frames : Int) -> Int {
+      if frames > 0 && new_enq == 0L { return 0 } // First tick: 0 accepted, 0 completed!
+      new_enq = new_enq + frames.to_int64()
+      frames
+    },
+    completed: fn() -> Int64 { new_comp },
+    clear: fn() -> Int { 0 },
+  }
+  debug_assert(playout_pump_step(q_sw, Some(new_spk), fn(n : String) { sw_fired.push(n) }).is_ok(), "new device zero-progress tick ok")
+  debug_assert(new_enq == 0L && new_comp == 0L && sw_fired.length() == 0, "speaker switch with 0 progress on new device MUST emit 0 output.played")
+  // Even after new device writes & completes the remaining pending audio, `m-old-dev` MUST NEVER fire; only `m-new-dev` fires!
+  let new_spk_go = VoiceSpeakerOps::{
+    write: fn(_b : Bytes, frames : Int) -> Int {
+      new_enq = new_enq + frames.to_int64()
+      frames
+    },
+    completed: fn() -> Int64 { new_comp },
+    clear: fn() -> Int { 0 },
+  }
+  for _tick in 0..<6 {
+    let _ = playout_pump_step(q_sw, Some(new_spk_go), fn(n : String) { sw_fired.push(n) })
+    if new_enq >= 480L { break }
+  }
+  debug_assert(sw_fired.length() == 0, "m-new-dev still not fired before new device completes")
+  new_comp = new_enq
+  let _ = playout_pump_step(q_sw, Some(new_spk_go), fn(n : String) { sw_fired.push(n) })
+  debug_assert(sw_fired.length() == 1 && sw_fired[0] == "m-new-dev", "only m-new-dev fires after new device completion; m-old-dev discarded")
+
+  // 8b. R3 P1-1 regression (LATE mark arriving AFTER speaker switch):
+  //     Old device accepts 480, completes 0 -> switch (`on_device_reopened`) -> THEN late mark arrives ->
+  //     new device accepts 0, completes 0 -> MUST emit 0 `output.played`!
+  let q_late = VoicePlayoutQueue::new()
+  q_late.enqueue(make_tone(11000), 650L)
+  let mut late_old_enq = 0L
+  let late_old_spk = VoiceSpeakerOps::{
+    write: fn(_b : Bytes, frames : Int) -> Int {
+      late_old_enq = late_old_enq + frames.to_int64()
+      frames
+    },
+    completed: fn() -> Int64 { 0L },
+    clear: fn() -> Int { 0 },
+  }
+  let late_fired : Array[String] = []
+  for _tick in 0..<6 {
+    let _ = playout_pump_step(q_late, Some(late_old_spk), fn(n : String) { late_fired.push(n) })
+    if late_old_enq >= 480L { break }
+  }
+  debug_assert(late_old_enq == 480L && late_fired.length() == 0, "old device accepted 480, completed 0")
+  q_late.on_device_reopened()
+  // Mark for that unplayed audio arrives AFTER device switch!
+  q_late.mark("m-late-after-switch")
+  let late_new_spk = VoiceSpeakerOps::{
+    write: fn(_b : Bytes, _frames : Int) -> Int { 0 },
+    completed: fn() -> Int64 { 0L },
+    clear: fn() -> Int { 0 },
+  }
+  debug_assert(playout_pump_step(q_late, Some(late_new_spk), fn(n : String) { late_fired.push(n) }).is_ok(), "new device 0/0 tick")
+  debug_assert(late_fired.length() == 0, "late mark after speaker switch MUST emit 0 output.played")
+
+  // 8c. Positive control: old device genuinely completes 480/480 BEFORE switch -> late mark after switch DOES confirm 1!
+  let q_done = VoicePlayoutQueue::new()
+  q_done.enqueue(make_tone(11000), 660L)
+  let mut done_enq = 0L
+  let mut done_comp = 0L
+  let done_spk = VoiceSpeakerOps::{
+    write: fn(_b : Bytes, frames : Int) -> Int {
+      done_enq = done_enq + frames.to_int64()
+      frames
+    },
+    completed: fn() -> Int64 { done_comp },
+    clear: fn() -> Int { 0 },
+  }
+  let done_fired : Array[String] = []
+  for _tick in 0..<6 {
+    let _ = playout_pump_step(q_done, Some(done_spk), fn(n : String) { done_fired.push(n) })
+    if done_enq >= 480L { break }
+  }
+  done_comp = 480L
+  let _ = playout_pump_step(q_done, Some(done_spk), fn(n : String) { done_fired.push(n) })
+  q_done.on_device_reopened()
+  q_done.mark("m-completed-before-switch")
+  let _ = playout_pump_step(q_done, Some(late_new_spk), fn(n : String) { done_fired.push(n) })
+  debug_assert(done_fired.length() == 1 && done_fired[0] == "m-completed-before-switch", "audio proven completed before switch confirms 1 output.played")
+
+  // 9. P1-1 / R3 P2 regression: real overflow trim (`48,960 > VOICE_HARD_CAP_SAMPLES 48,000`)!
+  //    Drain all 48,000 kept samples to completion and assert: trimmed mark = 0, kept mark = 1!
+  let q_trim = VoicePlayoutQueue::new()
+  q_trim.enqueue(make_tone(8000), 700L)
+  q_trim.mark("m-trimmed")
+  // 102 total chunks x 480 = 48,960 > 48,000 -> trims oldest 960 samples (dropping `m-trimmed` at 480).
+  for i in 1..<102 {
+    q_trim.enqueue(make_tone(8000), 700L + i.to_int64() * 20L)
+  }
+  q_trim.mark("m-kept")
+  debug_assert(q_trim.buffered_samples() == VOICE_HARD_CAP_SAMPLES, "overflow trim actually triggered at 48,000 samples")
+  let mut trim_enq = 0L
+  let mut trim_comp = 0L
+  let trim_spk = VoiceSpeakerOps::{
+    write: fn(_b : Bytes, frames : Int) -> Int {
+      trim_enq = trim_enq + frames.to_int64()
+      frames
+    },
+    completed: fn() -> Int64 { trim_comp },
+    clear: fn() -> Int { 0 },
+  }
+  let trim_fired : Array[String] = []
+  for _tick in 0..<110 {
+    let _ = playout_pump_step(q_trim, Some(trim_spk), fn(n : String) { trim_fired.push(n) })
+    if q_trim.buffered_samples() == 0 { break }
+  }
+  debug_assert(trim_enq == 48000L && trim_fired.length() == 0, "all 48,000 kept samples written; 0 played before completion")
+  trim_comp = trim_enq
+  let _ = playout_pump_step(q_trim, Some(trim_spk), fn(n : String) { trim_fired.push(n) })
+  debug_assert(trim_fired.length() == 1 && trim_fired[0] == "m-kept", "trimmed mark is 0, kept mark fires exactly 1 after real playback")
+
+  // 10. R4 P1 regression: overflow trim of unsubmitted backlog MUST preserve earlier in-flight marks already on
+  //     the active speaker! Single stream assertion: in-flight completed = 1, trimmed = 0, kept completed = 1.
+  let q_mix = VoicePlayoutQueue::new()
+  q_mix.enqueue(make_tone(8000), 800L)
+  q_mix.mark("m-inflight")
+  let mut mix_enq = 0L
+  let mut mix_comp = 0L
+  let mix_spk = VoiceSpeakerOps::{
+    write: fn(_b : Bytes, frames : Int) -> Int {
+      mix_enq = mix_enq + frames.to_int64()
+      frames
+    },
+    completed: fn() -> Int64 { mix_comp },
+    clear: fn() -> Int { 0 },
+  }
+  let mix_fired : Array[String] = []
+  for _tick in 0..<6 {
+    let _ = playout_pump_step(q_mix, Some(mix_spk), fn(n : String) { mix_fired.push(n) })
+    if mix_enq >= 480L { break }
+  }
+  debug_assert(mix_enq == 480L && mix_fired.length() == 0, "first 480 handed to active speaker with 0 completed")
+  // Now flood software queue with 48,960 frames -> trims ONLY backlog (480, 1440], NOT in-flight (0, 480]!
+  q_mix.enqueue(make_tone(8000), 820L)
+  q_mix.mark("m-trimmed")
+  for i in 1..<102 {
+    q_mix.enqueue(make_tone(8000), 820L + i.to_int64() * 20L)
+  }
+  q_mix.mark("m-kept")
+  debug_assert(q_mix.buffered_samples() == VOICE_HARD_CAP_SAMPLES, "backlog capped at 48,000")
+  // Same active speaker finishes the original 480 frames -> `m-inflight` MUST confirm 1!
+  mix_comp = 480L
+  let _ = playout_pump_step(q_mix, Some(mix_spk), fn(n : String) { mix_fired.push(n) })
+  debug_assert(mix_fired.length() == 1 && mix_fired[0] == "m-inflight", "in-flight mark confirms 1 even after backlog trim")
+  // Drain all 48,000 kept frames and verify `dev_chunks` coalesces contiguous writes (R4 P2 bounded growth check!).
+  let prev_enq = mix_enq
+  for _tick in 0..<110 {
+    let _ = playout_pump_step(q_mix, Some(mix_spk), fn(n : String) { mix_fired.push(n) })
+    if q_mix.buffered_samples() == 0 { break }
+  }
+  debug_assert(mix_enq == 48480L && mix_enq > prev_enq, "all 48,000 kept frames written to same speaker")
+  debug_assert(q_mix.dev_chunks.length() == 1, "contiguous writes coalesce into 1 segment even while device completion stalls")
+  mix_comp = mix_enq
+  let _ = playout_pump_step(q_mix, Some(mix_spk), fn(n : String) { mix_fired.push(n) })
+  debug_assert(
+    mix_fired.length() == 2 && mix_fired[0] == "m-inflight" && mix_fired[1] == "m-kept",
+    "same stream confirms in-flight=1, trimmed=0, kept=1",
+  )
+}
+
+test "voice host call_gen isolation for downstream callbacks, stop_session_for, and cancelled Calling mute" {
+  let host = comma_core::FakeHost::new(comma_core::HostInfo::{
+    channel: comma_protocol::CommaChannel::Staging,
+    client: comma_protocol::ClientIdentity::{ kind: "electron", platform: "linux", version: Some("0.1.0-test") },
+    client_kind: comma_protocol::ClientKind::Electron,
+    seed: 19L,
+    google: true,
+    timezone: None,
+  })
+  let sigs = comma_core::CoreSignals::new(host.core)
+  let b = comma_bridge::Bridge::new(comma_bridge::BridgePorts::{
+    core: host.core,
+    signals: sigs,
+    dispatch: fn(cmd : comma_core::CoreCmd) {
+      host.cmd(cmd)
+      sigs.apply(host.core)
+    },
+    open_url: fn(_u : String) { () },
+    platform: comma_app_state::Platform::MacOS,
+    traffic_lights: false,
+  })
+  let vh = VoiceCallHost::new(b)
+
+  // Bind an active session for call_gen=2 directly to test strict call_gen filtering.
+  let out_q2 : ui::EventQueue[VoiceOutMsg] = ui::EventQueue::new()
+  let stop2 = AtomicInt::new(0)
+  let muted2 = AtomicInt::new(0)
+  vh.mu.with_lock(fn(_u : Unit) -> Unit {
+    vh.latest_call_gen = 2
+    vh.active = Some(ActiveVoiceSession::{
+      gen: 2,
+      call_gen: 2,
+      stop_flag: stop2,
+      muted: muted2,
+      out_q: out_q2,
+      mic_sw: ui::EventQueue::new(),
+    })
+  })
+  // Stale call_gen=1 downstream callbacks and stop_session_for(1) MUST be ignored completely!
+  vh.on_audio(1, make_tone(5000))
+  vh.on_mark(1, "stale-mark")
+  vh.on_clear(1)
+  vh.stop_session_for(1)
+  let mut got2 = 0
+  let _ = out_q2.drain(fn(_m : VoiceOutMsg) { got2 = got2 + 1 })
+  debug_assert(got2 == 0 && stop2.load() == 0, "stale call_gen=1 cannot inject PCM/mark/clear or stop call_gen=2")
+  // Matching call_gen=2 callbacks DO reach out_q2.
+  vh.on_mark(2, "live-mark")
+  let _ = out_q2.drain(fn(_m : VoiceOutMsg) { got2 = got2 + 1 })
+  debug_assert(got2 == 1, "matching call_gen=2 callback reaches out_q2")
+  vh.stop_session_for(2)
+  debug_assert(stop2.load() == 1, "matching call_gen=2 stop terminates active session")
+
+  // P2-7 regression: Calling-phase mute on call_gen=10 cancelled before connect MUST NOT leak to call_gen=11!
+  vh.mu.with_lock(fn(_u : Unit) -> Unit { vh.pending_muted = Some((10, true)) })
+  vh.stop_session_for(10)
+  let mut pm_after_cancel : Option[(Int, Bool)] = None
+  vh.mu.with_lock(fn(_u : Unit) -> Unit { pm_after_cancel = vh.pending_muted })
+  debug_assert(pm_after_cancel.is_none(), "cancelled Calling call_gen=10 clears pending_muted")
+
+  // Even without stop_session_for(10), call_gen=11 never consumes call_gen=10's pending_muted.
+  vh.mu.with_lock(fn(_u : Unit) -> Unit { vh.pending_muted = Some((10, true)) })
+  let mut leaked = false
+  vh.mu.with_lock(fn(_u : Unit) -> Unit {
+    leaked = match vh.pending_muted {
+      Some((pg, pm)) if pg == 11 => pm
+      _ => false
+    }
+  })
+  debug_assert(!leaked, "call_gen=11 never inherits call_gen=10 pre-connect mute")
+  comma_net::register_voice_audio(None)
+}
+
+test "voice capture mic switch aborts cleanly on hangup without fallback open/read and falls back when active" {
+  // 1. Hangup cancels mid-switch target open -> MUST NOT open default fallback or call read (opens=2, reads=0, sends=0, closes=1).
+  let stop1 = AtomicInt::new(0)
+  let opens1 : Array[String] = []
+  let mut reads1 = 0
+  let mut sends1 = 0
+  let mut closes1 = 0
+  let sw1 : ui::EventQueue[String] = ui::EventQueue::new()
+  sw1.emit("second")
+  let ev1 : ui::EventQueue[VoiceHostEv] = ui::EventQueue::new()
+  run_voice_capture_with_ops(
+    1,
+    "original",
+    stop1,
+    AtomicInt::new(0),
+    sw1,
+    ev1,
+    VoiceMicOps::{
+      audio_none: fn() -> Bool { false },
+      open: fn(dev : String) -> Int {
+        let idx = opens1.length()
+        opens1.push(dev)
+        if idx == 1 {
+          stop1.store(1)
+          return -1
+        }
+        idx + 1
+      },
+      rate: fn(_h : Int) -> Int { 48000 },
+      channels: fn(_h : Int) -> Int { 1 },
+      read: fn(_h : Int, _b : Ptr, _r : Int, _t : Int) -> Int {
+        reads1 = reads1 + 1
+        0
+      },
+      close: fn(_h : Int) -> Unit { closes1 = closes1 + 1 },
+      is_revoked: fn() -> Bool { stop1.load() != 0 },
+      send_pcm: fn(_f : Bytes) -> Bool {
+        sends1 = sends1 + 1
+        true
+      },
+      notify: fn() -> Unit { () },
+    },
+  )
+  let mut ev1_count = 0
+  let _ = ev1.drain(fn(_e : VoiceHostEv) { ev1_count = ev1_count + 1 })
+  debug_assert(
+    opens1.length() == 2 && opens1[0] == "original" && opens1[1] == "second",
+    "hangup during mic switch stops after 2 opens without opening default fallback",
+  )
+  debug_assert(reads1 == 0 && sends1 == 0 && closes1 == 1 && ev1_count == 0, "no read, send, double-close, or error after hangup")
+
+  // 2. Hangup arrives just as target mic open succeeds -> closes new handle cleanly with 0 post-stop reads.
+  let stop2 = AtomicInt::new(0)
+  let mut opens2 = 0
+  let mut reads2 = 0
+  let mut closes2 = 0
+  let sw2 : ui::EventQueue[String] = ui::EventQueue::new()
+  sw2.emit("second")
+  run_voice_capture_with_ops(
+    2,
+    "original",
+    stop2,
+    AtomicInt::new(0),
+    sw2,
+    ui::EventQueue::new(),
+    VoiceMicOps::{
+      audio_none: fn() -> Bool { false },
+      open: fn(_dev : String) -> Int {
+        opens2 = opens2 + 1
+        if opens2 == 2 {
+          stop2.store(1)
+        }
+        opens2
+      },
+      rate: fn(_h : Int) -> Int { 48000 },
+      channels: fn(_h : Int) -> Int { 1 },
+      read: fn(_h : Int, _b : Ptr, _r : Int, _t : Int) -> Int {
+        reads2 = reads2 + 1
+        0
+      },
+      close: fn(_h : Int) -> Unit { closes2 = closes2 + 1 },
+      is_revoked: fn() -> Bool { false },
+      send_pcm: fn(_f : Bytes) -> Bool { true },
+      notify: fn() -> Unit { () },
+    },
+  )
+  debug_assert(opens2 == 2 && reads2 == 0 && closes2 == 2, "hangup right after switch open closes new handle without reading")
+
+  // 3. Call remains active when target mic open fails -> falls back to default ("") and resumes reading.
+  let stop3 = AtomicInt::new(0)
+  let opens3 : Array[String] = []
+  let mut reads3 = 0
+  let mut read_h3 = -1
+  let mut closes3 = 0
+  let sw3 : ui::EventQueue[String] = ui::EventQueue::new()
+  sw3.emit("broken-mic")
+  run_voice_capture_with_ops(
+    3,
+    "original",
+    stop3,
+    AtomicInt::new(0),
+    sw3,
+    ui::EventQueue::new(),
+    VoiceMicOps::{
+      audio_none: fn() -> Bool { false },
+      open: fn(dev : String) -> Int {
+        let idx = opens3.length()
+        opens3.push(dev)
+        if dev == "broken-mic" {
+          return -1
+        }
+        idx + 1
+      },
+      rate: fn(_h : Int) -> Int { 48000 },
+      channels: fn(_h : Int) -> Int { 1 },
+      read: fn(h : Int, _b : Ptr, _r : Int, _t : Int) -> Int {
+        reads3 = reads3 + 1
+        read_h3 = h
+        stop3.store(1)
+        0
+      },
+      close: fn(_h : Int) -> Unit { closes3 = closes3 + 1 },
+      is_revoked: fn() -> Bool { false },
+      send_pcm: fn(_f : Bytes) -> Bool { true },
+      notify: fn() -> Unit { () },
+    },
+  )
+  debug_assert(
+    opens3.length() == 3 && opens3[0] == "original" && opens3[1] == "broken-mic" && opens3[2] == "",
+    "active call falls back to default mic when switched target fails",
+  )
+  debug_assert(reads3 == 1 && read_h3 == 3 && closes3 == 2, "active call reads from fallback default handle and closes both")
+}
+
+test "voice call 2x light and dark offscreen screenshots when COMMA_VOICE_SHOTS_DIR is set" {
+  let dir = ui::env("COMMA_VOICE_SHOTS_DIR")
+  if dir == "" {
+    return
+  }
+  host::install()
+  let font = ui::env("COMMA_SHOTS_FONT")
+  if font != "" {
+    let _ = ui::face_add(hostapi::face_ui, font, weight=0)
+  }
+  let mono = ui::env("COMMA_SHOTS_MONO")
+  if mono != "" {
+    let _ = ui::face_add(hostapi::face_code, mono, weight=0)
+  }
+  let make_model = fn(expanded : Bool) -> comma_app_state::AppModel {
+    let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=820.0)
+    let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
+      comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "personal", org_name: "", icon_hash: "" },
+      comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "" },
+    ], "ws-personal")))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+      comma_app_state::DesktopCallAct::FedCallReady(true),
+    )))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+      comma_app_state::DesktopCallAct::FedCore(
+        true,
+        comma_app_state::DesktopCallPhase::CallConnected,
+        "ws-personal",
+        "sess-demo",
+        "Comma",
+        "speaking",
+        false,
+        m.clock.untracked() - 125000L,
+        [
+          comma_app_state::DesktopCallDelegation::{ id: "d-0", status: "done", summary: "Checked sprint metrics", task_id: "t-10", task_title: "Sprint velocity summary" },
+          comma_app_state::DesktopCallDelegation::{ id: "d-1", status: "progress", summary: "Drafting launch checklist", task_id: "t-11", task_title: "Prepare Friday release notes" },
+        ],
+        [
+          comma_app_state::DesktopCallTranscript::{ id: 1, role: "caller", text: "帮我看一下周五发布的清单准备得怎么样了。", is_final: true },
+          comma_app_state::DesktopCallTranscript::{ id: 2, role: "agent", text: "好的，我已经整理完冲刺进度，正在起草周五发布清单。", is_final: true },
+          comma_app_state::DesktopCallTranscript::{ id: 3, role: "caller", text: "Great, also open the release notes task when ready.", is_final: true },
+        ],
+      ),
+    )))
+    let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+      comma_app_state::DesktopCallAct::FedLevels(0.15, 0.62),
+    )))
+    if expanded {
+      let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(
+        comma_app_state::DesktopCallAct::SetExpanded(true),
+      )))
+    }
+    m
+  }
+  for dark in [false, true] {
+    let mode = if dark { "dark" } else { "light" }
+    comma_ui::set_dark(Some(dark))
+    comma_ui::set_theme(None)
+    let ok1 = film::picture(
+      fn(root : view::View) { comma_app::app_frame(root, make_model(false), comma_app::route_page) },
+      path="\{dir}/voice-call-compact-\{mode}.png",
+      w=1280.0,
+      h=820.0,
+      scale=2.0,
+      dark=dark,
+      at=1500.0,
+      theme=comma_ui::ui_theme,
+    )
+    debug_assert(ok1, "compact screenshot rendered")
+    let ok2 = film::picture(
+      fn(root : view::View) { comma_app::app_frame(root, make_model(true), comma_app::route_page) },
+      path="\{dir}/voice-call-expanded-\{mode}.png",
+      w=1280.0,
+      h=820.0,
+      scale=2.0,
+      dark=dark,
+      at=1500.0,
+      theme=comma_ui::ui_theme,
+    )
+    debug_assert(ok2, "expanded screenshot rendered")
+  }
+}

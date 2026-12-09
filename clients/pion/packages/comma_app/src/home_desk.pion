@@ -35,10 +35,12 @@ let desk_deck_max : Double = 560.0
 // the last card for the floating Router's launcher)
 let desk_feed_foot : Double = 88.0
 
-// (HomeDailyReminders.tsx MEETINGS_LIMIT, TODOS_LIMIT, CONNECTED_LOGOS_LIMIT)
+// (HomeDailyReminders.tsx MEETINGS_LIMIT, TODOS_LIMIT, LOOPS_LIMIT, CONNECTED_LOGOS_LIMIT)
 let meetings_limit : Int = 5
 
 let todos_limit : Int = 5
+
+let loops_limit : Int = 5
 
 let connected_logos_limit : Int = 5
 
@@ -430,6 +432,32 @@ pub fn daily_todos(tasks : Array[comma_app_state::TaskItem]) -> Array[comma_app_
 }
 
 ///|
+/// The scheduled and event-triggered Loop Tasks in the workspace (HomeDailyReminders.tsx 4: `loops` bucket only,
+/// disjoint from one-shot `in_progress` and the right-hand Decision Desk), the newest change first, at most five.
+pub fn daily_loops(tasks : Array[comma_app_state::TaskItem]) -> Array[comma_app_state::TaskItem] {
+  let sorted : Array[comma_app_state::TaskItem] = []
+  for t in tasks {
+    if t.state != comma_app_state::TaskState::Loops {
+      continue
+    }
+    sorted.push(t)
+    let mut at = sorted.length() - 1
+    while at > 0 && sorted[at - 1].updated_ms < t.updated_ms {
+      sorted[at] = sorted[at - 1]
+      at -= 1
+    }
+    sorted[at] = t
+  }
+  let out : Array[comma_app_state::TaskItem] = []
+  for t in sorted {
+    if out.length() < loops_limit {
+      out.push(t)
+    }
+  }
+  out
+}
+
+///|
 /// The apps the briefing reads, one per app (dedupeSourcesByApp), by their names.
 pub fn daily_sources(m : comma_app_state::AppModel) -> Array[String] {
   let out : Array[String] = []
@@ -487,27 +515,22 @@ fn open_task_of(m : comma_app_state::AppModel) -> (String) -> Unit {
   }
 }
 
-// (`.comma-fp-greeting-shell` over 820: `padding 4xl 3xl 0`, at most 1000 wide and centred; the greeting's column
-// scrolling on its own (its bar hidden, `xl` of bleed for its rows' washes) and the deck's, both the desk's height)
+// (`.comma-fp-greeting-shell` over 820: `padding 4xl 3xl 0`, at most 1000 wide and centred; the greeting's top and
+// connected-apps footer stay pinned while only the middle reminder groups scroll, beside the deck, both the desk's
+// height)
 fn desk_two_columns(shell : view::View, f : Frame, rw : () -> Double) -> Unit {
   let m = f.model
   let cols = shell.memo_by(fn() { desk_columns(rw()) }, fn(a, b) { a == b })
   let _ = shell.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).padding(view::Live::Is((comma_tokens::space_3xl, comma_tokens::space_4xl, comma_tokens::space_3xl, 0.0))).gap(view::Live::By(fn() { cols().2 }))
   let _ = shell.box(fn(greet : view::View) -> Unit {
-    let _ = greet.width(view::Live::By(fn() { Some(cols().0 + 2.0 * comma_tokens::space_xl) })).shrink(view::Live::Is(0.0)).margin(view::Live::Is((-comma_tokens::space_xl, 0.0, -comma_tokens::space_xl, 0.0))).clips(view::Live::Is(true))
-    let _ = greet.scrolls(view::Scroll::new(), fn(s : view::View) {
-      let _ = s.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_4xl))).min_height(view::Live::By(fn() {
-        match greet.laid_size_told() {
-          Some((_, h)) if h > 0.0 => Some(h)
-          _ => {
-            let (_w, wh) = m.window.get()
-            let h = wh - comma_app_state::window_bar_height - comma_tokens::space_xs - comma_tokens::space_4xl
-            if h > 0.0 { Some(h) } else { None }
-          }
-        }
-      }))
-      greeting_node(s, f, false, rw)
-    }, slop=ui::touch_slop())
+    let _ = greet
+    .width(view::Live::By(fn() { Some(cols().0 + 2.0 * comma_tokens::space_xl) }))
+    .shrink(view::Live::Is(0.0))
+    .min_height(view::Live::Is(Some(0.0)))
+    .margin(view::Live::Is((-comma_tokens::space_xl, 0.0, -comma_tokens::space_xl, 0.0)))
+    .padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, comma_tokens::space_4xl)))
+    .clips(view::Live::Is(true))
+    greeting_node(greet, f, false, rw)
   })
   let _ = shell.box(fn(deck : view::View) -> Unit {
     let _ = deck.width(view::Live::By(fn() { Some(cols().1) })).shrink(view::Live::Is(0.0))
@@ -545,7 +568,7 @@ fn greeting_node(col : view::View, f : Frame, one : Bool, rw : () -> Double) -> 
   let m = f.model
   let _ = col.min_width(view::Live::Is(Some(0.0)))
   let _ = col.box(fn(head : view::View) -> Unit {
-    let _ = head.min_width(view::Live::Is(Some(0.0)))
+    let _ = head.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0)))
     let _ = words_node(head, fn() { greeting_date(m.clock.get(), locale() == comma_i18n::Locale::ZhCn) }, comma_tokens::type_scale_text_sm, fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
     let _ = head.box(fn(t : view::View) -> Unit {
       let _ = t.margin(view::Live::Is((0.0, comma_tokens::space_xxs, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
@@ -568,7 +591,7 @@ pub fn greeting_subtitle(m : comma_app_state::AppModel) -> String {
     return comma_i18n::plural(locale(), comma_i18n::m_home_greeting_pending, n, [("count", n.to_string())])
   }
   let feed = m.recommendations.get()
-  if feed.cards.length() > 0 || feed.state == "fresh" || feed.state == "stale" || m.workspace_team.get() {
+  if feed.has_snapshot || m.workspace_team.get() {
     msg("recommendations_status_cleared")
   } else {
     ""
@@ -583,9 +606,10 @@ fn daily_reminders(col : view::View, f : Frame, one : Bool, rw : () -> Double) -
   // (C04: read all briefing routine rows unfiltered by snooze/handled so snoozed meeting cards stay on today's agenda)
   let meetings = col.memo_by(fn() { daily_meetings(routine_rows(m.recommendations.get()), m.clock.get()) }, fn(a, b) { a == b })
   let todos = col.memo_by(fn() { daily_todos(m.tasks.get()) }, fn(a, b) { a == b })
+  let loops = col.memo_by(fn() { daily_loops(m.tasks.get()) }, fn(a, b) { a == b })
   let sources = col.memo_by(fn() { daily_sources(m) }, fn(a, b) { a == b })
   let which = fn() {
-    if sources().length() > 0 || meetings().length() > 0 || todos().length() > 0 {
+    if sources().length() > 0 || meetings().length() > 0 || todos().length() > 0 || loops().length() > 0 {
       2
     } else if m.workspace_team.get() {
       0
@@ -595,13 +619,19 @@ fn daily_reminders(col : view::View, f : Frame, one : Bool, rw : () -> Double) -
     }
   }
   let _ = col.box(fn(rem : view::View) -> Unit {
-    let _ = rem.grow(view::Live::Is(if one { 0.0 } else { 1.0 })).min_width(view::Live::Is(Some(0.0)))
+    if !one {
+      let _ = rem.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+    }
+    let _ = rem.min_width(view::Live::Is(Some(0.0)))
     rem.switch_by(which, fn(v : view::View, w : Int) -> Unit {
-      let _ = v.grow(view::Live::Is(if one { 0.0 } else { 1.0 })).min_width(view::Live::Is(Some(0.0)))
+      if !one {
+        let _ = v.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+      }
+      let _ = v.min_width(view::Live::Is(Some(0.0)))
       if w == 1 {
         daily_connect_sheet(v, f, one)
       } else if w == 2 {
-        daily_lists(v, f, one, rw, meetings, todos, sources)
+        daily_lists(v, f, one, rw, meetings, todos, loops, sources)
       }
     })
   })
@@ -648,42 +678,85 @@ fn connect_apps(m : comma_app_state::AppModel) -> Unit {
   m.act(comma_app_state::AppAction::Navigate(comma_app_state::Route::Place(comma_app_state::Nav::Plugins)))
 }
 
-// (`.comma-fp-daily`: `3xl` under the greeting on a 0.5px border-secondary rule, `2xl` in, its groups `3xl` apart;
-// one column: `xl` and `xl`, groups `2xl` apart, side by side from 600 to 820; the apps' foot on the column's bottom
-// edge however short the lists are)
-fn daily_lists(v : view::View, f : Frame, one : Bool, rw : () -> Double, meetings : () -> Array[DailyMeeting], todos : () -> Array[comma_app_state::TaskItem], sources : () -> Array[String]) -> Unit {
+// (`.comma-fp-daily`: `3xl` under the greeting on a 0.5px border-secondary rule; in two columns the middle groups
+// scroll between the top hairline and the pinned connected-apps footer; in one column (`<= 820`) the whole page
+// scrolls as one, groups `2xl` apart and two columns per row from 600 to 820)
+fn daily_lists(v : view::View, f : Frame, one : Bool, rw : () -> Double, meetings : () -> Array[DailyMeeting], todos : () -> Array[comma_app_state::TaskItem], loops : () -> Array[comma_app_state::TaskItem], sources : () -> Array[String]) -> Unit {
   let _ = v.box(fn(d : view::View) -> Unit {
+    if !one {
+      let _ = d.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+    }
     let _ = d
-    .grow(view::Live::Is(if one { 0.0 } else { 1.0 }))
     .min_width(view::Live::Is(Some(0.0)))
-    .gap(view::Live::Is(if one { comma_tokens::space_2xl } else { comma_tokens::space_3xl }))
     .margin(view::Live::Is((0.0, if one { comma_tokens::space_xl } else { comma_tokens::space_3xl }, 0.0, 0.0)))
-    .padding(view::Live::Is((0.0, if one { comma_tokens::space_xl } else { comma_tokens::space_2xl }, 0.0, 0.0)))
     .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("home_daily_title")))))
     hairline(d)
     let side_by_side = fn() { one && rw() >= desk_split_groups_width }
-    d.switch_by(fn() { (side_by_side(), !f.model.workspace_team.get() || meetings().length() > 0) }, fn(groups : view::View, st : (Bool, Bool)) -> Unit {
-      let (split, show_meetings) = st
-      let _ = groups.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(if one { comma_tokens::space_2xl } else { comma_tokens::space_3xl }))
-      if split {
-        let _ = groups.row(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_4xl))
-      }
-      let cell = fn(body : (view::View) -> Unit) {
-        let _ = groups.box(fn(c : view::View) -> Unit {
-          if split {
-            let _ = c.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+    let render_groups = fn(host : view::View) {
+      host.switch_by(fn() { (side_by_side(), !f.model.workspace_team.get() || meetings().length() > 0) }, fn(groups : view::View, st : (Bool, Bool)) -> Unit {
+        let (split, show_meetings) = st
+        let _ = groups.min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(if one { comma_tokens::space_2xl } else { comma_tokens::space_3xl }))
+        let pair_row = fn(left : (view::View) -> Unit, right : Option[(view::View) -> Unit]) {
+          let _ = groups.box(fn(r : view::View) -> Unit {
+            let _ = r.row(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(comma_tokens::space_4xl))
+            let _ = r.box(fn(c : view::View) -> Unit {
+              let _ = c.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              left(c)
+            })
+            let _ = r.box(fn(c : view::View) -> Unit {
+              let _ = c.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              match right {
+                Some(body) => body(c)
+                None => ()
+              }
+            })
+          })
+        }
+        if split {
+          if show_meetings {
+            pair_row(fn(c) { meetings_group(c, f, meetings, sources) }, Some(fn(c) { todos_group(c, f, todos) }))
+            pair_row(fn(c) { loops_group(c, f, loops) }, None)
+          } else {
+            pair_row(fn(c) { todos_group(c, f, todos) }, Some(fn(c) { loops_group(c, f, loops) }))
           }
-          let _ = c.min_width(view::Live::Is(Some(0.0)))
-          body(c)
-        })
-      }
-      if show_meetings {
-        cell(fn(c) { meetings_group(c, f, meetings, sources) })
-      }
-      cell(fn(c) { todos_group(c, f, todos) })
-    })
-    if !one {
-      let _ = spring_node(d)
+        } else {
+          if show_meetings {
+            let _ = groups.box(fn(c : view::View) -> Unit {
+              let _ = c.min_width(view::Live::Is(Some(0.0)))
+              meetings_group(c, f, meetings, sources)
+            })
+          }
+          let _ = groups.box(fn(c : view::View) -> Unit {
+            let _ = c.min_width(view::Live::Is(Some(0.0)))
+            todos_group(c, f, todos)
+          })
+          let _ = groups.box(fn(c : view::View) -> Unit {
+            let _ = c.min_width(view::Live::Is(Some(0.0)))
+            loops_group(c, f, loops)
+          })
+        }
+      })
+    }
+    if one {
+      let _ = d.box(fn(mid : view::View) -> Unit {
+        let _ = mid.min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((0.0, comma_tokens::space_xl, 0.0, comma_tokens::space_2xl)))
+        render_groups(mid)
+      })
+    } else {
+      let _ = d.box(fn(mid : view::View) -> Unit {
+        let _ = mid
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .min_height(view::Live::Is(Some(0.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        .margin(view::Live::Is((-comma_tokens::space_xl, 0.0, -comma_tokens::space_xl, 0.0)))
+        .clips(view::Live::Is(true))
+        let _ = mid.scrolls(view::Scroll::new(), fn(s : view::View) {
+          let _ = s.padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_2xl, comma_tokens::space_xl, comma_tokens::space_2xl))).min_width(view::Live::Is(Some(0.0)))
+          render_groups(s)
+        }, slop=ui::touch_slop())
+      })
     }
     daily_footer(d, f, sources)
   })
@@ -721,7 +794,7 @@ fn daily_empty(g : view::View, words : String) -> Unit {
 // under the pointer over 140ms, pressed to 0.985; one 16 glyph column centred on the title's first 20px line, `10px`
 // to the words: the title (sm medium primary, one line) over its meta (xs quaternary, one line) `xxs` apart; a
 // meeting's time (xs medium secondary, tabular) closing the row on the title's line)
-fn daily_row(list : view::View, label : String, press : Option[() -> Unit], glyph : (view::View) -> Unit, title : String, meta : String, time : String) -> Unit {
+fn daily_row(list : view::View, label : String, press : Option[() -> Unit], glyph : (view::View) -> Unit, title : String, meta : String, time : String, on_row~ : (view::View) -> Unit = fn(_v : view::View) { () }) -> Unit {
   let body = fn(b : view::View, hand : () -> Double) {
     let _ = b
     .row(view::Live::Is(true))
@@ -754,10 +827,14 @@ fn daily_row(list : view::View, label : String, press : Option[() -> Unit], glyp
         let hand = comma_ui::eased_by(b, fn() { desk_lit(b) }, 140.0, desk_css_ease)
         comma_ui::press_scale(b, 0.985)
         body(b, fn() { hand.shown(b) })
+        on_row(b)
       })
     }
     None => {
-      let _ = list.box(fn(b : view::View) -> Unit { body(b, fn() { 0.0 }) })
+      let _ = list.box(fn(b : view::View) -> Unit {
+        body(b, fn() { 0.0 })
+        on_row(b)
+      })
     }
   }
 }
@@ -796,7 +873,9 @@ fn meetings_group(g : view::View, f : Frame, meetings : () -> Array[DailyMeeting
               Some(_) => ()
               None => { let _ = comma_ui::icon_node(gl, ic("CalendarIcon"), 14.0, fn() { comma_ui::colors().text_tertiary }) }
             }
-          }, x.title, x.meta, x.time)
+          }, x.title, x.meta, x.time, on_row=fn(b) {
+            home_link_menu(f.layer, b, m, href)
+          })
         }
       })
     } else if cal || m.workspace_team.get() {
@@ -840,58 +919,135 @@ fn todos_group(g : view::View, f : Frame, todos : () -> Array[comma_app_state::T
   })
 }
 
-// (`.comma-fp-daily-footer`: `lg` under a 0.5px rule, at least 4xl high: the apps' marks (16 boxes, 14 marks, `md`
-// apart; grey at 60% until the pointer is over the foot) and Manage (24 high, xs medium tertiary, its wash bleeding
-// `lg` past the column's edge); with none read, + Connect apps)
+#derive(Eq)
+struct DailyLoopRow {
+  id : String
+  title : String
+  meta : String
+  glyph : Option[comma_ui::LoopGlyph]
+}
+
+// Scheduled & Loops: the scheduled and event-triggered Loop Tasks, each with its trigger or stop glyph and cadence or
+// pause reason, opening the Task; none, No scheduled or loop tasks.
+fn loops_group(g : view::View, f : Frame, loops : () -> Array[comma_app_state::TaskItem]) -> Unit {
+  let m = f.model
+  group_head(g, msg("home_daily_loops"), fn() { loops().length() })
+  let rows = fn() -> Array[DailyLoopRow] {
+    let _ = locale()
+    let out : Array[DailyLoopRow] = []
+    for t in loops() {
+      let meta_info = meta_of(m, t.id)
+      let stop = loop_stop(t.state, meta_info)
+      let standing = loop_standing(t.state, meta_info)
+      let glyph : Option[comma_ui::LoopGlyph] = match (stop, standing) {
+        (Some((_, failed)), _) => Some(if failed { comma_ui::LoopGlyph::LoopFailed } else { comma_ui::LoopGlyph::LoopPaused })
+        (None, Some(s)) => Some(s.glyph)
+        _ => None
+      }
+      let meta = match (stop, standing) {
+        (Some((words, _)), _) => words
+        (None, Some(s)) => s.text
+        _ => preview_line(t.report.trim(" \t\r\n").to_string(), 120)
+      }
+      out.push(DailyLoopRow::{ id: t.id, title: t.title, meta, glyph })
+    }
+    out
+  }
+  g.switch_by(rows, fn(v : view::View, rs : Array[DailyLoopRow]) -> Unit {
+    if rs.length() == 0 {
+      daily_empty(v, msg("home_daily_loops_empty"))
+      return
+    }
+    daily_list(v, fn(list) {
+      for r in rs {
+        let id = r.id
+        let glyph = r.glyph
+        daily_row(list, r.title, Some(fn() { (open_task_of(m))(id) }), fn(gl) {
+          match glyph {
+            Some(g) => { let _ = comma_ui::loop_glyph_node(gl, g, 14.0) }
+            None => { let _ = status_glyph_node(gl, comma_app_state::TaskState::Loops, 14.0) }
+          }
+        }, r.title, r.meta, "")
+      }
+    })
+  })
+}
+
+// (`.comma-fp-daily-footer`: `md` under a 0.5px rule; the entire bar is one full-width button whose hover wash bleeds
+// `lg` past both edges like `.comma-fp-daily-row`, bringing the apps' marks (16 boxes, 14 marks, `md` apart; grey at
+// 60% at rest) back to colour alongside Manage; with none read, + Connect apps)
 fn daily_footer(d : view::View, f : Frame, sources : () -> Array[String]) -> Unit {
   let m = f.model
   let _ = d.box(fn(foot : view::View) -> Unit {
-    let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_tokens::space_4xl))).padding(view::Live::Is((0.0, comma_tokens::space_lg, 0.0, 0.0)))
+    let _ = foot.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((0.0, comma_tokens::space_md, 0.0, 0.0)))
     hairline(foot)
-    let colour = comma_ui::eased_by(foot, fn() { foot.pointed() && ui::pointing() == ui::Pointing::Mouse }, 200.0, desk_css_ease)
-    foot.switch_by(sources, fn(row : view::View, names : Array[String]) -> Unit {
-      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).grow(view::Live::Is(1.0)).gap(view::Live::Is(comma_tokens::space_md))
-      if names.length() > 0 {
-        let _ = row.box(fn(logos : view::View) -> Unit {
-          let _ = logos.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
-          let mut n = 0
-          for name in names {
-            if n >= connected_logos_limit {
-              break
-            }
-            n += 1
-            let _ = logos.box(fn(tile : view::View) -> Unit {
-              let _ = tile.width(view::Live::Is(Some(daily_glyph))).height(view::Live::Is(Some(daily_glyph))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
-              // (grey (`grayscale(1)`) at 60% at rest; its own colours, whole, under the pointer)
-              let _ = tile.box(fn(grey : view::View) -> Unit {
-                let _ = grey.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).alpha(view::Live::By(fn() { 0.6 * (1.0 - colour.shown(foot)) }))
-                match comma_ui::brand_logo_node(grey, name, 14.0, ink=fn() { comma_ui::colors().text_tertiary }) {
-                  Some(_) => ()
-                  None => { let _ = comma_ui::icon_node(grey, ic("PuzzleIcon"), 14.0, fn() { comma_ui::colors().text_tertiary }) }
-                }
-              })
-              let _ = tile.box(fn(own : view::View) -> Unit {
-                let _ = own.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).alpha(view::Live::By(fn() { colour.shown(foot) }))
-                match comma_ui::brand_logo_node(own, name, 14.0) {
-                  Some(_) => ()
-                  None => { let _ = comma_ui::icon_node(own, ic("PuzzleIcon"), 14.0, fn() { comma_ui::colors().text_secondary }) }
-                }
-              })
-            })
+    let draw_logos = fn(parent : view::View, names : Array[String], colour_of : () -> Double) {
+      let _ = parent.box(fn(logos : view::View) -> Unit {
+        let _ = logos.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md))
+        let mut n = 0
+        for name in names {
+          if n >= connected_logos_limit {
+            break
           }
-        })
-      }
-      let _ = spring_node(row)
-      if !m.workspace_team.get() {
+          n += 1
+          let _ = logos.box(fn(tile : view::View) -> Unit {
+            let _ = tile.width(view::Live::Is(Some(daily_glyph))).height(view::Live::Is(Some(daily_glyph))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            // (grey (`grayscale(1)`) at 60% at rest; its own colours, whole, under the pointer)
+            let _ = tile.box(fn(grey : view::View) -> Unit {
+              let _ = grey.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).alpha(view::Live::By(fn() { 0.6 * (1.0 - colour_of()) }))
+              match comma_ui::brand_logo_node(grey, name, 14.0, ink=fn() { comma_ui::colors().text_tertiary }) {
+                Some(_) => ()
+                None => { let _ = comma_ui::icon_node(grey, ic("PuzzleIcon"), 14.0, fn() { comma_ui::colors().text_tertiary }) }
+              }
+            })
+            let _ = tile.box(fn(own : view::View) -> Unit {
+              let _ = own.over(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle)).alpha(view::Live::By(colour_of))
+              match comma_ui::brand_logo_node(own, name, 14.0) {
+                Some(_) => ()
+                None => { let _ = comma_ui::icon_node(own, ic("PuzzleIcon"), 14.0, fn() { comma_ui::colors().text_secondary }) }
+              }
+            })
+          })
+        }
+      })
+    }
+    foot.switch_by(fn() { (sources(), m.workspace_team.get()) }, fn(row : view::View, st : (Array[String], Bool)) -> Unit {
+      let (names, is_team) = st
+      let _ = row.min_width(view::Live::Is(Some(0.0)))
+      if !is_team {
         let label = if names.length() > 0 { msg("home_daily_sources_manage") } else { msg("home_daily_sources_add") }
         let _ = plain_button(row, fn() { label }, fn() { connect_apps(m) }, fn(b : view::View) {
           let hand = comma_ui::eased_by(b, fn() { desk_lit(b) }, 140.0, desk_css_ease)
+          let colour = comma_ui::eased_by(b, fn() { desk_lit(b) }, 200.0, desk_css_ease)
           let ink = fn() { comma_ui::mix(comma_ui::colors().text_primary, hand.shown(b), comma_ui::colors().text_tertiary) }
-          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs)).height(view::Live::Is(Some(comma_tokens::space_3xl))).padding(view::Live::Is((daily_bleed, 0.0, daily_bleed, 0.0))).margin(view::Live::Is((0.0, 0.0, -daily_bleed, 0.0))).radius(view::Live::Is(comma_tokens::radius_md)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
-          if names.length() == 0 {
-            let _ = comma_ui::icon_node(b, ic("PlusSmallIcon"), 14.0, ink)
+          comma_ui::press_scale(b, 0.985)
+          let _ = b
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(comma_tokens::space_md))
+          .min_height(view::Live::Is(Some(comma_tokens::space_4xl)))
+          .padding(view::Live::Is((daily_bleed, comma_tokens::space_sm, daily_bleed, comma_tokens::space_sm)))
+          .margin(view::Live::Is((-daily_bleed, 0.0, -daily_bleed, 0.0)))
+          .radius(view::Live::Is(comma_tokens::radius_xl))
+          .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_secondary_hover, hand.shown(b)) }))
+          if names.length() > 0 {
+            draw_logos(b, names, fn() { colour.shown(b) })
+            let _ = spring_node(b)
+            let _ = words_node(b, fn() { label }, comma_tokens::type_scale_text_xs, ink, weight=comma_tokens::weight_medium)
+          } else {
+            let _ = b.box(fn(add_lbl : view::View) -> Unit {
+              let _ = add_lbl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xxs))
+              let _ = comma_ui::icon_node(add_lbl, ic("PlusSmallIcon"), 14.0, ink)
+              let _ = words_node(add_lbl, fn() { label }, comma_tokens::type_scale_text_xs, ink, weight=comma_tokens::weight_medium)
+            })
+            let _ = spring_node(b)
           }
-          let _ = words_node(b, fn() { label }, comma_tokens::type_scale_text_xs, ink, weight=comma_tokens::weight_medium)
+        })
+      } else if names.length() > 0 {
+        let _ = row.box(fn(bar : view::View) -> Unit {
+          let colour = comma_ui::eased_by(bar, fn() { bar.pointed() && ui::pointing() == ui::Pointing::Mouse }, 200.0, desk_css_ease)
+          let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_md)).min_height(view::Live::Is(Some(comma_tokens::space_4xl))).padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+          draw_logos(bar, names, fn() { colour.shown(bar) })
         })
       }
     })

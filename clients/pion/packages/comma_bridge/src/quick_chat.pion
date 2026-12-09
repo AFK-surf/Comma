@@ -1,0 +1,501 @@
+// Quick Chat bridge wiring: routes `Effect::QuickChat` between `comma_app_state`, `comma_core`, and the desktop shell,
+// and forwards `Core::quick_chat_send_status`, `Core::quick_chat_ticket`, and `Core::dictation_transcript` completions.
+
+import "comma_app"
+import "comma_app_state"
+import "comma_core"
+import "comma_protocol"
+import "signals"
+
+struct QuickChatBridge {
+  mut ver_seen : Int
+  mut on_fx : Option[(comma_app_state::QuickChatFx) -> Unit]
+  pending_sends : Map[String, Bool]
+  pending_tickets : Map[String, (Option[comma_protocol::DictationTicket], String) -> Unit]
+  cancelled_tickets : Map[String, Bool]
+  pending_clips : Map[String, (Option[String], String) -> Unit]
+  prep_aliases : Map[String, String]
+  // Original `KeptFile` sources for Quick Chat uploads claimed by Core (retained until the send settles so partial
+  // upload failures can restore retryable attachment sources back into the composer without leaking on success).
+  claimed_files : Map[String, KeptFile]
+  claimed_by_send : Map[String, Array[String]]
+  mut restore_seq : Int
+}
+
+fn QuickChatBridge::new() -> QuickChatBridge {
+  QuickChatBridge::{
+    ver_seen: -1,
+    on_fx: None,
+    pending_sends: Map::new(),
+    pending_tickets: Map::new(),
+    cancelled_tickets: Map::new(),
+    pending_clips: Map::new(),
+    prep_aliases: Map::new(),
+    claimed_files: Map::new(),
+    claimed_by_send: Map::new(),
+    restore_seq: 0,
+  }
+}
+
+fn QuickChatBridge::is_claimed_key(self : QuickChatBridge, key : String) -> Bool {
+  if key == "" {
+    return false
+  }
+  for crid in self.claimed_by_send.keys() {
+    match self.claimed_by_send.get(crid) {
+      Some(keys) =>
+        if keys.contains(key) {
+          return true
+        }
+      None => ()
+    }
+  }
+  false
+}
+
+fn QuickChatBridge::release_claimed_for(self : QuickChatBridge, crid : String) -> Unit {
+  match self.claimed_by_send.get(crid) {
+    Some(keys) => {
+      self.claimed_by_send.remove(crid)
+      for k in keys {
+        if !self.is_claimed_key(k) {
+          self.claimed_files.remove(k)
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+///|
+/// Records that a background-preparing Quick Chat file key (`preparing-*`) has finished fitting and
+/// transitioned to a concrete upload key (`picked-*`), so a pending dictation preparation (`PendingPrep`)
+/// waiting to hand off to Core resolves the concrete upload key cleanly.
+pub fn Bridge::note_quick_chat_prep_alias(self : Bridge, from_key : String, to_key : String) -> Unit {
+  if from_key != "" && to_key != "" && from_key != to_key {
+    self.qc.prep_aliases.set(from_key, to_key)
+  }
+}
+
+///|
+/// Registers the desktop Quick Chat host effect handler (`StartMic`, `FinishMic`, `StopMic`, `DismissOverlay`,
+/// `ResetSession`), ensuring every installed Quick Chat controller receives host effects directly without requiring
+/// a separate shell listener.
+pub fn Bridge::on_quick_chat(self : Bridge, f : (comma_app_state::QuickChatFx) -> Unit) -> Unit {
+  self.qc.on_fx = Some(f)
+}
+
+fn qc_error_key(code : String) -> String {
+  if code == "too_long" {
+    "quick_chat_task_too_long"
+  } else if code == "workspace_lost" {
+    "quick_chat_task_workspace_lost"
+  } else if code == "budget_exhausted" {
+    "quick_chat_task_budget"
+  } else if code == "refused" {
+    "quick_chat_task_refused"
+  } else {
+    "quick_chat_send_failed"
+  }
+}
+
+///|
+/// Requests a live dictation WebSocket admission ticket through `comma_core` and invokes `cb` when settled.
+pub fn Bridge::request_quick_chat_ticket(
+  self : Bridge,
+  req_id : String,
+  cb : (Option[comma_protocol::DictationTicket], String) -> Unit,
+) -> Unit {
+  if req_id == "" {
+    cb(None, "invalid_request")
+    return
+  }
+  self.qc.pending_tickets.set(req_id, cb)
+  (self.ports.dispatch)(comma_core::CoreCmd::QuickChatDictationTicket(req_id))
+  self.sync()
+}
+
+///|
+/// Submits an audio clip (M4A or WAV bytes) for Quick Chat fallback transcription (`purpose: "dictation" | "quick_chat_send"`).
+pub fn Bridge::transcribe_quick_chat_clip(
+  self : Bridge,
+  key : String,
+  audio : Bytes,
+  wait_for_slot : Bool,
+  cb : (Option[String], String) -> Unit,
+) -> Unit {
+  if key == "" || audio.length() == 0 {
+    cb(None, "unexpected")
+    return
+  }
+  self.qc.pending_clips.set(key, cb)
+  let arr : Array[Byte] = []
+  for i in 0..<audio.length() {
+    arr.push(audio[i])
+  }
+  (self.ports.dispatch)(comma_core::CoreCmd::TranscribeQuickChatClip(key, arr.to_imm(), wait_for_slot))
+  self.sync()
+}
+
+///|
+/// Cancels any pending Quick Chat dictation ticket or clip callbacks (called when a dictation session stops).
+/// Evicts settled tickets immediately, cancels pending tickets in `Core` (so late responses are discarded), and
+/// tracks cancelled pending IDs so any late completion is drained on the next sync without leaking callbacks.
+pub fn Bridge::cancel_quick_chat_dictation(self : Bridge) -> Unit {
+  for k in self.qc.pending_tickets.keys() {
+    match self.ports.core.take_quick_chat_ticket(k) {
+      Some(comma_core::QuickChatTicketStatus::TicketPending) => {
+        self.ports.core.cancel_quick_chat_ticket(k)
+        self.qc.cancelled_tickets.set(k, true)
+      }
+      _ => ()
+    }
+  }
+  self.qc.pending_tickets.clear()
+  self.qc.pending_clips.clear()
+}
+
+fn Bridge::quick_chat_effect(self : Bridge, fx : comma_app_state::QuickChatFx) -> Unit {
+  let send = self.ports.dispatch
+  match fx {
+    comma_app_state::QuickChatFx::PrepareMessage(ws, crid, text) => {
+      self.qc.pending_sends.set(crid, true)
+      send(comma_core::CoreCmd::QuickChatPrepare(ws, crid, text))
+    }
+    comma_app_state::QuickChatFx::SendMessage(ws, crid, text) => {
+      self.qc.pending_sends.set(crid, true)
+      send(comma_core::CoreCmd::QuickChatSend(ws, crid, text))
+    }
+    comma_app_state::QuickChatFx::SendMessageAfterUploads(ws, crid, text, files) => {
+      self.qc.pending_sends.set(crid, true)
+      let out : Array[(String, String, String)] = []
+      let claimed_keys : Array[String] = []
+      for f in files {
+        let resolved_key = match self.qc.prep_aliases.get(f.upload_key) {
+          Some(ak) if ak != "" => ak
+          _ => f.upload_key
+        }
+        if resolved_key != "" {
+          claimed_keys.push(resolved_key)
+          match self.more.file_kept(resolved_key) {
+            Some(kf) => self.qc.claimed_files.set(resolved_key, KeptFile::{ ..kf, workspace_id: if kf.workspace_id != "" { kf.workspace_id } else { ws } })
+            None => ()
+          }
+        }
+        out.push((f.name, resolved_key, f.ready_path))
+      }
+      if claimed_keys.length() > 0 {
+        self.qc.claimed_by_send.set(crid, claimed_keys)
+      }
+      send(comma_core::CoreCmd::QuickChatSendAfterUploads(ws, crid, text, out.to_imm()))
+    }
+    comma_app_state::QuickChatFx::ClearStaged(ws, claimed_keys) => {
+      let resolved_claimed : Array[String] = []
+      if claimed_keys.length() > 0 {
+        for k in claimed_keys {
+          resolved_claimed.push(k)
+          match self.qc.prep_aliases.get(k) {
+            Some(ak) if ak != "" => resolved_claimed.push(ak)
+            _ => ()
+          }
+        }
+        comma_app::claim_preparing_keys(resolved_claimed)
+      }
+      if ws == "" {
+        // Global reset (sign-out / account switch): clear all Quick Chat workspace buckets.
+        if claimed_keys.length() == 0 {
+          let unclaimed = comma_app::preparing_keys_with_prefix(comma_app_state::quick_chat_thread_prefix)
+          if unclaimed.length() > 0 {
+            comma_app::cancel_preparing_keys(unclaimed)
+          }
+        }
+        let paste_keys : Array[String] = []
+        for t in self.more.attachments.by {
+          if comma_app_state::quick_chat_thread_workspace(t.0).is_some() {
+            for it in t.1.items {
+              paste_keys.push(it.key)
+            }
+          }
+        }
+        for k in paste_keys {
+          self.remove_attachment(k)
+        }
+        let picked_ids : Array[Int] = []
+        for a in signals::untracked(fn() { self.model.ui.attachments.get() }) {
+          if comma_app_state::quick_chat_thread_workspace(a.thread).is_some() {
+            picked_ids.push(a.id)
+          }
+        }
+        for id in picked_ids {
+          self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RemoveAttachment(id)))
+        }
+        self.qc.prep_aliases.clear()
+        self.qc.claimed_files.clear()
+        self.qc.claimed_by_send.clear()
+      } else {
+        // Single-workspace scoped cleanup: touch ONLY `"__quick_chat__:" + ws` (and only `claimed_keys` when specified),
+        // preserving every other workspace's staged attachments, kept bytes, and preparing aliases intact.
+        let target_thr = comma_app_state::quick_chat_thread_for(ws)
+        let filter_claimed = resolved_claimed.length() > 0
+        if !filter_claimed {
+          let unclaimed = comma_app::preparing_keys_for(target_thr)
+          if unclaimed.length() > 0 {
+            comma_app::cancel_preparing_keys(unclaimed)
+          }
+        }
+        let paste_keys : Array[String] = []
+        for it in self.more.attachments.of(target_thr).items {
+          if !filter_claimed || resolved_claimed.contains(it.key) {
+            paste_keys.push(it.key)
+          }
+        }
+        for k in paste_keys {
+          self.remove_attachment(k)
+        }
+        let picked_ids : Array[Int] = []
+        let picked_keys : Array[String] = []
+        for a in signals::untracked(fn() { self.model.ui.attachments.get() }) {
+          if a.thread == target_thr {
+            let pk = comma_app_state::picked_key(a.id)
+            if !filter_claimed || resolved_claimed.contains(pk) {
+              picked_ids.push(a.id)
+              picked_keys.push(pk)
+            }
+          }
+        }
+        for id in picked_ids {
+          self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::RemoveAttachment(id)))
+        }
+        for k in resolved_claimed {
+          self.model.forget_attachment_order(k)
+        }
+        let alias_keys = self.qc.prep_aliases.keys()
+        for ak in alias_keys {
+          let target = self.qc.prep_aliases.get(ak).unwrap_or("")
+          if resolved_claimed.contains(ak) ||
+             resolved_claimed.contains(target) ||
+             paste_keys.contains(target) ||
+             picked_keys.contains(target) {
+            self.qc.prep_aliases.remove(ak)
+          }
+        }
+      }
+      if self.more.attachments != self.wire.attachments {
+        self.wire.attachments = self.more.attachments
+        self.fed(comma_app_state::MoreFeed::Attachments(self.more.attachments))
+      }
+    }
+    comma_app_state::QuickChatFx::RestoreStaged(ws, files) => {
+      if ws != "" && files.length() > 0 {
+        let thr = comma_app_state::quick_chat_thread_for(ws)
+        let items : Array[comma_app_state::DraftAttachment] = []
+        for f in files {
+          if f.ready_path != "" && f.error == "" {
+            self.qc.restore_seq = self.qc.restore_seq + 1
+            let key = "qc-restored-" + self.qc.restore_seq.to_string()
+            let _ = self.model.note_attachment_order(key)
+            items.push(comma_app_state::DraftAttachment::{
+              key,
+              name: f.name,
+              size: 1L,
+              pasted: false,
+              status: comma_app_state::AttachmentStatus::Uploaded(f.ready_path),
+            })
+          } else {
+            let key = if f.upload_key != "" {
+              f.upload_key
+            } else {
+              self.qc.restore_seq = self.qc.restore_seq + 1
+              "qc-restored-" + self.qc.restore_seq.to_string()
+            }
+            let _ = self.model.note_attachment_order(key)
+            let mut size = 1L
+            match self.qc.claimed_files.get(key) {
+              Some(kf) => {
+                size = if kf.size > 0L { kf.size } else { 1L }
+                if self.more.file_kept(key).is_none() {
+                  self.more.kept.push(KeptFile::{ ..kf, workspace_id: if kf.workspace_id != "" { kf.workspace_id } else { ws } })
+                }
+                self.qc.claimed_files.remove(key)
+              }
+              None => ()
+            }
+            let status = if f.error != "" {
+              comma_app_state::AttachmentStatus::AttachFailed(f.error)
+            } else {
+              comma_app_state::AttachmentStatus::Uploading
+            }
+            items.push(comma_app_state::DraftAttachment::{
+              key,
+              name: f.name,
+              size,
+              pasted: false,
+              status,
+            })
+          }
+        }
+        self.more.attachments = self.more.attachments.with(thr, comma_app_state::Attachments::{ items, refused: None })
+        self.wire.attachments = self.more.attachments
+        self.model.restore_quick_chat_attachments(self.more.attachments)
+        self.keep_files()
+      }
+    }
+    comma_app_state::QuickChatFx::FailPreparation(ws, crid) => {
+      self.qc.pending_sends.remove(crid)
+      send(comma_core::CoreCmd::QuickChatFailPreparation(ws, crid))
+    }
+    comma_app_state::QuickChatFx::DismissFailedInHome(ws, crid) => {
+      self.qc.pending_sends.remove(crid)
+      self.qc.release_claimed_for(crid)
+      send(comma_core::CoreCmd::QuickChatDismissFailed(ws, crid))
+    }
+    comma_app_state::QuickChatFx::StartMic(_)
+    | comma_app_state::QuickChatFx::FinishMic(_, _, _)
+    | comma_app_state::QuickChatFx::StopMic
+    | comma_app_state::QuickChatFx::DismissOverlay(_)
+    | comma_app_state::QuickChatFx::ResetSession =>
+      match self.qc.on_fx {
+        Some(f) => f(fx)
+        None => (self.shell)(comma_app_state::Effect::QuickChat(fx))
+      }
+  }
+}
+
+fn Bridge::quick_chat_from_core(self : Bridge) -> Unit {
+  let v = self.ports.core.version_quick_chat()
+  if v == self.qc.ver_seen {
+    return
+  }
+  self.qc.ver_seen = v
+  let send_keys = self.qc.pending_sends.keys()
+  let qc_st = signals::untracked(fn() { self.model.quick_chat.state.get() })
+  if qc_st.kept_draft_retry_request_id != "" && !send_keys.contains(qc_st.kept_draft_retry_request_id) {
+    send_keys.push(qc_st.kept_draft_retry_request_id)
+  }
+  if qc_st.kept_draft_superseded_request_id != "" && !send_keys.contains(qc_st.kept_draft_superseded_request_id) {
+    send_keys.push(qc_st.kept_draft_superseded_request_id)
+  }
+  if qc_st.restored_from_id != "" && !send_keys.contains(qc_st.restored_from_id) {
+    send_keys.push(qc_st.restored_from_id)
+  }
+  for crid in send_keys {
+    match self.ports.core.quick_chat_send_status(crid) {
+      Some(comma_core::QuickChatSendStatus::QuickChatSent(_, _, _, _)) => {
+        self.qc.pending_sends.remove(crid)
+        self.qc.release_claimed_for(crid)
+        self.ports.core.forget_quick_chat_send(crid)
+        self.model_do(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendResult(crid, true, "")))
+      }
+      Some(comma_core::QuickChatSendStatus::QuickChatFailed(_, code, _msg)) => {
+        self.qc.pending_sends.remove(crid)
+        let core_files = self.ports.core.quick_chat_send_files(crid)
+        let restored_files : Array[comma_app_state::QuickChatRestoredFile] = []
+        for f in core_files {
+          restored_files.push(comma_app_state::QuickChatRestoredFile::{
+            name: f.name,
+            upload_key: f.upload_key,
+            ready_path: f.ready_path,
+            error: f.error,
+          })
+        }
+        self.ports.core.forget_quick_chat_send(crid)
+        if restored_files.length() > 0 {
+          self.model_do(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendFailedWithFiles(crid, code, restored_files)))
+        } else {
+          self.model_do(comma_app_state::AppAction::QuickChat(comma_app_state::QuickChatAct::SendResult(crid, false, code)))
+        }
+        self.qc.release_claimed_for(crid)
+        self.model_do(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::Notify(
+          comma_app::msg(qc_error_key(code)),
+          "",
+          comma_app_state::NoticeTone::NoticeFailed,
+        )))
+      }
+      _ => ()
+    }
+  }
+  let ticket_keys = self.qc.pending_tickets.keys()
+  for req_id in ticket_keys {
+    match self.ports.core.take_quick_chat_ticket(req_id) {
+      Some(comma_core::QuickChatTicketStatus::TicketReady(t)) =>
+        match self.qc.pending_tickets.get(req_id) {
+          Some(cb) => {
+            self.qc.pending_tickets.remove(req_id)
+            cb(Some(t), "")
+          }
+          None => ()
+        }
+      Some(comma_core::QuickChatTicketStatus::TicketFailed(why)) =>
+        match self.qc.pending_tickets.get(req_id) {
+          Some(cb) => {
+            self.qc.pending_tickets.remove(req_id)
+            cb(None, why)
+          }
+          None => ()
+        }
+      _ => ()
+    }
+  }
+  for req_id in self.qc.cancelled_tickets.keys() {
+    match self.ports.core.take_quick_chat_ticket(req_id) {
+      Some(comma_core::QuickChatTicketStatus::TicketPending) => ()
+      _ => self.qc.cancelled_tickets.remove(req_id)
+    }
+  }
+  let clip_keys = self.qc.pending_clips.keys()
+  for key in clip_keys {
+    match self.ports.core.dictation_transcript(key) {
+      Some(comma_core::DictationTranscript::Transcribed(text)) =>
+        match self.qc.pending_clips.get(key) {
+          Some(cb) => {
+            self.qc.pending_clips.remove(key)
+            cb(Some(text), "")
+          }
+          None => ()
+        }
+      Some(comma_core::DictationTranscript::TranscribeFailed(why)) =>
+        match self.qc.pending_clips.get(key) {
+          Some(cb) => {
+            self.qc.pending_clips.remove(key)
+            cb(None, why)
+          }
+          None => ()
+        }
+      _ => ()
+    }
+  }
+}
+
+fn Bridge::forget_quick_chat(self : Bridge) -> Unit {
+  self.qc.ver_seen = -1
+  self.qc.pending_sends.clear()
+  self.qc.cancelled_tickets.clear()
+  self.qc.prep_aliases.clear()
+  self.qc.claimed_files.clear()
+  self.qc.claimed_by_send.clear()
+  let ticket_keys = self.qc.pending_tickets.keys()
+  for k in ticket_keys {
+    self.ports.core.cancel_quick_chat_ticket(k)
+    match self.qc.pending_tickets.get(k) {
+      Some(cb) => {
+        self.qc.pending_tickets.remove(k)
+        cb(None, "signed_out")
+      }
+      None => ()
+    }
+  }
+  let clip_keys = self.qc.pending_clips.keys()
+  for k in clip_keys {
+    match self.qc.pending_clips.get(k) {
+      Some(cb) => {
+        self.qc.pending_clips.remove(k)
+        cb(None, "signed_out")
+      }
+      None => ()
+    }
+  }
+  match self.qc.on_fx {
+    Some(f) => f(comma_app_state::QuickChatFx::ResetSession)
+    None => (self.shell)(comma_app_state::Effect::QuickChat(comma_app_state::QuickChatFx::ResetSession))
+  }
+}

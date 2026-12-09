@@ -40,12 +40,19 @@ defmodule SalixIM.MailInteraction do
   # interactive agent cards (login, vault/secret approval, sign-in, device
   # grant) so active agent work neither starves nor is starved by external
   # inbox mail/Slack/GitHub traffic or email OTP limits.
+  # A pre-meeting brief (`"pool" => "prep"`, with `prep` true in the stored
+  # assessment) spends its own unspaced pool so product insights in `signal`
+  # never starve meeting prep and back-to-back meetings can all receive briefs.
   @window_ms 24 * 60 * 60 * 1000
+  # Short TTL for an in-flight automatic handoff reservation before the Router
+  # commits `notify`, `quiet`, `handled`, `snooze`, or `failed`.
+  @inflight_ttl_ms 90 * 1000
   # Each entry specifies {persisted metadata field, minimum spacing in ms, daily cap}.
   @budgets %{
     ordinary: %{handoff: {"sent_at", 0, 12}, notification: {"notified_at", 30 * 60 * 1000, 5}},
     reserve: %{handoff: {"reserve_sent_at", 0, 6}, notification: {"reserve_notified_at", 0, 4}},
     code: %{handoff: {"code_sent_at", 0, 6}, notification: {"code_notified_at", 0, 6}},
+    prep: %{handoff: {"prep_sent_at", 0, 12}, notification: {"prep_notified_at", 0, 8}},
     signal: %{
       handoff: {"signal_sent_at", 0, 4},
       notification: {"signal_notified_at", 2 * 60 * 60 * 1000, 2}
@@ -199,6 +206,38 @@ defmodule SalixIM.MailInteraction do
     do: budget(conversation, owner, budget_for(:code, kind), now, false)
 
   @doc """
+  The pre-meeting prep pool of `:handoff` or `:notification`, in the shape of
+  `automatic_budget/4`: what a `meeting_prep` brief (`pool` `"prep"`, with
+  `prep` true in the stored assessment) spends instead of `signal`, `ordinary`,
+  or `reserve`.
+  """
+  def prep_budget(conversation, owner, kind, now),
+    do: budget(conversation, owner, budget_for(:prep, kind), now, false)
+
+  @doc """
+  The notification budget checked when admitting an automatic handoff into
+  `pool`, including active short-TTL in-flight reservations from other matters
+  awaiting a Router decision (`exclude_key` prevents a matter from blocking
+  itself).
+  """
+  def handoff_notification_budget(conversation, owner, pool, now, exclude_key \\ nil) do
+    pool_atom =
+      case pool do
+        atom when is_atom(atom) and is_map_key(@budgets, atom) -> atom
+        "code" -> :code
+        "prep" -> :prep
+        "signal" -> :signal
+        "reserve" -> :reserve
+        "agent" -> :agent
+        "agent_code" -> :agent_code
+        _ -> :ordinary
+      end
+
+    handoff_notification_selection(conversation, owner, now, pool_atom, exclude_key)
+    |> elem(1)
+  end
+
+  @doc """
   The signal pool of `:handoff` or `:notification`, in the shape of
   `automatic_budget/4`: what a non-obligation proactive insight (`pool`
   `"signal"`, with `signal` true in the stored assessment) spends instead of
@@ -234,7 +273,7 @@ defmodule SalixIM.MailInteraction do
   lands inside the action window or cannot be undone and names no time.
   """
   def reserve_eligible?(assessment, now) when is_map(assessment) do
-    with false <- assessment["signal"] == true,
+    with false <- assessment["signal"] == true or assessment["prep"] == true,
          "act" <- assessment["role"],
          cost when is_binary(cost) and cost != "" <- assessment["cost"] do
       case DateTime.from_iso8601(assessment["due"] || "") do
@@ -323,6 +362,94 @@ defmodule SalixIM.MailInteraction do
     end
   end
 
+  defp handoff_notification_selection(conversation, owner, now, :reserve, exclude_key) do
+    ordinary = budget_for(:ordinary, :notification)
+
+    case budget_with_inflight(conversation, owner, ordinary, now, true, exclude_key) do
+      {:open, _} = open ->
+        {ordinary, open}
+
+      {:closed, ordinary_at} ->
+        reserve = budget_for(:reserve, :notification)
+
+        case budget_with_inflight(conversation, owner, reserve, now, false, exclude_key) do
+          {:open, _} = open -> {reserve, open}
+          {:closed, reserve_at} -> {reserve, {:closed, min(ordinary_at, reserve_at)}}
+        end
+    end
+  end
+
+  defp handoff_notification_selection(conversation, owner, now, pool, exclude_key) do
+    selected = budget_for(pool, :notification)
+    {selected, budget_with_inflight(conversation, owner, selected, now, false, exclude_key)}
+  end
+
+  defp budget_with_inflight(
+         conversation,
+         owner,
+         {field, spacing, limit},
+         now,
+         skip_spacing,
+         exclude_key
+       ) do
+    spacing = if skip_spacing, do: 0, else: spacing
+    persisted = spends(conversation, owner, field, now)
+    inflight = inflight_spends(conversation, owner, field, now, exclude_key)
+    total = length(persisted) + length(inflight)
+
+    cap_reopen =
+      if total >= limit do
+        (Enum.map(persisted, &(&1 + @window_ms)) ++ Enum.map(inflight, &(&1 + @inflight_ttl_ms)))
+        |> Enum.sort()
+        |> Enum.at(total - limit)
+      end
+
+    spacing_reopen =
+      if spacing > 0 do
+        persisted_until =
+          case persisted do
+            [latest | _] when now - latest < spacing -> latest + spacing
+            _ -> nil
+          end
+
+        inflight_until =
+          case inflight do
+            [latest | _] when now - latest < spacing ->
+              min(latest + spacing, latest + @inflight_ttl_ms)
+
+            _ ->
+              nil
+          end
+
+        max_present(persisted_until, inflight_until)
+      end
+
+    case max_present(cap_reopen, spacing_reopen) do
+      nil -> {:open, limit - total}
+      reopen_at -> {:closed, reopen_at}
+    end
+  end
+
+  defp max_present(nil, other), do: other
+  defp max_present(other, nil), do: other
+  defp max_present(a, b), do: max(a, b)
+
+  # Newest first, only active in-flight reservations inside `@inflight_ttl_ms`.
+  defp inflight_spends(conversation, owner, field, now, exclude_key) do
+    case get_in(conversation, ["metadata", "proactive", owner, "inflight", field]) do
+      %{} = map ->
+        for {k, ts} <- map,
+            k != exclude_key,
+            is_integer(ts) and now - ts < @inflight_ttl_ms do
+          ts
+        end
+        |> Enum.sort(:desc)
+
+      _ ->
+        []
+    end
+  end
+
   # Newest first, only spends inside the window. Other owners' values stay.
   defp spends(conversation, owner, field, now) do
     (get_in(conversation, ["metadata", "proactive", owner, field]) || [])
@@ -331,13 +458,74 @@ defmodule SalixIM.MailInteraction do
   end
 
   defp record_spend(conversation, owner, {field, _spacing, limit}, now) do
+    update_owner_proactive(conversation, owner, fn owner_map ->
+      sent = Enum.take([now | spends(conversation, owner, field, now)], limit)
+      Map.put(owner_map, field, sent)
+    end)
+  end
+
+  defp record_inflight(conversation, owner, {notif_field, _spacing, _limit}, key, now) do
+    update_owner_proactive(conversation, owner, fn owner_map ->
+      inflight =
+        owner_map
+        |> Map.get("inflight")
+        |> prune_inflight(now, key)
+        |> Map.update(notif_field, %{key => now}, &Map.put(&1, key, now))
+
+      Map.put(owner_map, "inflight", inflight)
+    end)
+  end
+
+  defp clear_inflight(conversation, owner, key, now) do
+    case get_in(conversation, ["metadata", "proactive", owner, "inflight"]) do
+      %{} = raw ->
+        pruned = prune_inflight(raw, now, key)
+
+        if pruned == raw do
+          conversation
+        else
+          update_owner_proactive(conversation, owner, fn owner_map ->
+            if map_size(pruned) == 0,
+              do: Map.delete(owner_map, "inflight"),
+              else: Map.put(owner_map, "inflight", pruned)
+          end)
+        end
+
+      _ ->
+        conversation
+    end
+  end
+
+  defp prune_inflight(%{} = inflight, now, drop_key) do
+    inflight
+    |> Enum.reduce(%{}, fn {field, entries}, acc ->
+      kept =
+        case entries do
+          %{} = map ->
+            for {k, ts} <- map,
+                k != drop_key,
+                is_integer(ts) and now - ts < @inflight_ttl_ms,
+                into: %{} do
+              {k, ts}
+            end
+
+          _ ->
+            %{}
+        end
+
+      if map_size(kept) == 0, do: acc, else: Map.put(acc, field, kept)
+    end)
+  end
+
+  defp prune_inflight(_other, _now, _drop_key), do: %{}
+
+  defp update_owner_proactive(conversation, owner, fun) do
     owners = get_in(conversation, ["metadata", "proactive"]) || %{}
 
     if map_size(owners) >= 16 and not Map.has_key?(owners, owner) do
       {:error, :mail_tracking_capacity}
     else
-      sent = Enum.take([now | spends(conversation, owner, field, now)], limit)
-      put_owner(conversation, owners, owner, Map.put(owners[owner] || %{}, field, sent))
+      put_owner(conversation, owners, owner, fun.(owners[owner] || %{}))
     end
   end
 
@@ -357,15 +545,45 @@ defmodule SalixIM.MailInteraction do
           if next == current do
             updated
           else
-            case automatic_charge(conversation, owner, command, current, now) do
-              {_kind, selected, _status} -> record_spend(updated, owner, selected, now)
-              nil -> updated
-            end
+            apply_proactive_accounting(updated, conversation, owner, command, current, now)
           end
         end
 
       error ->
         error
+    end
+  end
+
+  defp apply_proactive_accounting(updated, conversation, owner, command, current, now) do
+    key = command["key"]
+
+    case automatic_charge(conversation, owner, command, current, now) do
+      {:direct_home, selected, notif_selected} ->
+        with %{} = spent <- record_spend(updated, owner, selected, now),
+             %{} = spent <- record_spend(spent, owner, notif_selected, now) do
+          clear_inflight(spent, owner, key, now)
+        end
+
+      {:handoff, selected, _status, notif_selected} ->
+        with %{} = spent <- record_spend(updated, owner, selected, now) do
+          if is_tuple(notif_selected) do
+            record_inflight(spent, owner, notif_selected, key, now)
+          else
+            clear_inflight(spent, owner, key, now)
+          end
+        end
+
+      {:notification, selected, _status} ->
+        with %{} = spent <- record_spend(updated, owner, selected, now) do
+          clear_inflight(spent, owner, key, now)
+        end
+
+      nil ->
+        if command["action"] in ~w(quiet handled snooze failed close_advice present) do
+          clear_inflight(updated, owner, key, now)
+        else
+          updated
+        end
     end
   end
 
@@ -377,6 +595,10 @@ defmodule SalixIM.MailInteraction do
   # A code spends the code pool only when its stored assessment says it is one.
   defp code?(value),
     do: value["pool"] == "code" and get_in(value, ["assessment", "code"]) == true
+
+  # A pre-meeting brief spends the prep pool only when its stored assessment says it is one.
+  defp prep?(value),
+    do: value["pool"] == "prep" and get_in(value, ["assessment", "prep"]) == true
 
   # A signal spends the signal pool only when its stored assessment says it is one.
   defp signal?(value),
@@ -422,10 +644,43 @@ defmodule SalixIM.MailInteraction do
   defp automatic_charge(conversation, owner, command, current, now) do
     cond do
       automatic_present?(command) ->
-        {selected, status} =
-          budget_selection(conversation, owner, :handoff, now, budget_pool(command, current, now))
+        pool = budget_pool(command, current, now)
+        {selected, handoff_status} = budget_selection(conversation, owner, :handoff, now, pool)
 
-        {:handoff, selected, status}
+        cond do
+          is_map(command["direct_home"]) and pool in [:agent, :agent_code] ->
+            {:handoff, selected, handoff_status, nil}
+
+          is_map(command["direct_home"]) ->
+            {notif_selected, notif_status} =
+              handoff_notification_selection(conversation, owner, now, pool, command["key"])
+
+            case {handoff_status, notif_status} do
+              {{:closed, _}, _} ->
+                {:handoff, selected, handoff_status, nil}
+
+              {_, {:closed, _}} ->
+                {:notification, notif_selected, notif_status}
+
+              _ ->
+                {:direct_home, selected, notif_selected}
+            end
+
+          true ->
+            {notif_selected, notif_status} =
+              handoff_notification_selection(conversation, owner, now, pool, command["key"])
+
+            case {handoff_status, notif_status} do
+              {{:closed, _}, _} ->
+                {:handoff, selected, handoff_status, nil}
+
+              {_, {:closed, _}} ->
+                {:notification, notif_selected, notif_status}
+
+              _ ->
+                {:handoff, selected, handoff_status, notif_selected}
+            end
+        end
 
       automatic_notify?(command, current) ->
         {selected, status} =
@@ -449,6 +704,7 @@ defmodule SalixIM.MailInteraction do
       agent_code?(value, current) -> :agent_code
       agent?(value, current) -> :agent
       code?(value) -> :code
+      prep?(value) -> :prep
       signal?(value) -> :signal
       reserve?(value, now) -> :reserve
       true -> :ordinary
@@ -457,7 +713,7 @@ defmodule SalixIM.MailInteraction do
 
   defp automatic_budget_error(conversation, owner, command, current, now) do
     case automatic_charge(conversation, owner, command, current, now) do
-      {:handoff, _selected, {:closed, _}} ->
+      {:handoff, _selected, {:closed, _}, _notif} ->
         {:error, :proactive_budget_exhausted}
 
       {:notification, _selected, {:closed, _}} ->
@@ -678,7 +934,9 @@ defmodule SalixIM.MailInteraction do
               action == "present" and is_map(command["direct_home"]) ->
                 %{
                   "decision" => "notify",
-                  "reason" => "direct_station_task",
+                  "reason" =>
+                    clip_text(command["direct_home"]["reason"], @max_reason_chars) ||
+                      "direct_station_task",
                   "decided_at" => now
                 }
 
@@ -1059,7 +1317,7 @@ defmodule SalixIM.MailInteraction do
   defp compact_assessment(%{} = assessment, :stale) do
     kept =
       assessment
-      |> Map.take(["code", "signal"])
+      |> Map.take(["code", "signal", "prep"])
       |> Enum.filter(fn {_k, v} -> v == true end)
       |> Map.new()
 
@@ -1069,7 +1327,7 @@ defmodule SalixIM.MailInteraction do
   defp compact_assessment(%{} = assessment, :terminal_recent) do
     kept =
       assessment
-      |> Map.take(["code", "signal"])
+      |> Map.take(["code", "signal", "prep"])
       |> Enum.filter(fn {_k, v} -> v == true end)
       |> Map.new()
       |> then(fn map ->

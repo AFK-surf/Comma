@@ -1305,6 +1305,62 @@ describe("TaskWorkspace", () => {
     expect(onCreateTask).not.toHaveBeenCalled();
     expect(screen.getByRole("textbox", { name: "Inline prompt" })).toHaveFocus();
   });
+
+  it("clears uncontrolled Split selection when the selected task leaves the list", async () => {
+    const user = userEvent.setup();
+    const task = taskFixture({ id: "task_1", title: "Archive me" });
+    const { rerender } = render(
+      <TaskWorkspace
+        initialView="inbox"
+        renderInboxDetail={(selected) => (
+          <div data-testid={`custom-inbox-detail-${selected.id}`}>{selected.title}</div>
+        )}
+        renderInboxEmpty={() => (
+          <div data-testid="empty-new-task">Start a new task</div>
+        )}
+        tasks={[task]}
+      />
+    );
+
+    await user.click(
+      within(screen.getByTestId("tasks-inbox-rail")).getByRole("button", {
+        name: "Archive me",
+      })
+    );
+    expect(screen.getByTestId("custom-inbox-detail-task_1")).toBeInTheDocument();
+
+    // Task leaves the list (archived): returns to the empty New Task panel.
+    rerender(
+      <TaskWorkspace
+        initialView="inbox"
+        renderInboxDetail={(selected) => (
+          <div data-testid={`custom-inbox-detail-${selected.id}`}>{selected.title}</div>
+        )}
+        renderInboxEmpty={() => (
+          <div data-testid="empty-new-task">Start a new task</div>
+        )}
+        tasks={[]}
+      />
+    );
+    expect(screen.queryByTestId("custom-inbox-detail-task_1")).toBeNull();
+    expect(screen.getByTestId("empty-new-task")).toBeInTheDocument();
+
+    // If the task later returns (unarchived), it stays unselected.
+    rerender(
+      <TaskWorkspace
+        initialView="inbox"
+        renderInboxDetail={(selected) => (
+          <div data-testid={`custom-inbox-detail-${selected.id}`}>{selected.title}</div>
+        )}
+        renderInboxEmpty={() => (
+          <div data-testid="empty-new-task">Start a new task</div>
+        )}
+        tasks={[task]}
+      />
+    );
+    expect(screen.queryByTestId("custom-inbox-detail-task_1")).toBeNull();
+    expect(screen.getByTestId("empty-new-task")).toBeInTheDocument();
+  });
 });
 
 /** A board card by its title. */

@@ -40,7 +40,7 @@ test "drive: 10 MiB size cap pre-flight, 5-page task-files cap, and workspace sw
   let _ = h.stream_accept("/v1/comma/groups/g_1/conversations/events", 200, "")
 
   h.cmd(CoreCmd::OpenDrive)
-  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"huge.bin\",\"name\":\"huge.bin\",\"kind\":\"file\",\"size\":10000001,\"modified_at\":1}],\"truncated\":false}"), "tree")
+  debug_assert(h.respond("GET", "/v1/comma/groups/g_1/drive/tree", 200, "{\"entries\":[{\"path\":\"huge.bin\",\"name\":\"huge.bin\",\"kind\":\"file\",\"size\":52428801,\"modified_at\":1}],\"truncated\":false}"), "tree")
   // Task files with endless next_cursor stops cleanly after TASK_FILES_MAX_PAGES (5).
   let mut pages = 0
   while h.respond("GET", "/v1/comma/groups/g_1/task-files", 200, "{\"data\":[],\"next_cursor\":\"c_" + pages.to_string() + "\"}") {
@@ -48,9 +48,9 @@ test "drive: 10 MiB size cap pre-flight, 5-page task-files cap, and workspace sw
   }
   debug_assert(pages == 5 && !h.core.drive().loading, "task-files capped at 5 pages: " + pages.to_string())
 
-  // > 10 MiB file fails pre-flight without HTTP GET.
+  // > 50 MiB file fails pre-flight without HTTP GET (cap raised from 10 MB to 50 MiB for Organization Drive).
   h.cmd(CoreCmd::ReadDriveFile("synch:comma-drive:huge.bin"))
-  debug_assert(dm_count(h, "GET", "/v1/comma/groups/g_1/drive/file") == 0, "no HTTP GET for >10MB file")
+  debug_assert(dm_count(h, "GET", "/v1/comma/groups/g_1/drive/file") == 0, "no HTTP GET for >50MiB file")
   debug_assert(match h.core.drive_read("synch:comma-drive:huge.bin") { Some(DriveRead::ReadFailed(c)) => c == "too_large"; _ => false }, "too_large")
 
   // Workspace switch clears previous files and ignores stale responses from old workspace.

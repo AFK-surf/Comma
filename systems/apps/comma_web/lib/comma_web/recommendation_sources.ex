@@ -66,10 +66,13 @@ defmodule CommaWeb.RecommendationSources do
        ) do
     case Salix.Composio.list_all_group_connected_accounts(tenant_id, group_id) do
       {:ok, accounts} when is_list(accounts) ->
+        excluded = Comma.Recommendations.excluded_composio_accounts(workspace["id"], user_id)
+
         usable =
           accounts
           |> Enum.filter(&(&1["user_id"] == group_id))
           |> Enum.flat_map(&usable_composio_account/1)
+          |> Enum.reject(&MapSet.member?(excluded, &1.id))
 
         bindings =
           workspace

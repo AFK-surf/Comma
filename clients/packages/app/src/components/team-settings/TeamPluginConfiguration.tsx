@@ -22,13 +22,19 @@ export function TeamPluginConfiguration({
     pluginId: plugin.id,
     workspaceId: workspace,
   });
-  const reauthorize = (connectionId: string, bindingId?: string) => {
+  const reauthorize = (
+    connectionId: string,
+    bindingId?: string,
+    options?: { mode?: "add" | "repair"; accountId?: string }
+  ) => {
     personalSources.cancel();
     void install.reauthorize({
       pluginId: plugin.id,
       workspaceId: workspace,
       connectionId,
       ...(bindingId ? { bindingId } : {}),
+      ...(options?.mode ? { mode: options.mode } : {}),
+      ...(options?.accountId ? { accountId: options.accountId } : {}),
     });
   };
 

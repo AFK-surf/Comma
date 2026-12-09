@@ -37,6 +37,14 @@ defmodule CommaWeb.HomeMail do
            "notification" =>
              budget(MailInteraction.reserve_budget(conversation, user["id"], :notification, now))
          },
+         # Dedicated unspaced budget for pre-meeting prep (`pool` "prep"),
+         # isolated from `signal` insights, obligation reminders, and reserve.
+         "prep_budget" => %{
+           "handoff" =>
+             budget(MailInteraction.prep_budget(conversation, user["id"], :handoff, now)),
+           "notification" =>
+             budget(MailInteraction.prep_budget(conversation, user["id"], :notification, now))
+         },
          # Dedicated strict budget for non-obligation high-signal insights
          # (`pool` "signal"), isolated from obligation reminders and reserve.
          "signal_budget" => %{
@@ -70,7 +78,7 @@ defmodule CommaWeb.HomeMail do
          # The owner's virtual notebook in Drive's System Files, when sole member.
          "notebook" => CommaWeb.ProactiveNotebook.locate(workspace, user["id"])
        }
-       |> Map.merge(CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"]))}
+       |> Map.merge(CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"], decide_ctx: ctx))}
     end
   end
 

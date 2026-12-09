@@ -199,6 +199,7 @@ defmodule SalixIM.DreamingSkillCardsTest do
       assert_received {:open_api, "POST", ["im", "v1", "messages"], body}
       assert body["receive_id"] == "ou_owner"
       card = Jason.decode!(body["content"])
+      assert card["header"]["template"] == "violet"
       text = Jason.encode!(card)
       assert text =~ "weekly-recap"
       assert text =~ "Sales"
@@ -281,6 +282,7 @@ defmodule SalixIM.DreamingSkillCardsTest do
         assert {:ok, %{"toast" => %{"type" => "success"}, "card" => %{"data" => card}}} =
                  deliver.(provider, connect, press("ou_owner", "approve"))
 
+        assert card["header"]["template"] == "green"
         assert Jason.encode!(card) =~ "ou_owner"
         assert_received {:decide, request}
 
@@ -317,6 +319,54 @@ defmodule SalixIM.DreamingSkillCardsTest do
                socket(provider, connect, press("ou_demoted", "approve"))
 
       refute Map.has_key?(refused, "card")
+    end
+
+    @tag provider: provider
+    test "#{provider}: rejected, revoked, and expired cards turn grey on press and update", %{
+      connect: connect,
+      provider: provider
+    } do
+      for status <- ~w(rejected revoked expired) do
+        view = Map.merge(@view, %{"status" => status, "decided_by_open_id" => "ou_owner"})
+
+        SystemsRuntime.Test.put_env(
+          :salix_im,
+          :dreaming_test_answer,
+          {:ok,
+           %{
+             "view" => view,
+             "cards" => [
+               %{
+                 "connect_id" => connect["connect_id"],
+                 "message_id" => "om_other",
+                 "decided_by_open_id" => "ou_owner"
+               }
+             ]
+           }}
+        )
+
+        assert {:ok, %{"card" => %{"data" => card}}} =
+                 socket(provider, connect, press("ou_owner", "reject"))
+
+        assert card["header"]["template"] == "grey"
+        assert_received {:decide, _request}
+        assert_received {:open_api, "PATCH", ["im", "v1", "messages", "om_other"], patch_body}
+        assert Jason.decode!(patch_body["content"])["header"]["template"] == "grey"
+      end
+
+      approved = Map.merge(@view, %{"status" => "approved", "decided_by_open_id" => "ou_owner"})
+
+      assert :ok =
+               DreamingSkillCards.update(
+                 connect["tenant_id"],
+                 connect["group_id"],
+                 connect["connect_id"],
+                 "om_api",
+                 approved
+               )
+
+      assert_received {:open_api, "PATCH", ["im", "v1", "messages", "om_api"], patch_body}
+      assert Jason.decode!(patch_body["content"])["header"]["template"] == "green"
     end
   end
 end

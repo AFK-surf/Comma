@@ -51,8 +51,10 @@ const here = dirname(fileURLToPath(import.meta.url));
  * `meeting/tasks.ts` / `meeting/recorder.ts` plus local archive i18n copy, which pushed the bundle to ~1,982 KB.
  * Raised to 2_000_000 for localized meeting archive failure states, reactive locale refresh on `pendingSyncs`,
  * and legacy `group_id` workspace lookup in `meeting/tasks.ts` / `meeting/errors.ts` (~1,990 KB).
+ * Raised to 2_015_000 for Team Workspace Organization Drive upload/delete, cursor pagination, and
+ * failed-upload retry byte budgeting in `drive/index.ts` / `drive/transfers.ts` (~2,002 KB).
  */
-const MAX_BUNDLE_BYTES = 2_000_000;
+const MAX_BUNDLE_BYTES = 2_015_000;
 const dir = mkdtempSync(join(tmpdir(), "comma-mobile-check-"));
 try {
   const script = join(dir, "core.js");

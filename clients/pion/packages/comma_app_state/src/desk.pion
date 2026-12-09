@@ -117,6 +117,8 @@ pub enum PickFor {
   PickSplitNewTask
   // Settings › Profile's avatar (one picture: AppSettingsRoute.tsx's `accept="image/jpeg,image/png,image/webp,image/gif"`).
   PickAvatar
+  // Explicit re-selection of one missing attachment on a failed outgoing message: (conv_id, client_request_id, att_id).
+  PickRebindAttachment(String, String, String)
 }
 
 ///|
@@ -273,7 +275,11 @@ pub enum SurfaceAct {
   ToggleTransfers
   // The picker asked for `PickFor`; what it gave (none: called off).
   AskPick(PickFor)
+  // The picker asked explicitly bound to `thread` (never relying on the active page route when another composer is open).
+  AskPickFor(String, PickFor)
   Picked(PickFor, Array[PickedFile])
+  // Files picked explicitly bound to `thread` (never relying on the route open when the picker resolves).
+  PickedFor(String, PickFor, Array[PickedFile])
   DownloadFile(String)
   // Several files downloaded as one (DriveRoute.tsx `downloadSelected`): the panel opened, one notice for all of them.
   DownloadFiles(Array[String])
@@ -349,12 +355,16 @@ pub enum SurfaceAct {
 pub enum SurfaceFx {
   // The system's file picker (the answer: `SurfaceAct::Picked`).
   PickFiles(PickFor)
+  // The system's file picker explicitly bound to `thread` (the answer: `SurfaceAct::PickedFor`).
+  PickFilesFor(String, PickFor)
   // Files picked to go into Drive at (space, folder): their transfers' ids, in the order picked.
   UploadFiles(String, Array[String], Array[Int])
   // A Drive file to save where the system keeps downloads: the transfer, the file's id and name.
   SaveFile(Int, String, String)
   // Picked files to upload as attachments: their ids, in the order picked.
   UploadAttachments(Array[Int])
+  // Cancel an in-flight picked attachment upload (its attachment id).
+  CancelAttachment(Int)
   // A file's bytes for its preview (an image or an Office document).
   ReadFile(String)
   // Drive's listing read again (`drive.refresh`).
@@ -417,6 +427,9 @@ pub struct SurfaceState {
   router_interact_rev : signals::Signal[Int]
   // Incremented on WorkspaceSwitched / SignedOut so mounted composers clear old workspace text immediately.
   workspace_gen : signals::Signal[Int]
+  // Incremented only on explicit user deck actions (dismiss, handle, snooze, approve) so background
+  // refreshes returning an empty snapshot never trigger the "All caught up" confetti burst.
+  deck_user_act : signals::Signal[Int]
   // Pre-mount / rapid sequential drafts queued for the floating Router composer so none are overwritten.
   draft_queue : Array[String]
   mut serial : Int
@@ -461,6 +474,7 @@ pub fn SurfaceState::new() -> SurfaceState {
     router_focus_req: signals::signal(0),
     router_interact_rev: signals::signal(0),
     workspace_gen: signals::signal(0),
+    deck_user_act: signals::signal(0),
     draft_queue: [],
     serial: 0,
   }
@@ -469,6 +483,10 @@ pub fn SurfaceState::new() -> SurfaceState {
 fn SurfaceState::next(self : SurfaceState) -> Int {
   self.serial = self.serial + 1
   self.serial
+}
+
+fn AppModel::bump_deck_user_act(self : AppModel) -> Unit {
+  self.ui.deck_user_act.set(signals::untracked(fn() { self.ui.deck_user_act.get() }) + 1)
 }
 
 ///|
@@ -703,6 +721,61 @@ fn AppModel::set_transfer(self : AppModel, id : Int, stage : TransferStage) -> U
     next.push(if t.id == id { Transfer::{ ..t, stage } } else { t })
   }
   self.ui.transfers.set(next)
+}
+
+fn AppModel::admit_picked(self : AppModel, thread : String, p : PickFor, files : Array[PickedFile]) -> Array[Effect] {
+  if files.length() == 0 {
+    return []
+  }
+  let ui = self.ui
+  match p {
+    PickFor::PickCardImages(_) | PickFor::PickNewTask | PickFor::PickSplitNewTask | PickFor::PickAvatar | PickFor::PickRebindAttachment(_, _, _) => []
+    PickFor::PickAttach => {
+      let used = self.attachments_for(thread).length() + self.pasted_for(thread).items.length()
+      let room = if used >= ATTACHMENTS_MAX { 0 } else { ATTACHMENTS_MAX - used }
+      let now = signals::untracked(fn() { ui.attachments.get() }).copy()
+      let ids : Array[Int] = []
+      let mut refused = 0
+      for f in files {
+        if ids.length() >= room {
+          refused = refused + 1
+        } else {
+          let id = ui.next()
+          ids.push(id)
+          let _ = self.note_attachment_order(picked_key(id))
+          now.push(Attachment::{ id, thread, name: f.name, size: f.size, stage: AttachStage::Attaching })
+        }
+      }
+      ui.attachments.set(now)
+      if refused > 0 {
+        self.say(
+          "Skipped " + refused.to_string() + (if refused == 1 { " file" } else { " files" }) + " (up to " + ATTACHMENTS_MAX.to_string() + " files per message)",
+          tone=NoticeTone::NoticeFailed,
+          title_zh="已跳过 " + refused.to_string() + " 个文件（每条消息最多 " + ATTACHMENTS_MAX.to_string() + " 个附件）",
+        )
+      }
+      if ids.length() > 0 {
+        if quick_chat_thread_workspace(thread).is_some() {
+          self.bump_quick_chat_draft_epoch()
+        }
+        [Effect::Surface(SurfaceFx::UploadAttachments(ids))]
+      } else {
+        []
+      }
+    }
+    _ => {
+      let at = signals::untracked(fn() { self.drive.get() })
+      let ids : Array[Int] = []
+      let adding : Array[Transfer] = []
+      for f in files {
+        let id = ui.next()
+        ids.push(id)
+        adding.push(Transfer::{ id, way: TransferWay::Upload, name: f.name, size: f.size, file: "", stage: TransferStage::Moving, batch: 0 })
+      }
+      self.open_transfers(adding~)
+      [Effect::Surface(SurfaceFx::UploadFiles(at.space, at.path, ids))]
+    }
+  }
 }
 
 fn AppModel::set_attachment(self : AppModel, id : Int, stage : AttachStage) -> Unit {
@@ -961,40 +1034,9 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
     }
     SurfaceAct::RefreshDrive => [Effect::Surface(SurfaceFx::RefreshDrive)]
     SurfaceAct::AskPick(p) => [Effect::Surface(SurfaceFx::PickFiles(p))]
-    SurfaceAct::Picked(p, files) => {
-      if files.length() == 0 {
-        return none
-      }
-      match p {
-        // (the bridge hands a card's images to the card itself, and the New task window's files to the window,
-        // `Bridge::picked`)
-        PickFor::PickCardImages(_) | PickFor::PickNewTask | PickFor::PickSplitNewTask | PickFor::PickAvatar => none
-        PickFor::PickAttach => {
-          let thread = self.thread_now()
-          let now = signals::untracked(fn() { ui.attachments.get() }).copy()
-          let ids : Array[Int] = []
-          for f in files {
-            let id = ui.next()
-            ids.push(id)
-            now.push(Attachment::{ id, thread, name: f.name, size: f.size, stage: AttachStage::Attaching })
-          }
-          ui.attachments.set(now)
-          [Effect::Surface(SurfaceFx::UploadAttachments(ids))]
-        }
-        _ => {
-          let at = signals::untracked(fn() { self.drive.get() })
-          let ids : Array[Int] = []
-          let adding : Array[Transfer] = []
-          for f in files {
-            let id = ui.next()
-            ids.push(id)
-            adding.push(Transfer::{ id, way: TransferWay::Upload, name: f.name, size: f.size, file: "", stage: TransferStage::Moving, batch: 0 })
-          }
-          self.open_transfers(adding~)
-          [Effect::Surface(SurfaceFx::UploadFiles(at.space, at.path, ids))]
-        }
-      }
-    }
+    SurfaceAct::AskPickFor(thread, p) => [Effect::Surface(SurfaceFx::PickFilesFor(thread, p))]
+    SurfaceAct::Picked(p, files) => self.admit_picked(self.thread_now(), p, files)
+    SurfaceAct::PickedFor(thread, p, files) => self.admit_picked(thread, p, files)
     SurfaceAct::DownloadFile(fid) =>
       match find_file(signals::untracked(fn() { self.files.get() }), fid) {
         Some(f) => {
@@ -1056,13 +1098,24 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
     }
     SurfaceAct::RemoveAttachment(id) => {
       let keep : Array[Attachment] = []
+      let mut found = false
+      let mut qc_removed = false
       for x in signals::untracked(fn() { ui.attachments.get() }) {
-        if x.id != id {
+        if x.id == id {
+          found = true
+          if quick_chat_thread_workspace(x.thread).is_some() {
+            qc_removed = true
+          }
+        } else {
           keep.push(x)
         }
       }
+      if qc_removed {
+        self.bump_quick_chat_draft_epoch()
+      }
       ui.attachments.set(keep)
-      none
+      self.forget_attachment_order(picked_key(id))
+      if found { [Effect::Surface(SurfaceFx::CancelAttachment(id))] } else { none }
     }
     SurfaceAct::AttachmentSaid(id, stage) => {
       self.set_attachment(id, stage)
@@ -1133,6 +1186,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       let now = signals::untracked(fn() { ui.review_done.get() }).copy()
       if !now.contains(id) {
         now.push(id)
+        self.bump_deck_user_act()
       }
       ui.review_done.set(now)
       none
@@ -1160,6 +1214,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
       if title != "" {
         let _ = self.settle(key, SettleKind::SettledSnoozed, title, time~, snooze_key=key)
       }
+      self.bump_deck_user_act()
       self.keep_snoozes(keep)
     }
     SurfaceAct::RestoreSnooze(key) => {
@@ -1177,6 +1232,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
         hidden.push(id)
       }
       ui.deck_hidden.set(hidden)
+      self.bump_deck_user_act()
       // (a second dismiss of the same row starts its window again; another row's keeps its own)
       let keep : Array[(Int, String)] = []
       for p in ui.pending_dismiss {
@@ -1221,6 +1277,7 @@ fn AppModel::surface(self : AppModel, a : SurfaceAct) -> Array[Effect] {
           done.push(id)
         }
         ui.review_done.set(done)
+        self.bump_deck_user_act()
         let _ = self.settle(id, SettleKind::SettledApproved, title)
       } else {
         // (refused: never said done; the Task opens, where it can be finished)

@@ -1,0 +1,342 @@
+// The Task cards' Worker steps through the core (worker_steps.pion): each Task's participant feed binding its Worker,
+// that Worker's Session history followed (its latest page and live stream), the one step a card shows, the hold over a
+// gap, and the follows let go.
+
+let WS_PAGE : String = "/v1/comma/groups/g1/conversations/t1/participants/w1/history?limit=50"
+let WS_EVENTS : String = "/v1/comma/groups/g1/conversations/t1/participants/w1/history/events"
+
+fn ws_ask(task : String, while_working~ : Bool = false, collaborative~ : Bool = false) -> WorkerAsk {
+  WorkerAsk::{ task, group: "g1", collaborative, while_working }
+}
+
+fn ws_feed_path(task : String) -> String {
+  "/v1/comma/groups/g1/conversations/events?wait=30000&conversation_id=" + task
+}
+
+// (the Task's participant feed accepted if it is not yet, and its snapshot: `participant` bound ("" none), listed
+// active or not listed (waiting))
+fn ws_bind(h : FakeHost, task : String, participant : String, active~ : Bool = true) -> Unit {
+  let feed = ws_feed_path(task)
+  if h.has_request("GET", feed) {
+    debug_assert(h.stream_accept(feed, 200, ""), "the feed accepted")
+  }
+  let bound = if participant == "" { "null" } else { "{\"participant_id\":\"" + participant + "\",\"name\":\"Kai\"}" }
+  let listed = if participant != "" && active { "[{\"conversation_id\":\"" + task + "\",\"participant_id\":\"" + participant + "\",\"name\":\"Kai\",\"actor_role\":\"worker\",\"state\":\"active\",\"status\":\"\",\"updated_at\":1}]" } else { "[]" }
+  debug_assert(h.stream_push(feed, "event: task_participant_statuses\ndata: {\"type\":\"task_participant_statuses\",\"group_id\":\"g1\",\"conversation_id\":\"" + task + "\",\"bound_worker\":" + bound + ",\"participants\":" + listed + "}\n\n"), "the feed's snapshot")
+}
+
+fn ws_host() -> FakeHost {
+  let h = FakeHost::new(test_host_info())
+  h.seed_credential("tok_1", "s1", "u1", "lin@example.com")
+  h.start()
+  h
+}
+
+fn ws_web_host() -> FakeHost {
+  let info = HostInfo::{
+    ..test_host_info(),
+    client: comma_protocol::ClientIdentity::{ kind: "web", platform: "linux", version: Some("0.1.0") },
+    client_kind: comma_protocol::ClientKind::Web,
+  }
+  let h = FakeHost::new(info)
+  h.start()
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s1\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\"}}"), "web signed in")
+  h
+}
+
+// (a tool's record: its call, its status, its arguments echoed; live: the owner's overlay of it running)
+fn ws_tool(id : String, call : String, tool : String, status : String, input : String, live~ : Bool = false, at~ : Int = 1) -> String {
+  let start = (1720000000000L + at.to_int64() * 1000L).to_string()
+  let done = if live { "null" } else { (1720000000500L + at.to_int64() * 1000L).to_string() }
+  "{\"id\":\"" + id + "\",\"kind\":\"tool\",\"timestamp_ms\":" + start + ",\"content\":{\"tool_call_id\":\"" + call + "\",\"tool_name\":\"" + tool + "\",\"status\":\"" + status + "\",\"input\":" + input + "},\"execution\":{\"id\":\"" + call + "\",\"lane\":\"tool\",\"started_at_ms\":" + start + ",\"observed_at_ms\":" + start + ",\"completed_at_ms\":" + done + ",\"duration_ms\":500,\"live\":" + live.to_string() + "}}"
+}
+
+// (a model request's record; live: the owner's overlay of it running)
+fn ws_model(id : String, calls : String, live~ : Bool = false, at~ : Int = 1) -> String {
+  let start = (1720000000000L + at.to_int64() * 1000L).to_string()
+  let done = if live { "null" } else { (1720000000500L + at.to_int64() * 1000L).to_string() }
+  "{\"id\":\"" + id + "\",\"kind\":\"assistant\",\"timestamp_ms\":" + start + ",\"content\":{\"model\":\"m\",\"tool_calls\":" + calls + "},\"execution\":{\"id\":\"ex-" + id + "\",\"lane\":\"model\",\"started_at_ms\":" + start + ",\"observed_at_ms\":" + start + ",\"completed_at_ms\":" + done + ",\"duration_ms\":500,\"live\":" + live.to_string() + "}}"
+}
+
+fn ws_frame(records : String, live : String, phase~ : String = "update", checkpoint~ : String = "null") -> String {
+  "event: history\ndata: {\"conversation_id\":\"t1\",\"participant_id\":\"w1\",\"records\":" + records + ",\"live_records\":" + live + ",\"server_time_ms\":1720000010000,\"phase\":\"" + phase + "\",\"checkpoint\":" + checkpoint + "}\n\n"
+}
+
+fn ws_page(records : String) -> String {
+  "{\"conversation_id\":\"t1\",\"participant_id\":\"w1\",\"records\":" + records + ",\"has_more\":false,\"next_before\":null}"
+}
+
+fn ws_shown(h : FakeHost, task : String) -> Option[WorkerShown] {
+  for x in h.core.worker_steps() {
+    if x.0 == task {
+      return Some(x.1)
+    }
+  }
+  None
+}
+
+fn ws_records(json_text : String) -> Array[comma_protocol::HistoryRecord] {
+  let out : Array[comma_protocol::HistoryRecord] = []
+  match json::parse(json_text) {
+    Ok(json::Json::Array(xs)) => {
+      for x in xs {
+        match comma_protocol::decode_history_record(x, "$") {
+          Ok(r) => out.push(r)
+          Err(e) => debug_assert(false, e.message)
+        }
+      }
+    }
+    _ => debug_assert(false, "records")
+  }
+  out
+}
+
+test "worker steps: a bound Worker's latest page and live stream make its card's step, held over a gap, let go when unnamed" {
+  let h = ws_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  debug_assert(h.stream_open(ws_feed_path("t1")) && !h.has_request("GET", WS_PAGE), "the Task's feed read first, no history before a Worker is bound")
+  ws_bind(h, "t1", "w1")
+  debug_assert(h.has_request("GET", WS_PAGE), "the latest page of 50 read")
+  debug_assert(h.stream_open(WS_EVENTS), "the live stream opened")
+  // (until the page comes, nothing: the card says its status)
+  debug_assert(ws_shown(h, "t1").is_none(), "nothing shown before the page")
+  let calls = "[{\"id\":\"call_1\",\"name\":\"fs.read_file\",\"args\":{\"path\":\"/work/src/app/main.ts\"}}]"
+  debug_assert(h.respond("GET", WS_PAGE, 200, ws_page("[" + ws_model("10", calls) + "," + ws_tool("11", "call_1", "fs.read_file", "completed", "{}") + "]")), "the page answered")
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "read", detail: "main.ts", failed: false, current: false }), "the last finished step, the file's name from its call")
+  debug_assert(h.stream_accept(WS_EVENTS, 200, ""), "the stream accepted")
+  // (a command the Worker described runs now: it outranks the finished step)
+  let running = ws_tool("live-1", "call_2", "env.exec", "running", "{\"description\":\"Run  the\\ntests\",\"command\":\"pnpm test\"}", live=true, at=2)
+  debug_assert(h.stream_push(WS_EVENTS, ws_frame("[]", "[" + running + "]")), "a live command")
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "command", detail: "Run the tests", failed: false, current: true }), "the command's words, on one line, never its raw command")
+  // (the overlay goes with no record of its end yet: the step in progress is held 1.5 s, then the last finished one)
+  debug_assert(h.stream_push(WS_EVENTS, ws_frame("[]", "[]")), "the overlay gone")
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "command", detail: "Run the tests", failed: false, current: true }), "held over the gap")
+  h.advance(1499L)
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "command", detail: "Run the tests", failed: false, current: true }), "still held at 1.499 s")
+  h.advance(1L)
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "read", detail: "main.ts", failed: false, current: false }), "after 1.5 s the last finished step again")
+  // (its end comes failed: listed, and said so)
+  debug_assert(h.stream_push(WS_EVENTS, ws_frame("[" + ws_tool("12", "call_2", "env.exec", "failed", "{\"description\":\"Run the tests\"}", at=2) + "]", "[]")), "the command failed")
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "command", detail: "Run the tests", failed: true, current: false }), "the failed command, its words kept")
+  // (no longer named: its stream closes at once and nothing is shown for it)
+  let closed = h.closed_streams.length()
+  h.cmd(CoreCmd::FollowWorkers([].to_imm()))
+  debug_assert(h.closed_streams.length() == closed + 2 && !h.stream_open(WS_EVENTS) && !h.stream_open(ws_feed_path("t1")), "its history's stream and its feed closed")
+  debug_assert(h.core.worker_steps().length() == 0 && h.core.worker_asks().length() == 0, "nothing followed")
+  // (named again: its last step shows until its page comes again)
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  ws_bind(h, "t1", "w1")
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "command", detail: "Run the tests", failed: true, current: false }), "the step last shown, until the page")
+}
+
+test "worker steps: at most 2 Workers followed, a reconnect waits, a Loop's step only while it works, sign-out forgets" {
+  let h = ws_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1", while_working=true), ws_ask("t2"), ws_ask("t3")].to_imm()))
+  debug_assert(!h.stream_open(ws_feed_path("t3")), "the third Task's feed not read")
+  ws_bind(h, "t1", "w1", active=false)
+  ws_bind(h, "t2", "w2")
+  debug_assert(h.stream_open(WS_EVENTS) && h.stream_open("/v1/comma/groups/g1/conversations/t2/participants/w2/history/events"), "the first two followed")
+  debug_assert(!h.stream_open("/v1/comma/groups/g1/conversations/t3/") && !h.has_request("GET", "/v1/comma/groups/g1/conversations/t3/"), "the third not")
+  debug_assert(h.core.worker_asks().length() == MAX_WORKER_FOLLOWS, "2 asks kept")
+  // (a Loop between runs: its last step stays in its history but is not its card's)
+  debug_assert(h.respond("GET", WS_PAGE, 200, ws_page("[" + ws_tool("11", "call_1", "fs.grep", "completed", "{\"query\":\"TODO\"}") + "]")), "the page")
+  debug_assert(ws_shown(h, "t1").is_none(), "not shown while the Worker does not work")
+  debug_assert(h.stream_accept(WS_EVENTS, 200, ""), "accepted")
+  debug_assert(h.stream_push(WS_EVENTS, ws_frame("[]", "[" + ws_model("live-m", "[]", live=true, at=3) + "]")), "the model thinks")
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "search", detail: "TODO", failed: false, current: false }), "while it works: its last finished step")
+  // (the stream ends: the next connection after 1 s, from the checkpoint it was told)
+  debug_assert(h.stream_push(WS_EVENTS, ws_frame("[]", "[" + ws_model("live-m", "[]", live=true, at=3) + "]", phase="checkpoint", checkpoint="\"11\"")), "a checkpoint")
+  debug_assert(h.stream_end(WS_EVENTS, Some("reset")), "the stream ended")
+  debug_assert(!h.stream_open(WS_EVENTS), "not at once")
+  h.advance(999L)
+  debug_assert(!h.stream_open(WS_EVENTS), "not before 1 s")
+  h.advance(1L)
+  debug_assert(h.stream_open(WS_EVENTS + "?after=11"), "again after 1 s, after the checkpoint")
+  // (another account: nothing of the one before is followed or shown)
+  h.cmd(CoreCmd::SignOut)
+  h.advance(10L)
+  debug_assert(h.core.worker_asks().length() == 0 && h.core.worker_steps().length() == 0, "forgotten")
+  debug_assert(!h.stream_open(WS_EVENTS) && !h.stream_open("/v1/comma/groups/g1/conversations/t2/"), "every stream closed")
+}
+
+test "worker steps: workerProgress joins a call and its results by call id, keeps a result over a late receipt, lists the 8 newest" {
+  // (a result seen, then a delayed `running` receipt of the same call: the result stays)
+  let p = worker_progress(ws_records("[" + ws_model("1", "[{\"id\":\"c1\",\"name\":\"fs.write_file\",\"args\":{\"file_ref\":{\"path\":\"docs/plan.md\"}}}]") + "," + ws_tool("2", "c1", "fs.write_file", "completed", "{}") + "," + ws_tool("3", "c1", "fs.write_file", "running", "{}") + "]"), [], [], true)
+  debug_assert(p.steps.length() == 1 && p.steps[0].kind == "write" && p.steps[0].detail == "plan.md" && p.current.is_none(), "one finished write of plan.md")
+  // (a tool without reader words is not listed; a message's words are)
+  let q = worker_progress(ws_records("[" + ws_tool("4", "c2", "web.fetch", "completed", "{\"url\":\"https://example.com\"}") + "," + ws_tool("5", "c3", "im_api.internal.send_message", "completed", "{\"content\":[{\"type\":\"text\",\"text\":\"Draft\"},{\"type\":\"text\",\"text\":\"ready\"}]}") + "]"), [], [], true)
+  debug_assert(q.steps.length() == 1 && q.steps[0].kind == "update" && q.steps[0].detail == "Draft ready", "only the update, its blocks on one line")
+  // (a live overlay is live only while the stream is)
+  let live = ws_records("[" + ws_model("6", "[]", live=true) + "]")
+  debug_assert(worker_progress([], [], live, true).current is Some(_), "thinking while live")
+  debug_assert(worker_progress([], [], live, false).current.is_none(), "not once the stream is not live")
+  // (12 finished steps: the 8 newest, oldest first)
+  let many : Array[String] = []
+  for i in 1..=12 {
+    many.push(ws_tool((100 + i).to_string(), "k" + i.to_string(), "fs.glob", "completed", "{\"pattern\":\"*." + i.to_string() + "\"}", at=i))
+  }
+  let r = worker_progress(ws_records("[" + many.join(",") + "]"), [], [], true)
+  debug_assert(r.steps.length() == 8 && r.steps[0].detail == "*.5" && r.steps[7].detail == "*.12", "the 8 newest")
+  match latest_worker_step(r) {
+    Some((s, cur)) => debug_assert(s.detail == "*.12" && !cur, "the card's step: the newest")
+    None => debug_assert(false, "a step")
+  }
+}
+
+test "worker steps: a Task's feed reads again a second after its read began, after a failure 1, 2, 4, 8 then 15 s, from none again after a snapshot" {
+  let h = ws_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  let feed = ws_feed_path("t1")
+  ws_bind(h, "t1", "")
+  debug_assert(!h.has_request("GET", "/v1/comma/groups/g1/conversations/t1/participants/"), "no Worker bound: no history read")
+  // (its 30 s read ends normally after 400 ms: again at 1 s from its start)
+  h.advance(400L)
+  debug_assert(h.stream_end(feed, None), "a normal end")
+  h.advance(599L)
+  debug_assert(!h.stream_open(feed), "not before 1 s from its start")
+  h.advance(1L)
+  debug_assert(h.stream_open(feed), "again at 1 s")
+  // (failures: 1, 2, 4, 8, 15, 15 s)
+  let waits = [1000L, 2000L, 4000L, 8000L, 15000L, 15000L]
+  for w in waits {
+    debug_assert(h.stream_accept(feed, 503, "{\"error\":\"unavailable\"}"), "refused")
+    h.advance(w - 1L)
+    debug_assert(!h.stream_open(feed), "not before " + w.to_string() + " ms")
+    h.advance(1L)
+    debug_assert(h.stream_open(feed), "again after " + w.to_string() + " ms")
+  }
+  // (a snapshot: the next failure waits 1 s again)
+  ws_bind(h, "t1", "")
+  debug_assert(h.stream_end(feed, Some("reset")), "it fails")
+  h.advance(999L)
+  debug_assert(!h.stream_open(feed), "not before 1 s")
+  h.advance(1L)
+  debug_assert(h.stream_open(feed), "after 1 s again")
+}
+
+test "worker steps: a Task together's Worker followed only while it works; its snapshot kept through a feed's reconnect" {
+  let h = ws_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1", collaborative=true, while_working=true)].to_imm()))
+  ws_bind(h, "t1", "w1", active=false)
+  debug_assert(!h.has_request("GET", WS_PAGE) && !h.stream_open(WS_EVENTS), "its Worker waits: no history")
+  ws_bind(h, "t1", "w1")
+  debug_assert(h.has_request("GET", WS_PAGE) && h.stream_open(WS_EVENTS), "it works: its history followed")
+  // (the feed's read ends: the Worker bound is kept, its history not let go)
+  debug_assert(h.stream_end(ws_feed_path("t1"), None), "the feed's read ends")
+  debug_assert(h.stream_open(WS_EVENTS), "the history kept through the feed's reconnect")
+  h.advance(1000L)
+  ws_bind(h, "t1", "w1", active=false)
+  debug_assert(!h.stream_open(WS_EVENTS) && ws_shown(h, "t1").is_none(), "it waits again: its history let go, nothing shown")
+}
+
+test "worker steps: a lease closed lets every stream go and nothing stays held; recovery reopens and drops stale page answers; a workspace switched lets its Tasks go" {
+  let h = ws_web_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  ws_bind(h, "t1", "w1")
+  debug_assert(h.respond("GET", WS_PAGE, 200, ws_page("[" + ws_tool("11", "call_1", "fs.grep", "completed", "{\"query\":\"TODO\"}") + "]")), "the page")
+  debug_assert(h.stream_accept(WS_EVENTS, 200, ""), "accepted")
+  // (advance 1 s so closing the feed reopens it at once without advancing past the 1.5 s hold)
+  h.advance(1000L)
+  let running = ws_tool("live-1", "call_2", "env.exec", "running", "{\"description\":\"Deploy\"}", live=true, at=2)
+  debug_assert(h.stream_push(WS_EVENTS, ws_frame("[]", "[" + running + "]")), "a live command")
+  debug_assert(h.stream_push(WS_EVENTS, ws_frame("[]", "[]")), "the overlay gone: held")
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "command", detail: "Deploy", failed: false, current: true }), "held over the gap")
+  // (a real lease close via 409 session_changed on Web: nothing open, nothing held, hold timer stopped)
+  let timers = h.timer_count()
+  debug_assert(h.stream_end(ws_feed_path("t1"), None), "feed read ends and reopens")
+  debug_assert(h.stream_accept(ws_feed_path("t1"), 409, "{\"error\":{\"code\":\"session_changed\"}}"), "409 closes web lease")
+  debug_assert(h.core.lease().is_none(), "lease closed")
+  debug_assert(!h.stream_open(WS_EVENTS) && !h.stream_open(ws_feed_path("t1")), "every stream closed")
+  debug_assert(h.timer_count() < timers, "the hold's timer stopped")
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "search", detail: "TODO", failed: false, current: false }), "the last finished step, not the held one")
+  // (new lease for the same user: feeds and histories reopen automatically, and the held step does not come back)
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s2\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\"}}"), "new lease")
+  debug_assert(h.stream_open(ws_feed_path("t1")) && h.stream_open(WS_EVENTS), "feed and history reopened under the new lease")
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "search", detail: "TODO", failed: false, current: false }), "held step stays cleared after recovery")
+  // (another workspace: its Tasks' feeds and histories let go at once)
+  h.cmd(CoreCmd::SelectWorkspace("ws_other"))
+  debug_assert(!h.stream_open(WS_EVENTS) && !h.stream_open(ws_feed_path("t1")) && h.core.worker_asks().length() == 0, "let go on the switch")
+}
+
+test "worker steps: a late page answer from a closed lease does not clear the new lease's in-flight page read" {
+  let h = ws_web_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  ws_bind(h, "t1", "w1")
+  // (page #1 in flight under lease 1; close lease via 409 on the history stream before answering page #1)
+  debug_assert(h.stream_accept(WS_EVENTS, 409, "{\"error\":{\"code\":\"session_changed\"}}"), "409 closes lease 1")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s2\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\"}}"), "lease 2")
+  // (lease 2 sent page #2; now answer stale page #1 first: ignored without clearing page_req)
+  let mut sent_before = 0
+  for r in h.sent {
+    if r.req.path == WS_PAGE { sent_before = sent_before + 1 }
+  }
+  debug_assert(sent_before == 2, "two page reads sent (one per lease)")
+  debug_assert(h.respond("GET", WS_PAGE, 200, ws_page("[" + ws_tool("11", "call_1", "fs.grep", "completed", "{\"query\":\"STALE\"}") + "]")), "stale page #1 answered")
+  debug_assert(ws_shown(h, "t1").is_none(), "stale page ignored")
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  let mut sent_after = 0
+  for r in h.sent {
+    if r.req.path == WS_PAGE { sent_after = sent_after + 1 }
+  }
+  debug_assert(sent_after == 2, "in-flight page #2 kept: no duplicate page #3 sent")
+  debug_assert(h.respond("GET", WS_PAGE, 200, ws_page("[" + ws_tool("12", "call_2", "fs.grep", "completed", "{\"query\":\"FRESH\"}") + "]")), "fresh page #2 answered")
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "search", detail: "FRESH", failed: false, current: false }), "fresh page applied")
+}
+
+test "worker steps: history page HTTP 409 session_changed re-reads the page after same-account lease recovery" {
+  let h = ws_web_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  ws_bind(h, "t1", "w1")
+  // (the initial history page HTTP GET itself returns 409 session_changed, closing the Web lease)
+  debug_assert(h.respond("GET", WS_PAGE, 409, "{\"error\":{\"code\":\"session_changed\"}}"), "page HTTP 409")
+  debug_assert(h.core.lease().is_none(), "Web lease closed on page 409")
+  // (same account recovers a new lease: must issue a 2nd history page GET and show the step once it returns 200)
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s2\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\"}}"), "same-account lease recovered")
+  let mut page_gets = 0
+  for r in h.sent {
+    if r.req.path == WS_PAGE { page_gets = page_gets + 1 }
+  }
+  debug_assert(page_gets == 2 && h.has_request("GET", WS_PAGE), "second history page GET sent under recovered lease")
+  debug_assert(h.respond("GET", WS_PAGE, 200, ws_page("[" + ws_tool("15", "call_5", "fs.grep", "completed", "{\"query\":\"RECOVERED\"}") + "]")), "second page 200")
+  debug_assert(ws_shown(h, "t1") == Some(WorkerShown::{ kind: "search", detail: "RECOVERED", failed: false, current: false }), "card shows step after 409 recovery")
+}
+
+test "worker steps: 409 session_changed re-probes and reconnects; 401 unauthorized signs out and closes every stream" {
+  let h = ws_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  ws_bind(h, "t1", "w1")
+  // (409 session_changed on history stream triggers session re-probe and reconnects after 1 s)
+  debug_assert(h.stream_accept(WS_EVENTS, 409, "{\"error\":{\"code\":\"session_changed\"}}"), "409 accepted")
+  debug_assert(!h.stream_open(WS_EVENTS) && h.has_request("GET", "/v1/comma/auth/session"), "closed and re-probing")
+  debug_assert(h.respond("GET", "/v1/comma/auth/session", 200, "{\"expires_at\":2000000000,\"session_id\":\"s1\",\"user\":{\"id\":\"u1\",\"email\":\"lin@example.com\"}}"), "same session confirmed")
+  h.advance(1000L)
+  debug_assert(h.stream_open(WS_EVENTS), "reconnected after 1 s")
+  // (401 unauthorized invalidates session and closes both feed and history stream)
+  debug_assert(h.stream_accept(WS_EVENTS, 401, "{\"error\":\"unauthorized\"}"), "401 accepted")
+  debug_assert(h.core.lease().is_none() && !h.stream_open(WS_EVENTS) && !h.stream_open(ws_feed_path("t1")), "401 signs out and closes every stream")
+}
+
+test "worker steps: a history's connection ends at 65 s and opens again after 1 s; a refused one waits; 32 histories' last steps kept" {
+  let h = ws_host()
+  h.cmd(CoreCmd::FollowWorkers([ws_ask("t1")].to_imm()))
+  ws_bind(h, "t1", "w1")
+  debug_assert(h.stream_accept(WS_EVENTS, 200, ""), "accepted")
+  debug_assert(h.stream_push(WS_EVENTS, ws_frame("[]", "[]")), "a frame")
+  h.advance(64999L)
+  debug_assert(h.stream_open(WS_EVENTS), "open until 65 s")
+  h.advance(1L)
+  debug_assert(!h.stream_open(WS_EVENTS), "closed at 65 s")
+  h.advance(1000L)
+  debug_assert(h.stream_open(WS_EVENTS), "again after 1 s")
+  // (refused, not for the session, with no frame since: the next wait is 2 s)
+  debug_assert(h.stream_accept(WS_EVENTS, 503, "{\"error\":\"unavailable\"}"), "refused")
+  h.advance(1999L)
+  debug_assert(!h.stream_open(WS_EVENTS), "not before 2 s")
+  h.advance(1L)
+  debug_assert(h.stream_open(WS_EVENTS), "again after 2 s")
+  // (the last steps kept: 32, the least recently shown let go first)
+  for i in 0..<33 {
+    h.core.remember_step("k" + i.to_string(), Some(WorkerShown::{ kind: "other", detail: "", failed: false, current: false }))
+  }
+  debug_assert(h.core.remembered_step("k0").is_none() && h.core.remembered_step("k1").is_some() && h.core.remembered_step("k32").is_some(), "32 kept")
+}

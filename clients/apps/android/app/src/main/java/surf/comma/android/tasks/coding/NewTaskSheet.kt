@@ -49,19 +49,37 @@ internal class NewTaskSheet(
     private val calls: WorkspaceCalls,
     private val opened: (String) -> Unit,
 ) : CommaSheet(activity, null, Detent.MEDIUM) {
-    private val form = NewTaskForm(calls, NewTaskForm.Labels(
-        cloud = activity.getString(R.string.new_task_cloud), code = activity.getString(R.string.new_task_code),
-        sandbox = activity.getString(R.string.coding_sandbox), defaultModel = activity.getString(R.string.new_task_default_model),
-        modelsUnavailable = activity.getString(R.string.new_task_models_unavailable),
-        builtinModel = activity.getString(R.string.new_task_builtin_model),
-    ))
+    private val choicePrefs = activity.getSharedPreferences(NewTaskChoiceStore.STORAGE_KEY, android.content.Context.MODE_PRIVATE)
+    private val form = NewTaskForm(
+        calls,
+        NewTaskForm.Labels(
+            cloud = activity.getString(R.string.new_task_cloud),
+            code = activity.getString(R.string.new_task_code),
+            defaultModel = activity.getString(R.string.new_task_default_model),
+            modelsUnavailable = activity.getString(R.string.new_task_models_unavailable),
+            builtinModel = activity.getString(R.string.new_task_builtin_model),
+            monoidDefault = activity.getString(R.string.new_task_monoid_default),
+            waiting = activity.getString(R.string.new_task_waiting),
+            offline = activity.getString(R.string.new_task_offline),
+            viaStation = { activity.getString(R.string.new_task_via_station, it) },
+            stationCount = { activity.getString(R.string.new_task_station_count, it) },
+        ),
+        NewTaskChoiceStore(
+            readRaw = { choicePrefs.getString(NewTaskChoiceStore.STORAGE_KEY, null) },
+            writeRaw = { choicePrefs.edit().putString(NewTaskChoiceStore.STORAGE_KEY, it).apply() },
+        ),
+    )
+    private val chevronDrawable = activity.getDrawable(R.drawable.ic_chevron_down_small)?.mutate()?.apply {
+        setBounds(0, 0, activity.dp(12), activity.dp(12))
+        setTint(activity.getColor(R.color.token_text_primary))
+    }
+    private val stillfailDrawable = activity.getDrawable(R.drawable.provider_stillfail)?.mutate()?.apply {
+        setBounds(0, 0, activity.dp(16), activity.dp(16))
+    }
     private val environment = activity.label(Level.SMALL, R.color.token_text_primary, DesignFonts.medium).apply {
         compoundDrawablePadding = activity.dp(6)
         // The chevron says the capsule opens a menu, as the iOS app's and the model capsule's.
-        setCompoundDrawablesRelative(null, null, activity.getDrawable(R.drawable.ic_chevron_down_small)?.mutate()?.apply {
-            setBounds(0, 0, activity.dp(12), activity.dp(12))
-            setTint(activity.getColor(R.color.token_text_primary))
-        }, null)
+        setCompoundDrawablesRelative(null, null, chevronDrawable, null)
         gravity = Gravity.CENTER
         minHeight = activity.dp(44)
         maxWidth = activity.dp(240)
@@ -140,7 +158,19 @@ internal class NewTaskSheet(
             calls.subscribe(JSONObject().put("topic", "models").put("prefer", calls.workspaceId)) { it as? JSONObject }.collect { form.modelsChanged(it) }
         }
         jobs += activity.lifecycleScope.launch {
-            calls.subscribe(JSONObject().put("topic", "stations").put("workspace", calls.workspaceId)) { it as? JSONObject }.collect { form.stationsChanged(it) }
+            runCatching { calls.call("models.refresh", JSONObject().put("workspace", calls.workspaceId)) }
+        }
+        if (form.localMachines) {
+            jobs += activity.lifecycleScope.launch {
+                calls.subscribe(JSONObject().put("topic", "stations").put("workspace", calls.workspaceId)) { it as? JSONObject }.collect { form.stationsChanged(it) }
+            }
+            jobs += activity.lifecycleScope.launch {
+                calls.subscribe(JSONObject().put("topic", "devices").put("prefer", calls.workspaceId)) { it as? JSONObject }.collect { form.devicesChanged(it) }
+            }
+            jobs += activity.lifecycleScope.launch {
+                calls.subscribe(JSONObject().put("topic", "pluginStations").put("workspace", calls.workspaceId).put("plugin", "stillfail")) { it as? JSONObject }
+                    .collect { form.stillfailChanged(it) }
+            }
         }
         render()
     }
@@ -198,17 +228,27 @@ internal class NewTaskSheet(
                 R.drawable.ic_action_link, enabled = form.repo != null) { anchor -> branchMenu(anchor) }
                 .apply { contentDescription = activity.getString(R.string.coding_base_branch) })
         }
-        val modelTitle = if (form.inCloud) form.cloudModel?.name else form.run?.label
-        val loading = !form.modelsLoaded || (!form.inCloud && !form.inSandbox && !form.profilesLoaded)
+        val modelTitle = when {
+            form.inCloud -> form.cloudModel?.name
+            form.inStillfail -> form.chosenStillfailRun?.label ?: activity.getString(R.string.new_task_monoid_default)
+            else -> form.run?.label
+        }
+        val loading = !form.inStillfail && (!form.modelsLoaded || (!form.inCloud && !form.inSandbox && !form.profilesLoaded))
+        val modelEnabled = when {
+            form.inCloud -> form.cloudModels.isNotEmpty()
+            form.inStillfail -> form.stillfailRuns.isNotEmpty()
+            else -> form.runs.isNotEmpty()
+        }
         properties.addView(chip(modelTitle ?: activity.getString(R.string.new_task_model), R.drawable.ic_media_file_code,
-            loading = loading, enabled = if (form.inCloud) form.cloudModels.isNotEmpty() else form.runs.isNotEmpty()) { anchor -> modelMenu(anchor) }
+            loading = loading, enabled = modelEnabled) { anchor -> modelMenu(anchor) }
             .apply { contentDescription = activity.getString(R.string.new_task_model_account) })
     }
 
     private fun renderHeader() {
-        val name = form.environments.firstOrNull { it.id == form.environmentId }?.name ?: activity.getString(R.string.new_task_run_in)
+        val name = form.selectedEnvironmentLabel.ifEmpty { activity.getString(R.string.new_task_run_in) }
         environment.text = name
         environment.stateDescription = name
+        environment.setCompoundDrawablesRelative(if (form.inStillfail) stillfailDrawable else null, null, chevronDrawable, null)
         val enabled = form.canStart
         create.isEnabled = enabled
         val lit = enabled || form.starting
@@ -227,17 +267,73 @@ internal class NewTaskSheet(
 
     private fun environmentMenu(anchor: View) {
         val menu = ActionMenu(activity)
-        form.environments.forEach { item ->
-            val title = if (item.online) item.name else activity.getString(R.string.task_offline, item.name)
-            menu.item(title, enabled = item.online, checked = item.id == form.environmentId) { form.chooseEnvironment(item.id) }
+        menu.item(activity.getString(R.string.new_task_cloud), checked = form.environmentId == NewTaskForm.SALIX) {
+            form.chooseEnvironment(NewTaskForm.SALIX)
+        }
+        menu.item(activity.getString(R.string.new_task_code), checked = form.environmentId == NewTaskForm.SANDBOX) {
+            form.chooseEnvironment(NewTaskForm.SANDBOX)
+        }
+        val stations = form.mergedStations
+        val monoids = form.stillfailStations
+        if (form.localMachines && (stations.isNotEmpty() || monoids.isNotEmpty())) {
+            menu.divider().header(activity.getString(R.string.new_task_your_devices))
+            stations.forEach { item ->
+                menu.item(
+                    title = item.name,
+                    subtitle = item.subtitle,
+                    icon = R.drawable.ic_device_mac,
+                    enabled = item.online,
+                    checked = item.id == form.environmentId,
+                ) { form.chooseEnvironment(item.id) }
+            }
+            monoids.forEach { ws ->
+                val choices = ws.stationChoices
+                val chosenHere = form.chosenStillfail?.id == ws.id
+                if (choices != null) {
+                    val subtitle = if (chosenHere) form.chosenStillfailStation?.name
+                    else activity.getString(R.string.new_task_station_count, choices.size)
+                    menu.item(
+                        title = ws.displayName,
+                        subtitle = subtitle,
+                        icon = R.drawable.ic_settings_chevron,
+                        checked = chosenHere,
+                    ) { anchor.post { monoidStationMenu(anchor, ws, choices) } }
+                } else {
+                    val subtitle = when {
+                        ws.isWaiting -> activity.getString(R.string.new_task_waiting)
+                        !ws.connected -> activity.getString(R.string.new_task_offline)
+                        ws.station != null -> activity.getString(R.string.new_task_via_station, ws.station)
+                        else -> "Monoid"
+                    }
+                    val key = NewTaskForm.stillfailMachineKey(ws.id)
+                    menu.item(
+                        title = ws.displayName,
+                        subtitle = subtitle,
+                        iconDrawable = activity.getDrawable(R.drawable.provider_stillfail),
+                        enabled = ws.isOnline,
+                        checked = key == form.environmentId,
+                    ) { form.chooseEnvironment(key) }
+                }
+            }
+        }
+        menu.show(anchor)
+    }
+
+    private fun monoidStationMenu(anchor: View, ws: NewTaskStillfailWorkspace, choices: List<StillfailStationChoice>) {
+        val menu = ActionMenu(activity).header(ws.displayName)
+        choices.forEach { station ->
+            val key = NewTaskForm.stillfailMachineKey(ws.id, station.id)
+            val chosen = form.chosenStillfail?.id == ws.id && form.chosenStillfailStation?.id == station.id
+            val subtitle = if (station.name == ws.station) activity.getString(R.string.new_task_default_station) else null
+            menu.item(station.name, subtitle = subtitle, checked = chosen) { form.chooseEnvironment(key) }
         }
         menu.show(anchor)
     }
 
     private fun branchMenu(anchor: View) {
         val menu = ActionMenu(activity)
-        menu.item(activity.getString(R.string.new_task_default_branch), checked = form.branch.isEmpty()) { form.branch = ""; render() }
-        form.branches.forEach { name -> menu.item(name, checked = name == form.branch) { form.branch = name; render() } }
+        menu.item(activity.getString(R.string.new_task_default_branch), checked = form.branch.isEmpty()) { form.chooseBranch("") }
+        form.branches.forEach { name -> menu.item(name, checked = name == form.branch) { form.chooseBranch(name) } }
         if (form.moreBranches) menu.divider().item(activity.getString(R.string.new_task_more_branches)) {
             activity.lifecycleScope.launch { form.loadBranches(more = true) }
         }
@@ -246,10 +342,51 @@ internal class NewTaskSheet(
 
     private fun modelMenu(anchor: View) {
         val menu = ActionMenu(activity)
-        if (form.inCloud) form.cloudModels.forEach { option ->
-            menu.item(option.name, checked = option.id == form.cloudModel?.id) { form.cloudModelId = option.id; render() }
-        } else form.runs.forEach { run ->
-            menu.item(run.label, checked = run.id == form.run?.id) { form.runId = run.id; render() }
+        when {
+            form.inCloud -> form.cloudModels.forEach { option ->
+                menu.item(option.name, checked = option.id == form.cloudModel?.id) { form.chooseCloudModel(option.id) }
+            }
+            form.inStillfail -> {
+                val groups = form.stillfailRuntimeGroups
+                if (groups.isEmpty()) {
+                    val chosen = form.chosenStillfailRun?.id == StillfailRun.DEFAULT_ID
+                    menu.item(activity.getString(R.string.new_task_monoid_default), checked = chosen) {
+                        form.chooseStillfailRun(StillfailRun.DEFAULT_ID)
+                    }
+                } else {
+                    groups.forEach { group ->
+                        if (group.models.isEmpty()) {
+                            val run = StillfailRun(group.provider, null, group.label)
+                            menu.item(
+                                title = group.label,
+                                subtitle = activity.getString(R.string.new_task_default_model_label),
+                                checked = run.id == form.chosenStillfailRun?.id,
+                            ) { form.chooseStillfailRun(run.id) }
+                        } else {
+                            val chosenHere = form.chosenStillfailRun?.provider == group.provider
+                            menu.item(
+                                title = group.label,
+                                subtitle = if (chosenHere) form.chosenStillfailRun?.label else null,
+                                icon = R.drawable.ic_settings_chevron,
+                                checked = chosenHere,
+                            ) { anchor.post { stillfailModelsMenu(anchor, group) } }
+                        }
+                    }
+                }
+            }
+            else -> form.runs.forEach { run ->
+                menu.item(run.label, checked = run.id == form.run?.id) { form.chooseRun(run.id) }
+            }
+        }
+        menu.show(anchor)
+    }
+
+    private fun stillfailModelsMenu(anchor: View, group: StillfailRuntimeGroup) {
+        val menu = ActionMenu(activity).header(group.label)
+        group.models.forEach { modelId ->
+            val label = form.stillfailModelLabel(modelId)
+            val run = StillfailRun(group.provider, modelId, label)
+            menu.item(label, checked = run.id == form.chosenStillfailRun?.id) { form.chooseStillfailRun(run.id) }
         }
         menu.show(anchor)
     }

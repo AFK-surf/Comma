@@ -44,6 +44,7 @@ export function sandboxTaskRuns(
             model: model.id,
             modelName: model.name,
             ...(model.family ? { modelFamily: model.family } : {}),
+            ...(model.efforts.length > 0 ? { efforts: model.efforts } : {}),
           })),
       ];
     });
@@ -57,12 +58,15 @@ export function cloudTaskModels(
   team: boolean
 ): CloudTaskModel[] {
   const preferred = selection?.kind === "catalog" ? selection.model : undefined;
-  const choices: CloudTaskModel[] = models.map(({ id, name, vendor, family }) => ({
-    id,
-    name,
-    vendor,
-    ...(family ? { family } : {}),
-  }));
+  const choices: CloudTaskModel[] = models.map(
+    ({ id, name, vendor, family, efforts }) => ({
+      id,
+      name,
+      vendor,
+      ...(family ? { family } : {}),
+      ...(efforts.length > 0 ? { efforts } : {}),
+    })
+  );
   const builtin: CloudTaskModel = team ? { id: null, explicit: true } : { id: null };
   const builtinFirst =
     selection?.kind === "builtin" ||

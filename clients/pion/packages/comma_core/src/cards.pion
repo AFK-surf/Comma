@@ -399,9 +399,13 @@ fn Core::answer_card(self : Core, conv : String, answer : comma_protocol::Questi
   if again {
     self.set_send_status(c, crid, SendStatus::Sending)
   } else {
-    c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now })
+    c.sends.push(PendingSend::{ client_request_id: crid, text, status: SendStatus::Sending, created_at: self.now, message_type: None })
   }
-  self.post_send(c, crid, text)
+  if self.conv_busy(conv, crid~) {
+    self.enqueue_ordered_send(conv, crid, text)
+  } else {
+    self.post_send(c, crid, text)
+  }
   self.bump_cards()
 }
 

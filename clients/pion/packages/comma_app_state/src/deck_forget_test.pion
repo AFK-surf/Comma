@@ -9,6 +9,7 @@ fn df_model() -> AppModel {
     ..routines_none,
     workspace: "ws_a",
     state: "fresh",
+    has_snapshot: true,
     cards: [RoutineCard::{ id: "c1", title: "Today", template: "text-list@1", fallback_text: "", items: [row] }],
   }))
   m

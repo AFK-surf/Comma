@@ -131,11 +131,16 @@ pub fn clip_files(said : ClipSaid) -> Array[(String, Bytes)] {
 }
 
 ///|
-/// The clipboard's side of the composer and of a picture copied: `bridge` takes what is pasted.
+/// The clipboard's side of the composer and of a picture copied: `bridge` takes what is pasted, bound to the
+/// `(account, workspace, thread)` active when the paste began so switching chats/workspaces or signing out while
+/// the OS reads the clipboard never delivers files into the wrong conversation.
 pub struct ClipboardHost {
   bridge : comma_bridge::Bridge
   port : ClipPort
   mut waiting : Bool
+  mut paste_thread : String
+  mut paste_workspace : String
+  mut paste_account : String
   // (how many reads ended with files attached, refused, or nothing: what the smoke test and the tests read)
   pub mut attached : Int
   pub mut refused : Int
@@ -144,21 +149,30 @@ pub struct ClipboardHost {
 ///|
 /// The host for `bridge` through `port` (the system's: `native_clip_port`). Its reads are followed before each frame.
 pub fn install_clipboard(bridge : comma_bridge::Bridge, port~ : ClipPort = native_clip_port()) -> ClipboardHost {
-  let h = ClipboardHost::{ bridge, port, waiting: false, attached: 0, refused: 0 }
+  let h = ClipboardHost::{ bridge, port, waiting: false, paste_thread: "", paste_workspace: "", paste_account: "", attached: 0, refused: 0 }
   let _ = ui::on_before_frame(fn() { h.pump() })
   h
 }
 
 ///|
-/// A paste in the window (⌘V, Ctrl+V): the clipboard read, its picture or files attached to the open composer once it
-/// answers. Whether a read started.
+/// A paste in the window (⌘V, Ctrl+V): captures the active `(account, workspace, thread)` at paste start so the
+/// async clipboard read delivers strictly to that thread (or discards if the scope changed). Whether a read started.
 pub fn ClipboardHost::paste(self : ClipboardHost) -> Bool {
   if self.waiting {
     return true
   }
+  if signals::untracked(fn() { self.bridge.model.route.get() }) == comma_app_state::Route::Login {
+    return false
+  }
   if !(self.port.start)() {
     return false
   }
+  self.paste_thread = match comma_app::focused_composer_thread() {
+    Some(t) => t
+    None => self.bridge.model.thread_now()
+  }
+  self.paste_workspace = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
+  self.paste_account = signals::untracked(fn() { self.bridge.model.account.get().email })
   self.waiting = true
   ui::wake_after(50.0)
   true
@@ -174,15 +188,26 @@ pub fn ClipboardHost::pump(self : ClipboardHost) -> Unit {
     None => ui::wake_after(50.0)
     Some(said) => {
       self.waiting = false
-      self.take(said)
+      let signed_out = signals::untracked(fn() { self.bridge.model.route.get() }) == comma_app_state::Route::Login
+      let cur_ws = signals::untracked(fn() { self.bridge.model.ui.workspace_id.get() })
+      let cur_acct = signals::untracked(fn() { self.bridge.model.account.get().email })
+      if signed_out || (self.paste_workspace != "" && self.paste_workspace != cur_ws) || (self.paste_account != "" && self.paste_account != cur_acct) {
+        return
+      }
+      self.take_for(self.paste_thread, said)
     }
   }
 }
 
 ///|
-/// What a read found, taken: its files admitted onto the composer's message (attachments.pion), the rest said in a
-/// notice.
+/// What a read found, taken onto the active composer's message (attachments.pion), the rest said in a notice.
 pub fn ClipboardHost::take(self : ClipboardHost, said : ClipSaid) -> Unit {
+  self.take_for(self.bridge.model.thread_now(), said)
+}
+
+///|
+/// What a read found, taken explicitly onto `thread`'s composer.
+pub fn ClipboardHost::take_for(self : ClipboardHost, thread : String, said : ClipSaid) -> Unit {
   if said.picture_problem == "too_large" && said.files.length() == 0 {
     self.refused = self.refused + 1
     notify(self.bridge, comma_app::en_zh("The copied picture is larger than 10 MB", "复制的图片超过 10 MB"), comma_app_state::NoticeTone::NoticeFailed)
@@ -192,7 +217,7 @@ pub fn ClipboardHost::take(self : ClipboardHost, said : ClipSaid) -> Unit {
   if files.length() == 0 {
     return
   }
-  take_files(self.bridge, files, fn(any : Bool, refused : Array[Refusal]) {
+  take_files_for(self.bridge, thread, files, fn(any : Bool, refused : Array[Refusal]) {
     if any {
       self.attached = self.attached + 1
     }

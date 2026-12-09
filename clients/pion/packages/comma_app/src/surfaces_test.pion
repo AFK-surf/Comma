@@ -163,7 +163,7 @@ test "Chat: attachments go with the message once uploaded; voice asks the host; 
   let t = tester(m)
   t.run_shown(800.0)
   let _ = t.drive("tap " + msg("ui_ai_add_attachment"))
-  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFiles(comma_app_state::PickFor::PickAttach))), "the picker asked")
+  debug_assert(fx.contains(comma_app_state::Effect::Surface(comma_app_state::SurfaceFx::PickFilesFor("home", comma_app_state::PickFor::PickAttach))), "the picker asked")
   m.act(surface(comma_app_state::SurfaceAct::Picked(comma_app_state::PickFor::PickAttach, [comma_app_state::PickedFile::{ name: "plan.pdf", size: 2048L }])))
   t.run_shown(300.0)
   let a = m.ui.attachments.get()[0]

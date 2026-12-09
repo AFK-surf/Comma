@@ -200,6 +200,11 @@ if (dark === "0" || dark === "1") document.documentElement.className = dark === 
       if (name === "__pathname") return location.pathname || "";
       if (name === "__hash") return location.hash || "";
       if (name === "__origin") return location.origin || "";
+      if (name === "__random_seed") {
+        const buf = new BigUint64Array(1);
+        crypto.getRandomValues(buf);
+        return buf[0].toString(16);
+      }
       if (name === "__ua") return navigator.userAgent || "";
       if (name === "__google_available") return "1";
       if (name.startsWith("__set_hash:")) {

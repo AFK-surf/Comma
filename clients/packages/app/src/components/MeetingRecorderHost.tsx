@@ -10,7 +10,15 @@ import { toast } from "@comma/ui/components/toast";
 import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PersonalMeetingBotBar } from "./meetings/PersonalMeetingBotBar";
-import { usePersonalMeetings } from "./meetings/usePersonalMeetings";
+import {
+  isPersonalMeetingActive,
+  usePersonalMeetings,
+} from "./meetings/usePersonalMeetings";
+import {
+  findDueUpcomingMeetingForBot,
+  isLocalRecordingCoveredByReminder,
+  useUpcomingMeetings,
+} from "./meetings/useUpcomingMeetings";
 import { openTaskTarget } from "./tasks/openTaskTarget";
 import { useActiveWorkspace } from "./activeWorkspace";
 import { useMeetingRecorder } from "./useMeetingRecorder";
@@ -165,11 +173,41 @@ export function MeetingRecorderHost({
     !localActive && (state.phase === "saving" || Boolean(uploadingSync));
   const localError =
     !localActive && !localSaving && (state.phase === "error" || showFailedSync);
-  const showLocalBlock = localActive || localSaving || localError;
   const cloudMeeting = personalMeetings.supported
     ? (personalMeetings.activeMeeting ?? personalMeetings.failedMeeting)
     : null;
-  if (!showLocalBlock && !cloudMeeting) return null;
+  const activeCloudBot =
+    cloudMeeting && isPersonalMeetingActive(cloudMeeting) ? cloudMeeting : null;
+  const localIssueForCheck = localActive
+    ? (state.capture.reason ?? state.error)
+    : undefined;
+  const localHasWarning =
+    localActive &&
+    (state.capture.permission === "suspected_denied" ||
+      state.capture.microphone === "unavailable" ||
+      Boolean(localIssueForCheck));
+  const upcomingMeetings = useUpcomingMeetings({
+    enabled: localActive || Boolean(activeCloudBot),
+  });
+  const localCoveredByReminder = isLocalRecordingCoveredByReminder(
+    upcomingMeetings.dueMeetings,
+    localActive,
+    localHasWarning,
+    state
+  );
+  const showLocalBlock =
+    (localActive && !localCoveredByReminder) || localSaving || localError;
+  const cloudCoveredByReminder = Boolean(
+    activeCloudBot &&
+    findDueUpcomingMeetingForBot(
+      upcomingMeetings.dueMeetings,
+      activeCloudBot,
+      upcomingMeetings.nowMs,
+      localActive && localHasWarning
+    )
+  );
+  const showCloudMeeting = Boolean(cloudMeeting && !cloudCoveredByReminder);
+  if (!showLocalBlock && !showCloudMeeting) return null;
   const localBlockPhase: "recording" | "paused" | "saving" | "error" = localActive
     ? state.phase === "paused"
       ? "paused"
@@ -235,7 +273,7 @@ export function MeetingRecorderHost({
             }}
           />
         )}
-        {cloudMeeting && (
+        {showCloudMeeting && cloudMeeting && (
           <PersonalMeetingBotBar
             meeting={cloudMeeting}
             connectionStale={personalMeetings.meetingsError}

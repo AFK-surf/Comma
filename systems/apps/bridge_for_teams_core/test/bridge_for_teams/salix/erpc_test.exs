@@ -177,6 +177,58 @@ defmodule BridgeForTeams.Salix.ErpcTest do
              Erpc.update_schedule(SalixStore.Ids.new_schedule_id(), %{"prompt" => "x"})
   end
 
+  test "CFT Erpc passes platform_models: true for choose_model, create_owned_agent, and configure_agent" do
+    prev_s3 = SystemsRuntime.get_env(:salix_store, :s3_backend)
+    prev_group_context = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
+
+    SystemsRuntime.put_env(:salix_store, :s3_backend, SalixStore.S3.Fake)
+    SystemsRuntime.put_env(:salix_agent, :group_context_mod, GroupContext)
+    SystemsRuntime.put_env(:bridge_for_teams_core, :salix_nodes_override, [node()])
+    start_supervised!(SalixStore.S3.Fake)
+
+    {:ok, profile} =
+      SalixAgent.AccountPool.create(SalixAgent.AccountPool.platform_tenant(), %{
+        "credential_kind" => "provider_api_key",
+        "source" => "openai",
+        "api_key" => "sk-test-cft-erpc-platform-0123456789"
+      })
+
+    on_exit(fn ->
+      SalixAgent.SubscriptionStore.query(
+        "DELETE FROM subscription_accounts WHERE id=$1",
+        [profile["id"]]
+      )
+
+      restore(:salix_store, :s3_backend, prev_s3)
+      restore(:salix_agent, :group_context_mod, prev_group_context)
+    end)
+
+    tenant_id = SalixStore.Ids.new_tenant_id()
+    group_id = SalixStore.Ids.new_group_id(tenant_id)
+    agent_id = SalixStore.Ids.new_agent_id(group_id)
+    choice = %{"kind" => "platform", "tier" => "router", "model" => "gpt-5.2"}
+
+    assert {:ok, ^choice} = Erpc.choose_model(choice, tenant_id)
+
+    assert {:ok, created} =
+             Erpc.create_owned_agent(%{
+               "tenant_id" => tenant_id,
+               "agent_id" => agent_id,
+               "group_id" => group_id,
+               "role" => "router",
+               "model" => choice
+             })
+
+    assert created["model"] == choice
+
+    updated_choice = %{"kind" => "platform", "tier" => "router", "model" => "gpt-5.5"}
+
+    assert {:ok, updated} =
+             Erpc.configure_agent(agent_id, tenant_id, %{"model" => updated_choice})
+
+    assert updated["model"] == updated_choice
+  end
+
   defp restore(app, key, nil), do: SystemsRuntime.delete_env(app, key)
   defp restore(app, key, value), do: SystemsRuntime.put_env(app, key, value)
 end

@@ -24,7 +24,7 @@ import { ShellIconButton } from "../ShellIconButton";
 import { UserAvatar } from "../UserAvatar";
 import { formatAttachmentSize } from "../chat/thread/attachments/attachmentLabels";
 import { ConversationThread } from "../chat/thread/ConversationThread";
-import { ChatSuggestionChips } from "../chat/suggestions/ChatSuggestionChips";
+import { ThreadWorkerNameContext } from "../chat/thread/threadContexts";
 import { RouterDisplayNameProvider } from "../router-identity/RouterIdentityProvider";
 import {
   InlineTaskLinkAdapterProvider,
@@ -118,6 +118,10 @@ function toChatMessage(
       : {}),
     attachments,
     ...(createdAt === undefined ? {} : { createdAt }),
+    ...(message.replyToMessageId ? { replyToMessageId: message.replyToMessageId } : {}),
+    ...(message.threadRootMessageId
+      ? { threadRootMessageId: message.threadRootMessageId }
+      : {}),
     delivery: "sent",
     messageId: message.id,
     parts: [{ kind: "markdown", text }],
@@ -194,29 +198,6 @@ export function CollabGuestWorkspace({
     },
     [client, messagesList, sessionToken]
   );
-
-  // Unmentioned guest lines are evaluated asynchronously by the pre-wake gate; keep the chip on the guest's own
-  // newest unmentioned line as an immediate fallback, except while sending or once the host closed the Task.
-  const lastMessage = messagesList
-    .filter((message) => message.role !== "system")
-    .at(-1);
-  const closed = task.status === "completed" || task.status === "cancelled";
-  const askComma =
-    !closed &&
-    !sending &&
-    lastMessage?.isSelf === true &&
-    lastMessage.role === "user" &&
-    !MENTION_COMMA.test(lastMessage.text)
-      ? { id: "ask-comma", label: messages.people_ask_comma(), prompt: "@Comma" }
-      : undefined;
-  const askCommaNow = () => {
-    setSendError(null);
-    onSendMessage("@Comma", true).catch((error: unknown) => {
-      if (error instanceof CollabGuestError && error.code === "guest_session_revoked")
-        return;
-      setSendError(messages.collab_guest_otp_error_generic());
-    });
-  };
 
   const submit = async (value: string) => {
     const trimmed = value.trim();
@@ -306,33 +287,29 @@ export function CollabGuestWorkspace({
         <div className="comma-chat-main" data-testid="collab-guest-thread">
           {/* Comma's replies wear its name, as the guest asks it by: "@Comma". */}
           <RouterDisplayNameProvider value="Comma">
-            <InlineTaskLinkAdapterProvider adapter={passiveInlineTaskLinkAdapter}>
-              <ConversationThread
-                afterMessages={
-                  chatMessages.length === 0 ? (
-                    <p className="text-sm text-tertiary">
-                      {messages.collab_guest_messages_empty()}
-                    </p>
-                  ) : askComma ? (
-                    <ChatSuggestionChips
-                      align="end"
-                      items={[askComma]}
-                      onSelect={askCommaNow}
-                    />
-                  ) : null
-                }
-                conversationId={GUEST_SCOPE}
-                conversationKind="agent_task"
-                defaultAssistantActorRole="worker"
-                groupId={GUEST_SCOPE}
-                messages={chatMessages}
-                onDiscard={noop}
-                onOpenAttachment={openAttachment}
-                onRetry={noop}
-                showMessageActions={false}
-                workspaceId={GUEST_SCOPE}
-              />
-            </InlineTaskLinkAdapterProvider>
+            <ThreadWorkerNameContext.Provider value="Comma">
+              <InlineTaskLinkAdapterProvider adapter={passiveInlineTaskLinkAdapter}>
+                <ConversationThread
+                  afterMessages={
+                    chatMessages.length === 0 ? (
+                      <p className="text-sm text-tertiary">
+                        {messages.collab_guest_messages_empty()}
+                      </p>
+                    ) : null
+                  }
+                  conversationId={GUEST_SCOPE}
+                  conversationKind="agent_task"
+                  defaultAssistantActorRole="worker"
+                  groupId={GUEST_SCOPE}
+                  messages={chatMessages}
+                  onDiscard={noop}
+                  onOpenAttachment={openAttachment}
+                  onRetry={noop}
+                  showMessageActions={false}
+                  workspaceId={GUEST_SCOPE}
+                />
+              </InlineTaskLinkAdapterProvider>
+            </ThreadWorkerNameContext.Provider>
           </RouterDisplayNameProvider>
           <div className="comma-chat-composer-zone">
             <div className="comma-chat-composer-frame">

@@ -48,6 +48,9 @@ test "Tasks journey: Board/List toggle, reactive filter & live TasksLoaded, dire
   t.run_shown(200.0)
   debug_assert(m.ui.outline.get(), "outline rail opens")
   // New Task dialog: blank submit refused/no-op, valid submit emits StartTask, failure clears on edit, Started navigates
+  m.act(comma_app_state::AppAction::NewTaskModelsLoaded([
+    comma_app_state::NewTaskModel::{ id: "", name: "", vendor: "comma", family: "", efforts: [], explicit: false, default: true },
+  ]))
   m.act(comma_app_state::AppAction::OpenNewTask)
   t.run_shown(250.0)
   debug_assert(shows(t, msg("station_task_new")), "New Task dialog opens")

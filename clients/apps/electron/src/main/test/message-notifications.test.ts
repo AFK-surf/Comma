@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   MessageNotificationsService,
+  ROUTER_NOTIFICATION_ROUTE,
   TASK_REQUEST_NOTIFICATION_GROUP_ID,
   createTaskRequestNotificationTracker,
   decodeRestoredNotificationClick,
@@ -380,7 +381,7 @@ describe("MessageNotificationsService", () => {
 
     expect(shown[0]).toMatchObject({
       groupId: encodeMessageNotificationGroupId(target),
-      route: "/",
+      route: ROUTER_NOTIFICATION_ROUTE,
     });
 
     shown[0]?.onClick();
@@ -396,7 +397,7 @@ describe("MessageNotificationsService", () => {
       groupId: encodeMessageNotificationGroupId(target),
       id: "random-uuid",
     });
-    expect(chatAction.route).toBe("/");
+    expect(chatAction.route).toBe(ROUTER_NOTIFICATION_ROUTE);
     expect(chatAction.navigateExisting).toBeUndefined();
     chatAction.onOpened?.();
     expect(selectWorkspace).toHaveBeenCalledWith("ws_1");
@@ -416,7 +417,10 @@ describe("MessageNotificationsService", () => {
     ]);
 
     const legacyAction = handle({ groupId: "", id: "legacy-uuid" });
-    expect(legacyAction).toEqual({ navigateExisting: true, route: "/" });
+    expect(legacyAction).toEqual({
+      navigateExisting: true,
+      route: ROUTER_NOTIFICATION_ROUTE,
+    });
   });
 
   it("round-trips encoded notification routing metadata with special characters and ignores malformed ids", () => {

@@ -9,10 +9,14 @@ import type {
   FileSource,
   TaskRequestGrant,
   TaskRequestPerson,
+  TaskRequestSenderStatus,
+  TaskRequestSentAction,
 } from "@comma/core/contract";
-import { taskStatusBucket, taskStatusLabel, type CommaLocale } from "@comma/i18n";
+import { taskStatusBucket, type CommaLocale, type TaskStatusBucket } from "@comma/i18n";
 import { useCommaLocale, useCommaMessages } from "@comma/i18n/react";
 import {
+  ArchiveIcon,
+  CircleCheckIcon,
   CircleXIcon,
   InviteIcon,
   MoreHorizontalIcon,
@@ -105,25 +109,75 @@ export const recipientName = (sent: TaskRequestSent) =>
   sent.workspace?.name ||
   "";
 
-/** What came of a sent request, in a word: the owner's decision, then its Task's status as the Task last reported it. */
+/** Sender-owned lifecycle state of a sent request, never exposing recipient internal Task status. */
+export function sentSenderStatus(sent: TaskRequestSent): TaskRequestSenderStatus {
+  if (sent.sender_status) return sent.sender_status;
+  if (sent.sender_archived_at != null) return "archived";
+  switch (sent.status) {
+    case "pending":
+      return "pending";
+    case "declined":
+      return "declined";
+    case "expired":
+      return "expired";
+    case "withdrawn":
+      return "cancelled";
+    default: {
+      if (sent.task_status) {
+        const bucket = taskStatusBucket(sent.task_status);
+        if (bucket === "archived") return "archived";
+        if (bucket === "cancelled") return "cancelled";
+        if (bucket === "done") return sent.reply ? "replied" : "completed";
+      }
+      return sent.reply ? "replied" : "accepted";
+    }
+  }
+}
+
+/** Status bucket for a sent request's visual icon and People grouping. */
+export function sentStatusBucket(sent: TaskRequestSent): TaskStatusBucket | undefined {
+  switch (sentSenderStatus(sent)) {
+    case "pending":
+      return undefined;
+    case "accepted":
+      return "in_progress";
+    case "replied":
+    case "completed":
+      return "done";
+    case "cancelled":
+    case "declined":
+    case "expired":
+      return "cancelled";
+    case "archived":
+      return "archived";
+  }
+}
+
+/** What came of a sent request, in a word, strictly from the sender-owned request lifecycle. */
 export function sentStatusLabel(
   sent: TaskRequestSent,
   m: Messages,
-  locale: CommaLocale
-) {
-  switch (sent.status) {
+  _locale?: CommaLocale
+): string {
+  switch (sentSenderStatus(sent)) {
     case "pending":
       return m.task_requests_status_pending();
+    case "accepted":
+      return m.task_requests_status_accepted();
+    case "replied":
+      return m.task_requests_status_replied();
+    case "completed":
+      return m.task_requests_status_completed();
+    case "cancelled":
+      return sent.status === "withdrawn"
+        ? m.task_requests_status_withdrawn()
+        : m.task_requests_status_cancelled();
     case "declined":
       return m.task_requests_status_declined();
-    case "withdrawn":
-      return m.task_requests_status_withdrawn();
     case "expired":
       return m.task_requests_status_expired();
-    default:
-      return sent.task_status
-        ? taskStatusLabel(sent.task_status, locale)
-        : m.task_requests_status_accepted();
+    case "archived":
+      return m.task_requests_status_archived();
   }
 }
 
@@ -149,12 +203,9 @@ function answerFailed(
   void call("taskRequests.refresh", {}).catch(() => undefined);
 }
 
-/** A sent request has something new to read: its owner declined it, or its Task stopped with a result. */
+/** A sent request has something new from the recipient to read: declined, or a reply arrived. */
 const sentHasResult = (sent: TaskRequestSent) =>
-  sent.status === "declined" ||
-  (sent.status === "accepted" &&
-    !!sent.task_status &&
-    !["in_progress", "archived"].includes(taskStatusBucket(sent.task_status)));
+  sent.status === "declined" || sentSenderStatus(sent) === "replied";
 
 export const senderName = (request: TaskRequestIncoming) =>
   request.sender?.name || request.sender?.email || "";
@@ -295,13 +346,16 @@ export function useRequestArrivalToasts() {
   const sentSeen = useRef<{
     scope: string;
     said: Map<string, string>;
-    unfilled: Set<string>;
-    suppressed: Set<string>;
     oldestCreatedAt: number | null;
   } | null>(null);
   useEffect(() => {
     if (!sent) return;
-    const said = new Map(sent.map((r) => [r.id, `${r.status}:${r.task_status ?? ""}`]));
+    const said = new Map(
+      sent.map((r) => [
+        r.id,
+        `${r.status}:${sentSenderStatus(r)}:${r.reply?.trim() ?? ""}`,
+      ])
+    );
     const prev = sentSeen.current?.scope === sentScope ? sentSeen.current : null;
     let oldestCreatedAt = prev?.oldestCreatedAt ?? null;
     for (const request of sent) {
@@ -313,20 +367,13 @@ export function useRequestArrivalToasts() {
       }
     }
     if (!prev) {
-      const unfilled = new Set(
-        sent.filter((r) => r.status === "accepted" && !r.task_status).map((r) => r.id)
-      );
       sentSeen.current = {
         scope: sentScope,
         said,
-        unfilled,
-        suppressed: new Set(),
         oldestCreatedAt,
       };
       return;
     }
-    const unfilled = new Set(prev.unfilled);
-    const suppressed = new Set(prev.suppressed);
     const prevOldest = prev.oldestCreatedAt;
     for (const request of sent) {
       const prior = prev.said.get(request.id);
@@ -336,28 +383,8 @@ export function useRequestArrivalToasts() {
         prevOldest !== null &&
         request.created_at !== null &&
         request.created_at < prevOldest;
-      if (isOlderShift && request.status === "accepted" && !request.task_status) {
-        unfilled.add(request.id);
-      }
-      const wasUnfilled = unfilled.has(request.id);
-      if (request.task_status) unfilled.delete(request.id);
-      if (!sentHasResult(request)) {
-        suppressed.delete(request.id);
-        continue;
-      }
-      if (isOlderShift) continue;
+      if (!sentHasResult(request) || isOlderShift || prior === current) continue;
       const reply = request.reply?.trim() ?? "";
-      const lateReply =
-        prior === current && suppressed.has(request.id) && reply.length > 0;
-      if (prior === current && !lateReply) continue;
-      // Historical receipt backfill fills a missing `task_status` without a reply;
-      // update the list silently instead of raising persistent toasts for old Tasks.
-      // Remember it so a live Router report arriving afterwards still raises its toast.
-      if (wasUnfilled && prior === "accepted:" && !reply) {
-        suppressed.add(request.id);
-        continue;
-      }
-      suppressed.delete(request.id);
       const id = resultToastId(request.id);
       const name = recipientName(request);
       toast(
@@ -403,8 +430,6 @@ export function useRequestArrivalToasts() {
     sentSeen.current = {
       scope: sentScope,
       said,
-      unfilled,
-      suppressed,
       oldestCreatedAt,
     };
   }, [locale, messages, navigate, sent, sentScope]);
@@ -748,13 +773,16 @@ export function useInboxInvitationRows(): InboxInvitationRow[] {
   );
 }
 
-/** The requests the person sent as Inbox rows, but those they withdrew. */
+/** The requests the person sent as Inbox rows, excluding withdrawn and archived ones. */
 export function useInboxSentRows(): InboxSentRow[] {
   const { sent, workspace } = useWaitingRequests();
   return useMemo(
     () =>
       (sent ?? [])
-        .filter((request) => request.status !== "withdrawn")
+        .filter(
+          (request) =>
+            request.status !== "withdrawn" && sentSenderStatus(request) !== "archived"
+        )
         .map((request) => ({
           kind: "task_request_sent" as const,
           id: `task-request-sent:${request.id}`,
@@ -769,9 +797,8 @@ export function useInboxSentRows(): InboxSentRow[] {
 }
 
 /**
- * A sent request's row: its Task's status mark, its title, whom it went to and when it last changed. Opens it in the
- * detail pane. Its menu withdraws it while it waits; once decided it only hides it (`onDelete`): the Task it became is
- * its owner's, not the person's to stop.
+ * A sent request's row: its sender-side status mark, its title, whom it went to and when it last changed. Opens it in
+ * the detail pane. Its menu withdraws a pending request, or lets the sender mark done, cancel, archive, or hide it.
  */
 export function InboxSentRowView({
   onDelete,
@@ -790,6 +817,8 @@ export function InboxSentRowView({
   const rowRef = useRef<HTMLButtonElement | null>(null);
   const menu = useInboxItemMenu();
   const { sent } = row;
+  const senderState = sentSenderStatus(sent);
+  const bucket = sentStatusBucket(sent);
   const withdraw = () =>
     void call("taskRequests.withdraw", {
       request: sent.id,
@@ -800,6 +829,48 @@ export function InboxSentRowView({
       },
       (failure: unknown) => answerFailed(call, messages, failure)
     );
+  const updateSent = (action: TaskRequestSentAction) =>
+    void call("taskRequests.updateSent", {
+      request: sent.id,
+      action,
+      ...(workspace ? { workspace } : {}),
+    }).then(
+      () => {
+        if (action === "archive") {
+          toast.success(messages.tasks_archive_success());
+          if (selected) void navigate({ replace: true, to: "/inbox" });
+        }
+      },
+      (failure: unknown) => answerFailed(call, messages, failure)
+    );
+  const menuActions = ((): (
+    | "withdraw"
+    | "complete"
+    | "cancel"
+    | "archive-request"
+    | "delete"
+  )[] => {
+    if (senderState === "pending") return ["withdraw"];
+    const out: ("complete" | "cancel" | "archive-request" | "delete")[] = [];
+    if (
+      sent.status === "accepted" &&
+      (senderState === "accepted" ||
+        senderState === "replied" ||
+        senderState === "cancelled")
+    ) {
+      out.push("complete");
+    }
+    if (
+      sent.status === "accepted" &&
+      (senderState === "accepted" ||
+        senderState === "replied" ||
+        senderState === "completed")
+    ) {
+      out.push("cancel");
+    }
+    out.push("archive-request", "delete");
+    return out;
+  })();
   return (
     <>
       <button
@@ -817,7 +888,7 @@ export function InboxSentRowView({
         type="button"
       >
         <TaskListItem
-          // Once it is a Task: whom it went to.
+          // Once it is accepted: whom it went to.
           badges={
             sent.status === "accepted" ? (
               <TaskRequestChip
@@ -841,8 +912,8 @@ export function InboxSentRowView({
             ) : undefined
           }
           icon={
-            sent.status === "accepted" && sent.task_status ? (
-              taskStatusIcon(taskStatusBucket(sent.task_status))
+            sent.status === "accepted" && bucket ? (
+              taskStatusIcon(bucket)
             ) : (
               <InviteIcon
                 className={
@@ -870,9 +941,15 @@ export function InboxSentRowView({
         />
       </button>
       <InboxItemMenuPopover
-        actions={[sent.status === "pending" ? "withdraw" : "delete"]}
+        actions={menuActions}
         isOpen={menu.isOpen}
-        onAction={(action) => (action === "withdraw" ? withdraw() : onDelete())}
+        onAction={(action) => {
+          if (action === "withdraw") withdraw();
+          else if (action === "complete") updateSent("complete");
+          else if (action === "cancel") updateSent("cancel");
+          else if (action === "archive-request") updateSent("archive");
+          else onDelete();
+        }}
         onOpenChange={menu.onOpenChange}
         pointerOffsets={menu.pointerOffsets}
         triggerRef={rowRef}
@@ -915,6 +992,8 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
   const [busy, setBusy] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const owner = sent.workspace?.owner;
+  const senderState = sentSenderStatus(sent);
+  const bucket = sentStatusBucket(sent);
   const status = sentStatusLabel(sent, messages, locale);
   const declined = sent.status === "declined";
   const remove = () => {
@@ -933,6 +1012,27 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
           });
     void write.then(
       () => void navigate({ replace: true, to: "/inbox" }),
+      (failure: unknown) => {
+        setBusy(false);
+        answerFailed(call, messages, failure);
+      }
+    );
+  };
+  const updateSent = (action: TaskRequestSentAction) => {
+    if (busy) return;
+    setBusy(true);
+    void call("taskRequests.updateSent", {
+      request: sent.id,
+      action,
+      ...(scopedWorkspace ? { workspace: scopedWorkspace } : {}),
+    }).then(
+      () => {
+        setBusy(false);
+        if (action === "archive") {
+          toast.success(messages.tasks_archive_success());
+          void navigate({ replace: true, to: "/inbox" });
+        }
+      },
       (failure: unknown) => {
         setBusy(false);
         answerFailed(call, messages, failure);
@@ -965,22 +1065,71 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
               <Menu
                 aria-label={messages.inbox_item_actions()}
                 className="min-w-44 bg-popup-secondary px-sm py-sm shadow-2xl"
-                onAction={() => {
-                  if (sent.status === "pending") remove();
-                  else setConfirmingDelete(true);
+                onAction={(key) => {
+                  const id = String(key);
+                  if (id === "withdraw") remove();
+                  else if (id === "complete") updateSent("complete");
+                  else if (id === "cancel") updateSent("cancel");
+                  else if (id === "archive") updateSent("archive");
+                  else if (id === "delete") setConfirmingDelete(true);
                 }}
               >
-                <MenuItem
-                  contentClassName="h-8"
-                  gutter="none"
-                  icon={sent.status === "pending" ? <ResetIcon /> : <TrashCanIcon />}
-                  id={sent.status === "pending" ? "withdraw" : "delete"}
-                  tone={sent.status === "pending" ? "default" : "destructive"}
-                >
-                  {sent.status === "pending"
-                    ? messages.task_requests_withdraw_request()
-                    : messages.task_requests_delete_request()}
-                </MenuItem>
+                {senderState === "pending" ? (
+                  <MenuItem
+                    contentClassName="h-8"
+                    gutter="none"
+                    icon={<ResetIcon />}
+                    id="withdraw"
+                  >
+                    {messages.task_requests_withdraw_request()}
+                  </MenuItem>
+                ) : (
+                  <>
+                    {sent.status === "accepted" &&
+                    (senderState === "accepted" ||
+                      senderState === "replied" ||
+                      senderState === "cancelled") ? (
+                      <MenuItem
+                        contentClassName="h-8"
+                        gutter="none"
+                        icon={<CircleCheckIcon />}
+                        id="complete"
+                      >
+                        {messages.task_requests_mark_done()}
+                      </MenuItem>
+                    ) : null}
+                    {sent.status === "accepted" &&
+                    (senderState === "accepted" ||
+                      senderState === "replied" ||
+                      senderState === "completed") ? (
+                      <MenuItem
+                        contentClassName="h-8"
+                        gutter="none"
+                        icon={<CircleXIcon />}
+                        id="cancel"
+                      >
+                        {messages.task_requests_cancel()}
+                      </MenuItem>
+                    ) : null}
+                    <MenuItem
+                      contentClassName="h-8"
+                      gutter="none"
+                      icon={<ArchiveIcon />}
+                      id="archive"
+                    >
+                      {messages.task_requests_archive_request()}
+                    </MenuItem>
+                    <MenuItem
+                      contentClassName="h-8"
+                      gutter="none"
+                      icon={<TrashCanIcon />}
+                      id="delete"
+                      tone="destructive"
+                    >
+                      {messages.task_requests_delete_request()}
+                    </MenuItem>
+                  </>
+                )}
               </Menu>
             </MenuPopover>
           </MenuTrigger>
@@ -1044,16 +1193,16 @@ function InboxSentRequestPane({ sent }: { sent: TaskRequestSent }) {
                 <span
                   className="comma-task-panel-pill"
                   data-status={
-                    sent.status === "accepted" && sent.task_status
-                      ? taskStatusBucket(sent.task_status)
+                    sent.status === "accepted" && bucket
+                      ? bucket
                       : declined
                         ? "cancelled"
                         : undefined
                   }
                   data-testid="inbox-sent-request-status"
                 >
-                  {sent.status === "accepted" && sent.task_status ? (
-                    taskStatusIcon(taskStatusBucket(sent.task_status))
+                  {sent.status === "accepted" && bucket ? (
+                    taskStatusIcon(bucket)
                   ) : declined ? (
                     taskStatusIcon("cancelled")
                   ) : (

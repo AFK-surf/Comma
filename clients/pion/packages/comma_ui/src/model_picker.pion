@@ -11,19 +11,21 @@ import "ui"
 import "view"
 
 ///|
-/// A model the picker offers: its id, its name, the line it belongs to ("" its name), its maker's mark, its efforts.
+/// A model the picker offers: its id, its name, the line it belongs to ("" its name), its vendor id (for unified
+/// `model_vendor_icon_node`, preferred when non-empty), optional explicit mark fallback, its efforts.
 pub struct PickerModel {
   id : String
   name : String
   family : String
+  vendor : String
   icon : Option[comma_icons::Icon]
   efforts : Array[String]
 }
 
 ///|
 /// A model the picker offers.
-pub fn picker_model(id : String, name : String, family~ : String = "", icon? : comma_icons::Icon, efforts~ : Array[String] = []) -> PickerModel {
-  PickerModel::{ id, name, family, icon, efforts }
+pub fn picker_model(id : String, name : String, family~ : String = "", vendor~ : String = "", icon? : comma_icons::Icon, efforts~ : Array[String] = []) -> PickerModel {
+  PickerModel::{ id, name, family, vendor, icon, efforts }
 }
 
 ///|
@@ -263,7 +265,7 @@ pub fn picker_labels() -> PickerLabels {
 
 // (an option of a column, optionClass: `flex w-full items-center gap-sm rounded-md px-md py-xs text-left text-sm
 // text-primary`, `hover:bg-secondary`, chosen `bg-secondary font-medium`)
-fn picker_option(parent : view::View, label : String, chosen : () -> Bool, press : () -> Unit, icon? : comma_icons::Icon, note~ : String = "", warning~ : Bool = false) -> view::View {
+fn picker_option(parent : view::View, label : String, chosen : () -> Bool, press : () -> Unit, vendor~ : String = "", icon? : comma_icons::Icon, note~ : String = "", warning~ : Bool = false) -> view::View {
   headless::button(parent, fn() { label }, fn(_v : view::View) { press() }, fn(b : view::View, _h : headless::Button) -> Unit {
     let hand = eased_by(b, fn() { lit(b, fn() { true }) || b.focus_shown() }, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
     let _ = b
@@ -274,9 +276,13 @@ fn picker_option(parent : view::View, label : String, chosen : () -> Bool, press
     .radius(view::Live::Is(comma_tokens::radius_md))
     .ground(view::Live::By(fn() { alpha(colors().bg_secondary, if chosen() { 1.0 } else { hand.shown(b) }) }))
     .says(view::Live::By(fn() { Some(view::said(view::Role::Button, label=label, pressed=chosen())) }))
-    match icon {
-      Some(i) => { let _ = icon_node(b, i, tw(4.0), fn() { colors().fg_secondary }) }
-      None => ()
+    if vendor != "" {
+      let _ = model_vendor_icon_node(b, vendor, side=tw(4.0), ink=fn() { colors().fg_secondary })
+    } else {
+      match icon {
+        Some(i) => { let _ = icon_node(b, i, tw(4.0), fn() { colors().fg_secondary }) }
+        None => ()
+      }
     }
     let _ = b.box(fn(col : view::View) -> Unit {
       let _ = col.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
@@ -332,19 +338,23 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
     }
     // (`hover:bg-primary_hover`)
     face(t, fn() { comma_tokens::radius_lg }, fn() { let c = colors(); mix(c.bg_secondary_hover, hand.shown(t), c.bg_primary) }, edge=fn() { let c = colors(); if picker.open.get() { (2.0, c.border_primary) } else { (comma_tokens::border_width_default, c.border_primary) } }, shadow=fn() { elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
-    let mark = fn() -> Option[comma_icons::Icon] {
-      match picker.model(value().model) {
-        Some(m) => m.icon
-        None => builtin_icon
-      }
-    }
     let _ = t.box(fn(slot : view::View) -> Unit {
-      slot.pick(fn() { mark() is Some(_) }, fn(s : view::View, there : Bool) {
-        if there {
-          match signals::untracked(mark) {
-            Some(i) => { let _ = icon_node(s, i, tw(4.0), fn() { colors().fg_secondary }) }
-            None => ()
-          }
+      slot.pick(fn() { value().model }, fn(s : view::View, id : Option[String]) {
+        match picker.model(id) {
+          Some(m) =>
+            if m.vendor != "" {
+              let _ = model_vendor_icon_node(s, m.vendor, side=tw(4.0), ink=fn() { colors().fg_secondary })
+            } else {
+              match m.icon {
+                Some(i) => { let _ = icon_node(s, i, tw(4.0), fn() { colors().fg_secondary }) }
+                None => ()
+              }
+            }
+          None =>
+            match builtin_icon {
+              Some(i) => { let _ = icon_node(s, i, tw(4.0), fn() { colors().fg_secondary }) }
+              None => ()
+            }
         }
       })
     })
@@ -445,7 +455,7 @@ pub fn model_picker_node(parent : view::View, layer : Layer, picker : ModelPicke
                 let fam = if m.family == "" { m.name } else { m.family }
                 if fam == f {
                   let id = m.id
-                  let _ = picker_option(body, m.name, fn() { draft_model() == Some(id) }, fn() { if picker.pick_model(Some(id)) { close() } }, icon?=m.icon)
+                  let _ = picker_option(body, m.name, fn() { draft_model() == Some(id) }, fn() { if picker.pick_model(Some(id)) { close() } }, vendor=m.vendor, icon?=m.icon)
                 }
               }
             }

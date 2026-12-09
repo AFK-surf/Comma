@@ -87,6 +87,89 @@ defmodule CommaWeb.ProactiveCheckTest do
              ProactiveCheck.decide(answer, item, @now, [], member_identity: identity)
   end
 
+  test "dedupe_cross_mailbox_handoffs collapses cross-mailbox identical mail within 10 minutes without touching distinct or short subjects" do
+    t0 = ~U[2026-12-08 10:46:40Z]
+
+    outlook_item = %{
+      "id" => "m1",
+      "sourceId" => "ca_outlook",
+      "toolkit" => "outlook",
+      "title" => "App Store Connect: Comma 1.0.5 is Ready for Distribution",
+      "url" => "https://outlook.office.com/mail/id/1",
+      "facts" => %{"messageTimestamp" => DateTime.to_iso8601(t0)},
+      "arrivedAt" => t0,
+      "urgency" => "normal",
+      "assessment" => %{"signal" => true}
+    }
+
+    gmail_dup = %{
+      "id" => "m2",
+      "sourceId" => "ca_gmail",
+      "toolkit" => "gmail",
+      "title" => "Fwd:  App Store Connect: Comma 1.0.5 is Ready for Distribution ",
+      "url" => "https://mail.google.com/mail/u/0/#inbox/2",
+      "facts" => %{"messageTimestamp" => DateTime.to_iso8601(DateTime.add(t0, 45, :second))},
+      "arrivedAt" => DateTime.add(t0, 45, :second),
+      "urgency" => "normal",
+      "assessment" => %{"signal" => true}
+    }
+
+    gmail_late = %{
+      gmail_dup
+      | "id" => "m3",
+        "url" => "https://mail.google.com/mail/u/0/#inbox/3",
+        "facts" => %{"messageTimestamp" => DateTime.to_iso8601(DateTime.add(t0, 900, :second))},
+        "arrivedAt" => DateTime.add(t0, 900, :second)
+    }
+
+    same_mailbox = %{outlook_item | "id" => "m4", "url" => "https://outlook.office.com/mail/id/4"}
+
+    short_sub_a = %{outlook_item | "id" => "s1", "title" => "Hello"}
+    short_sub_b = %{gmail_dup | "id" => "s2", "title" => "Hello"}
+
+    code_outlook = %{
+      outlook_item
+      | "id" => "c1",
+        "title" => "Your login verification code",
+        "urgency" => "high",
+        "assessment" => %{"code" => true, "role" => "act"}
+    }
+
+    code_gmail = %{
+      gmail_dup
+      | "id" => "c2",
+        "title" => "Your login verification code",
+        "urgency" => "high",
+        "assessment" => %{"code" => true, "role" => "act"}
+    }
+
+    handoffs = [
+      {outlook_item, "Outlook msg"},
+      {gmail_dup, "Gmail dup"},
+      {gmail_late, "Gmail late"},
+      {same_mailbox, "Same mailbox"},
+      {short_sub_a, "Short A"},
+      {short_sub_b, "Short B"},
+      {code_outlook, "Code 111111"},
+      {code_gmail, "Code 222222"}
+    ]
+
+    {kept, dups} = ProactiveCheck.dedupe_cross_mailbox_handoffs(handoffs)
+
+    assert Enum.map(kept, fn {item, _} -> item["id"] end) == [
+             "m1",
+             "m3",
+             "m4",
+             "s1",
+             "s2",
+             "c1",
+             "c2"
+           ]
+
+    assert [{%{"id" => "m2"}, kept_key}] = dups
+    assert kept_key =~ "ca_outlook"
+  end
+
   test "pull request link evidence preserves draft status and Routine excludes settled terminal outcomes" do
     matter = %{
       "url" => "https://github.com/acme/cue/pull/4973",

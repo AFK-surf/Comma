@@ -49,6 +49,14 @@ pub struct FakeHost {
   // Downloads under way (request id -> the file's name), and the files they wrote where downloads go (path -> bytes).
   downloads_asked : Map[Int, String]
   pub saved : Map[String, Bytes]
+  // Files on the fake device by path, as their sizes (a meeting recording's parts are read from them, never held:
+  // `Effect::HttpFile`), and each part request's slice by request id.
+  pub files : Map[String, Int64]
+  pub slices : Map[Int, FileSlice]
+  // Recorded desktop voice call socket effects (voice_call.pion tests).
+  pub voice_opens : Array[(Int, String, String, String)]
+  pub voice_sends : Array[(Int, String)]
+  pub voice_closes : Array[Int]
 }
 
 pub fn test_host_info() -> HostInfo {
@@ -86,6 +94,11 @@ pub fn FakeHost::new(info : HostInfo) -> FakeHost {
     effects_seen: 0,
     downloads_asked: Map::new(),
     saved: Map::new(),
+    files: Map::new(),
+    slices: Map::new(),
+    voice_opens: [],
+    voice_sends: [],
+    voice_closes: [],
   }
 }
 
@@ -181,6 +194,18 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
   match e {
     Effect::Http(id, req, _timeout) => self.send(id, req, false)
     Effect::OpenStream(id, req) => self.send(id, req, true)
+    // (a part of a file: read as the native host reads it, refused when the file is gone or its size changed)
+    Effect::HttpFile(id, req, slice, _timeout) =>
+      match self.files.get(slice.path) {
+        Some(size) =>
+          if size == slice.size && slice.offset >= 0L && slice.offset + slice.length.to_int64() <= size {
+            self.slices.set(id, slice)
+            self.send(id, req, false)
+          } else {
+            self.inputs.push(Input::HttpDone(id, HttpResult::Failed("local_read: changed")))
+          }
+        None => self.inputs.push(Input::HttpDone(id, HttpResult::Failed("local_read: missing")))
+      }
     Effect::Abort(id) => {
       self.take(id)
       self.downloads_asked.remove(id)
@@ -237,7 +262,41 @@ fn FakeHost::run(self : FakeHost, e : Effect) -> Unit {
         }
       }
     }
+    Effect::StoreBatch(ops) => {
+      for op in ops {
+        match op {
+          StoreOp::Put(k, v) => self.store.set(k, v)
+          StoreOp::PutIfExists(k, v) => if self.store.get(k).is_some() { self.store.set(k, v) }
+          StoreOp::Delete(k) => self.store.remove(k)
+          StoreOp::DeletePrefix(p) => {
+            for k in self.store.keys() {
+              if k.starts_with(p) {
+                self.store.remove(k)
+              }
+            }
+          }
+        }
+      }
+    }
+    Effect::VoiceCallOpen(id, _gen, url, key, first) => self.voice_opens.push((id, url, key, first))
+    Effect::VoiceCallSend(id, text) => self.voice_sends.push((id, text))
+    Effect::VoiceCallClose(id, _graceful) => self.voice_closes.push(id)
   }
+}
+
+pub fn FakeHost::voice_open(self : FakeHost, conn_id : Int) -> Unit {
+  self.inputs.push(Input::VoiceCallOpened(conn_id))
+  self.pump()
+}
+
+pub fn FakeHost::voice_msg(self : FakeHost, conn_id : Int, text : String) -> Unit {
+  self.inputs.push(Input::VoiceCallMessage(conn_id, text))
+  self.pump()
+}
+
+pub fn FakeHost::voice_close(self : FakeHost, conn_id : Int, code : Int, reason : String) -> Unit {
+  self.inputs.push(Input::VoiceCallClosed(conn_id, code, reason))
+  self.pump()
 }
 
 fn FakeHost::send(self : FakeHost, id : Int, req : HttpRequest, stream : Bool) -> Unit {

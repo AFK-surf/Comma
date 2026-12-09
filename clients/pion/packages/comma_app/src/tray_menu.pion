@@ -1,0 +1,1152 @@
+// Custom-drawn desktop system tray menu (1:1 port of Electron's StatusMenuController.swift, status-tray.ts and
+// status-tray-usage.ts): 260pt solid popover surface drawn in pure Invar, shared by comma_desktop's floating MBPanel
+// and comma_ui_shots' 2x offscreen verification.
+
+import "comma_app_state"
+import "comma_i18n"
+import "comma_icons"
+import "comma_tokens"
+import "comma_ui"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+///|
+/// Popover card width in logical points (`StatusMenuController.swift` `statusMenuWidth = 260`).
+pub let TRAY_MENU_WIDTH : Double = 260.0
+
+///|
+/// Transparent shadow gutter around the 260pt card inside the floating `MBPanel` so `shadow_lg` never clips.
+pub let TRAY_SHADOW_PAD : Double = 12.0
+
+///|
+/// Maximum In-progress Tasks listed in the tray menu (`status-tray.ts` `statusTrayTaskLimit = 5`).
+pub let TRAY_MENU_TASK_LIMIT : Int = 5
+
+///|
+/// Maximum personal subscription accounts shown in the usage section (`status-tray-usage.ts` `statusTrayUsageAccountLimit = 3`).
+pub let TRAY_USAGE_ACCOUNT_LIMIT : Int = 3
+
+// (`StatusMenuController.swift` metrics: horizontal inset 16, bar height 8, capsule height 16)
+let TRAY_INSET : Double = comma_tokens::space_xl
+let TRAY_BAR_HEIGHT : Double = comma_tokens::space_md
+let TRAY_CAPSULE_HEIGHT : Double = comma_tokens::space_xl
+
+///|
+/// Actions emitted when the user activates an item or dismisses the custom tray menu.
+#derive(Eq, Debug)
+pub enum TrayMenuAction {
+  OpenComma
+  NewTask
+  QuickChat
+  OpenTask(String)
+  MoreTasks
+  RefreshUsage
+  OpenUsageSettings
+  ToggleMeeting
+  OpenSettings
+  CheckUpdates
+  ToggleKeepAwake
+  RevealDownload
+  ResetComma
+  SignOut
+  Quit
+  Dismiss
+}
+
+///|
+/// Desktop host inputs the pure tray menu reads alongside `AppModel`.
+#derive(Eq, Debug)
+pub struct TrayMenuExtras {
+  pub open_keys : String
+  pub quick_chat_enabled : Bool
+  pub quick_chat_hint : String
+  pub can_meeting : Bool
+  pub usage_refreshing : Bool
+  pub usage_refresh_failed : Bool
+  pub awake_while_working : Bool
+  pub has_last_download : Bool
+  pub has_desk : Bool
+  pub now_ms : Int64
+}
+
+///|
+/// Default host extras (no desktop-only extras attached).
+pub let tray_menu_extras_default : TrayMenuExtras = TrayMenuExtras::{
+  open_keys: "",
+  quick_chat_enabled: false,
+  quick_chat_hint: "",
+  can_meeting: false,
+  usage_refreshing: false,
+  usage_refresh_failed: false,
+  awake_while_working: false,
+  has_last_download: false,
+  has_desk: false,
+  now_ms: 0L,
+}
+
+///|
+/// One rendered row inside the tray menu snapshot.
+#derive(Eq, Debug)
+pub enum TrayRowKind {
+  // Brand + workspace/account header: (title, subtitle, signed_in, recording)
+  BrandHeader(String, String, Bool, Bool)
+  // Thin horizontal separator between sections (never doubled or dangling)
+  Separator
+  // Uppercase muted section header (StatusMenuController.swift `headerTitle`)
+  SectionHeader(String)
+  // Clickable action row: (title, trailing shortcut or hint, action, disabled, checked, danger, live_rec_badge, capsule_text, capsule_error)
+  ActionRow(String, String, TrayMenuAction, Bool, Bool, Bool, Bool, String, Bool)
+  // Usage meter row: (title, right-aligned detail, used_fraction 0..1 or -1 when no bar, critical red when < 10% left)
+  MeterRow(String, String, Double, Bool)
+}
+
+///|
+/// Pure snapshot of every visible row in the custom tray menu, paired with stable Electron-parity row IDs
+/// (`status-tray.ts:595-617`) used for in-place open-menu updates without shifting row heights or order.
+#derive(Eq, Debug)
+pub struct TrayMenuSnapshot {
+  pub rows : Array[TrayRowKind]
+  pub row_ids : Array[String]
+  pub signed_in : Bool
+  pub recording : Bool
+}
+
+// --- Pure formatting helpers (1:1 port of status-tray-usage.ts & StatusMenuController.swift) -----------------------
+
+fn tray_upper_ascii(s : String) -> String {
+  let out = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x61 && c <= 0x7A {
+      out.write_byte((c - 32).to_byte())
+    } else {
+      out.write_string(s.slice(i, i + 1))
+    }
+  }
+  out.to_string()
+}
+
+fn tray_lower_ascii(s : String) -> String {
+  let out = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 0x41 && c <= 0x5A {
+      out.write_byte((c + 32).to_byte())
+    } else {
+      out.write_string(s.slice(i, i + 1))
+    }
+  }
+  out.to_string()
+}
+
+fn tray_title_word(word : String) -> String {
+  if word == "" {
+    return ""
+  }
+  let c = word.code_unit_at(0)
+  if c >= 0x61 && c <= 0x7A {
+    let out = StringBuilder::new()
+    out.write_byte((c - 32).to_byte())
+    out.write_string(word.slice(1, word.length()))
+    out.to_string()
+  } else {
+    word
+  }
+}
+
+fn tray_collapse_spaces(s : String) -> String {
+  let words : Array[String] = []
+  for w in s.split(" ") {
+    let t = w.trim().to_string()
+    if t != "" {
+      words.push(t)
+    }
+  }
+  words.join(" ")
+}
+
+///|
+/// Compact credit count (`status-tray-usage.ts` `compactCredits`: `Intl.NumberFormat` compact, max 1 decimal).
+pub fn tray_compact_credits(n : Int64) -> String {
+  let v = if n < 0L { 0L } else { n }
+  if v >= 1_000_000L {
+    let tenths = (v.to_double() / 100_000.0).round().to_int64()
+    let whole = tenths / 10L
+    let frac = tenths % 10L
+    if frac == 0L { whole.to_string() + "M" } else { whole.to_string() + "." + frac.to_string() + "M" }
+  } else if v >= 1_000L {
+    let tenths = (v.to_double() / 100.0).round().to_int64()
+    let whole = tenths / 10L
+    let frac = tenths % 10L
+    if frac == 0L { whole.to_string() + "K" } else { whole.to_string() + "." + frac.to_string() + "K" }
+  } else {
+    v.to_string()
+  }
+}
+
+///|
+/// Compact duration (`status-tray-usage.ts` `remainingDuration` / `compactDuration`): `<1m`, `12m`, `2h 15m`, `4d`.
+pub fn tray_compact_duration(ms : Int64, zh : Bool) -> String {
+  if ms <= 0L {
+    return ""
+  }
+  let total_min = ms / 60_000L
+  if total_min < 1L {
+    return if zh { "<1分钟" } else { "<1m" }
+  }
+  let days = total_min / 1440L
+  let hours = (total_min % 1440L) / 60L
+  let mins = total_min % 60L
+  if days > 0L {
+    if zh {
+      if hours > 0L { days.to_string() + "天 " + hours.to_string() + "小时" } else { days.to_string() + "天" }
+    } else {
+      if hours > 0L { days.to_string() + "d " + hours.to_string() + "h" } else { days.to_string() + "d" }
+    }
+  } else if hours > 0L {
+    if zh {
+      if mins > 0L { hours.to_string() + "小时 " + mins.to_string() + "分钟" } else { hours.to_string() + "小时" }
+    } else {
+      if mins > 0L { hours.to_string() + "h " + mins.to_string() + "m" } else { hours.to_string() + "h" }
+    }
+  } else {
+    if zh { mins.to_string() + "分钟" } else { mins.to_string() + "m" }
+  }
+}
+
+///|
+/// Formats a usage meter's right-aligned detail string (`status-tray-usage.ts` `usedMeter`).
+pub fn tray_meter_detail(used_percent : Int, ends_ms : Int64, kind : String, now_ms : Int64, zh : Bool) -> String {
+  let pct = if used_percent < 0 { 0 } else if used_percent > 100 { 100 } else { used_percent }
+  let pct_s = pct.to_string()
+  if ends_ms > 0L && kind != "" {
+    if ends_ms <= now_ms {
+      if kind == "ends" {
+        return msg("electron_tray_usage_ended")
+      } else if kind == "expires" {
+        return msg("electron_tray_usage_expired_on", args=[("date", comma_app_state::task_short_date(ends_ms, zh))])
+      } else {
+        return msg("electron_tray_usage_reset")
+      }
+    }
+    if kind == "expires" {
+      return msg("electron_tray_usage_used_expires", args=[("percent", pct_s), ("date", comma_app_state::task_short_date(ends_ms, zh))])
+    }
+    let dur = tray_compact_duration(ends_ms - now_ms, zh)
+    if dur != "" {
+      if kind == "ends" {
+        return msg("electron_tray_usage_used_ends", args=[("percent", pct_s), ("duration", dur)])
+      } else {
+        return msg("electron_tray_usage_used_resets", args=[("percent", pct_s), ("duration", dur)])
+      }
+    }
+  }
+  msg("electron_tray_usage_used", args=[("percent", pct_s)])
+}
+
+///|
+/// Formats the Refresh row's StatusCapsule text (`status-tray-usage.ts` `updatedLabel`).
+pub fn tray_updated_capsule(now_ms : Int64, refreshing : Bool, failed : Bool, oldest_ms : Int64, zh : Bool) -> (String, Bool) {
+  if refreshing {
+    return (msg("electron_tray_usage_updating"), false)
+  }
+  if failed {
+    return (msg("electron_tray_usage_update_failed"), true)
+  }
+  if oldest_ms <= 0L {
+    return ("", false)
+  }
+  let age = now_ms - oldest_ms
+  if age < 60_000L {
+    return (msg("electron_tray_usage_updated_now"), false)
+  }
+  let dur = tray_compact_duration(age, zh)
+  let rel = if zh { "\{dur}前" } else { "\{dur} ago" }
+  (msg("electron_tray_usage_updated", args=[("time", rel)]), false)
+}
+
+fn tray_plan_title(plan : String) -> String {
+  let t = tray_collapse_spaces(plan)
+  if t == "" {
+    return ""
+  }
+  let parts : Array[String] = []
+  for raw in t.split("_") {
+    for seg in raw.to_string().split("-") {
+      let w = seg.to_string().trim().to_string()
+      if w != "" {
+        parts.push(tray_title_word(w))
+      }
+    }
+  }
+  parts.join(" ")
+}
+
+fn tray_provider_title(p : comma_app_state::ProfileRow) -> String {
+  let s = tray_lower_ascii(p.source)
+  if s == "claude" || s == "anthropic" {
+    "Claude"
+  } else if s == "codex" || s == "openai" {
+    "Codex"
+  } else if p.provider != "" {
+    p.provider
+  } else {
+    tray_title_word(p.source)
+  }
+}
+
+fn tray_model_title(model : String) -> String {
+  let lower = tray_lower_ascii(model)
+  if lower.contains("opus") {
+    "Opus"
+  } else if lower.contains("sonnet") {
+    "Sonnet"
+  } else if lower.contains("haiku") {
+    "Haiku"
+  } else {
+    tray_title_word(model)
+  }
+}
+
+fn tray_profile_usable(p : comma_app_state::ProfileRow) -> Bool {
+  p.subscription && !p.disabled && profile_ok(p)
+}
+
+fn tray_ordered_windows(p : comma_app_state::ProfileRow) -> Array[(String, comma_app_state::QuotaRow)] {
+  let out : Array[(String, comma_app_state::QuotaRow)] = []
+  let is_claude = tray_lower_ascii(p.source) == "claude" || tray_lower_ascii(p.source) == "anthropic"
+  // 1. 5h limit (model == "")
+  for w in p.windows {
+    if w.period == "5h" && w.model == "" && w.percent >= 0 {
+      out.push((msg("electron_tray_usage_5h"), w))
+      break
+    }
+  }
+  // 2. Weekly all models (model == "")
+  for w in p.windows {
+    if w.period == "week" && w.model == "" && w.percent >= 0 {
+      out.push((msg("electron_tray_usage_week"), w))
+      break
+    }
+  }
+  // 3. Claude per-model weekly windows
+  if is_claude {
+    for w in p.windows {
+      if w.period == "week" && w.model != "" && w.percent >= 0 {
+        let title = tray_model_title(w.model) + " · " + msg("electron_tray_usage_week")
+        out.push((title, w))
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Selects up to `TRAY_USAGE_ACCOUNT_LIMIT` usable personal subscription profiles that have quota windows to display.
+pub fn tray_usage_profiles(profiles : Array[comma_app_state::ProfileRow]) -> Array[comma_app_state::ProfileRow] {
+  let out : Array[comma_app_state::ProfileRow] = []
+  for p in profiles {
+    if out.length() >= TRAY_USAGE_ACCOUNT_LIMIT {
+      break
+    }
+    if tray_profile_usable(p) && tray_ordered_windows(p).length() > 0 {
+      out.push(p)
+    }
+  }
+  out
+}
+
+///|
+/// Formats a shortcut accelerator (`Alt+,`, `Cmd+,`, `tap:meta`) cleanly for display inside the tray menu.
+pub fn tray_shortcut_display(accel : String, platform : comma_app_state::Platform) -> String {
+  let t = accel.trim().to_string()
+  if t == "" {
+    return ""
+  }
+  let mac = platform == comma_app_state::Platform::MacOS
+  let caps = comma_app_state::accel_caps(t, platform)
+  if caps.length() == 0 {
+    return ""
+  }
+  if t.starts_with("tap:") {
+    return msg("quick_chat_trigger_double_tap", args=[("key", caps[0])])
+  }
+  if mac {
+    caps.join(" ")
+  } else {
+    caps.join("+")
+  }
+}
+
+///|
+/// Up to `TRAY_MENU_TASK_LIMIT` newest In-progress tasks (1:1 with `status-tray.ts` & `tray_tasks.pion`).
+pub fn tray_in_progress_tasks(tasks : Array[comma_app_state::TaskItem]) -> Array[(String, String)] {
+  let live : Array[comma_app_state::TaskItem] = []
+  for t in tasks {
+    if t.state == comma_app_state::TaskState::InProgress {
+      live.push(t)
+    }
+  }
+  let order : Array[Int] = []
+  for i in 0..<live.length() {
+    order.push(i)
+  }
+  let mut i = 1
+  while i < order.length() {
+    let mut j = i
+    while j > 0 && live[order[j - 1]].updated_ms < live[order[j]].updated_ms {
+      order.swap(j - 1, j)
+      j = j - 1
+    }
+    i = i + 1
+  }
+  let out : Array[(String, String)] = []
+  for k in order {
+    if out.length() >= TRAY_MENU_TASK_LIMIT {
+      break
+    }
+    let cleaned = tray_collapse_spaces(live[k].title)
+    let title = if cleaned == "" { msg("electron_tray_untitled_task") } else { cleaned }
+    out.push((live[k].id, title))
+  }
+  out
+}
+
+fn push_row(rows : Array[TrayRowKind], row_ids : Array[String], id : String, row : TrayRowKind) -> Unit {
+  rows.push(row)
+  row_ids.push(id)
+}
+
+// Appends a separator only when the last row is not already a separator (zero double or leading dividers).
+fn push_sep(rows : Array[TrayRowKind], row_ids : Array[String]) -> Unit {
+  if rows.length() == 0 {
+    return
+  }
+  match rows[rows.length() - 1] {
+    TrayRowKind::Separator => ()
+    _ => {
+      rows.push(TrayRowKind::Separator)
+      row_ids.push("")
+    }
+  }
+}
+
+///|
+/// Builds the complete ordered row model of the custom tray menu from `m` and `extras`.
+pub fn tray_menu_snapshot(m : comma_app_state::AppModel, extras : TrayMenuExtras) -> TrayMenuSnapshot {
+  let zh = locale() == comma_i18n::Locale::ZhCn
+  let mac = m.platform == comma_app_state::Platform::MacOS
+  let signed_in = m.route.get() != comma_app_state::Route::Login
+  let meeting = m.more.meeting.get()
+  let recording = match meeting {
+    comma_app_state::MeetingRecorder::Recording(_, _) => true
+    _ => false
+  }
+  let uploading = match meeting {
+    comma_app_state::MeetingRecorder::Uploading(_) => true
+    _ => false
+  }
+  let now_ms = if extras.now_ms > 0L { extras.now_ms } else { m.clock.get() }
+  let rows : Array[TrayRowKind] = []
+  let row_ids : Array[String] = []
+
+  // 1. Top brand + workspace/account status header (live active workspace from m.ui.workspaces / m.ui.workspace_id;
+  // never fall back to the fixture "Smoke Workspace" literal before the workspace list arrives)
+  let acc = m.account.get()
+  let feed = m.settings_feed.get()
+  let active_ws_name = match current_workspace(m) {
+    Some(w) if w.name != "" => w.name
+    _ => ""
+  }
+  let fallback_ws = if acc.workspace != "" && acc.workspace != comma_app_state::fixture_account.workspace {
+    acc.workspace
+  } else {
+    ""
+  }
+  let header_title = if !signed_in {
+    "Comma"
+  } else if active_ws_name != "" {
+    active_ws_name
+  } else if fallback_ws != "" {
+    fallback_ws
+  } else if acc.name != "" {
+    acc.name
+  } else {
+    "Comma"
+  }
+  let header_sub = if !signed_in {
+    en_zh("Not signed in", "未登录")
+  } else if acc.email != "" {
+    acc.email
+  } else if acc.name != "" && acc.name != header_title {
+    acc.name
+  } else {
+    en_zh("Connected", "已连接")
+  }
+  push_row(rows, row_ids, "brand", TrayRowKind::BrandHeader(header_title, header_sub, signed_in, recording))
+  push_sep(rows, row_ids)
+
+  // 2. Primary actions: Open Comma, New Task, Quick Chat, Meeting Recording
+  let name_args = [("productName", "Comma")]
+  let open_hint = tray_shortcut_display(extras.open_keys, m.platform)
+  push_row(rows, row_ids, "action:open", TrayRowKind::ActionRow(msg("electron_tray_open", args=name_args), open_hint, TrayMenuAction::OpenComma, false, false, false, false, "", false))
+  if signed_in {
+    push_row(rows, row_ids, "action:new-task", TrayRowKind::ActionRow(en_zh("New Task", "新建任务"), "", TrayMenuAction::NewTask, false, false, false, false, "", false))
+    if extras.quick_chat_enabled {
+      push_row(rows, row_ids, "action:quick-chat", TrayRowKind::ActionRow(msg("electron_tray_quick_chat"), extras.quick_chat_hint, TrayMenuAction::QuickChat, false, false, false, false, "", false))
+    }
+    if extras.can_meeting {
+      if recording {
+        push_row(rows, row_ids, "action:meeting", TrayRowKind::ActionRow(en_zh("Stop Meeting Recording", "停止会议录制"), "", TrayMenuAction::ToggleMeeting, false, false, true, true, "", false))
+      } else if uploading {
+        push_row(rows, row_ids, "action:meeting", TrayRowKind::ActionRow(en_zh("Uploading Recording…", "正在上传录音…"), "", TrayMenuAction::ToggleMeeting, true, false, false, false, "", false))
+      } else {
+        push_row(rows, row_ids, "action:meeting", TrayRowKind::ActionRow(en_zh("Record Meeting", "开始会议录制"), "", TrayMenuAction::ToggleMeeting, false, false, false, false, "", false))
+      }
+    }
+  }
+
+  // 3. In progress Tasks (signed in & non-empty)
+  if signed_in {
+    let tasks = tray_in_progress_tasks(m.tasks.get())
+    if tasks.length() > 0 {
+      push_sep(rows, row_ids)
+      push_row(rows, row_ids, "tasks:header", TrayRowKind::SectionHeader(tray_upper_ascii(msg("tasks_in_progress"))))
+      for t in tasks {
+        push_row(rows, row_ids, "task:" + t.0, TrayRowKind::ActionRow(t.1, "", TrayMenuAction::OpenTask(t.0), false, false, false, false, "", false))
+      }
+      push_row(rows, row_ids, "action:more-tasks", TrayRowKind::ActionRow(msg("electron_tray_more_tasks"), "", TrayMenuAction::MoreTasks, false, false, false, false, "", false))
+    }
+  }
+
+  // 4. Usage section (signed in & workspace present; 1:1 with status-tray-usage.ts & status-tray.ts:595-617)
+  let has_ws = signed_in && (m.ui.workspace_id.get() != "" || active_ws_name != "" || fallback_ws != "" || feed.billing is Some(_))
+  if has_ws {
+    push_sep(rows, row_ids)
+    let mut oldest_ms = 0L
+    let record_ts = fn(ts : Int64) {
+      if ts > 0L && (oldest_ms == 0L || ts < oldest_ms) {
+        oldest_ms = ts
+      }
+    }
+    let comma_header = match feed.billing {
+      Some(b) if b.subscribed && b.plan != "" => tray_upper_ascii(b.plan)
+      _ => tray_upper_ascii(msg("electron_tray_usage_header", args=name_args))
+    }
+    push_row(rows, row_ids, "usage:comma:header", TrayRowKind::SectionHeader(comma_header))
+    match feed.billing {
+      Some(b) => {
+        record_ts(b.read_ms)
+        if b.plan_usage_used_percent >= 0 {
+          let used = b.plan_usage_used_percent
+          let expired = b.plan_usage_ends_ms > 0L && b.plan_usage_ends_kind != "" && b.plan_usage_ends_ms <= now_ms
+          let frac = if expired {
+            -1.0
+          } else {
+            (if used < 0 { 0 } else if used > 100 { 100 } else { used }).to_double() / 100.0
+          }
+          let detail = tray_meter_detail(used, b.plan_usage_ends_ms, b.plan_usage_ends_kind, now_ms, zh)
+          push_row(rows, row_ids, "usage:comma", TrayRowKind::MeterRow(msg("electron_tray_usage_monthly_credits"), detail, frac, !expired && 100 - used < 10))
+          if b.plan_usage_other_credits > 0L {
+            let extra_detail = msg("electron_tray_usage_credits_left", args=[("credits", tray_compact_credits(b.plan_usage_other_credits))])
+            push_row(rows, row_ids, "usage:extra", TrayRowKind::MeterRow(msg("electron_tray_usage_extra_credits"), extra_detail, -1.0, false))
+          }
+        } else {
+          let detail = if b.unlimited {
+            msg("electron_tray_usage_unlimited")
+          } else if b.credits > 0L {
+            msg("electron_tray_usage_credits_left", args=[("credits", tray_compact_credits(b.credits))])
+          } else {
+            msg("electron_tray_usage_credits_none")
+          }
+          push_row(rows, row_ids, "usage:comma", TrayRowKind::MeterRow(msg("electron_tray_usage_credits"), detail, -1.0, false))
+        }
+      }
+      None => {
+        let detail = if feed.billing_failed != "" && !feed.billing_loading {
+          msg("electron_tray_usage_unavailable")
+        } else {
+          msg("electron_tray_usage_loading")
+        }
+        push_row(rows, row_ids, "usage:comma", TrayRowKind::MeterRow(msg("electron_tray_usage_credits"), detail, -1.0, false))
+      }
+    }
+
+    // Personal subscription accounts (up to 3)
+    let sub_profiles = match feed.models {
+      Some(mv) => tray_usage_profiles(mv.profiles)
+      None => []
+    }
+    // Disambiguate duplicate provider+plan labels (status-tray-usage.ts:242)
+    let base_titles : Array[String] = []
+    for p in sub_profiles {
+      let prov = tray_provider_title(p)
+      let plan = tray_plan_title(p.plan)
+      let title = if plan != "" { msg("electron_tray_usage_account", args=[("provider", prov), ("plan", plan)]) } else { prov }
+      base_titles.push(title)
+    }
+    for i, p in sub_profiles {
+      let mut dup = false
+      for j, bt in base_titles {
+        if j != i && bt == base_titles[i] {
+          dup = true
+        }
+      }
+      let title = if dup && p.name != "" {
+        msg("electron_tray_usage_account", args=[("provider", tray_provider_title(p)), ("plan", p.name)])
+      } else {
+        base_titles[i]
+      }
+      if p.observed_at != "" {
+        record_ts(comma_app_state::iso_ms(p.observed_at))
+      }
+      push_sep(rows, row_ids)
+      push_row(rows, row_ids, "usage:" + p.id + ":header", TrayRowKind::SectionHeader(tray_upper_ascii(title)))
+      for entry in tray_ordered_windows(p) {
+        let (label, w) = entry
+        let rem = if w.percent < 0 { 0 } else if w.percent > 100 { 100 } else { w.percent }
+        let used = 100 - rem
+        let reset_ms = if w.reset_at != "" { comma_app_state::iso_ms(w.reset_at) } else { 0L }
+        let expired = reset_ms > 0L && reset_ms <= now_ms
+        let frac = if expired { -1.0 } else { used.to_double() / 100.0 }
+        let detail = tray_meter_detail(used, reset_ms, if reset_ms > 0L { "resets" } else { "" }, now_ms, zh)
+        let wid = "usage:" + p.id + ":" + w.period + ":" + w.model
+        push_row(rows, row_ids, wid, TrayRowKind::MeterRow(label, detail, frac, !expired && rem < 10))
+      }
+    }
+
+    // Refresh row with StatusCapsule + Usage settings... (stays clickable while updating to queue a follow-up refresh)
+    let (cap_text, cap_err) = tray_updated_capsule(now_ms, extras.usage_refreshing, extras.usage_refresh_failed, oldest_ms, zh)
+    push_row(rows, row_ids, "action:refresh", TrayRowKind::ActionRow(msg("electron_tray_usage_refresh"), "", TrayMenuAction::RefreshUsage, false, false, false, false, cap_text, cap_err))
+    push_row(rows, row_ids, "action:usage-settings", TrayRowKind::ActionRow(msg("electron_tray_usage_settings"), "", TrayMenuAction::OpenUsageSettings, false, false, false, false, "", false))
+  }
+
+  // 5. Settings & Desktop extras
+  push_sep(rows, row_ids)
+  let settings_key = if mac { "⌘ ," } else { "Ctrl+," }
+  push_row(rows, row_ids, "action:settings", TrayRowKind::ActionRow(msg("electron_tray_settings"), settings_key, TrayMenuAction::OpenSettings, false, false, false, false, "", false))
+  if extras.has_desk {
+    push_row(rows, row_ids, "action:keep-awake", TrayRowKind::ActionRow(en_zh("Keep Awake While Working", "任务运行时保持唤醒"), "", TrayMenuAction::ToggleKeepAwake, false, extras.awake_while_working, false, false, "", false))
+    if extras.has_last_download {
+      push_row(rows, row_ids, "action:reveal-download", TrayRowKind::ActionRow(en_zh("Show Last Download in Folder", "在文件夹中显示最近下载"), "", TrayMenuAction::RevealDownload, false, false, false, false, "", false))
+    }
+  }
+
+  // 6. Version header, Check for Updates, Sign Out, Quit
+  push_sep(rows, row_ids)
+  let ver = m.version
+  if ver != "" {
+    push_row(rows, row_ids, "version:header", TrayRowKind::SectionHeader(msg("electron_tray_version", args=[("productName", "Comma"), ("version", ver)])))
+  }
+  push_row(rows, row_ids, "action:check-updates", TrayRowKind::ActionRow(msg("electron_tray_check_updates"), "", TrayMenuAction::CheckUpdates, false, false, false, false, "", false))
+  if signed_in {
+    push_row(rows, row_ids, "action:sign-out", TrayRowKind::ActionRow(msg("nav_sign_out"), "", TrayMenuAction::SignOut, false, false, false, false, "", false))
+  }
+  push_sep(rows, row_ids)
+  let quit_key = if mac { "⌘ Q" } else { "Ctrl+Q" }
+  push_row(rows, row_ids, "action:quit", TrayRowKind::ActionRow(msg("electron_tray_quit", args=name_args), quit_key, TrayMenuAction::Quit, false, false, false, false, "", false))
+
+  TrayMenuSnapshot::{ rows, row_ids, signed_in, recording }
+}
+
+///|
+/// Estimates the rendered popover card height (logical points) for `snap`, so the native `MBPanel` sizes cleanly
+/// without scrollbars or clipped rows.
+pub fn tray_menu_estimated_height(snap : TrayMenuSnapshot) -> Double {
+  // Top + bottom card padding (6 + 6) + 2px border breathing room
+  let mut h = comma_tokens::space_sm * 2.0 + 2.0
+  for r in snap.rows {
+    match r {
+      TrayRowKind::BrandHeader(_, _, _, _) => h = h + 44.0
+      TrayRowKind::Separator => h = h + 9.0
+      TrayRowKind::SectionHeader(_) => h = h + 22.0
+      TrayRowKind::ActionRow(_, _, _, _, _, _, _, _, _) => h = h + 26.0
+      TrayRowKind::MeterRow(_, _, frac, _) => h = h + (if frac >= 0.0 { 52.0 } else { 24.0 })
+    }
+  }
+  h
+}
+
+// --- Pure Invar UI rendering ---------------------------------------------------------------------------------------
+
+fn tray_tabular_look(role : comma_tokens::TypeRole, weight~ : Int = comma_tokens::weight_regular) -> view::WordsLook {
+  view::WordsLook::{
+    ..comma_ui::words_in(role, weight~, max_lines=1),
+    tabular: Some(true),
+  }
+}
+
+fn tray_status_capsule_live(parent : view::View, text : () -> String, error : () -> Bool) -> Unit {
+  let _ = parent.box(fn(pill : view::View) -> Unit {
+    let _ = pill
+    .shrink(view::Live::Is(0.0))
+    .height(view::Live::Is(Some(TRAY_CAPSULE_HEIGHT)))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .lies_along(view::Live::Is(view::Lies::Middle))
+    .padding(view::Live::Is((9.0, 0.0, 9.0, 0.0)))
+    .radius(view::Live::Is(comma_tokens::radius_full))
+    .ground(view::Live::By(fn() {
+      let c = comma_ui::colors()
+      if error() {
+        comma_ui::alpha(c.bg_error_solid, if comma_ui::is_dark() { 0.22 } else { 0.12 })
+      } else {
+        comma_ui::alpha(c.text_primary, if comma_ui::is_dark() { 0.10 } else { 0.06 })
+      }
+    }))
+    let _ = pill.box(fn(lbl : view::View) -> Unit {
+      let _ = lbl.words(
+        view::Live::By(text),
+        look=view::WordsLook::{
+          size: 10.0,
+          weight: comma_tokens::weight_medium,
+          line: 14.0,
+          wrap: false,
+          tracking: view::Spacing::Ems(0.0),
+          balance: false,
+          max_lines: 1,
+          tabular: Some(true),
+          diagonal_fractions: false,
+        },
+      ).ink(view::Live::By(fn() {
+        let c = comma_ui::colors()
+        if error() { c.text_error_primary } else { c.text_secondary }
+      }))
+    })
+  })
+}
+
+fn tray_rec_capsule(parent : view::View) -> Unit {
+  let _ = parent.box(fn(pill : view::View) -> Unit {
+    let _ = pill
+    .shrink(view::Live::Is(0.0))
+    .height(view::Live::Is(Some(TRAY_CAPSULE_HEIGHT)))
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(comma_tokens::space_xs))
+    .padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+    .radius(view::Live::Is(comma_tokens::radius_full))
+    .ground(view::Live::By(fn() { comma_ui::alpha(comma_ui::colors().bg_error_solid, if comma_ui::is_dark() { 0.24 } else { 0.12 }) }))
+    let _ = pill.box(fn(dot : view::View) -> Unit {
+      let _ = dot
+      .width(view::Live::Is(Some(comma_tokens::space_sm)))
+      .height(view::Live::Is(Some(comma_tokens::space_sm)))
+      .radius(view::Live::Is(comma_tokens::radius_full))
+      .ground(view::Live::By(fn() { comma_ui::colors().bg_error_solid }))
+    })
+    let _ = pill.box(fn(lbl : view::View) -> Unit {
+      let _ = lbl.words(
+        view::Live::Is("REC"),
+        look=view::WordsLook::{
+          size: 10.0,
+          weight: comma_tokens::weight_semibold,
+          line: 14.0,
+          wrap: false,
+          tracking: view::Spacing::Ems(0.04),
+          balance: false,
+          max_lines: 1,
+          tabular: None,
+          diagonal_fractions: false,
+        },
+      ).ink(view::Live::By(fn() { comma_ui::colors().text_error_primary }))
+    })
+  })
+}
+
+// Structural slot identity for `tray_menu_tree`: invariant across value-only updates (quota %, refresh capsule,
+// recording state, keep-awake checkmark) so in-place signal updates never rebuild the menu or steal keyboard focus.
+#derive(Eq)
+enum TrayRowSlot {
+  BrandSlot
+  SepSlot
+  HeaderSlot
+  ActionSlot(TrayMenuAction)
+  MeterSlot
+}
+
+fn tray_row_slot(r : TrayRowKind) -> TrayRowSlot {
+  match r {
+    TrayRowKind::BrandHeader(_, _, _, _) => TrayRowSlot::BrandSlot
+    TrayRowKind::Separator => TrayRowSlot::SepSlot
+    TrayRowKind::SectionHeader(_) => TrayRowSlot::HeaderSlot
+    TrayRowKind::ActionRow(_, _, act, _, _, _, _, _, _) => TrayRowSlot::ActionSlot(act)
+    TrayRowKind::MeterRow(_, _, _, _) => TrayRowSlot::MeterSlot
+  }
+}
+
+fn tray_rows_shape(rows : Array[TrayRowKind]) -> Array[TrayRowSlot] {
+  let out : Array[TrayRowSlot] = []
+  for r in rows {
+    out.push(tray_row_slot(r))
+  }
+  out
+}
+
+fn tray_meter_row_view(parent : view::View, row_at : () -> TrayRowKind, fixed_bar~ : Bool = true) -> Unit {
+  let track_w = TRAY_MENU_WIDTH - TRAY_INSET * 2.0
+  let get_title = fn() { match row_at() { TrayRowKind::MeterRow(t, _, _, _) => t; _ => "" } }
+  let get_detail = fn() { match row_at() { TrayRowKind::MeterRow(_, d, _, _) => d; _ => "" } }
+  let get_frac = fn() { match row_at() { TrayRowKind::MeterRow(_, _, f, _) => f; _ => -1.0 } }
+  let get_crit = fn() { match row_at() { TrayRowKind::MeterRow(_, _, _, c) => c; _ => false } }
+  // Exact 1:1 StatusMenuController.swift MeterRowView metrics (lines 223-242, 378):
+  // barRowHeight = 52pt (top 6pt + 18pt text + 6pt gap = barTop 30pt, 8pt bar, 14pt bottom); text-only row = 24pt.
+  // Height and bar-slot presence are frozen at mount (`fixed_bar`) so in-place updates (Loading -> 42%, 42% -> Reset)
+  // never shift rows below while the menu is open.
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row
+    .height(view::Live::Is(Some(if fixed_bar { 52.0 } else { 24.0 })))
+    .padding(view::Live::Is(if fixed_bar { (TRAY_INSET, 6.0, TRAY_INSET, 14.0) } else { (TRAY_INSET, 3.0, TRAY_INSET, 3.0) }))
+    .gap(view::Live::Is(6.0))
+    // Top text row: label on left, tabular detail on right (12pt/11pt fits "Weekly · all models" + "94% · resets 3d 23h" without truncation at 260pt)
+    let _ = row.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr.row(view::Live::Is(true)).height(view::Live::Is(Some(18.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_sm))
+      let _ = hdr.box(fn(lhs : view::View) -> Unit {
+        let _ = lhs.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = lhs.words(view::Live::By(get_title), look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_regular, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_primary })).allow_ellipsis(view::Live::Is(true))
+      })
+      let _ = hdr.box(fn(rhs : view::View) -> Unit {
+        let _ = rhs.shrink(view::Live::Is(0.0))
+        let _ = rhs.words(view::Live::By(get_detail), look=tray_tabular_look(comma_tokens::type_micro, weight=comma_tokens::weight_regular)).ink(view::Live::By(fn() {
+          let c = comma_ui::colors()
+          if get_crit() { c.text_error_primary } else { c.text_tertiary }
+        }))
+      })
+    })
+    // Progress bar (StatusMenuController.swift: 8pt tall rounded pill, hairline track border, min fill width = 8pt).
+    // Only mounted when the row opened with a bar (`fixed_bar`); hides cleanly when `frac < 0` (e.g. Reset) without
+    // collapsing the 52pt row height.
+    if fixed_bar {
+      row.show(fn() { get_frac() >= 0.0 }, fn(bar_slot : view::View) -> Unit {
+        let _ = bar_slot.box(fn(track : view::View) -> Unit {
+          let _ = track
+          .width(view::Live::Is(Some(track_w)))
+          .height(view::Live::Is(Some(TRAY_BAR_HEIGHT)))
+          .radius(view::Live::Is(comma_tokens::radius_xs))
+          .clips(view::Live::Is(true))
+          comma_ui::face(
+            track,
+            fn() { comma_tokens::radius_xs },
+            fn() { comma_ui::alpha(comma_ui::colors().text_primary, if comma_ui::is_dark() { 0.10 } else { 0.05 }) },
+            edge=fn() { (comma_tokens::border_width_0_5, comma_ui::alpha(comma_ui::colors().text_primary, if comma_ui::is_dark() { 0.14 } else { 0.07 })) },
+          )
+          let _ = track.box(fn(fill : view::View) -> Unit {
+            let _ = fill
+            .width(view::Live::By(fn() {
+              let f = get_frac()
+              let clamped = if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+              let raw_w = (track_w * clamped).floor()
+              let fill_w = if raw_w < TRAY_BAR_HEIGHT { TRAY_BAR_HEIGHT } else if raw_w > track_w { track_w } else { raw_w }
+              Some(fill_w)
+            }))
+            .height(view::Live::Is(Some(TRAY_BAR_HEIGHT)))
+            .radius(view::Live::Is(comma_tokens::radius_xs))
+            .ground(view::Live::By(fn() {
+              let c = comma_ui::colors()
+              if get_crit() { c.bg_error_solid } else { c.bg_brand_solid }
+            }))
+          })
+        })
+      })
+    }
+  })
+}
+
+#derive(Eq)
+enum TrayTrailingKind {
+  None
+  Rec
+  Capsule
+  Check
+  Hint
+}
+
+fn tray_action_row_view(
+  parent : view::View,
+  menu : headless::Menu,
+  action : TrayMenuAction,
+  row_at : () -> TrayRowKind,
+  on_action : (TrayMenuAction) -> Unit,
+) -> Unit {
+  let get_title = fn() { match row_at() { TrayRowKind::ActionRow(t, _, _, _, _, _, _, _, _) => t; _ => "" } }
+  let get_hint = fn() { match row_at() { TrayRowKind::ActionRow(_, h, _, _, _, _, _, _, _) => h; _ => "" } }
+  let get_disabled = fn() { match row_at() { TrayRowKind::ActionRow(_, _, _, d, _, _, _, _, _) => d; _ => false } }
+  let get_checked = fn() { match row_at() { TrayRowKind::ActionRow(_, _, _, _, ch, _, _, _, _) => ch; _ => false } }
+  let get_danger = fn() { match row_at() { TrayRowKind::ActionRow(_, _, _, _, _, dg, _, _, _) => dg; _ => false } }
+  let get_rec = fn() { match row_at() { TrayRowKind::ActionRow(_, _, _, _, _, _, rec, _, _) => rec; _ => false } }
+  let get_cap = fn() { match row_at() { TrayRowKind::ActionRow(_, _, _, _, _, _, _, cap, _) => cap; _ => "" } }
+  let get_cap_err = fn() { match row_at() { TrayRowKind::ActionRow(_, _, _, _, _, _, _, _, ce) => ce; _ => false } }
+  // Outer 6pt gutter + inner 10pt horizontal padding = exact 16pt alignment with headers & meter rows
+  let _ = parent.box(fn(gutter : view::View) -> Unit {
+    let _ = gutter.padding(view::Live::Is((comma_tokens::space_sm, 0.0, comma_tokens::space_sm, 0.0)))
+    let _ = menu.item(
+      gutter,
+      get_title,
+      fn(_v : view::View) { if !signals::untracked(get_disabled) { on_action(action) } },
+      fn(r : view::View, it : headless::MenuItem) -> Unit {
+        let on = fn() { !it.disabled() && (it.focus_shown() || comma_ui::lit(r, fn() { !it.disabled() })) }
+        let hand = comma_ui::eased_by(r, on, comma_tokens::ms_feedback_out, comma_tokens::ease_smooth_out)
+        let _ = r
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_md))
+        .height(view::Live::Is(Some(26.0)))
+        .padding(view::Live::Is((comma_tokens::space_lg - 2.0, 0.0, comma_tokens::space_lg - 2.0, 0.0)))
+        .radius(view::Live::Is(comma_tokens::radius_sm))
+        .cursor(view::Live::By(fn() { comma_ui::interactive_cursor(disabled=fn() { it.disabled() }) }))
+        .ground(view::Live::By(fn() {
+          let c = comma_ui::colors()
+          comma_ui::alpha(if get_danger() { c.menu_hover_error } else { c.bg_quaternary }, hand.shown(r))
+        }))
+        .on_pointer_moved(fn() { if !it.disabled() && !it.focused() { let _ = r.ask_focus() } })
+        let ink = fn() {
+          let c = comma_ui::colors()
+          if get_disabled() { c.text_disabled } else if get_danger() { c.text_error_primary } else { c.text_primary }
+        }
+        let _ = r.box(fn(w : view::View) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = w.words(view::Live::By(get_title), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_regular, max_lines=1)).ink(view::Live::By(ink)).allow_ellipsis(view::Live::Is(true))
+        })
+        r.switch_by(
+          fn() {
+            if get_rec() {
+              TrayTrailingKind::Rec
+            } else if get_cap() != "" {
+              TrayTrailingKind::Capsule
+            } else if get_checked() {
+              TrayTrailingKind::Check
+            } else if get_hint() != "" {
+              TrayTrailingKind::Hint
+            } else {
+              TrayTrailingKind::None
+            }
+          },
+          fn(tr : view::View, kind : TrayTrailingKind) -> Unit {
+            let _ = tr.shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            match kind {
+              TrayTrailingKind::Rec => tray_rec_capsule(tr)
+              TrayTrailingKind::Capsule => tray_status_capsule_live(tr, get_cap, get_cap_err)
+              TrayTrailingKind::Check => {
+                let _ = comma_ui::icon_node(tr, comma_icons::outlined_checkmark_1_small, comma_tokens::space_lg + 2.0, fn() { comma_ui::colors().fg_brand_primary })
+              }
+              TrayTrailingKind::Hint => {
+                let _ = tr.box(fn(sh : view::View) -> Unit {
+                  let _ = sh.shrink(view::Live::Is(0.0))
+                  let _ = sh.words(view::Live::By(get_hint), look=comma_ui::words_in(comma_tokens::type_mini, weight=comma_tokens::weight_regular, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_quaternary }))
+                })
+              }
+              TrayTrailingKind::None => ()
+            }
+          },
+        )
+      },
+      disabled=get_disabled,
+    )
+  })
+}
+
+#derive(Eq)
+enum TrayBrandBadge {
+  None
+  Rec
+  Online
+}
+
+fn tray_mount_slot(
+  parent : view::View,
+  menu : headless::Menu,
+  slot : TrayRowSlot,
+  row_at : () -> TrayRowKind,
+  on_action : (TrayMenuAction) -> Unit,
+  fixed_bar~ : Bool = true,
+) -> Unit {
+  match slot {
+    TrayRowSlot::BrandSlot => {
+      let get_title = fn() { match row_at() { TrayRowKind::BrandHeader(t, _, _, _) => t; _ => "Comma" } }
+      let get_sub = fn() { match row_at() { TrayRowKind::BrandHeader(_, s, _, _) => s; _ => "" } }
+      let get_badge = fn() {
+        match row_at() {
+          TrayRowKind::BrandHeader(_, _, signed_in, recording) =>
+            if recording { TrayBrandBadge::Rec } else if signed_in { TrayBrandBadge::Online } else { TrayBrandBadge::None }
+          _ => TrayBrandBadge::None
+        }
+      }
+      let _ = parent.box(fn(hdr : view::View) -> Unit {
+        let _ = hdr
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(comma_tokens::space_md))
+        .padding(view::Live::Is((TRAY_INSET, comma_tokens::space_xs, TRAY_INSET, comma_tokens::space_sm)))
+        let _ = hdr.box(fn(mark_box : view::View) -> Unit {
+          let _ = mark_box
+          .shrink(view::Live::Is(0.0))
+          .width(view::Live::Is(Some(comma_tokens::space_2xl)))
+          .height(view::Live::Is(Some(comma_tokens::space_2xl)))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .lies_along(view::Live::Is(view::Lies::Middle))
+          comma_ui::face(
+            mark_box,
+            fn() { comma_tokens::radius_sm },
+            fn() { comma_ui::colors().bg_tertiary },
+            edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_primary) },
+          )
+          let _ = comma_mark_node(mark_box, comma_tokens::space_lg + 2.0, fn() { comma_ui::colors().text_primary })
+        })
+        let _ = hdr.box(fn(meta : view::View) -> Unit {
+          let _ = meta.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = meta.box(fn(tl : view::View) -> Unit {
+            let _ = tl.words(view::Live::By(get_title), look=comma_ui::words_in(comma_tokens::type_small, weight=comma_tokens::weight_semibold, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_primary })).allow_ellipsis(view::Live::Is(true))
+          })
+          let _ = meta.box(fn(sl : view::View) -> Unit {
+            let _ = sl.words(view::Live::By(get_sub), look=comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_regular, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary })).allow_ellipsis(view::Live::Is(true))
+          })
+        })
+        hdr.switch_by(get_badge, fn(bd : view::View, kind : TrayBrandBadge) -> Unit {
+          let _ = bd.shrink(view::Live::Is(0.0))
+          match kind {
+            TrayBrandBadge::Rec => tray_rec_capsule(bd)
+            TrayBrandBadge::Online => {
+              let _ = bd.box(fn(dot : view::View) -> Unit {
+                let _ = dot
+                .shrink(view::Live::Is(0.0))
+                .width(view::Live::Is(Some(comma_tokens::space_sm + 1.0)))
+                .height(view::Live::Is(Some(comma_tokens::space_sm + 1.0)))
+                .radius(view::Live::Is(comma_tokens::radius_full))
+                .ground(view::Live::By(fn() { comma_ui::colors().fg_success_primary }))
+              })
+            }
+            TrayBrandBadge::None => ()
+          }
+        })
+      })
+    }
+    TrayRowSlot::SepSlot => {
+      let _ = parent.box(fn(dv : view::View) -> Unit {
+        let _ = dv.padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+        let _ = comma_ui::divider_node(dv, inset=comma_tokens::space_xs)
+      })
+    }
+    TrayRowSlot::HeaderSlot => {
+      let get_label = fn() { match row_at() { TrayRowKind::SectionHeader(l) => l; _ => "" } }
+      let _ = parent.box(fn(sh : view::View) -> Unit {
+        let _ = sh.padding(view::Live::Is((TRAY_INSET, comma_tokens::space_xs, TRAY_INSET, comma_tokens::space_xxs)))
+        let _ = sh.box(fn(sl : view::View) -> Unit {
+          let _ = sl.words(view::Live::By(get_label), look=comma_ui::words_in(comma_tokens::type_micro, weight=comma_tokens::weight_semibold, max_lines=1)).ink(view::Live::By(fn() { comma_ui::colors().text_tertiary })).allow_ellipsis(view::Live::Is(true))
+        })
+      })
+    }
+    TrayRowSlot::ActionSlot(act) => {
+      tray_action_row_view(parent, menu, act, row_at, on_action)
+    }
+    TrayRowSlot::MeterSlot => {
+      tray_meter_row_view(parent, row_at, fixed_bar~)
+    }
+  }
+}
+
+///|
+/// Renders the custom 260pt system tray popover inside `root`.
+/// `shadow_pad`: transparent outer margin around the card (set `TRAY_SHADOW_PAD` in a clear floating `MBPanel`, or
+/// `0.0` when mounted inside an external canvas). `max_height`: optional cap (<= 0 means natural height).
+/// `open_rev`: bumped by the desktop host each time the closed popover opens, so structural row additions/removals
+/// apply on open while remaining strictly frozen (with in-place value updates matched by stable row ID only) while
+/// the menu is open, matching Electron's `status-tray.ts:595-617` and `StatusMenuController.swift:101-113, 226-258` 1:1.
+pub fn tray_menu_tree(
+  root : view::View,
+  m : comma_app_state::AppModel,
+  extras : () -> TrayMenuExtras,
+  on_action : (TrayMenuAction) -> Unit,
+  shadow_pad~ : Double = 0.0,
+  max_height~ : () -> Double = fn() { 0.0 },
+  open_rev~ : () -> Int = fn() { 0 },
+) -> Unit {
+  let _ = root.on_key(fn(k : view::Key) -> Bool {
+    if k.code == ui::key_escape {
+      on_action(TrayMenuAction::Dismiss)
+      true
+    } else {
+      false
+    }
+  })
+  let snap_sig = signals::computed(fn(_was : Option[TrayMenuSnapshot]) { tray_menu_snapshot(m, extras()) }, loc="tray_menu.pion:snap")
+  let _ = root.box(fn(frame : view::View) -> Unit {
+    if shadow_pad > 0.0 {
+      let _ = frame.padding(view::Live::Is((shadow_pad, shadow_pad, shadow_pad, shadow_pad)))
+    }
+    let _ = frame.box(fn(card : view::View) -> Unit {
+      let _ = card
+      .width(view::Live::Is(Some(TRAY_MENU_WIDTH)))
+      .padding(view::Live::Is((0.0, comma_tokens::space_sm, 0.0, comma_tokens::space_sm)))
+      .max_height(view::Live::By(fn() { let mh = max_height(); if mh > 0.0 { Some(mh) } else { None } }))
+      comma_ui::face(
+        card,
+        fn() { comma_tokens::radius_xl },
+        fn() { comma_ui::colors().bg_popup_secondary },
+        edge=fn() { (comma_tokens::border_width_0_5, comma_ui::colors().border_menu_primary) },
+        shadow=fn() { comma_ui::elevation(comma_tokens::shadow_lg, comma_tokens::shadow_dark_lg) },
+      )
+      let _ = card.box(fn(inner : view::View) -> Unit {
+        let _ = inner
+        .width(view::Live::Is(Some(TRAY_MENU_WIDTH)))
+        .clips(view::Live::Is(true))
+        .min_height(view::Live::Is(Some(0.0)))
+        .shrink(view::Live::Is(1.0))
+        let _ = inner.scrolls(view::Scroll::new(), fn(sc : view::View) -> Unit {
+          // 1:1 with `StatusMenuController.swift:101-113, 226-258`: rebuild row structure ONLY on open (`open_rev`).
+          // While open, freeze row IDs, order, and heights; update matching stable row IDs in place only.
+          sc.switch_by(open_rev, fn(body : view::View, _rev : Int) -> Unit {
+            let _ = body.width(view::Live::Is(Some(TRAY_MENU_WIDTH)))
+            let init_snap = signals::untracked(fn() { snap_sig.get() })
+            let init_rows = init_snap.rows
+            let init_ids = init_snap.row_ids
+            let slots = tray_rows_shape(init_rows)
+            let row_sigs : Array[signals::Signal[TrayRowKind]] = []
+            for r0 in init_rows {
+              row_sigs.push(signals::signal(r0))
+            }
+            body.reacts(fn() { snap_sig.get() }, fn(snap : TrayMenuSnapshot) -> Unit {
+              let next_rows = snap.rows
+              let next_ids = snap.row_ids
+              let n_next = if next_rows.length() < next_ids.length() { next_rows.length() } else { next_ids.length() }
+              for idx, slot in slots {
+                let target_id = if idx < init_ids.length() { init_ids[idx] } else { "" }
+                if target_id == "" {
+                  continue
+                }
+                for j in 0..<n_next {
+                  if next_ids[j] == target_id && tray_row_slot(next_rows[j]) == slot {
+                    if signals::untracked(fn() { row_sigs[idx].get() }) != next_rows[j] {
+                      row_sigs[idx].set(next_rows[j])
+                    }
+                    break
+                  }
+                }
+              }
+            })
+            let _ = headless::menu(
+              body,
+              in_node=true,
+              label=fn() { "Comma" },
+              on_close=fn() { on_action(TrayMenuAction::Dismiss) },
+              fn(mv : view::View, menu : headless::Menu) -> Unit {
+                for idx, slot in slots {
+                  let rsig = row_sigs[idx]
+                  let row_at = fn() { rsig.get() }
+                  let fixed_bar = match init_rows[idx] {
+                    TrayRowKind::MeterRow(_, _, f, _) => f >= 0.0
+                    _ => false
+                  }
+                  tray_mount_slot(mv, menu, slot, row_at, on_action, fixed_bar~)
+                }
+                // Place non-visible keyboard focus on the menu container so Down + Enter works immediately from a fresh window.
+                let _ = mv.ask_focus(visible=false)
+              },
+            )
+          })
+        })
+      })
+    })
+  })
+}

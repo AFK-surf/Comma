@@ -120,7 +120,28 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
     instant.set(true)
     open.set(false)
   }
+  let holder_mounted : signals::Ref[Bool] = signals::ref_new(false)
+  let ensure_holder = fn() {
+    if holder_mounted.v {
+      return
+    }
+    holder_mounted.v = true
+    signals::untracked(fn() {
+      let h = layer.holder(anchor)
+      escape_closes(h, fn() { open.get() }, fn() {
+        forget()
+        cause(fn() { open.set(false) })
+      })
+      h.show(fn() { open.get() }, leave=comma_tokens::ms_tooltip_exit, fn(t : view::View) -> Unit {
+        let e = opening(t, fn() { open.get() }, comma_tokens::ms_tooltip_enter, comma_tokens::ms_tooltip_exit)
+        let _ = t.beside(anchor.id(), side=side, along=view::Along::Middle, offset=comma_tokens::space_sm, padding=comma_tokens::space_md)
+        let keys = match shortcut_by { Some(f) => f(); None => shortcut }
+        tooltip_bubble(t, e, label, shortcut=keys, supporting=supporting, instant_open=fn() { instant.get() && open.get() }, instant_close=fn() { instant.get() && !open.get() })
+      })
+    })
+  }
   let open_now = fn(no_motion : Bool) {
+    ensure_holder()
     let mut had_other = false
     match active_tooltip.v {
       Some((other, close_other)) if other != id => {
@@ -197,17 +218,6 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
       _ => ()
     }
   })
-  let h = layer.holder(anchor)
-  escape_closes(h, fn() { open.get() }, fn() {
-    forget()
-    cause(fn() { open.set(false) })
-  })
-  h.show(fn() { open.get() }, leave=comma_tokens::ms_tooltip_exit, fn(t : view::View) -> Unit {
-    let e = opening(t, fn() { open.get() }, comma_tokens::ms_tooltip_enter, comma_tokens::ms_tooltip_exit)
-    let _ = t.beside(anchor.id(), side=side, along=view::Along::Middle, offset=comma_tokens::space_sm, padding=comma_tokens::space_md)
-    let keys = match shortcut_by { Some(f) => f(); None => shortcut }
-    tooltip_bubble(t, e, label, shortcut=keys, supporting=supporting, instant_open=fn() { instant.get() && open.get() }, instant_close=fn() { instant.get() && !open.get() })
-  })
 }
 
 ///|
@@ -217,20 +227,32 @@ pub fn tooltip_node(layer : Layer, anchor : view::View, label : () -> String, si
 pub fn pointer_tip_node(layer : Layer, anchor : view::View, label : () -> String) -> Unit {
   let open : signals::Signal[Bool] = signals::signal(false)
   let pending : signals::Ref[() -> Unit] = signals::ref_new(fn() { () })
+  let holder_mounted : signals::Ref[Bool] = signals::ref_new(false)
+  let ensure_holder = fn() {
+    if holder_mounted.v {
+      return
+    }
+    holder_mounted.v = true
+    signals::untracked(fn() {
+      let h = layer.holder(anchor)
+      h.show(fn() { open.get() }, fn(t : view::View) -> Unit {
+        let e = opening(t, fn() { open.get() }, comma_tokens::ms_tooltip_enter, comma_tokens::ms_tooltip_exit)
+        let _ = t.beside(anchor.id(), side=view::Side::Left, along=view::Along::Middle, offset=14.0, padding=comma_tokens::space_md, at_pointer=true)
+        tooltip_bubble(t, e, label)
+      })
+    })
+  }
   anchor.reacts(fn() { ui::pointing() == ui::Pointing::Mouse && anchor.pointed() && !anchor.pressed() }, fn(over : Bool) -> Unit {
     (pending.v)()
     pending.v = fn() { () }
     if over {
-      pending.v = anchor.at_moment(anchor.cause_at() + 300.0, fn() { cause(fn() { open.set(true) }) })
+      pending.v = anchor.at_moment(anchor.cause_at() + 300.0, fn() {
+        ensure_holder()
+        cause(fn() { open.set(true) })
+      })
     } else {
       cause(fn() { open.set(false) })
     }
-  })
-  let h = layer.holder(anchor)
-  h.show(fn() { open.get() }, fn(t : view::View) -> Unit {
-    let e = opening(t, fn() { open.get() }, comma_tokens::ms_tooltip_enter, comma_tokens::ms_tooltip_exit)
-    let _ = t.beside(anchor.id(), side=view::Side::Left, along=view::Along::Middle, offset=14.0, padding=comma_tokens::space_md, at_pointer=true)
-    tooltip_bubble(t, e, label)
   })
 }
 

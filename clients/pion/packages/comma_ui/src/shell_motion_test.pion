@@ -380,3 +380,31 @@ test "icon_svg and invert_svg_bw memoization return identical output across size
   let inv2 = invert_svg_bw(raw)
   debug_assert(inv1 == inv2 && inv1.contains("fill=\"#FFFFFF\"") && inv1.contains("stroke=\"#000000\""), "invert_svg_bw caches exact inverted SVG")
 }
+
+test "tooltip_node: lazy Layer holder opens on hover, dismisses on Escape and leave, and settles to 0 FPS idle" {
+  ui::set_pointing(Some(ui::Pointing::Mouse))
+  let t = case(fn(p : view::View) {
+    let layer = Layer::new()
+    let _ = p.box(fn(root : view::View) {
+      let _ = root.width(view::Live::Is(Some(400.0))).height(view::Live::Is(Some(240.0))).padding(view::Live::Is((40.0, 40.0, 40.0, 40.0)))
+      let btn = button_node(root, fn() { "Hover target" }, fn() { () })
+      tooltip_node(layer, btn, fn() { "Lazy tip copy" }, delay=20.0)
+      layer_node(root, layer)
+    })
+  })
+  t.run_shown(200.0)
+  debug_assert(drawn_word_x(t, "Lazy tip copy") < 0.0, "tooltip hidden before hover")
+  debug_assert(!t.wanted_after().is_finite(), "unopened lazy tooltip wants 0 frames (0 FPS idle)")
+  let (bx, by, bw, bh) = rect_of(t, view::Role::Button, "Hover target")
+  t.move_to(bx + bw * 0.5, by + bh * 0.5)
+  t.run_shown(300.0)
+  debug_assert(drawn_word_alpha(t, "Lazy tip copy") >= 0.9, "lazy tooltip opens visibly on hover")
+  t.key(ui::key_escape)
+  t.run_shown(300.0)
+  debug_assert(drawn_word_x(t, "Lazy tip copy") < 0.0, "Escape dismisses lazy tooltip")
+  t.move_to(2.0, 2.0)
+  t.run_shown(300.0)
+  debug_assert(!t.wanted_after().is_finite(), "dismissed lazy tooltip settles to 0 FPS idle")
+  ui::set_pointing(None)
+  t.dispose()
+}

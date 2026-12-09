@@ -49,13 +49,144 @@ pub struct MarkdownStream {
   mut open : Array[StreamBlock]
   // (the definitions the pieces were read with)
   mut defs : String
+  mut has_defs : Bool
+  mut pieces_rev : Int
   mut next : Int
   // How many bytes were read into blocks in all (what the tests bound).
   pub mut read : Int
 }
 
 pub fn MarkdownStream::new() -> MarkdownStream {
-  MarkdownStream::{ src: "", cut: 0, number: None, tried: 0, pieces: [], open: [], defs: "", next: 0, read: 0 }
+  MarkdownStream::{ src: "", cut: 0, number: None, tried: 0, pieces: [], open: [], defs: "", has_defs: false, pieces_rev: 0, next: 0, read: 0 }
+}
+
+fn same_inlines(a : Array[markdown::Inline], b : Array[markdown::Inline]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    match (a[i], b[i]) {
+      (markdown::Inline::Text(x), markdown::Inline::Text(y)) => if x != y { return false }
+      (markdown::Inline::Code(x), markdown::Inline::Code(y)) => if x != y { return false }
+      (markdown::Inline::SoftBreak, markdown::Inline::SoftBreak) => ()
+      (markdown::Inline::HardBreak, markdown::Inline::HardBreak) => ()
+      (markdown::Inline::Emphasis(x), markdown::Inline::Emphasis(y)) => if !same_inlines(x, y) { return false }
+      (markdown::Inline::Strong(x), markdown::Inline::Strong(y)) => if !same_inlines(x, y) { return false }
+      (markdown::Inline::Strikethrough(x), markdown::Inline::Strikethrough(y)) => if !same_inlines(x, y) { return false }
+      (markdown::Inline::Link(u1, t1, x1), markdown::Inline::Link(u2, t2, x2)) => if u1 != u2 || t1 != t2 || !same_inlines(x1, x2) { return false }
+      (markdown::Inline::Image(u1, t1, x1), markdown::Inline::Image(u2, t2, x2)) => if u1 != u2 || t1 != t2 || !same_inlines(x1, x2) { return false }
+      (markdown::Inline::HtmlInline(x), markdown::Inline::HtmlInline(y)) => if x != y { return false }
+      (markdown::Inline::FootnoteReference(x), markdown::Inline::FootnoteReference(y)) => if x != y { return false }
+      (markdown::Inline::Math(d1, x1), markdown::Inline::Math(d2, x2)) => if d1 != d2 || x1 != x2 { return false }
+      _ => return false
+    }
+  }
+  true
+}
+
+fn same_blocks_arr(a : Array[markdown::Block], b : Array[markdown::Block]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if !same_block(a[i], b[i]) {
+      return false
+    }
+  }
+  true
+}
+
+fn same_table_cells(a : Array[markdown::TableCell], b : Array[markdown::TableCell]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if !same_inlines(a[i].inlines, b[i].inlines) {
+      return false
+    }
+  }
+  true
+}
+
+fn same_block(a : markdown::Block, b : markdown::Block) -> Bool {
+  match (a, b) {
+    (markdown::Block::Paragraph(x), markdown::Block::Paragraph(y)) => same_inlines(x, y)
+    (markdown::Block::Heading(l1, x), markdown::Block::Heading(l2, y)) => l1 == l2 && same_inlines(x, y)
+    (markdown::Block::CodeBlock(_, i1, c1), markdown::Block::CodeBlock(_, i2, c2)) => i1 == i2 && c1 == c2
+    (markdown::Block::BlockQuote(x), markdown::Block::BlockQuote(y)) => same_blocks_arr(x, y)
+    (markdown::Block::ThematicBreak, markdown::Block::ThematicBreak) => true
+    (markdown::Block::HtmlBlock(x), markdown::Block::HtmlBlock(y)) => x == y
+    (markdown::Block::FootnoteDefinition(n1, x), markdown::Block::FootnoteDefinition(n2, y)) => n1 == n2 && same_blocks_arr(x, y)
+    (markdown::Block::List(s1, t1, xs), markdown::Block::List(s2, t2, ys)) => {
+      if s1 != s2 || t1 != t2 || xs.length() != ys.length() {
+        return false
+      }
+      for i in 0..<xs.length() {
+        if xs[i].checked != ys[i].checked || !same_blocks_arr(xs[i].blocks, ys[i].blocks) {
+          return false
+        }
+      }
+      true
+    }
+    (markdown::Block::Table(_, h1, r1), markdown::Block::Table(_, h2, r2)) => {
+      if !same_table_cells(h1, h2) || r1.length() != r2.length() {
+        return false
+      }
+      for i in 0..<r1.length() {
+        if !same_table_cells(r1[i], r2[i]) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn inlines_plain_live(xs : Array[markdown::Inline]) -> Bool {
+  for x in xs {
+    match x {
+      markdown::Inline::Link(_, _, _) | markdown::Inline::Image(_, _, _) => return false
+      markdown::Inline::Emphasis(inner) | markdown::Inline::Strong(inner) | markdown::Inline::Strikethrough(inner) =>
+        if !inlines_plain_live(inner) {
+          return false
+        }
+      _ => ()
+    }
+  }
+  true
+}
+
+fn code_line_count_exceeds_preview(code : String) -> Bool {
+  let mut lines = 1
+  let n = code.length()
+  let lim = if n > 0 && code.code_unit_at(n - 1) == 0x0A { n - 1 } else { n }
+  for i in 0..<lim {
+    if code.code_unit_at(i) == 0x0A {
+      lines += 1
+      if lines > 24 {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn live_block_sig(b : markdown::Block) -> Int {
+  match b {
+    markdown::Block::Paragraph(inl) => if inlines_plain_live(inl) { 1 } else { 0 }
+    markdown::Block::Heading(level, inl) => if inlines_plain_live(inl) { 10 + level } else { 0 }
+    markdown::Block::CodeBlock(_, info, code) =>
+      if !comma_ui::is_mermaid_info(info) && !code_line_count_exceeds_preview(code) { 2 } else { 0 }
+    _ => 0
+  }
+}
+
+fn live_block_info(b : markdown::Block) -> String {
+  match b {
+    markdown::Block::CodeBlock(_, info, _) => info
+    _ => ""
+  }
 }
 
 fn is_blank_byte(c : Int) -> Bool {
@@ -255,9 +386,7 @@ fn MarkdownStream::block(self : MarkdownStream, b : (Bool, markdown::Block)) -> 
   StreamBlock::{ id: self.next, kind: kind_of(b.1), joins: b.0, block: b.1 }
 }
 
-///|
-/// The blocks of `src`: those unchanged since the last `src` (which it begins with, else all is read anew) the same ones.
-pub fn MarkdownStream::blocks(self : MarkdownStream, src : String) -> Array[StreamBlock] {
+fn MarkdownStream::feed(self : MarkdownStream, src : String) -> Unit {
   let grew = src.starts_with(self.src)
   if !grew {
     self.cut = 0
@@ -266,6 +395,8 @@ pub fn MarkdownStream::blocks(self : MarkdownStream, src : String) -> Array[Stre
     self.pieces.clear()
     self.open = []
     self.defs = ""
+    self.has_defs = false
+    self.pieces_rev = self.pieces_rev + 1
   }
   if !grew || src.length() > self.src.length() {
     // (read for the first time, nothing is closed: a reply that stays as it is costs one reading)
@@ -273,7 +404,17 @@ pub fn MarkdownStream::blocks(self : MarkdownStream, src : String) -> Array[Stre
     self.src = src
     self.take(src.slice(self.cut, src.length()), first)
   }
-  let out : Array[StreamBlock] = []
+}
+
+///|
+/// The blocks of `src`: those unchanged since the last `src` (which it begins with, else all is read anew) the same ones.
+pub fn MarkdownStream::blocks(self : MarkdownStream, src : String) -> Array[StreamBlock] {
+  self.feed(src)
+  let mut total = self.open.length()
+  for p in self.pieces {
+    total += p.blocks.length()
+  }
+  let out : Array[StreamBlock] = Array::with_capacity(total)
   for p in self.pieces {
     out.extend(p.blocks)
   }
@@ -284,17 +425,27 @@ pub fn MarkdownStream::blocks(self : MarkdownStream, src : String) -> Array[Stre
 // The source's end `tail` (from `cut`) read: its blocks that cannot have changed kept, and what of it is closed for good
 // put by.
 fn MarkdownStream::take(self : MarkdownStream, tail : String, first : Bool) -> Unit {
-  let all : Array[(String, markdown::LinkDef)] = []
-  for p in self.pieces {
-    all.extend(p.defs)
+  let tail_has_def = tail.contains("]:")
+  let defs = if !self.has_defs && !tail_has_def {
+    ""
+  } else {
+    let all : Array[(String, markdown::LinkDef)] = []
+    if self.has_defs {
+      for p in self.pieces {
+        if p.defs.length() > 0 {
+          all.extend(p.defs)
+        }
+      }
+    }
+    if tail_has_def {
+      all.extend(defs_of(markdown::parse_blocks(tail, comma_ui::markdown_options())))
+    }
+    defs_source(all)
   }
-  if tail.contains("]:") {
-    all.extend(defs_of(markdown::parse_blocks(tail, comma_ui::markdown_options())))
-  }
-  let defs = defs_source(all)
   let same_defs = defs == self.defs
   if !same_defs {
     self.defs = defs
+    self.pieces_rev = self.pieces_rev + 1
     for p in self.pieces {
       if p.refers {
         let again : Array[StreamBlock] = []
@@ -305,12 +456,18 @@ fn MarkdownStream::take(self : MarkdownStream, tail : String, first : Bool) -> U
       }
     }
   }
-  let now = self.blocks_of(if self.pieces.length() > 0 { defs + tail } else { tail }, self.number)
+  let now = self.blocks_of(if self.pieces.length() > 0 && defs != "" { defs + tail } else { tail }, self.number)
   let was = self.open
-  let open : Array[StreamBlock] = []
+  let open : Array[StreamBlock] = Array::with_capacity(now.length())
   for i, b in now {
-    // (a block with two after it, the last line's own among them perhaps, is closed)
-    open.push(if same_defs && i < was.length() - 2 { was[i] } else { self.block(b) })
+    // (a block with two after it, or one structurally unchanged since the last chunk, keeps its id)
+    if same_defs && i < was.length() - 2 {
+      open.push(was[i])
+    } else if same_defs && i < was.length() && was[i].joins == b.0 && was[i].kind == kind_of(b.1) && same_block(was[i].block, b.1) {
+      open.push(was[i])
+    } else {
+      open.push(self.block(b))
+    }
   }
   self.open = open
   if first {
@@ -324,10 +481,13 @@ fn MarkdownStream::take(self : MarkdownStream, tail : String, first : Bool) -> U
   let src = tail.slice(0, at)
   match closes(src, list) {
     Some((n, own)) if n <= open.length() => {
-      let done : Array[StreamBlock] = []
-      let left : Array[StreamBlock] = []
+      let done : Array[StreamBlock] = Array::with_capacity(n)
+      let left : Array[StreamBlock] = Array::with_capacity(open.length() - n)
       for i, b in open {
         if i < n { done.push(b) } else { left.push(b) }
+      }
+      if own.length() > 0 {
+        self.has_defs = true
       }
       self.pieces.push(StreamPiece::{ src, number: self.number, refers: src.contains("["), defs: own, blocks: done })
       self.open = left
@@ -366,7 +526,7 @@ struct MdGroup {
 }
 
 // (the most that stand directly in one box)
-let md_batch_max : Int = 32
+let md_batch_max : Int = 8
 
 // (a run of them, by its place among the runs)
 #derive(Eq)
@@ -397,46 +557,191 @@ fn each_batched[T : Eq](parent : view::View, items : () -> Array[T], key : (T) -
 // (the blocks made into views, counted for the tests that a chunk makes the last of a long reply alone)
 let md_blocks_made : signals::Ref[Int] = signals::ref_new(0)
 
+// A reactive block holder (avoids Eq bound on markdown::Block in Signal[T]).
+struct LiveBlock {
+  ver : signals::Signal[Int]
+  mut block : markdown::Block
+}
+
+fn LiveBlock::new(b : markdown::Block) -> LiveBlock {
+  LiveBlock::{ ver: signals::signal(0), block: b }
+}
+
+fn LiveBlock::get(self : LiveBlock) -> markdown::Block {
+  let _ = self.ver.get()
+  self.block
+}
+
+fn LiveBlock::set(self : LiveBlock, b : markdown::Block) -> Unit {
+  self.block = b
+  self.ver.set(signals::untracked(fn() { self.ver.get() }) + 1)
+}
+
 // A Markdown part as it is drawn: what stands on its own and their blocks, the blocks themselves by their ids.
 struct MdPart {
   groups : () -> Array[MdGroup]
   blocks : Map[Int, markdown::Block]
+  live_blocks : Map[Int, LiveBlock]
   // (its last code block's lexing: the one that grows goes on from it)
   code : Highlighter
+}
+
+struct OpenLiveEntry {
+  mut stream_id : Int
+  slot_id : Int
+  live_sig : Int
+  joins : Bool
+  kind : Int
+  info : String
+  sig : Option[LiveBlock]
+}
+
+fn append_md_slot(groups : Array[MdGroup], last_kind : signals::Ref[Int], run_open : signals::Ref[Bool], id : Int, kind : Int, joins : Bool) -> Unit {
+  let top = if last_kind.v < 0 { 0.0 } else if joins { comma_tokens::space_md } else { gap_before(last_kind.v, kind) }
+  last_kind.v = kind
+  let solo = kind == 2 || kind == 4
+  if solo || !run_open.v {
+    let run = [MdSlot::{ id, kind, top: 0.0 }]
+    groups.push(MdGroup::{ id, solo, top: if groups.length() == 0 { 0.0 } else { comma_tokens::space_lg }, slots: run })
+    run_open.v = !solo
+  } else {
+    let last_idx = groups.length() - 1
+    groups[last_idx].slots.push(MdSlot::{ id, kind, top })
+  }
 }
 
 // The Markdown `words` says, read in `owner` as it changes.
 fn markdown_drawn(owner : view::View, words : () -> String) -> MdPart {
   let stream = MarkdownStream::new()
   let blocks : Map[Int, markdown::Block] = Map::new()
+  let live_blocks : Map[Int, LiveBlock] = Map::new()
+  let stream_to_slot : Map[Int, Int] = Map::new()
+  let slot_next : signals::Ref[Int] = signals::ref_new(0)
+  let built_rev : signals::Ref[Int] = signals::ref_new(-1)
+  let closed_pieces_built : signals::Ref[Int] = signals::ref_new(0)
+  let closed_groups : Array[MdGroup] = []
+  let closed_last_kind : signals::Ref[Int] = signals::ref_new(-1)
+  let closed_run_open : signals::Ref[Bool] = signals::ref_new(false)
+  let open_live : signals::Ref[Array[OpenLiveEntry]] = signals::ref_new([])
+  let prev_groups : signals::Ref[Array[MdGroup]] = signals::ref_new([])
+
   let groups = owner.memo_by(fn() {
-    let out : Array[MdGroup] = []
-    let mut run : Array[MdSlot] = []
-    let mut last = -1
-    let now = stream.blocks(words())
-    blocks.clear()
-    for b in now {
-      blocks.set(b.id, b.block)
-      // (a list's items `margin-top: md` apart, as md_blocks has them)
-      let top = if last < 0 { 0.0 } else if b.joins { comma_tokens::space_md } else { gap_before(last, b.kind) }
-      last = b.kind
-      let solo = b.kind == 2 || b.kind == 4
-      if solo || run.length() == 0 {
-        // (the first of a group is as far under the one before as its group is, the rest of them under it: one bubble
-        // `lg` under the one before whatever either holds (`.node-slot + .node-slot`; in the bubbles presentation a
-        // node slot is a bubble, so the code block and heading slots' own margins do not apply))
-        run = [MdSlot::{ id: b.id, kind: b.kind, top: 0.0 }]
-        out.push(MdGroup::{ id: b.id, solo, top: if out.length() == 0 { 0.0 } else { comma_tokens::space_lg }, slots: run })
-        if solo {
-          run = []
+    let src = words()
+    stream.feed(src)
+    let mut structure_changed = false
+    if built_rev.v != stream.pieces_rev {
+      built_rev.v = stream.pieces_rev
+      closed_pieces_built.v = 0
+      closed_groups.clear()
+      closed_last_kind.v = -1
+      closed_run_open.v = false
+      blocks.clear()
+      live_blocks.clear()
+      stream_to_slot.clear()
+      open_live.v = []
+      structure_changed = true
+    }
+    let mut newly_closed_blocks = 0
+    while closed_pieces_built.v < stream.pieces.length() {
+      let p = stream.pieces[closed_pieces_built.v]
+      closed_pieces_built.v = closed_pieces_built.v + 1
+      for b in p.blocks {
+        newly_closed_blocks += 1
+        let sid = match stream_to_slot.get(b.id) {
+          Some(x) => x
+          None => {
+            slot_next.v = slot_next.v + 1
+            let x = slot_next.v
+            stream_to_slot.set(b.id, x)
+            x
+          }
         }
-      } else {
-        run.push(MdSlot::{ id: b.id, kind: b.kind, top })
+        blocks.set(sid, b.block)
+        match live_blocks.get(sid) {
+          Some(lb) =>
+            if !same_block(lb.block, b.block) {
+              lb.set(b.block)
+            }
+          None => ()
+        }
+        append_md_slot(closed_groups, closed_last_kind, closed_run_open, sid, b.kind, b.joins)
       }
     }
+    if newly_closed_blocks > 0 {
+      let old = open_live.v
+      if newly_closed_blocks < old.length() {
+        let shifted : Array[OpenLiveEntry] = Array::with_capacity(old.length() - newly_closed_blocks)
+        for i in newly_closed_blocks..<old.length() {
+          shifted.push(old[i])
+        }
+        open_live.v = shifted
+      } else {
+        open_live.v = []
+      }
+    }
+    let prev_open = open_live.v
+    let next_open : Array[OpenLiveEntry] = Array::with_capacity(stream.open.length())
+    if prev_open.length() != stream.open.length() {
+      structure_changed = true
+    }
+    for i, b in stream.open {
+      let lsig = live_block_sig(b.block)
+      let linfo = live_block_info(b.block)
+      if i < prev_open.length() {
+        let prev = prev_open[i]
+        if prev.stream_id == b.id {
+          // Exact same unchanged open block
+          next_open.push(prev)
+          continue
+        }
+        if prev.live_sig != 0 && prev.live_sig == lsig && prev.joins == b.joins && prev.kind == b.kind && prev.info == linfo {
+          // In-place update on stable slot_id!
+          prev.stream_id = b.id
+          stream_to_slot.set(b.id, prev.slot_id)
+          blocks.set(prev.slot_id, b.block)
+          match prev.sig {
+            Some(sig) => sig.set(b.block)
+            None => ()
+          }
+          next_open.push(prev)
+          continue
+        }
+      }
+      structure_changed = true
+      slot_next.v = slot_next.v + 1
+      let sid = slot_next.v
+      stream_to_slot.set(b.id, sid)
+      blocks.set(sid, b.block)
+      let sig_opt = if lsig != 0 {
+        let s = LiveBlock::new(b.block)
+        live_blocks.set(sid, s)
+        Some(s)
+      } else {
+        None
+      }
+      next_open.push(OpenLiveEntry::{ stream_id: b.id, slot_id: sid, live_sig: lsig, joins: b.joins, kind: b.kind, info: linfo, sig: sig_opt })
+    }
+    open_live.v = next_open
+    if !structure_changed && newly_closed_blocks == 0 {
+      return prev_groups.v
+    }
+    let out : Array[MdGroup] = Array::with_capacity(closed_groups.length() + next_open.length())
+    for idx, g in closed_groups {
+      if idx == closed_groups.length() - 1 && closed_run_open.v {
+        out.push(MdGroup::{ ..g, slots: g.slots.copy() })
+      } else {
+        out.push(g)
+      }
+    }
+    let tail_last = signals::ref_new(closed_last_kind.v)
+    let tail_open = signals::ref_new(closed_run_open.v)
+    for e in next_open {
+      append_md_slot(out, tail_last, tail_open, e.slot_id, e.kind, e.joins)
+    }
+    prev_groups.v = out
     out
-  }, fn(a, b) { a == b })
-  MdPart::{ groups, blocks, code: Highlighter::new() }
+  }, fn(a, b) { physical_equal(a, b) || a == b })
+  MdPart::{ groups, blocks, live_blocks, code: Highlighter::new() }
 }
 
 // `part` in `parent` (MarkdownStream's "bubbles" presentation (blockPresentation.ts)): a run of prose roots (paragraphs,
@@ -469,15 +774,21 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
       // (a code block fills the reply's width (`[data-kind="code_block"] { width: 100% }`); a table keeps its own)
       let _ = slot.row(view::Live::Is(first.slots[0].kind == 4))
       md_blocks_made.v = md_blocks_made.v + 1
-      match part.blocks.get(first.id) {
-        Some(markdown::Block::CodeBlock(_, info, code)) =>
-          if comma_ui::is_mermaid_info(info) {
-            let _ = comma_ui::mermaid_node(slot, code, loc=locale())
-          } else {
-            highlighting_by(part.code, fn() { let _ = code_block_node(slot, info, code, corner=20.0) })
+      match part.live_blocks.get(first.id) {
+        Some(bsig) => {
+          let _ = code_block_live_node(slot, bsig, part.code, corner=20.0)
+        }
+        None =>
+          match part.blocks.get(first.id) {
+            Some(markdown::Block::CodeBlock(_, info, code)) =>
+              if comma_ui::is_mermaid_info(info) {
+                let _ = comma_ui::mermaid_node(slot, code, loc=locale())
+              } else {
+                highlighting_by(part.code, fn() { let _ = code_block_node(slot, info, code, corner=20.0) })
+              }
+            Some(markdown::Block::Table(_, head, rows)) => { let _ = table_node(slot, head, rows) }
+            _ => ()
           }
-        Some(markdown::Block::Table(_, head, rows)) => { let _ = table_node(slot, head, rows) }
-        _ => ()
       }
       anchor(slot)
       return
@@ -487,14 +798,137 @@ fn markdown_node(parent : view::View, part : MdPart, model? : comma_app_state::A
         let at = signals::untracked(fn() { s.get() })
         let _ = v.margin(view::Live::Is((0.0, at.top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
         md_blocks_made.v = md_blocks_made.v + 1
-        match part.blocks.get(at.id) {
-          Some(x) => highlighting_by(part.code, fn() { md_blocks(v, [x], code_ground=bubble_code_ground, model?=model) })
-          None => ()
+        match part.live_blocks.get(at.id) {
+          Some(bsig) => live_prose_block_node(v, bsig, code_ground=bubble_code_ground)
+          None =>
+            match part.blocks.get(at.id) {
+              Some(x) => highlighting_by(part.code, fn() { md_blocks(v, [x], code_ground=bubble_code_ground, model?=model) })
+              None => ()
+            }
         }
       })
     })
     anchor(bubble)
   })
+}
+
+// ---- static (immutable) Markdown fast path with bounded parsed-AST cache
+
+let md_static_ast_cache : Map[String, Array[(Bool, markdown::Block)]] = Map::new()
+let md_static_ast_cache_cap : Int = 512
+
+fn static_md_blocks(src : String) -> Array[(Bool, markdown::Block)] {
+  if src.length() <= 4096 {
+    match md_static_ast_cache.get(src) {
+      Some(hit) => return hit
+      None => ()
+    }
+  }
+  let parsed = markdown::parse_document(src, comma_ui::markdown_options()).blocks
+  let out : Array[(Bool, markdown::Block)] = Array::with_capacity(parsed.length())
+  for b in parsed {
+    match b {
+      markdown::Block::List(start, tight, items) => {
+        for k, item in items {
+          let item_start = match start { Some(n) => Some(n + k.to_int64()); None => None }
+          out.push((k > 0, markdown::Block::List(item_start, tight, [item])))
+        }
+      }
+      _ => out.push((false, b))
+    }
+  }
+  if src.length() <= 4096 {
+    if md_static_ast_cache.length() >= md_static_ast_cache_cap {
+      md_static_ast_cache.clear()
+    }
+    md_static_ast_cache.set(src, out)
+  }
+  out
+}
+
+struct StaticMdInfo {
+  first_kind : Int
+  non_empty : Bool
+  code_only : Bool
+  last_is_prose : Bool
+}
+
+fn static_md_info(items : Array[(Bool, markdown::Block)]) -> StaticMdInfo {
+  if items.length() == 0 {
+    return StaticMdInfo::{ first_kind: 0, non_empty: false, code_only: false, last_is_prose: false }
+  }
+  let first_kind = kind_of(items[0].1)
+  let last_kind = kind_of(items[items.length() - 1].1)
+  let code_only = items.length() == 1 && first_kind == 2
+  StaticMdInfo::{ first_kind, non_empty: true, code_only, last_is_prose: last_kind != 2 && last_kind != 4 }
+}
+
+// Renders immutable Markdown directly without MarkdownStream, memo_by, or nested each_batched reconcilers.
+fn markdown_static_node(parent : view::View, items : Array[(Bool, markdown::Block)], model? : comma_app_state::AppModel, anchor_out? : Array[view::View]) -> Unit {
+  if items.length() == 0 {
+    return
+  }
+  let push_anchor = fn(v : view::View) {
+    match anchor_out {
+      Some(xs) => xs.push(v)
+      None => ()
+    }
+  }
+  let mut i = 0
+  let n = items.length()
+  let mut group_idx = 0
+  while i < n {
+    let k0 = kind_of(items[i].1)
+    let solo = k0 == 2 || k0 == 4
+    let g_top = if group_idx == 0 { 0.0 } else { comma_tokens::space_lg }
+    group_idx += 1
+    if solo {
+      let b = items[i].1
+      let slot = parent.box(fn(s : view::View) -> Unit {
+        let _ = s.margin(view::Live::Is((0.0, g_top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(k0 == 4))
+        match b {
+          markdown::Block::CodeBlock(_, info, code) =>
+            if comma_ui::is_mermaid_info(info) {
+              let _ = comma_ui::mermaid_node(s, code, loc=locale())
+            } else {
+              let _ = code_block_node(s, info, code, corner=20.0)
+            }
+          markdown::Block::Table(_, head, rows) => { let _ = table_node(s, head, rows) }
+          _ => ()
+        }
+      })
+      push_anchor(slot)
+      i += 1
+    } else {
+      let start = i
+      let mut end = i + 1
+      while end < n {
+        let ke = kind_of(items[end].1)
+        if ke == 2 || ke == 4 {
+          break
+        }
+        end += 1
+      }
+      let slot = parent.box(fn(s : view::View) -> Unit {
+        let _ = s.margin(view::Live::Is((0.0, g_top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+      })
+      let bubble = agent_bubble(slot, fn(b : view::View) {
+        let mut prev_k = -1
+        for j in start..<end {
+          let (joins, blk) = items[j]
+          let kj = kind_of(blk)
+          let top = if prev_k < 0 { 0.0 } else if joins { comma_tokens::space_md } else { gap_before(prev_k, kj) }
+          prev_k = kj
+          let _ = b.box(fn(v : view::View) -> Unit {
+            let _ = v.margin(view::Live::Is((0.0, top, 0.0, 0.0))).min_width(view::Live::Is(Some(0.0)))
+            md_blocks(v, [blk], code_ground=bubble_code_ground, model?=model)
+          })
+        }
+      })
+      push_anchor(bubble)
+      i = end
+    }
+  }
 }
 
 // ---- the message it grows in

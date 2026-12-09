@@ -219,3 +219,55 @@ test "a chunk at the foot of a 70 KB reply reads and makes the last of it alone,
   whole.dispose()
   debug_assert(streamed == at_once, "drawn as one read whole:\n\{streamed.join("\n")}\n---\n\{at_once.join("\n")}")
 }
+
+test "in-place streaming updates prose and code blocks without remounting views, matches at-once, and settles to 0 FPS" {
+  set_locale(comma_i18n::Locale::En)
+  comma_ui::set_dark(Some(false))
+  ui::set_pointing(None)
+  // Verify plain_url_runs fast-path (no URLs) and URL-linkifying parity.
+  let no_url = plain_url_runs("Hello world without links.")
+  debug_assert(no_url.length() == 1 && no_url[0].text == "Hello world without links." && no_url[0].link == "", "plain_url_runs fast-path preserves plain text")
+  let with_url = plain_url_runs("See https://example.com/a, ok?")
+  debug_assert(with_url.length() == 3 && with_url[1].link == "https://example.com/a", "plain_url_runs still linkifies URLs cleanly")
+
+  let m = comma_app_state::AppModel::new(tasks=[])
+  let load = fn(words : String) {
+    m.act(comma_app_state::AppAction::ChatLoaded("home", [
+      comma_app_state::Message::{ id: "u1", from: "", at_ms: comma_app_state::fixture_now_ms, parts: [comma_app_state::Part::Said("Explain")] },
+      comma_app_state::Message::{ id: "a1", from: "Comma", at_ms: comma_app_state::fixture_now_ms + 1000L, parts: [comma_app_state::Part::Markdown(words)] },
+    ]))
+  }
+  let page = fn() { ui::Tester::tree(fn(root : view::View) { app_root(root, m) }, w=1440.0, h=900.0, theme=comma_ui::ui_theme, platform=0) }
+  load("Intro paragraph")
+  let t = page()
+  t.run_shown(400.0)
+  // Growing the active paragraph in place must create 0 new blocks and 0 new rows.
+  let rows0 = thread_rows_made.v
+  let blocks0 = md_blocks_made.v
+  load("Intro paragraph with **bold**")
+  t.run_shown(50.0)
+  load("Intro paragraph with **bold** and `code`.")
+  t.run_shown(50.0)
+  debug_assert(thread_rows_made.v == rows0, "in-place paragraph stream remounted 0 rows")
+  debug_assert(md_blocks_made.v == blocks0, "in-place paragraph stream remounted 0 blocks: \{md_blocks_made.v - blocks0}")
+
+  // Start a code block, then grow it line by line in place (0 remounts of the code block after initial creation).
+  let pfx = "Intro paragraph with **bold** and `code`.\n\n"
+  load(pfx + "```pion\nfn add(a : Int, b : Int) -> Int {\n")
+  t.run_shown(50.0)
+  let blocks_code0 = md_blocks_made.v
+  load(pfx + "```pion\nfn add(a : Int, b : Int) -> Int {\n  a + b\n")
+  t.run_shown(50.0)
+  load(pfx + "```pion\nfn add(a : Int, b : Int) -> Int {\n  a + b\n}\n```\n")
+  t.run_shown(400.0)
+  debug_assert(md_blocks_made.v == blocks_code0, "in-place code block stream remounted 0 blocks: \{md_blocks_made.v - blocks_code0}")
+  debug_assert(!t.wanted_after().is_finite(), "settled streamed reply wants 0 frames (0 FPS idle)")
+
+  let streamed = mst_shown(t)
+  t.dispose()
+  let whole = page()
+  whole.run_shown(800.0)
+  let at_once = mst_shown(whole)
+  whole.dispose()
+  debug_assert(streamed == at_once, "in-place streamed prose+code matches at-once:\n\{streamed.join("\n")}\n---\n\{at_once.join("\n")}")
+}
